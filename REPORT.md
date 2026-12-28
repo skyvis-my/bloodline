@@ -1,5 +1,7 @@
 # Bloodline, plain Blood and Elysia 2 RC on loopback
 
+> Archived v0.1.0 results. See the [implementation and rerun](RERUN.md) for the updated API and measurements.
+
 The framework was named Rill during measurement. The archived files retain the original `rill` identifier. The summary displays it as `bloodline`.
 
 On 28 December 2026, Bloodline served **5.1% to 29.9% more requests per second** than Elysia 2.0.0-rc.13 on Bun 1.5.0 across four small workloads. The largest difference was validated POST, where Bloodline also recorded a median trial p99 of 435 µs against 706 µs. These results apply to this machine, configuration and corpus.

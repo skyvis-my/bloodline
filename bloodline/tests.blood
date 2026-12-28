@@ -1,22 +1,14 @@
 namespace bloodline
 
-priv fn hello(req: http.Request, ctx: Context) -> Result<http.Response, Fault> {
+priv fn ok(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
     .Ok(http.Response.ok("hello"))
 }
 
-test "routes" {
-    let app = App {}
-    app.add(.Get, "/", hello)
-    provide { Live(move app) } {
-        assert http.call_req(http.TestReq.get("/")).body_text()? == "hello"
-    }
-}
-
-test "duplicate paths fail at compile time for the router" {
-    let app = App.new()
-    app.add(.Get, "/same", hello)
-    app.add(.Get, "/same", hello)
-    provide { Live(move app) } {
+test "duplicate paths fail before listening" {
+    let group = group("test", "")
+    group.add(.Get, "/same", ok)
+    group.add(.Get, "/same", ok)
+    provide { Unconfigured, Serve(single(move group)) } {
         let conflict = try {
             let _ = http.compile_app()?
             false
@@ -25,6 +17,81 @@ test "duplicate paths fail at compile time for the router" {
     }
 }
 
-test "internal errors have a stable status" {
-    assert error(.Internal).status == 500
+priv fn nested(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let second = number(req, "second")?
+    let first = number(req, "first")?
+    .Ok(http.Response.ok("$first/$second"))
+}
+
+test "named captures use the pattern regardless of extraction order" {
+    let g = group("nested", "")
+    g.add(.Get, "/a/{first}/{second}", nested)
+    g.add(.Get, "/b/{second}/{first}", nested)
+    g.add(.Get, "/c/{first}", nested)
+    provide { Unconfigured, Serve(single(move g)) } {
+        for path in ["/a/12/34", "/b/34/12"] {
+            assert http.call_req(http.TestReq.get(path)).body_text()? == "12/34"
+        }
+        for path in ["/c/12", "/a/12/18446744073709551616", "/b/bad/12"] {
+            assert http.call_req(http.TestReq.get(path)).status == 422
+        }
+    }
+}
+
+priv fn prepare(req: http.Request, ctx: Public) -> Result<str, Fault> { param(req, "key") }
+
+priv layer Memory(move value: str): Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        if key != "a" { return .Err(.Missing) }
+        .Ok(http.Response.ok(value.clone()))
+    }
+}
+
+priv layer Broken: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> { .Err(.Internal) }
+}
+
+priv fn repository() -> Single {
+    let g = group("repository", "/data")
+    g.service_route(.Get, "/{key}", prepare)
+    single(move g)
+}
+
+test "service-backed route uses the provided repository" {
+    provide { Memory("record"), Serve(repository()) } {
+        assert http.call_req(http.TestReq.get("/data/a")).body_text()? == "record"
+        assert http.call_req(http.TestReq.get("/data/b")).status == 404
+    }
+    provide { Broken, Serve(repository()) } {
+        let res = http.call_req(http.TestReq.get("/data/a"))
+        assert res.status == 500
+        assert res.body_text()? == r#"{"error":"internal"}"#
+    }
+}
+
+priv fn reject_after_write(req: http.Request, ctx: Public, mut res: http.Response) -> Result<(), Fault> {
+    res = http.Response.ok("discard this response")
+    .Err(.Denied)
+}
+
+priv fn mark(mut res: http.Response) { header(mut res, "X-Handled", "yes") }
+
+test "writer failure discards the partial response before hooks" {
+    let g = group("write", "")
+    g.after(mark)
+    g.write(.Get, "/", reject_after_write)
+    provide { Unconfigured, Serve(single(move g)) } {
+        let res = http.call_req(http.TestReq.get("/"))
+        assert res.status == 403
+        assert res.body_text()? == r#"{"error":"denied"}"#
+        assert res.header("X-Handled") == .Some("yes")
+    }
+}
+
+test "unconfigured service returns the default internal fault" {
+    provide { Unconfigured, Serve(repository()) } {
+        let res = http.call_req(http.TestReq.get("/data/a"))
+        assert res.status == 500
+        assert res.body_text()? == r#"{"error":"internal"}"#
+    }
 }

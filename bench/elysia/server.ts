@@ -4,7 +4,7 @@ const invalid = { error: 'invalid' }
 const missing = { error: 'missing' }
 const idSchema = t.Object({ id: t.String({ pattern: '^[0-9]+$' }) })
 
-new Elysia()
+const app = new Elysia()
   .onError(({ error, status }) => {
     if (["validation", "parse"].includes(String(error.code).toLowerCase())) return status(422, invalid)
     if (error.code === 'not-found') return status(404, missing)
@@ -31,4 +31,8 @@ new Elysia()
     if (id !== 42) return status(404, missing)
     return { id, actor, total_cents: 2599 }
   })
-  .listen({ hostname: '127.0.0.1', port: 18483 })
+
+if (Bun.argv.includes("--scale")) {
+  for (let i = 0; i < 256; i++) app.get(`/catalog/${i}`, () => "ok")
+}
+app.listen({ hostname: '127.0.0.1', port: 18483 })

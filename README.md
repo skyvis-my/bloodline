@@ -28,57 +28,62 @@ curl -i -H 'x-demo-role: member' http://127.0.0.1:18481/orders/42
 
 Expect `hello`, a user, a 201 echo, a 403 denial, and an order. The last two responses carry `Cache-Control: no-store`. Data is synthetic and nothing is persisted. Stop with Ctrl-C. Bun is needed only for the [benchmark](REPORT.md).
 
-## Loopback benchmarks
+## Add a route
 
-Median requests per second on one Apple M4 Pro, using Blood 0.0.23 and Elysia 2.0.0-rc.13 on Bun 1.5.0.
-
-| Workload | Bloodline | Plain Blood | Elysia 2 RC |
-|---|---:|---:|---:|
-| GET / | 237,438 | 231,742 | 221,051 |
-| GET /users/42 | 227,335 | 232,692 | 216,308 |
-| POST /users with JSON validation | 235,035 | 231,745 | 180,921 |
-| GET /orders/42 with a role guard | 229,351 | 227,954 | 206,107 |
-
-The largest gap was on validated POST. Bloodline handled 29.9% more requests per second than Elysia in that test, with a median trial p99 of 435 µs versus 706 µs. Across all four routes, Bloodline was within 2.5% of plain Blood.
-
-Each result covers three interleaved 3-second trials with 64 connections and a 1-second warmup per trial. The load generator reported no errors across 24,881,354 measured requests. These short tests used small synthetic responses on a shared desktop. They do not predict production capacity.
-
-[Read the full report](REPORT.md) for latency, memory, startup, limitations and reproduction commands. [Raw measurements](bench/results/wrk.jsonl) retain the project's earlier name, Rill.
-
-## Add one route
-
-In [sample/main.blood](sample/main.blood), define a handler in the sample namespace.
+A public group supplies `bloodline.Public`. In [sample/main.blood](sample/main.blood), add this function and register it with `home.add(.Get, "/health", health)` before mounting the group.
 
 ```blood
-priv fn health(req: http.Request, ctx: bloodline.Context) -> Result<http.Response, bloodline.Fault> {
+priv fn health(req: http.Request, ctx: bloodline.Public) -> Result<http.Response, bloodline.Fault> {
     .Ok(http.Response.ok("ready"))
 }
 ```
 
-Add `app.add(.Get, "/health", health)` inside `application()` before `move app`. For a feature with several routes, follow [users](sample/users.blood). Each mount receives the same mutable app at startup. A scope is a value passed to the routes it covers. Registering one route never changes the next route's defaults.
+For a protected feature, the guard supplies the context type for every route. The [orders slice](sample/orders.blood) keeps the member type, guard, hook and handler together.
 
 ```blood
-pub fn mount(mut app: bloodline.App) {
-    let users = bloodline.Scope { prefix: "/users" }
-    app.add(.Get, "/{id}", find, users)
-    app.add(.Post, "", create, users)
+pub fn routes() -> bloodline.Feature<Member> {
+    let orders = bloodline.guarded<Member>("orders", "/orders", member)
+    orders.after(private_cache)
+    orders.add(.Get, "/{id}", read)
+    move orders
 }
 ```
 
-## Install in another Blood workspace
+A handler requiring `Member` cannot register on a public group. `sh tests/verify.sh` checks this with a deliberately invalid program. Run `blood run sample.inventory.main` to see every registered method, path, owner, guard policy and hook count. The [snapshot](tests/routes.txt) catches accidental changes.
 
-Copy the `bloodline/` directory into the workspace, include it in `members`, and merge the grants from [workspace.blood](workspace.blood). Copy both dependency entries from [sample/package.blood](sample/package.blood) into your program's manifest. Keep the program's own name and entry point. Run `blood pkg lock` then `blood test`. Wire the resulting app with `provide { std.sys.Host, bloodline.Live(application()) } { http.serve(18481)? }` in a main function that declares both failures as in the sample. No registry package is required.
+## Install and compose
+
+Copy `bloodline/` into your workspace, add it to `members`, and merge the grants from [workspace.blood](workspace.blood). Add both dependencies from [sample/package.blood](sample/package.blood) to your program's manifest. Keep your program's own name and entry point. Run `blood pkg lock` then `blood test`.
+
+For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For several feature types, follow [Site and Live](sample/main.blood). Mount each feature once, keep its typed mount alongside the app, register the app's routes, and dispatch a matching request to that mount. Always keep mounts with the app that created them. Blood 0.0.23 requires concrete layer types, so adding a new context type requires explicit wiring. A scope's prefix and route suffix concatenate literally.
+
+### Migrating from v0.1.0
+
+- Replace per-route `Scope` values with `group` or `guarded` and register callbacks on the returned feature. The shared actor string is gone. Guard contexts must be cloneable.
+- Replace positional `number(req, 0)` with `number(req, "id")`. Use `param` for raw UTF-8 strings. These helpers scan ordinary `{name}` captures in the matched pattern. Missing values, invalid unsigned integers and overflow map to 422.
+- Replace `body<Draft>` with `json<Draft>(req, validate)`. The [users slice](sample/users.blood) accepts application/json with optional parameters and checks domain rules after decoding. The default derived decoder ignores extra keys. Only declared fields are echoed.
+- Replace `bloodline.Live` with `Serve` or your application's layer. Provide a `Backend` implementation or `bloodline.Unconfigured` when no service routes are used.
 
 ## Request lifecycle
 
-1. The [adapter](bloodline/main.blood) registers each method and concatenated prefix/path with the first-party router once. Use a prefix without a trailing slash and a path starting with a slash, or an empty path for the prefix itself. Conflicts fail before listening.
-2. A matched route can run one `before` callback. It returns a typed `Context` or a fault. Without a callback, `actor` defaults to the empty string. [Orders](sample/orders.blood) shows how a guard supplies the actor and how a denial skips the handler.
-3. Handlers borrow the native request and context. Use `bloodline.number(req, 0)?` for a positional unsigned integer and `bloodline.body<Draft>(req)?` for a type deriving `std.Json`. Check business rules in the slice. The body helper decodes bytes without enforcing a media type.
-4. Return `.Ok(response)` or `.Err(.Invalid)`. Faults map to a JSON object with an `error` field. Invalid maps to 422, Denied to 403, Missing to 404, Method to 405 and Internal to 500. Router 405 preserves Allow. Unmatched paths and wrong methods have no matched scope. Protocol errors before dispatch and process traps are outside this mapping.
-5. A matched scope's `after` callback can mutate the mapped response even after a failed guard. Each callback is a noncapturing function. Compose additional steps inside it. There is no plugin registry, implicit middleware stack or per-request dependency container.
+1. Blood's first-party router compiles the table before listening. The selected feature's guard runs before the handler. A rejected guard skips all handler work.
+2. Use `add` for a callback returning a response, `write` to assign a response directly into the provided mutable slot, or `service_route` to prepare a key for a service. The [repository tests](bloodline/tests.blood) show how one route uses interchangeable stateful and failing layers. The service receives the key and native request. It can declare dependencies through its layer.
+3. The [default mapper](bloodline/input.blood) returns a JSON error code. Invalid and Field map to 422, Denied to 403, Missing to 404, Method to 405 and Internal to 500. Use `app.map_errors` to expose selected field names. The [custom mapper test](sample/tests.blood) keeps submitted values private. Allow survives 405 mapping.
+4. Feature hooks run in registration order on success, handler failure and guard denial. Use `bloodline.header(mut res, name, value)` to replace a header. Unmatched paths and wrong methods have no matched hooks. Transport errors and process traps are outside this lifecycle.
 
-## Find the code
+Callbacks are synchronous and noncapturing. Responses are buffered. The ordinary return path clones the response for ownership. For larger payloads the [write example](sample/payload.blood) avoids that copy. Run `blood map --sig 'bloodline.*'` for signatures.
 
-Start at [application](sample/main.blood) to trace a mount, then open its feature file and [dispatch tests](sample/tests.blood). Run `blood map --sig 'bloodline.*'` for the API. The library currently uses a fixed actor context, buffered bodies, positional parameters and synchronous callbacks. The adapter clones a successful response for ownership. Large bodies and effectful handlers need separate evaluation. See [the measured results and ten priorities](REPORT.md) and [contribution guide](CONTRIBUTING.md).
+## Loopback benchmarks
 
-Original code is licensed under [MIT](LICENSE). Dependencies retain their own licenses.
+Median requests per second on one Apple M4 Pro, with Blood 0.0.23 and Elysia 2.0.0-rc.13 on Bun 1.5.0.
+
+| Workload | Bloodline | Plain Blood | Elysia 2 RC |
+|---|---:|---:|---:|
+| GET / | 205,116 | 202,964 | 192,333 |
+| GET /users/42 | 186,180 | 205,168 | 171,072 |
+| POST /users with JSON validation | 192,448 | 185,993 | 156,038 |
+| GET /orders/42 with a role guard | 202,670 | 195,391 | 170,712 |
+
+The four-route rerun used three 3-second trials per cell, 64 connections and a 1-second warmup. Bloodline led Elysia by 23.3% on validated POST and trailed plain Blood by 9.3% on ID lookup. These short, synthetic tests measure this host and workload. See the [rerun report](RERUN.md) for latency, memory, allocations and the larger routing table. The [original report](REPORT.md) preserves the v0.1.0 measurements and ten proposed improvements.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Original code is licensed under [MIT](LICENSE). Dependencies retain their own licenses.

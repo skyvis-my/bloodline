@@ -1,7 +1,7 @@
 """Run from repository root. The results directory must be new."""
 import http.client
 import json
-import os
+import random
 from pathlib import Path
 import re
 import socket
@@ -50,8 +50,11 @@ def request(port, case):
     actual = (res.status, res.read().decode(), res.getheader('Cache-Control'),
               res.getheader('Content-Type','').split(';')[0])
     conn.close()
+    if res.getheader('X-Allocs') is not None:
+        record('allocations.jsonl', dict(path=path, allocations=int(res.getheader('X-Allocs')),
+                                          bytes=int(res.getheader('X-Bytes'))))
     expected = (status, body, 'no-store' if path.startswith('/orders/') else None,
-                'text/plain' if path == '/' else 'application/json')
+                'text/plain' if path == '/' or path.startswith(('/catalog/', '/clone/', '/write/')) else 'application/json')
     if actual != expected:
         raise RuntimeError((port, case, actual))
     return actual
@@ -81,24 +84,26 @@ def server(name):
                 proc.terminate()
                 proc.wait(timeout=5)
 
-def load(name, port, proc, route, trial, seconds):
+def load(name, port, proc, route, trial, seconds, connections=64):
     path, data, headers, *_ = cases[route]
-    cmd = ['wrk','-t4','-c64',f'-d{seconds}s','--latency']
+    cmd = ['wrk',f'-t{min(4,connections)}',f'-c{connections}',f'-d{seconds}s','--latency']
     if data:
         cmd += ['-s','bench/post.lua']
     for k,v in headers.items():
         cmd += ['-H',f'{k}: {v}']
     cmd.append(f'http://{host}:{port}{path}')
-    rss = []
+    rss, cpu = [], []
     with sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.STDOUT, text=True) as wrk:
         while wrk.poll() is None:
             try:
                 wrk.wait(.25)
             except sp.TimeoutExpired:
-                rss.append(int(sp.check_output(['ps','-o','rss=','-p',str(proc.pid)])))
+                mem, usage = sp.check_output(['ps','-o','rss=,%cpu=','-p',str(proc.pid)]).split()
+                rss.append(int(mem))
+                cpu.append(float(usage))
         raw = wrk.stdout.read()
     record('wrk.jsonl', dict(name=name, route=route, trial=trial, seconds=seconds,
-                             cmd=cmd, rss_kib=rss, raw=raw))
+                             cmd=cmd, rss_kib=rss, cpu_pct=cpu, connections=connections, raw=raw))
     if wrk.returncode or 'Socket errors' in raw or 'Non-2xx' in raw or '99%' not in raw:
         raise RuntimeError(raw)
     print(name, trial, path, seconds, re.search(r'Requests/sec:\s+(\S+)',raw)[1], flush=True)
@@ -107,18 +112,52 @@ for cmd in ['sw_vers','uname -sm','sysctl machdep.cpu.brand_string hw.ncpu hw.me
             'blood --version','bun --version','wrk -v','python3 -V','uptime','date -u']:
     record('env.jsonl', [cmd, sp.getoutput(cmd)])
 record('env.jsonl', ['elysia',json.loads(Path('bench/elysia/node_modules/elysia/package.json').read_text())['version']])
+payload = '--payload' in sys.argv
+scale = '--scale' in sys.argv
+if payload and scale:
+    sys.exit('Choose a single experiment')
+if payload:
+    servers = {'bloodline': (18481, ['bin/allocations'])}
+    cases = cases[:1] + [(f'/{mode}/{size}', None, {}, 200, 'x' * size)
+                         for size in (1024,65536) for mode in ('clone','write')]
+    with server('bloodline') as (port, proc):
+        for _ in range(11):
+            for case in cases[1:]:
+                request(port, case)
+    servers['bloodline'][1][0] = 'bin/payload'
+if scale:
+    servers['bloodline'][1][0] += '-scale'
+    servers['plain'][1][0] += '-scale'
+    servers['elysia'][1].append('--scale')
+    cases.append(('/catalog/255', None, {}, 200, 'ok'))
+
 for name in servers:
     with server(name) as (port, proc):
         for case in cases:
-            record('parity.jsonl', [name, case, request(port,case)])
+            result = request(port,case)
+            if payload:
+                record('parity.jsonl', [name, case[0], result[0], len(result[1]), result[3]])
+            else:
+                record('parity.jsonl', [name, case, result])
     print(name, 'passed', len(cases), flush=True)
-if '--check' not in sys.argv:
-    names = list(servers)
-    for trial in range(3):
-        for route in range(4):
-            for offset in range(3):
-                name = names[(offset+trial+route)%3]
-                with server(name) as (port, proc):
-                    for seconds in (1,3):
-                        load(name, port, proc, route, trial, seconds)
-                    request(port,cases[route])
+if '--check' in sys.argv:
+    sys.exit(0)
+
+rng = random.Random(20261228)
+for trial in range(3):
+    if payload:
+        jobs = [('bloodline',i,64) for i in range(1,5)]
+        rng.shuffle(jobs)
+    elif scale:
+        jobs = [(name,14,c) for c in (1,16,64,256) for name in servers]
+        rng.shuffle(jobs)
+    else:
+        names = list(servers)
+        jobs = [(names[(offset+trial+route)%3],route,64)
+                for route in range(4) for offset in range(3)]
+    for name, route, connections in jobs:
+        with server(name) as (port, proc):
+            request(port,cases[route])
+            for seconds in (1,5 if scale or payload else 3):
+                load(name, port, proc, route, trial, seconds, connections)
+            request(port,cases[route])

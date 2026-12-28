@@ -1,78 +1,173 @@
 namespace bloodline
 
-@derive(Copy, Eq, Show)
-pub enum Fault { Invalid, Denied, Missing, Method, Internal }
+@derive(Copy)
+pub struct Public {}
+priv fn open_access(req: http.Request) -> Result<Public, Fault> { .Ok(Public {}) }
 
-@derive(std.Json)
-priv struct ErrorBody { error: str }
-
-pub fn error(fault: Fault) -> http.Response {
-    match fault {
-        .Invalid => http.Response.json(422, ErrorBody { error: "invalid" }),
-        .Denied => http.Response.json(403, ErrorBody { error: "denied" }),
-        .Missing => http.Response.json(404, ErrorBody { error: "missing" }),
-        .Method => http.Response.json(405, ErrorBody { error: "method" }),
-        .Internal => http.Response.json(500, ErrorBody { error: "internal" }),
-    }
+pub struct Feature<C> {
+    priv owner: str,
+    priv prefix: str,
+    priv guarded: bool,
+    priv guard: fn(http.Request) -> Result<C, Fault>,
+    priv hooks: Vec<fn(mut http.Response) -> ()> = [],
+    priv routes: Vec<Route<C>> = [],
 }
 
-pub struct Context { pub actor: str = "" }
-
-pub fn number(req: http.Request, slot: u64 = 0) -> Result<u64, Fault> {
-    let .Some(raw) = req.param(slot) else { return .Err(.Invalid) }
-    let n = std.num.parse_u64(raw) ?? return .Err(.Invalid)
-    .Ok(n)
-}
-
-pub fn body<T: std.Json>(req: http.Request) -> Result<T, Fault> {
-    let value = req.json<T>() ?? return .Err(.Invalid)
-    .Ok(move value)
-}
-
-pub struct Scope {
-    pub prefix: str = "",
-    pub before: Option<fn(http.Request) -> Result<Context, Fault>> = .None,
-    pub after: Option<fn(mut http.Response) -> ()> = .None,
-}
-
-priv struct Route {
+priv struct Route<C> {
     method: http.Method,
     path: str,
-    scope: Scope,
-    handler: fn(http.Request, Context) -> Result<http.Response, Fault>,
+    action: Action<C>,
 }
 
-pub struct App { priv routes: Vec<Route> = [] }
-
-pub fn App.add(mut app: App, method: http.Method, path: str,
-    handler: fn(http.Request, Context) -> Result<http.Response, Fault>,
-    scope: Scope = Scope {}) {
-    app.routes.push(Route { method, path: "${scope.prefix}$path", handler, scope: scope.clone() })
+@derive(Copy)
+priv enum Action<C> {
+    Return(fn(http.Request, C) -> Result<http.Response, Fault>),
+    Write(fn(http.Request, C, mut http.Response) -> Result<(), Fault>),
+    Service(fn(http.Request, C) -> Result<str, Fault>),
 }
 
-priv fn run(route: Route, req: http.Request) -> http.Response fails { Fault } {
-    let ctx = if route.scope.before is .Some(guard) { guard(req)? } else { Context {} }
-    let invoke = route.handler
-    let response = invoke(req, ctx)?
-    response.clone()
+/// Create a public feature. The prefix joins each path literally.
+pub fn group(owner: str, prefix: str) -> Feature<Public> {
+    Feature<Public> { owner: owner.clone(), prefix: prefix.clone(), guarded: false, guard: open_access }
 }
 
-pub layer Live(move app: App): http.App {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        for i in 0..app.routes.len() {
-            let r = app.routes[i]
-            b.add(r.method, r.path, i.to_u32())?
-        }
+/// Require a guard that supplies C before any handler in this feature runs.
+pub fn guarded<C>(owner: str, prefix: str, guard: fn(http.Request) -> Result<C, Fault>) -> Feature<C> {
+    Feature<C> { owner: owner.clone(), prefix: prefix.clone(), guarded: true, guard }
+}
+
+/// Register a returning callback. Its response is cloned at the function-pointer boundary.
+pub fn Feature.add<C>(mut feature: Feature<C>, method: http.Method, path: str,
+    handler: fn(http.Request, C) -> Result<http.Response, Fault>) {
+    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Return(handler) })
+}
+
+/// Assign the reply into the output slot. An error discards the slot before mapping.
+pub fn Feature.write<C>(mut feature: Feature<C>, method: http.Method, path: str,
+    handler: fn(http.Request, C, mut http.Response) -> Result<(), Fault>) {
+    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Write(handler) })
+}
+
+/// Prepare a backend key after the guard succeeds. The supplied Backend owns effectful work.
+pub fn Feature.service_route<C>(mut feature: Feature<C>, method: http.Method, path: str,
+    prepare: fn(http.Request, C) -> Result<str, Fault>) {
+    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Service(prepare) })
+}
+
+/// Hooks run in registration order after fault mapping, including on guard rejection.
+pub fn Feature.after<C>(mut feature: Feature<C>, hook: fn(mut http.Response) -> ()) {
+    feature.hooks.push(hook)
+}
+
+pub fn header(mut res: http.Response, name: str, value: str) {
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_header(name, value)
+}
+
+priv struct Entry { method: http.Method, path: str, owner: str, guarded: bool, hooks: u64 }
+pub struct App {
+    priv entries: Vec<Entry> = [],
+    priv mapper: fn(Fault) -> http.Response,
+}
+pub fn App.new() -> App { App { mapper: error } }
+pub fn App.map_errors(mut app: App, mapper: fn(Fault) -> http.Response) { app.mapper = mapper }
+
+pub struct Mounted<C> {
+    priv start: u64,
+    priv feature: Feature<C>,
+}
+
+/// Reserve consecutive route IDs. Keep the resulting mount paired with this App.
+pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
+    let start = app.entries.len()
+    for r in feature.routes {
+        app.entries.push(Entry { method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
+            guarded: feature.guarded, hooks: feature.hooks.len() })
     }
+    Mounted<C> { start, feature: move feature }
+}
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if req.match_status == 405 { return error(.Method).with_header("Allow", req.allow) }
-        if req.match_status != 200 { return error(.Missing) }
-        let route = app.routes[req.route_id.to_u64()]
-        let res = try { run(route, req)? } catch { fault => error(fault) }
-        if route.scope.after is .Some(hook) { hook(mut res) }
-        move res
+pub fn App.inventory(app: App) -> str {
+    let text = ""
+    for r in app.entries {
+        let policy = if r.guarded { "guarded" } else { "public" }
+        text.push("${http.method_name(r.method)} ${r.path} ${r.owner} $policy hooks=${r.hooks}\n")
+    }
+    move text
+}
+
+/// Register the inventory into an empty router builder before listening.
+pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for i in 0..app.entries.len() {
+        let r = app.entries[i]
+        b.add(r.method, r.path, i.to_u32())?
     }
 }
 
-pub fn App.new() -> App { App {} }
+pub fn App.fallback(app: App, req: http.Request) -> http.Response {
+    let map = app.mapper
+    if req.match_status == 405 { return map(.Method).clone().with_header("Allow", req.allow) }
+    if req.match_status == 200 { return map(.Internal).clone() }
+    map(.Missing).clone()
+}
+
+pub fn Mounted.matches<C>(m: Mounted<C>, req: http.Request) -> bool {
+    let id = req.route_id.to_u64()
+    req.match_status == 200 && id >= m.start && id - m.start < m.feature.routes.len()
+}
+
+pub service Backend default Unconfigured {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault>
+}
+
+pub layer Unconfigured: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> { .Err(.Internal) }
+}
+
+priv fn invoke<C: std.Clone>(m: Mounted<C>, req: http.Request) -> Result<http.Response, Fault> needs { Backend } {
+    let guard = m.feature.guard
+    let context = guard(req).clone()
+    let ctx = context?
+    call_handler(m, req, ctx)
+}
+
+priv fn call_handler<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
+    match m.feature.routes[req.route_id.to_u64() - m.start].action {
+        .Return(handler) => handler(req, ctx).clone(),
+        .Write(handler) => {
+            let response = http.Response.empty(500)
+            if handler(req, ctx, mut response) is .Err(fault) { return .Err(fault.clone()) }
+            .Ok(move response)
+        },
+        .Service(prepare) => {
+            let key = prepare(req, ctx).clone()?
+            Backend.execute(key, req)
+        },
+    }
+}
+
+/// Dispatch a matched request. A mismatched mount fails closed through the app mapper.
+pub fn Mounted.run<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> http.Response needs { Backend } {
+    if !m.matches(req) { return app.fallback(req) }
+    let map = app.mapper
+    let response = invoke(m, req).unwrap_or_else { move fault => map(fault).clone() }
+    for hook in m.feature.hooks { hook(mut response) }
+    move response
+}
+
+pub struct Single {
+    priv app: App,
+    priv routes: Mounted<Public>,
+}
+
+/// Build a single public feature for the Serve layer.
+pub fn single(move feature: Feature<Public>) -> Single {
+    let app = App.new()
+    let routes = app.mount(move feature)
+    Single { app: move app, routes: move routes }
+}
+
+pub layer Serve(move site: Single): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.routes.run(site.app, req) }
+}
