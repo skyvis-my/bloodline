@@ -21,6 +21,11 @@ root_checks() {
     diff -u tests/routes.txt "$tmp/actual"
     blood build sample.buffered.main --dev -o "$tmp/buffered"
     python3 tests/buffered.py "$tmp/buffered"
+    blood build sample.files.main --dev -o "$tmp/files"
+    blood build sample.stream_files.main --dev -o "$tmp/stream-files"
+    blood build sample.store_files.main --dev -o "$tmp/store-files"
+    python3 -B tests/files.py "$tmp/files" "$tmp/stream-files"
+    python3 -B tests/store.py "$tmp/store-files"
 }
 
 negative() {

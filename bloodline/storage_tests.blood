@@ -1,0 +1,282 @@
+namespace bloodline
+
+priv fn scratch(temp: std.r#test.TempDir, leaf: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = temp.join(leaf)?
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+    move dir
+}
+
+// PendingFile handles are linear, so no `?` may sit between `begin` and `commit`/`abort`: a raising
+// observer would be an exit path that strands the handle. These observers report instead.
+priv fn counts(dir: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)?.len() } catch { std.sys.IoError { .. } => std.u64.MAX }
+}
+
+priv fn only_entry(dir: str) -> str needs { std.sys.Fs } {
+    try { let found = std.sys.Fs.list(dir)?
+        if found.is_empty() { "no-entry:${dir}" } else { std.path.join(dir, found[0].name) }
+    } catch { std.sys.IoError { .. } => "unreadable:${dir}" }
+}
+
+priv fn drafted(dir: str) -> bool needs { std.sys.Fs } {
+    try { let found = std.sys.Fs.list(dir)?
+        found.len() == 1u64 && found[0].name.ends_with(TEMP_SUFFIX)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn settled(dir: str) -> bool needs { std.sys.Fs } {
+    try { let found = std.sys.Fs.list(dir)?
+        found.len() == 1u64 && !found[0].name.ends_with(TEMP_SUFFIX)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn file_mode(path: str) -> u16 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.mode } catch { std.sys.IoError { .. } => 0u16 }
+}
+
+priv fn fd_size(fd: std.os.Fd) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => std.u64.MAX }
+}
+
+priv fn push(mut upload: PendingFile, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    upload.append(bytes.view_of()).is_ok()
+}
+
+test "a committed upload lands inside the trusted directory under a generated name" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions { max_bytes: 4096, chunk_bytes: 1024 })?
+        let upload = store.begin()?
+        assert push(mut upload, "alpha")
+        assert upload.written() == 5u64
+        assert push(mut upload, "beta")
+        assert upload.written() == 9u64
+        // Only the scratch name exists until commit, so no reader can ever see a partial body.
+        assert drafted(root)
+        assert counts(root) == 1u64
+        let record = upload.commit()?
+        let key = record.key()
+        assert key.len() == KEY_CHARS
+        assert std.enc.is_lower_hex(key)
+        assert record.size() == 9u64
+        assert settled(root)
+        assert counts(root) == 1u64
+        assert std.sys.Fs.exists("${root}/${key}")?
+        assert std.bytes.of_str("alphabeta") == store.read(key)?
+    }
+}
+
+test "abort removes the partial object and leaves the directory clean" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        let upload = store.begin()?
+        assert drafted(root)
+        assert push(mut upload, "half a body")
+        upload.abort()
+        assert counts(root) == 0u64
+    }
+}
+
+test "passing the object limit destroys the upload and blocks the commit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions { max_bytes: 8, chunk_bytes: 8 })?
+        let upload = store.begin()?
+        assert push(mut upload, "1234")
+        assert counts(root) == 1u64
+        assert upload.append(std.bytes.of_str("56789").view_of()) is .Err(.TooLarge)
+        assert upload.is_broken()
+        // The partial body is gone the moment it is known to be unpublishable.
+        assert counts(root) == 0u64
+        assert upload.commit() is .Err(.Invalid)
+        assert counts(root) == 0u64
+    }
+}
+
+test "a chunk over the transport bound is refused before it is written" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions { max_bytes: 4096, chunk_bytes: 4 })?
+        assert store.chunk_limit() == 4u64
+        assert store.object_limit() == 4096u64
+        let upload = store.begin()?
+        assert !push(mut upload, "12345")
+        assert upload.is_broken()
+        assert counts(root) == 0u64
+        upload.abort()
+        assert counts(root) == 0u64
+    }
+}
+
+test "a generated name that is taken is refused instead of clobbered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // `Random.Fixed` redraws the same bytes on every call, so the second begin collides head-on.
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        let first = store.begin()?
+        assert push(mut first, "kept")
+        let rival = store.begin()
+        // Both arms settle the handle, so a refused collision cannot strand a second object.
+        let refused = match move rival {
+            .Err(_) => true,
+            .Ok(dup) => { dup.abort(); false }
+        }
+        assert refused
+        // Refusing the collision left the in-flight object untouched and added no second file.
+        assert counts(root) == 1u64
+        assert drafted(root)
+        let PendingFile { fd, temp: path, .. } = move first
+        assert fd_size(fd) == 4u64
+        assert (file_mode(path) & 0o777u16) == 0o600u16
+        std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.remove(path)?
+        assert counts(root) == 0u64
+    }
+}
+
+test "objects and the trusted directory stay private" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        assert (file_mode(root) & PUBLIC_BITS) == 0u16
+        assert store.root() == root
+        let upload = store.begin()?
+        assert push(mut upload, "private body")
+        assert (file_mode(only_entry(root)) & 0o777u16) == 0o600u16
+        let record = upload.commit()?
+        assert (file_mode("${root}/${record.key()}") & 0o777u16) == 0o600u16
+    }
+}
+
+test "a root that is not a private directory never becomes a store" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let leaf = temp.join("a-file")?
+        std.sys.Fs.write(leaf, std.bytes.of_str("not a directory"))?
+        assert Storage.open(leaf, StorageOptions {}) is .Err(.Denied)
+        assert Storage.open("", StorageOptions {}) is .Err(.Invalid)
+        // A chunk bound above the object bound is a contradiction, not a configuration.
+        let inverted = scratch(temp, "inverted")?
+        assert Storage.open(inverted, StorageOptions { max_bytes: 8, chunk_bytes: 16 }) is .Err(.Invalid)
+        // Whatever the umask left on a permissive mkdir decides the verdict: public bits refuse.
+        let loose = temp.join("loose")?
+        std.sys.Fs.create_dir_mode(loose, 0o775u32)?
+        if (file_mode(loose) & PUBLIC_BITS) != 0u16 { assert Storage.open(loose, StorageOptions {}) is .Err(.Denied) }
+        else { assert Storage.open(loose, StorageOptions {}).is_ok() }
+        assert Storage.open(scratch(temp, "private")?, StorageOptions {}).is_ok()
+    }
+}
+
+test "no caller-supplied filename reaches the filesystem" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        // A neighbour of the trusted directory, reachable only if a key could name a path.
+        std.sys.write_text(temp.join("secret")?, "do not read me")?
+        for key in ["", "..", "../secret", "../../secret", "a/b", "/etc/hosts", "${root}/objects",
+                    "0123456789abcdef0123456789abcdef.pdf", "0123456789ABCDEF0123456789ABCDEF",
+                    "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0",
+                    "                ", "............", "secret", ".part"] {
+            assert store.read(key) is .Err(.Invalid)
+            assert store.locate(key) is .Err(.Invalid)
+        }
+        // Well formed but absent: reported missing, and never as some other file's contents.
+        assert store.read("0123456789abcdef0123456789abcdef") is .Err(.Missing)
+        assert store.locate("0123456789abcdef0123456789abcdef") is .Err(.Missing)
+        assert counts(root) == 0u64
+    }
+}
+
+test "a committed object is readable by its key until it is removed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        let upload = store.begin()?
+        assert push(mut upload, "round trip")
+        let record = upload.commit()?
+        let path = store.locate(record.key())?
+        assert path.starts_with("${root}/")
+        assert std.sys.Fs.read(path)?.len() == 10u64
+        std.sys.Fs.remove(path)?
+        assert store.read(record.key()) is .Err(.Missing)
+    }
+}
+
+/// The shape a transport driver takes. Every exit consumes the handle: `abort` on failure,
+/// `commit` on success. Dropping either call is refused by the compiler, not left to review.
+priv fn drive(store: Storage, chunks: Vec<str>, accept: bool) -> Result<Stored, Fault>
+    needs { std.sys.Fs, std.sys.Random } {
+    let upload = store.begin()?
+    for text in chunks {
+        let bytes = std.bytes.of_str(text)
+        if upload.append(bytes.view_of()).is_err() {
+            upload.abort()
+            return .Err(.Invalid)
+        }
+    }
+    // `accept` stands in for the header or policy check a transport runs after the first chunks.
+    if !accept {
+        upload.abort()
+        return .Err(.Denied)
+    }
+    upload.commit()
+}
+
+test "the driver's failure exit always removes the partial object" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions { max_bytes: 64, chunk_bytes: 16 })?
+        let good = drive(store, ["abcd", "efgh"], true)?
+        assert good.size() == 8u64
+        assert store.read(good.key())?.len() == 8u64
+        assert settled(root)
+        assert counts(root) == 1u64
+        // Rejected mid-stream, as on a disconnect: nothing of the attempt survives.
+        assert drive(store, ["ijkl"], false) is .Err(.Denied)
+        assert counts(root) == 1u64
+        // A chunk past the bound fails the append itself, so the loop exit is a failure path too.
+        assert drive(store, ["0123456789abcdefx"], true) is .Err(.Invalid)
+        assert counts(root) == 1u64
+    }
+}
+
+test "keys are unique across successive uploads" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = scratch(temp, "objects")?
+        let store = Storage.open(root, StorageOptions {})?
+        let seen = std.Vec.new<str>()
+        for n in 0..8 {
+            let upload = store.begin()?
+            assert push(mut upload, "body $n")
+            let record = upload.commit()?
+            assert record.size() == 6u64
+            assert !seen.contains(record.key())
+            seen.push(record.key())
+        }
+        assert counts(root) == 8u64
+        assert seen.len() == 8u64
+    }
+}

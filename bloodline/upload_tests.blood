@@ -1,0 +1,76 @@
+namespace bloodline
+
+priv fn documents(req: http.Request, ctx: Public, form: Form) -> Result<http.Response, Fault> {
+    if form.uint("count", 1, 2)? != form.files.len() { return .Err(.Invalid) }
+    for file in form.files {
+        if !std.bytes.eq(file.bytes(req.body_bytes()), b"data") { return .Err(.Invalid) }
+    }
+    .Ok(http.Response.ok("received"))
+}
+
+priv fn document_routes(g: Feature<Public>) -> Feature<Public> {
+    g.clone().post("/docs").multipart().file("doc").accept(["text/plain"]).max_size(4).max_files(2).handle(documents)
+}
+
+priv fn submit_docs(body: str) -> u16 needs { http.App } {
+    let req = http.TestReq.post("/api/v1/docs").header("Content-Type", "multipart/form-data; boundary=\"B\"")
+    http.call_req(req.body_bytes(std.bytes.of_str(body))).status
+}
+
+test "nested multipart rules preserve repeated files and reject ambiguous scalar fields" {
+    let group = public_group("api", "/api/").scope("/v1/", document_routes)
+    let field = "--B\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n2\r\n"
+    let file = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n"
+    let end = "--B--\r\n"
+    provide { Unconfigured, Serve(single(move group)) } {
+        assert submit_docs("$field$file$file$end") == 200
+        assert submit_docs("$field$field$file$file$end") == 422
+        assert submit_docs("$field$file$file$file$end") == 413
+        assert submit_docs("$field$file$file") == 422
+    }
+}
+
+test "nested verifier denial short circuits parsing and keeps the child hook" {
+    let leaf = guard("/v1", deny_identity).scope("", document_routes)
+    leaf.after(mark)
+    leaf.limit_body(8)
+    let tree = public_group("api", "").mount("/api/", move leaf)
+    provide { Unconfigured, Serve(single(move tree)) } {
+        let reply = http.call_req(http.TestReq.post("/api/v1/docs").body_text("bad"))
+        assert reply.status == 403
+        assert reply.header("X-Handled") == .Some("yes")
+        assert reply.header("Cache-Control") == .Some("no-store")
+        assert submit_docs("123456789") == 413
+    }
+}
+
+test "the outer guard cannot be replaced by an accepting inner group" {
+    let tree = guard("/api", deny_identity).group("/v1", allow, document_routes)
+    provide { Unconfigured, Serve(single(move tree)) } {
+        assert submit_docs("bad") == 403
+    }
+}
+
+priv fn split_decoder(limit: u64) -> UploadDecoder {
+    UploadDecoder { opener: "--B\r\n", marker: "\r\n--B", field: "doc",
+        media: "text/plain", limit, buf: std.bytes.Bytes.new() }
+}
+
+test "all stream splits preserve near delimiters and enforce the decoded byte cap" {
+    let content = "abc\r\n--BX!def"
+    let frame = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n$content\r\n--B--\r\n"
+    let raw = std.bytes.of_str(frame)
+    let output = std.bytes.Bytes.new()
+    for split in 0..raw.len() + 1 {
+        let parser = split_decoder(content.len())
+        parser.feed(raw[..split], mut output)?
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(output.view_of())
+        parser.feed(raw[split..], mut output)?
+        all.push_bytes(output.view_of())
+        assert parser.finish()? == content.len()
+        assert std.bytes.eq(all.view_of(), std.bytes.of_str(content))
+    }
+    let small = split_decoder(content.len() - 1)
+    assert small.feed(raw, mut output) is .Err(.TooLarge)
+}

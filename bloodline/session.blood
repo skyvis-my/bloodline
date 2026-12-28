@@ -1,0 +1,424 @@
+namespace bloodline
+
+/// Who a session belongs to: a numeric principal or an opaque id. Opaque ids are
+/// lower-hex only, which keeps them unambiguous inside the signed payload.
+@derive(Eq, Show)
+pub enum Actor {
+    Principal { id: u64 },
+    Opaque { id: str },
+}
+
+/// One verified session payload: its actor, the unix second it stops being valid at,
+/// and the per-session random token required on unsafe requests.
+@derive(Eq)
+pub struct Session {
+    pub actor: Actor,
+    pub expires_at: u64,
+    pub csrf: str,
+}
+
+/// Why a session cookie or CSRF check refused. Every arm fails closed.
+@derive(Eq, Show, Copy)
+pub enum SessionFault {
+    /// Missing secret, origin, or a policy that cannot produce a valid cookie.
+    Unconfigured,
+    /// No session cookie on the request.
+    Absent,
+    /// The keyed tag does not match the payload.
+    Tampered,
+    /// A correctly signed payload that is not one this code would have issued.
+    Malformed,
+    /// Past `expires_at`, or zero seconds of remaining life.
+    Expired,
+    /// The entropy source refused to answer.
+    Entropy,
+    /// The cookie would exceed `max_cookie_bytes`, or a field exceeds its bound.
+    TooLong,
+    /// The `Origin` header is absent or is not exactly the configured origin.
+    Origin,
+    /// The CSRF header is absent or does not match the session token.
+    Token,
+}
+
+/// How this app issues and enforces its session cookie.
+@derive(Eq)
+pub struct CookiePolicy {
+    /// Cookie name without the host prefix, for example `sid`.
+    pub cookie_name: str,
+    /// Prepend `__Host-`. Requires `secure` and `path == "/"`.
+    pub host_prefix: bool,
+    pub path: str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: http.SameSite,
+    /// Lifetime handed to a freshly issued session, in seconds.
+    pub ttl: u64,
+    /// Request header carrying the per-session CSRF token.
+    pub csrf_header: str,
+    /// The one origin unsafe requests must come from. Empty refuses every unsafe request.
+    pub origin: str,
+    /// Ceiling for the whole `Set-Cookie` value, per RFC 6265 §5.2.
+    pub max_cookie_bytes: u64,
+    /// Random bytes behind the CSRF token; the token is twice this in hex.
+    pub token_bytes: u64,
+}
+
+/// Private-session defaults: `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax`,
+/// `Path=/`, 15 minutes, and no CSRF origin configured, so unsafe methods are refused
+/// until the caller names one.
+pub fn CookiePolicy.default() -> CookiePolicy {
+    CookiePolicy {
+        cookie_name: "sid",
+        host_prefix: true,
+        path: "/",
+        secure: true,
+        http_only: true,
+        same_site: .Lax,
+        ttl: 900,
+        csrf_header: "X-CSRF-Token",
+        origin: "",
+        max_cookie_bytes: 4096,
+        token_bytes: 32,
+    }
+}
+
+/// Signs and verifies session cookies with `http.Cookie.sign`/`http.Cookie.verify`.
+/// The secret is injected at construction; never bake one into a library.
+pub struct Sessions {
+    priv secret: Vec<u8>,
+    priv policy: CookiePolicy,
+}
+
+priv const SESSION_VERSION: str = "b1"
+priv const SESSION_FIELDS: u64 = 5
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000
+priv const MAX_ACTOR_ID_BYTES: u64 = 128
+priv const MAX_NAME_BYTES: u64 = 64
+priv const DOUBLE_QUOTE: u8 = 34
+
+/// A verifier over `secret`. Refuses a secret shorter than 32 bytes, a policy whose
+/// cookie or header name is unusable, a `ttl` or token size out of range, and an
+/// origin that is not an exact `scheme://host[:port]`.
+pub fn Sessions.new(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<Sessions, SessionFault> {
+    if secret.len() < 32 { return .Err(.Unconfigured) }
+    if !name_ok(policy.cookie_name) || !name_ok(policy.csrf_header) { return .Err(.Unconfigured) }
+    if !policy.path.starts_with("/") || !policy.http_only || !policy.secure { return .Err(.Unconfigured) }
+    if !prefix_ok(policy.cookie_name, http.CookieOptions { path: policy.path.clone() }) { return .Err(.Unconfigured) }
+    if policy.host_prefix && policy.path != "/" { return .Err(.Unconfigured) }
+    if policy.ttl == 0 || policy.ttl > 3_153_600 { return .Err(.Unconfigured) }
+    if policy.token_bytes < 16 || policy.token_bytes > 64 { return .Err(.Unconfigured) }
+    let cookie_bytes = (policy.token_bytes * 2 + 96) * 2 + 96
+    if policy.max_cookie_bytes < cookie_bytes || policy.max_cookie_bytes > 4096 {
+        return .Err(.Unconfigured)
+    }
+    if !origin_ok(policy.origin) { return .Err(.Unconfigured) }
+    .Ok(Sessions { secret: move secret, policy: move policy })
+}
+
+/// The cookie name actually used, including the `__Host-` prefix when enabled.
+pub fn Sessions.cookie_name(s: Sessions) -> str {
+    if s.policy.host_prefix { return "__Host-${s.policy.cookie_name}" }
+    s.policy.cookie_name.clone()
+}
+
+/// A fresh session for `actor` at the current wall clock. The CSRF token comes from
+/// `std.sys.Random`, so it is unique per issuance, never derived from the principal.
+pub fn Sessions.issue(s: Sessions, actor: Actor) -> Result<Session, SessionFault>
+    needs { std.sys.Clock, std.sys.Random } {
+    s.issue_at(actor, s.now_secs())
+}
+
+/// `issue` at an explicit unix second, for tests and for callers holding their own clock.
+pub fn Sessions.issue_at(s: Sessions, actor: Actor, now: u64) -> Result<Session, SessionFault>
+    needs { std.sys.Random } {
+    if s.secret.is_empty() { return .Err(.Unconfigured) }
+    if actor_id(actor).is_none() { return .Err(.TooLong) }
+    let csrf = hex_token(s.policy.token_bytes)?
+    let expires = if now > std.u64.MAX - s.policy.ttl { std.u64.MAX } else { now + s.policy.ttl }
+    let session = Session { actor: actor.clone(), expires_at: expires, csrf }
+    let signed = s.encode(session)?
+    if signed.len() > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    .Ok(session)
+}
+
+/// The signed cookie value for `session`: hex payload, then a keyed BLAKE3 tag.
+pub fn Sessions.encode(s: Sessions, session: Session) -> Result<str, SessionFault> {
+    let id = actor_id(session.actor) ?? return .Err(.TooLong)
+    let payload = "${s.cookie_name()}:$SESSION_VERSION|${actor_kind(session.actor)}|$id|${session.expires_at}|${session.csrf}"
+    if payload.len() * 2 + 64 > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    let signed = http.Cookie.sign(s.secret, payload)
+    if signed.is_empty() { return .Err(.Unconfigured) }
+    .Ok(signed)
+}
+
+/// The session `signed` names, refusing a foreign tag, a payload this code would not
+/// issue, a token of the wrong shape, or a session expired at `now`.
+pub fn Sessions.decode(s: Sessions, signed: view str, now: u64) -> Result<Session, SessionFault> {
+    if s.secret.is_empty() { return .Err(.Unconfigured) }
+    if signed.len() > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    let .Some(payload) = http.Cookie.verify(s.secret, signed) else { return .Err(.Tampered) }
+    let parts = payload.split("|")
+    if parts.len() != SESSION_FIELDS { return .Err(.Malformed) }
+    let .Some(version) = parts.get_view(0) else { return .Err(.Malformed) }
+    let .Some(kind) = parts.get_view(1) else { return .Err(.Malformed) }
+    let .Some(subject) = parts.get_view(2) else { return .Err(.Malformed) }
+    let .Some(expiry) = parts.get_view(3) else { return .Err(.Malformed) }
+    let .Some(csrf) = parts.get_view(4) else { return .Err(.Malformed) }
+    if version != "${s.cookie_name()}:$SESSION_VERSION" { return .Err(.Malformed) }
+    if csrf.len() != s.policy.token_bytes * 2 || !std.enc.is_lower_hex(csrf) { return .Err(.Malformed) }
+    let .Some(expires_at) = digits(expiry) else { return .Err(.Malformed) }
+    let actor = if kind == "p" {
+        let .Some(id) = digits(subject) else { return .Err(.Malformed) }
+        Actor.Principal { id }
+    } else if kind == "o" {
+        if subject.is_empty() || subject.len() > MAX_ACTOR_ID_BYTES { return .Err(.Malformed) }
+        if !std.enc.is_lower_hex(subject) { return .Err(.Malformed) }
+        Actor.Opaque { id: subject.to_owned() }
+    } else {
+        return .Err(.Malformed)
+    }
+    if expires_at <= now { return .Err(.Expired) }
+    .Ok(Session { actor, expires_at, csrf: csrf.to_owned() })
+}
+
+/// The session carried by `req`'s `Cookie` header.
+pub fn Sessions.read(s: Sessions, req: http.Request, now: u64) -> Result<Session, SessionFault> {
+
+    let name = s.cookie_name()
+    let .Some(signed) = cookie(req, name) else { return .Err(.Absent) }
+    s.decode(signed, now)
+}
+
+/// Session plus CSRF enforcement: valid cookie, and on an unsafe method an exact
+/// `Origin` match and a constant-time token match. The single entry point a guard needs.
+pub fn Sessions.check(s: Sessions, req: http.Request, now: u64) -> Result<Session, SessionFault> {
+    let session = s.read(req, now)?
+    s.enforce_csrf(req, session)?
+    .Ok(session)
+}
+
+/// `check` against the injected `std.sys.Clock`.
+pub fn Sessions.authorize(s: Sessions, req: http.Request) -> Result<Session, SessionFault>
+    needs { std.sys.Clock } {
+    s.check(req, s.now_secs())
+}
+
+/// The CSRF half of `check` on its own, for a caller that already read the session.
+pub fn Sessions.enforce_csrf(s: Sessions, req: http.Request, session: Session) -> Result<(), SessionFault> {
+    if !is_unsafe(req.method()) { return .Ok(()) }
+    if s.policy.origin.is_empty() { return .Err(.Unconfigured) }
+    let .Some(origin) = unique_header(req, "Origin") else { return .Err(.Origin) }
+    if origin != s.policy.origin { return .Err(.Origin) }
+    let .Some(got) = unique_header(req, s.policy.csrf_header) else { return .Err(.Token) }
+    if !std.crypto.ct_eq(got, session.csrf) { return .Err(.Token) }
+    .Ok(())
+}
+
+/// The `Set-Cookie` value for `session`, expiring with it: `Max-Age` is the life left at
+/// `now`, so the browser drops it no later than the server does. `None` when the policy
+/// cannot produce one a browser would accept, so a broken config never sets a cookie.
+pub fn Sessions.set_cookie(s: Sessions, session: Session, now: u64) -> Option<str> {
+    if session.expires_at <= now { return .None }
+    let value = s.encode(session).ok()?
+    s.format(value, .Some(session.expires_at - now))
+}
+
+/// A `Set-Cookie` that deletes the session cookie: empty value, `Max-Age=0`.
+pub fn Sessions.clear_cookie(s: Sessions) -> Option<str> {
+    s.format("", .Some(0))
+}
+
+/// Appends the session `Set-Cookie` to `res`, keeping earlier entries so a second cookie
+/// can be set in the same reply.
+pub fn Sessions.attach(s: Sessions, mut res: http.Response, session: Session, now: u64) -> Result<(), SessionFault> {
+    if session.expires_at <= now { return .Err(.Expired) }
+    let .Some(line) = s.set_cookie(session, now) else { return .Err(.Unconfigured) }
+    if assigns(res.headers, s.cookie_name()) { return .Err(.Unconfigured) }
+    add_header(mut res, "Set-Cookie", line)
+    header(mut res, "Cache-Control", "no-store")
+    .Ok(())
+}
+
+/// Adds the deleting `Set-Cookie` to `res`.
+pub fn Sessions.detach(s: Sessions, mut res: http.Response) -> Result<(), SessionFault> {
+    let .Some(line) = s.clear_cookie() else { return .Err(.Unconfigured) }
+    if assigns(res.headers, s.cookie_name()) { return .Err(.Unconfigured) }
+    add_header(mut res, "Set-Cookie", line)
+    header(mut res, "Cache-Control", "no-store")
+    .Ok(())
+}
+
+/// Current wall-clock time in whole unix seconds, clamped at the epoch.
+pub fn Sessions.now_secs(s: Sessions) -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns <= 0 { return 0 }
+    (stamp.ns / NANOS_PER_SECOND).to_u64()
+}
+
+priv fn Sessions.format(s: Sessions, value: view str, max_age: Option<u64>) -> Option<str> {
+    let policy = s.policy
+    if policy.host_prefix && (!policy.secure || policy.path != "/") { return .None }
+    if value.len() > policy.max_cookie_bytes { return .None }
+    let name = if policy.host_prefix { "__Host-${policy.cookie_name}" } else { policy.cookie_name.clone() }
+    let .Some(line) = http.Cookie.format(name, value, http.CookieOptions {
+        http_only: policy.http_only,
+        secure: policy.secure,
+        same_site: policy.same_site,
+        path: policy.path.clone(),
+        max_age,
+    }) else { return .None }
+    if line.len() > policy.max_cookie_bytes { return .None }
+    .Some(line)
+}
+
+/// Methods that change state and therefore need the CSRF proof. Only `GET`, `HEAD` and
+/// `OPTIONS` are safe; everything else, `TRACE` and `CONNECT` included, is unsafe.
+pub fn is_unsafe(method: http.Method) -> bool {
+    method != .Get && method != .Head && method != .Options
+}
+
+/// The HTTP status a refusal answers with: `401` for a session nobody can use, `403` for
+/// one whose origin or token did not match, `500` for a server that cannot issue anything.
+pub fn SessionFault.status(fault: SessionFault) -> u16 {
+    match fault {
+        .Unconfigured | .Entropy => 500,
+        .Origin | .Token => 403,
+        .Absent | .Tampered | .Malformed | .Expired | .TooLong => 401,
+    }
+}
+
+/// A stable machine-readable reason for a refusal body.
+pub fn SessionFault.code(fault: SessionFault) -> str {
+    match fault {
+        .Unconfigured => "unconfigured",
+        .Absent => "absent",
+        .Tampered => "tampered",
+        .Malformed => "malformed",
+        .Expired => "expired",
+        .Entropy => "entropy",
+        .TooLong => "too_long",
+        .Origin => "origin",
+        .Token => "token",
+    }
+}
+
+/// The same refusal as a pipeline [[Fault]], for a `Feature` guard.
+pub fn SessionFault.to_fault(fault: SessionFault) -> Fault {
+    match fault {
+        .Unconfigured | .Entropy => .Internal,
+        .Absent => .Missing,
+        .Tampered | .Malformed | .Expired | .TooLong => .Denied,
+        .Origin | .Token => .Denied,
+    }
+}
+
+@derive(std.Json)
+priv struct SessionBody { error: str }
+
+/// The refusal for a session or CSRF failure. Carries the reason code and nothing else, and
+/// is never cacheable: a `401` or `403` answering a session request must not be stored.
+pub fn refused(fault: SessionFault) -> http.Response {
+    let reply = http.Response.json(fault.status(), SessionBody { error: fault.code() })
+    add_header(mut reply, "Cache-Control", "no-store")
+    add_header(mut reply, "X-Content-Type-Options", "nosniff")
+    move reply
+}
+
+/// Paths exempt from the session requirement, matched exactly against the request path.
+pub struct Guard {
+    pub sessions: Sessions,
+    pub open: Vec<str>,
+}
+
+/// Guards an inner [[http.App]]: every route needs a live session and, on an unsafe
+/// method, the configured origin plus the session's token. Handle preflight in an outer layer.
+pub layer Guarded(site: Guard): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if open_path(site, req) { return http.App.handle(mut req) }
+        let now = site.sessions.now_secs()
+        match site.sessions.check(req, now) {
+            .Ok(_) => protect(http.App.handle(mut req), true),
+            .Err(fault) => refused(fault),
+        }
+    }
+}
+
+priv fn open_path(site: Guard, req: http.Request) -> bool {
+    let path = req.path()
+    for name in site.open {
+        if std.bytes.eq(path, name) { return true }
+    }
+    false
+}
+
+priv fn add_header(mut res: http.Response, name: str, value: str) {
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_added_header(name, value)
+}
+
+/// The payload tag for an actor: `p` for a numeric principal, `o` for an opaque id.
+priv fn actor_kind(actor: Actor) -> str {
+    match actor {
+        .Principal { .. } => "p",
+        .Opaque { .. } => "o",
+    }
+}
+
+/// The actor's id as payload text, or `None` when an opaque id is not lower-hex within bounds.
+priv fn actor_id(actor: Actor) -> Option<str> {
+    match actor {
+        .Principal { id } => .Some("${id}"),
+        .Opaque { id } => {
+            if id.len() == 0 || id.len() > MAX_ACTOR_ID_BYTES { return .None }
+            if !std.enc.is_lower_hex(id) { return .None }
+            .Some(id.clone())
+        },
+    }
+}
+
+priv fn hex_token(bytes: u64) -> Result<str, SessionFault> needs { std.sys.Random } {
+    let draw = std.sys.Random.bytes(bytes) ?? return .Err(.Entropy)
+    let text = std.enc.hex_str(draw)
+    if !std.enc.is_lower_hex(text) { return .Err(.Entropy) }
+    .Ok(text)
+}
+
+/// A non-empty run of ASCII digits as a `u64`. `+`, a sign, or any other text is refused.
+priv fn digits(text: view str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(n)
+}
+
+/// `scheme://host[:port]` with no path, query, fragment, or padding. An empty origin is
+/// allowed here so `new` can accept a not-yet-configured app; CSRF checks refuse without it.
+priv fn origin_ok(origin: str) -> bool {
+    if origin.is_empty() { return true }
+    if origin.len() > MAX_NAME_BYTES * 2 { return false }
+    let rest = if origin.starts_with("https://") { origin[8..] } else {
+        if origin.starts_with("http://") { origin[7..] } else { return false }
+    }
+    if rest.is_empty() || rest.byte(0) == ':' { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+        if b == '/' || b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+priv fn name_ok(name: str) -> bool {
+    if !cookie_name_ok(name) || name.len() > MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b >= 127 || b == ';' || b == ',' || b == '\\' || b == DOUBLE_QUOTE { return false }
+    }
+    true
+}

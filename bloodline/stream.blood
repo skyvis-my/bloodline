@@ -1,0 +1,86 @@
+namespace bloodline
+
+/// One file per stream. Only the partial header or possible trailing delimiter survives a feed.
+pub struct UploadDecoder {
+    priv opener: str, priv marker: str, priv field: str, priv media: str, priv limit: u64,
+    priv buf: std.bytes.Bytes, priv started: bool = false, priv ended: bool = false,
+    priv total: u64 = 0,
+}
+
+pub fn decoder(head: http.RequestHead, rx: [u8], field: str, media: str, limit: u64)
+    -> Result<UploadDecoder, Fault> {
+    let ct = unique_wire_header(head, rx, "Content-Type") ?? return .Err(.Invalid)
+    let key = boundary_of(ct)?
+    .Ok(UploadDecoder { opener: "--$key\r\n", marker: "\r\n--$key", field: field.clone(),
+        media: media.clone(), limit, buf: std.bytes.Bytes.new() })
+}
+
+pub fn UploadDecoder.feed(mut d: UploadDecoder, chunk: [u8], mut out: std.bytes.Bytes) -> Result<(), Fault> {
+    out.clear()
+    if chunk.len > 65536 { return .Err(.TooLarge) }
+    d.buf.push_bytes(chunk)
+    if !d.started {
+        let end = std.bytes.find(d.buf.view_of(), 0, d.buf.len(), b"\r\n\r\n")
+        if end > 8192 { return .Err(.TooLarge) }
+        if end >= d.buf.len() { return .Ok(()) }
+        if end < d.opener.len() || !std.bytes.starts_with(d.buf.view_of(), std.bytes.of_str(d.opener)) {
+            return .Err(.Invalid)
+        }
+        let info = part_headers(d.buf.view_of()[d.opener.len()..end])?
+        if info.name != d.field || info.filename.is_empty() || info.media != d.media { return .Err(.Invalid) }
+        d.buf.consume(end + 4)
+        d.started = true
+    }
+    if !d.ended {
+        let keep = d.marker.len() + 1
+        let cut = match delimiter(d.buf.view_of(), 0, std.bytes.of_str(d.marker)) {
+            .Ok(at) => {
+                let pos = at + d.marker.len()
+                if !std.bytes.eq(d.buf.view_of()[pos..pos + 2], b"--") { return .Err(.Invalid) }
+                d.ended = true
+                at
+            },
+            .Err(_) => if d.buf.len() > keep { d.buf.len() - keep } else { 0u64 },
+        }
+        if cut > d.limit - d.total { return .Err(.TooLarge) }
+        out.push_bytes(d.buf.view_of()[0..cut])
+        d.total += cut
+        d.buf.consume(cut)
+        if d.ended { d.buf.consume(d.marker.len() + 2) }
+    }
+    if d.ended && d.buf.len() > 2 { return .Err(.Invalid) }
+    .Ok(())
+}
+
+pub fn UploadDecoder.finish(d: UploadDecoder) -> Result<u64, Fault> {
+    if !d.ended || (d.buf.len() != 0 && !std.bytes.eq(d.buf.view_of(), b"\r\n")) { return .Err(.Invalid) }
+    .Ok(d.total)
+}
+
+priv fn drain_file(mut d: UploadDecoder, first: [u8], fd: std.os.Fd, mut reader: UploadReader,
+    mut file: PendingFile) -> Result<(), Fault> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    d.feed(first, mut output)?
+    file.append(output.view_of())?
+    while reader.next(fd, mut input)? {
+        d.feed(input.view_of(), mut output)?
+        file.append(output.view_of())?
+    }
+    let _ = d.finish()?
+    .Ok(())
+}
+
+/// Call only after authorizing the request head. A later read, parse or write failure aborts the file.
+pub fn Storage.receive(store: Storage, move d: UploadDecoder, first: [u8], fd: std.os.Fd,
+    mut reader: UploadReader) -> Result<Stored, Fault>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let file = store.begin()?
+    match drain_file(mut d, first, fd, mut reader, mut file) {
+        .Ok(_) => file.commit(),
+        .Err(fault) => {
+            file.abort()
+            .Err(fault)
+        },
+    }
+}

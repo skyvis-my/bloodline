@@ -9,6 +9,7 @@ pub struct Feature<C> {
     priv prefix: str,
     priv guarded: bool,
     priv max_body: u64 = 65536,
+    priv capped: bool = false,
     priv guard: fn(http.Request) -> Result<C, Fault>,
     priv hooks: Vec<fn(mut http.Response) -> ()> = [],
     priv checks: Vec<fn(http.Request, C) -> Result<(), Fault>> = [],
@@ -25,6 +26,7 @@ priv struct Route<C> {
 
 @derive(Copy)
 priv enum Action<C> {
+    Files(fn(http.Request, C, Form) -> Result<http.Response, Fault>),
     UInt(fn(http.Request, C, u64) -> Result<http.Response, Fault>),
     Return(fn(http.Request, C) -> Result<http.Response, Fault>),
     Write(fn(http.Request, C, mut http.Response) -> Result<(), Fault>),
@@ -70,7 +72,10 @@ pub fn header(mut res: http.Response, name: str, value: str) {
 }
 
 /// Limit buffered request bodies for this feature, in bytes.
-pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) { feature.max_body = bytes }
+pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
+    feature.max_body = bytes
+    feature.capped = true
+}
 
 priv struct Entry {
     feature_checks: u64, route_checks: u64, route_hooks: u64,
@@ -96,9 +101,9 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
     let start = app.entries.len()
     for r in feature.routes {
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
-        app.entries.push(Entry { feature_checks: feature.checks.len(), route_checks: r.policy.checks.len(),
+        app.entries.push(Entry { feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
-            guarded: feature.guarded || !feature.checks.is_empty() || !r.policy.checks.is_empty(), hooks: feature.hooks.len() })
+            guarded: level_protects(feature, r.policy), hooks: feature.hooks.len() })
     }
     Mounted<C> { start, feature: move feature }
 }
@@ -173,11 +178,43 @@ priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> Resu
     call_handler(m, req, ctx)
 }
 
-priv fn call_handler<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
+priv fn call_handler<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
     for check in m.feature.checks { check(req, ctx).clone()? }
+    walk(m, req, ctx, 0u64)
+}
+
+/// Walk mounted group levels outermost first. A level that owns a verifier supplies the
+/// context for its own checks and every level below it.
+priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64) -> Result<http.Response, Fault> needs { Backend } {
+    let scopes = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes
+    if at >= scopes.len() { return dispatch(m, req, ctx) }
+    let scope = scopes[at]
+    if !scope.verifies {
+        for check in scope.checks { check(req, ctx).clone()? }
+        return walk(m, req, ctx, at + 1u64)
+    }
+    let verify = scope.guard
+    let verified = verify(req).clone()
+    let fresh = verified?
+    entered(m, req, fresh, at)
+}
+
+/// Run the checks a verifying level registered, under the context that level produced.
+priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64) -> Result<http.Response, Fault> needs { Backend } {
+    let scope = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes[at]
+    for check in scope.checks { check(req, ctx).clone()? }
+    walk(m, req, ctx, at + 1u64)
+}
+
+priv fn dispatch<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
     let route = m.feature.routes[req.route_id.to_u64() - m.start]
     for check in route.policy.checks { check(req, ctx).clone()? }
     match route.action {
+        .Files(handler) => {
+            let .Some(rule) = route.policy.upload else { return .Err(.Internal) }
+            let form = checked_files(req, rule)?
+            handler(req, ctx, form).clone()
+        },
         .UInt(handler) => {
             let .Some(rule) = route.field else { return .Err(.Internal) }
             let n = extract_uint(req, rule)?
@@ -202,7 +239,7 @@ pub fn Mounted.run<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> 
     let map = app.mapper
     let id = req.route_id.to_u64()
     let route = m.feature.routes[id - m.start]
-    let guarded = m.feature.guarded || !m.feature.checks.is_empty() || !route.policy.checks.is_empty()
+    let guarded = level_protects(m.feature, route.policy)
     if id >= app.entries.len() || req.pattern != route.path || app.entries[id].guarded != guarded ||
         app.entries[id].owner != m.feature.owner || app.entries[id].method != route.method {
         return app.fallback(req)

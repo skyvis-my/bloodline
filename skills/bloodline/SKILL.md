@@ -20,6 +20,7 @@ If dependencies are missing, run `blood pkg fetch` from the workspace root. If `
 - **Existing application** — Find the program's `provide` block, then follow `pair` or `App.mount` to the owning feature. Prefer adding a route there. Keep input types, validation, authorization and handlers together. For a new feature, follow [the typed slice](assets/starter/api/projects.blood) and [composition notes](references/development.md).
 - **Guard or telemetry change** — Read [defaults and observability](references/defaults.md). Keep the distinction between application responses and rejections before dispatch.
 - **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
+- **Nested routes, cookies or uploads** — Read `FILES.md` in the framework checkout. Follow `sample/nested.blood` and `sample/files.blood`. Check inherited limits, denial before parsing, no-store headers and sibling isolation. Keep storage authorization explicit on the separate streaming listener. Use `Sessions.authorize` or the `Guarded` layer for session cookies. Verify CSRF and expiry with the injected clock.
 
 ## Preserve the feature contract
 

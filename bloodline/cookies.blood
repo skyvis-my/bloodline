@@ -1,0 +1,129 @@
+namespace bloodline
+
+/// Cookie names that carry their attributes in the name (RFC 6265bis §4.1.2.6).
+priv const HOST_PREFIX: str = "__Host-"
+
+/// Names with this prefix must be `Secure`, `Path=/` and written without `Domain`.
+priv const SECURE_PREFIX: str = "__Secure-"
+
+priv const SET_COOKIE: str = "Set-Cookie"
+
+/// `Cookie.sign` derives a 256-bit keyed BLAKE3 tag from the secret, so a shorter secret is not
+/// a key.
+priv const MIN_SIGNING_SECRET: u64 = 32
+
+/// Whether `name` is one RFC 6265 `cookie-name`: a non-empty HTTP token.
+priv fn cookie_name_ok(name: str) -> bool {
+    let raw: [u8] = name
+    name.len() > 0 && http.token_end(raw, 0, name.len()) == name.len()
+}
+
+/// Whether the prefix of `name` accepts `opts`. No path here ever writes `Domain`, so `__Host-`
+/// needs only `Secure` and `Path=/`.
+priv fn prefix_ok(name: str, opts: http.CookieOptions) -> bool {
+    if name.starts_with(HOST_PREFIX) { return opts.secure && opts.path == "/" }
+    if name.starts_with(SECURE_PREFIX) { return opts.secure }
+    true
+}
+
+/// Whether the `Set-Cookie` line ending at `end`, whose colon sits at `colon`, names cookie `name`.
+priv fn line_assigns(lines: str, end: u64, colon: u64, name: str) -> bool {
+    let semi: u64 = lines.find_from(";", colon) ?? end
+    let stop: u64 = if semi > end { end } else { semi }
+    let eq: u64 = lines.find_from("=", colon) ?? end
+    eq < stop && lines[colon + 1..eq].trim() == name
+}
+
+/// Whether the raw header block `lines` already carries a `Set-Cookie` naming cookie `name`.
+priv fn assigns(lines: str, name: str) -> bool {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end: u64 = lines.find_from("\n", at) ?? lines.len()
+        let colon: u64 = lines.find_from(":", at) ?? end
+        let named = colon < end && lines[at..colon].trim().eq_ignore_ascii_case(SET_COOKIE)
+        if named && line_assigns(lines, end, colon, name) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// How many pairs of a `Cookie` header value name cookie `name`.
+priv fn name_count(header: str, name: str) -> u64 {
+    let found: u64 = 0
+    let at: u64 = 0
+    let len: u64 = header.len()
+    while at <= len {
+        let stop: u64 = header.find_from(";", at) ?? len
+        let eq: u64 = header.find_from("=", at) ?? len
+        if eq < stop && header[at..eq].trim() == name { found += 1 }
+        if stop >= len { break }
+        at = stop + 1
+    }
+    found
+}
+
+/// Append one `Set-Cookie` header, keeping every line already on `res`.
+///
+/// `opts` defaults to `http.CookieOptions {}`: `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`,
+/// no `Max-Age`. Refused, leaving `res` untouched, are a name that is not a cookie-name, a
+/// `Path` outside the request path space, `SameSite=None` without `Secure`, a `__Host-` or
+/// `__Secure-` name whose prefix rules `opts` breaks, a value holding a `;`, `"` or `\\`, and a
+/// name that `res` already sets, which would make the answer order-dependent.
+priv fn append(mut res: http.Response, name: str, value: str, opts: http.CookieOptions) -> Result<(), Fault> {
+    if !cookie_name_ok(name) || !prefix_ok(name, opts) { return .Err(.Field { field: "name" }) }
+    if !opts.path.starts_with("/") { return .Err(.Field { field: "path" }) }
+    if opts.same_site is http.SameSite.None && !opts.secure { return .Err(.Field { field: "same_site" }) }
+    if assigns(res.headers, name) { return .Err(.Field { field: "name" }) }
+    let .Some(line) = http.Cookie.format(name, value, opts) else { return .Err(.Field { field: "value" }) }
+    let prior = std.mem.replace(mut res, http.Response.empty(200))
+    res = prior.with_added_header(SET_COOKIE, line)
+    .Ok(())
+}
+
+/// The value of cookie `name`, or `None`.
+///
+/// Rejects repeated Cookie lines as well as repeated names.
+pub fn cookie(req: http.Request, name: str) -> Option<str> {
+    if !cookie_name_ok(name) { return .None }
+    let .Some(header) = unique_header(req, "Cookie") else { return .None }
+    if name_count(header, name) != 1 { return .None }
+    http.Cookie.get(header, name)
+}
+
+/// Set cookie `name` to `value` on `res`, appending to any `Set-Cookie` lines it already has.
+pub fn set_cookie(mut res: http.Response, name: str, value: str,
+    opts: http.CookieOptions = http.CookieOptions {}) -> Result<(), Fault> {
+    append(mut res, name, value, opts)
+}
+
+/// Expire cookie `name` for the default `Path=/` with an empty value and `Max-Age=0`, keeping the
+/// secure attributes. A cookie set under another `Path` is a different cookie and survives.
+pub fn delete_cookie(mut res: http.Response, name: str) -> Result<(), Fault> {
+    append(mut res, name, "", http.CookieOptions { max_age: .Some(0) })
+}
+
+/// The payload `set_signed_cookie` wrote into cookie `name`.
+///
+/// Every client-side refusal answers `.Denied` — absent, duplicated, tampered, wrong secret, or a
+/// tag signed for another name — so the caller cannot learn which one it hit. A secret under
+/// `MIN_SIGNING_SECRET` bytes is the server's own misconfiguration and answers `.Internal`.
+pub fn signed_cookie(req: http.Request, name: str, secret: [u8]) -> Result<str, Fault> {
+    if secret.len < MIN_SIGNING_SECRET { return .Err(.Internal) }
+    let .Some(signed) = cookie(req, name) else { return .Err(.Denied) }
+    let .Some(payload) = http.Cookie.verify(secret, signed) else { return .Err(.Denied) }
+    let bound = "$name="
+    if !payload.starts_with(bound) { return .Err(.Denied) }
+    .Ok(payload[bound.len()..payload.len()].clone())
+}
+
+/// Set cookie `name` to `http.Cookie.sign` over `"$name=$value"`, so a tag signed for one name
+/// never verifies under another and one accepted cookie cannot be replayed as a different key.
+/// The payload is hex, so any UTF-8 `value` stays cookie-safe. See `signed_cookie` for faults.
+pub fn set_signed_cookie(mut res: http.Response, name: str, value: str, secret: [u8],
+    opts: http.CookieOptions = http.CookieOptions {}) -> Result<(), Fault> {
+    if secret.len < MIN_SIGNING_SECRET { return .Err(.Internal) }
+    let bound = "$name=$value"
+    let signed = http.Cookie.sign(secret, bound)
+    if signed.len() == 0 { return .Err(.Internal) }
+    append(mut res, name, signed, opts)
+}

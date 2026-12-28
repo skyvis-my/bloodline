@@ -1,0 +1,93 @@
+namespace bloodline
+
+/// One nesting level contributed by a mounted group. Dispatch walks levels from the
+/// outermost inward, so a parent verifier always runs before the scope under it.
+priv struct Scope<C> {
+    verifies: bool,
+    guard: fn(http.Request) -> Result<C, Fault>,
+    checks: Vec<fn(http.Request, C) -> Result<(), Fault>>,
+}
+
+/// Occupies a level that inherits the enclosing context. Dispatch never calls it.
+priv fn unverified<C>(req: http.Request) -> Result<C, Fault> { .Err(.Internal) }
+
+/// A branch that joins paths, checks, hooks and limits without its own verifier.
+priv fn branch<C>() -> Feature<C> {
+    Feature<C> { owner: "branch", prefix: "", guarded: false, guard: { req => unverified<C>(req) } }
+}
+
+/// Route segments joined with exactly one separator. Empty and "/" parts disappear and
+/// the result always addresses from the root, so nesting never produces "//" or drifts.
+pub fn join_path(base: str, more: str) -> str {
+    let path = ""
+    for part in [base.clone(), more.clone()] {
+        for segment in part.split("/") {
+            if !segment.is_empty() { path.push("/"); path.push(segment) }
+        }
+    }
+    if path.is_empty() { return "/" }
+    move path
+}
+
+priv fn graft<C>(move parent: Feature<C>, base: str, child: Feature<C>) -> Feature<C> {
+    let limit = if child.capped { child.max_body } else { std.u64.MAX }
+    let level = Scope<C> { verifies: child.guarded, guard: child.guard, checks: child.checks.clone() }
+    for route in child.routes {
+        let scopes: Vec<Scope<C>> = []
+        if level.verifies || !level.checks.is_empty() { scopes.push(level.clone()) }
+        for held in route.policy.scopes {
+            scopes.push(Scope<C> { verifies: held.verifies, guard: held.guard, checks: held.checks.clone() })
+        }
+        let hooks = route.policy.hooks.clone()
+        for note in child.hooks { hooks.push(note) }
+        let checks = route.policy.checks.clone()
+        parent.routes.push(Route<C> {
+            method: route.method, path: join_path(base, route.path), action: route.action.clone(),
+            field: route.field.clone(),
+            policy: Policy<C> { upload: route.policy.upload.clone(), scopes: move scopes, checks: move checks, hooks: move hooks,
+                cap: std.num.min(route.policy.cap, limit) }
+        })
+    }
+    move parent
+}
+
+/// Mount a typed subrouter under prefix. The child keeps its own prefix, verifier, checks,
+/// hooks and body limit; a child without a verifier inherits the enclosing context.
+pub fn Feature.mount<C>(move parent: Feature<C>, prefix: str, move child: Feature<C>) -> Feature<C> {
+    let base = join_path(parent.prefix, prefix)
+    graft(move parent, base, child)
+}
+
+/// Group a reusable subtree under prefix behind its own verifier, which runs after the
+/// enclosing one and replaces the context for the routes and checks it supplies.
+pub fn Feature.group<C>(move parent: Feature<C>, prefix: str, verify: fn(http.Request) -> Result<C, Fault>,
+    build: fn(Feature<C>) -> Feature<C>) -> Feature<C> {
+    let base = join_path(parent.prefix, prefix)
+    let child = build(guarded<C>("group", "", verify))
+    graft(move parent, base, child)
+}
+
+/// Group a reusable subtree under prefix with no second verifier. Paths, checks, hooks and
+/// limits join; the enclosing verified context stays in force.
+pub fn Feature.scope<C>(move parent: Feature<C>, prefix: str,
+    build: fn(Feature<C>) -> Feature<C>) -> Feature<C> {
+    let base = join_path(parent.prefix, prefix)
+    let child = build(branch<C>())
+    graft(move parent, base, child)
+}
+
+/// True when dispatch must treat a route as protected, including levels that only check.
+priv fn level_protects<C>(feature: Feature<C>, policy: Policy<C>) -> bool {
+    if feature.guarded || !feature.checks.is_empty() || !policy.checks.is_empty() { return true }
+    for scope in policy.scopes {
+        if scope.verifies || !scope.checks.is_empty() { return true }
+    }
+    false
+}
+
+/// Number of checks contributed by mounted levels.
+priv fn level_checks<C>(policy: Policy<C>) -> u64 {
+    let total: u64 = 0
+    for scope in policy.scopes { total += scope.checks.len() }
+    total
+}

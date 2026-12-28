@@ -1,0 +1,200 @@
+namespace bloodline
+
+/// Tuning for a private upload store. Both limits are server configuration, never request input.
+@derive(Copy)
+pub struct StorageOptions {
+    /// Largest object the store will commit, in bytes.
+    pub max_bytes: u64 = 268435456,
+    /// Largest chunk one append accepts, in bytes. Size every transport read to this and block in
+    /// `append`: that is the backpressure contract.
+    pub chunk_bytes: u64 = 65616,
+}
+
+priv const NAME_BYTES: u64 = 16u64
+priv const KEY_CHARS: u64 = 32u64
+priv const PRIVATE_FILE: u32 = 0o600u32
+priv const PRIVATE_DIR: u32 = 0o700u32
+priv const PUBLIC_BITS: u16 = 0o077u16
+priv const TEMP_SUFFIX: str = ".part"
+
+/// A store bound to one trusted directory. Build it from configuration at startup. Request data
+/// never names a path, a file, or an extension.
+pub struct Storage {
+    priv root: str,
+    priv max_bytes: u64,
+    priv chunk_bytes: u64,
+}
+
+/// Bind a store to `root`, creating it `0700` when it is absent. A root that is not a directory,
+/// or that group or other can reach, is refused instead of quietly tightened.
+pub fn Storage.open(root: str, opts: StorageOptions) -> Result<Storage, Fault> needs { std.sys.Fs } {
+    if root.is_empty() || opts.max_bytes == 0 || opts.chunk_bytes == 0 || opts.chunk_bytes > opts.max_bytes {
+        return .Err(.Invalid)
+    }
+    // `Exists` is the expected steady state: the directory is already there and `stat` vouches for
+    // it below, so there is no create-versus-check window to lose.
+    let usable = try { std.sys.Fs.create_dir_mode(root, PRIVATE_DIR)?; true }
+        catch { std.sys.IoError { kind: .Exists, .. } => true, std.sys.IoError { .. } => false }
+    if !usable { return .Err(.Internal) }
+    let dir = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    if dir.kind != .Dir || (dir.mode & PUBLIC_BITS) != 0u16 { return .Err(.Denied) }
+    .Ok(Storage { root: root.clone(), max_bytes: opts.max_bytes, chunk_bytes: opts.chunk_bytes })
+}
+
+/// Absolute path of the trusted directory, for startup logging.
+pub fn Storage.root(s: Storage) -> view str { s.root }
+/// Ceiling for one committed object, in bytes.
+pub fn Storage.object_limit(s: Storage) -> u64 { s.max_bytes }
+/// Ceiling for one append, in bytes. Match the transport's read size to it.
+pub fn Storage.chunk_limit(s: Storage) -> u64 { s.chunk_bytes }
+
+/// One upload in flight. The handle is linear: every exit from the driver must reach `commit` or
+/// `abort`, so a `?` that would strand a partial object is a compile error rather than a leak.
+pub linear struct PendingFile {
+    priv storage: Storage,
+    priv fd: std.os.Fd,
+    priv temp: str,
+    priv key: str,
+    priv written: u64,
+    priv broken: bool,
+}
+
+/// A committed object. Only `commit` builds one, so a key in circulation named a file this store
+/// wrote.
+pub struct Stored {
+    priv key: str,
+    priv size: u64,
+}
+
+/// Open one upload under a 128-bit random name created in the trusted directory with `O_EXCL` and
+/// mode `0600`. The name comes from `std.sys.Random` alone; nothing the client sends influences
+/// it, and an existing name is never replaced: a collision fails closed and the caller may retry.
+pub fn Storage.begin(s: Storage) -> Result<PendingFile, Fault> needs { std.sys.Fs, std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(NAME_BYTES)? } catch { std.os.Errno { .. } => return .Err(.Internal) }
+    let key = std.enc.hex_str(raw.view_of())
+    let temp = std.path.join(s.root, "${key}${TEMP_SUFFIX}")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, PRIVATE_FILE)?
+    } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    // `open` masks the requested mode with the process umask, which can strand the writer without
+    // its own write bit; `set_file_mode` applies the private mode exactly.
+    let sealed = try { std.sys.set_file_mode(fd, PRIVATE_FILE)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !sealed {
+        discard(temp)
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.Internal)
+    }
+    .Ok(PendingFile { storage: s.clone(), fd: move fd, temp: move temp, key: move key, written: 0, broken: false })
+}
+
+/// Bytes accepted so far.
+pub fn PendingFile.written(upload: PendingFile) -> u64 { upload.written }
+/// Whether a refused append has already destroyed this upload's scratch object.
+pub fn PendingFile.is_broken(upload: PendingFile) -> bool { upload.broken }
+
+/// Append one chunk, synchronously: the call returns only once the bytes are in the file, so a
+/// slow disk stops the transport from reading any further.
+///
+/// Passing more than `chunk_limit` bytes, or more than the remaining room under `object_limit`,
+/// destroys the partial object and reports `.TooLarge`. A write error poisons the handle and
+/// reports `.Internal`. Either way the handle stays alive so the driver can still reach `abort`,
+/// and `commit` refuses it afterwards.
+pub fn PendingFile.append(mut upload: PendingFile, bytes: [u8]) -> Result<(), Fault> needs { std.sys.Fs } {
+    if upload.broken { return .Err(.Invalid) }
+    if bytes.len() > upload.storage.chunk_bytes { return poison(mut upload) }
+    let next = upload.written + bytes.len()
+    if next > upload.storage.max_bytes { return poison(mut upload) }
+    let wrote = try { std.sys.Fs.write_all(upload.fd, bytes)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        discard(upload.temp)
+        upload.broken = true
+        return .Err(.Internal)
+    }
+    upload.written = next
+    .Ok(())
+}
+
+/// Flush, then publish the object. The rename is the commit point, so a reader sees either the
+/// whole object or nothing at all, and the scratch name never survives it.
+pub fn PendingFile.commit(move upload: PendingFile) -> Result<Stored, Fault> needs { std.sys.Fs } {
+    let PendingFile { storage, fd, temp, key, written, broken } = move upload
+    if broken {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.Invalid)
+    }
+    let durable = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true }
+        catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !durable {
+        discard(temp)
+        return .Err(.Internal)
+    }
+    let final = std.path.join(storage.root, key)
+    // While the exclusive .part file is open or awaiting rename, cooperating
+    // writers cannot reserve this key. Also reject a previously committed key.
+    let taken = std.sys.Fs.exists(final) ?? true
+    if taken { discard(temp); return .Err(.Internal) }
+    let published = try { std.sys.Fs.rename(temp, final)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !published {
+        discard(temp)
+        return .Err(.Internal)
+    }
+    // The object is already renamed and its bytes are stable; losing only the directory entry on
+    // a crash is a re-publish, not a corrupt upload, so this flush is best effort.
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(storage.root))?; true }
+        catch { std.sys.IoError { .. } => false }
+    .Ok(Stored { key: move key, size: written })
+}
+
+/// Give up on an upload and remove its scratch object. Disconnect handling calls this. It cannot
+/// fail, so it is usable from `defer` and `errdefer`.
+pub fn PendingFile.abort(move upload: PendingFile) needs { std.sys.Fs } {
+    let PendingFile { fd, temp, broken, .. } = move upload
+    std.sys.Fs.close_quiet(move fd)
+    if !broken { discard(temp) }
+}
+
+/// Read a committed object back. A key is accepted only in the exact form this store generates, so
+/// `..`, `/`, and an absolute path never reach the filesystem.
+pub fn Storage.read(s: Storage, key: str) -> Result<std.Vec<u8>, Fault> needs { std.sys.Fs } {
+    let path = s.locate(key)?
+    try { .Ok(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind: .NotFound, .. } => .Err(.Missing),
+        std.sys.IoError { .. } => .Err(.Internal) }
+}
+
+/// Path of a committed object, for a transport that streams from disk. Validated exactly like
+/// `read`, and a name that has been swapped for a link outside the root is refused.
+pub fn Storage.locate(s: Storage, key: str) -> Result<str, Fault> needs { std.sys.Fs } {
+    if key.len() != KEY_CHARS || !std.enc.is_lower_hex(key) { return .Err(.Invalid) }
+    let path = std.path.join(s.root, key)
+    let present = try { std.sys.Fs.stat(path)?; true }
+        catch { std.sys.IoError { kind: .NotFound, .. } => false, std.sys.IoError { .. } => return .Err(.Internal) }
+    if !present { return .Err(.Missing) }
+    // Some hosts resolve a name that does not exist, so existence is checked before containment.
+    let base = try { std.sys.Fs.resolve(s.root)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    if !real.starts_with("${base}/") { return .Err(.Denied) }
+    .Ok(move real)
+}
+
+/// Bytes recorded at commit.
+pub fn Stored.size(record: Stored) -> u64 { record.size }
+/// Server-generated key: safe to echo back, store, or put in a URL.
+pub fn Stored.key(record: Stored) -> str { record.key.clone() }
+
+/// Delete a scratch object that will never be published. Removal errors are not actionable here:
+/// the name is random, private, and inside a directory only this process can write.
+priv fn discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Unlink the partial object and mark the handle spent, so a later commit cannot publish a
+/// truncated body while the driver still owes an `abort`.
+priv fn poison(mut upload: PendingFile) -> Result<(), Fault> needs { std.sys.Fs } {
+    discard(upload.temp)
+    upload.broken = true
+    .Err(.TooLarge)
+}

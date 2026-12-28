@@ -44,3 +44,7 @@ On listener return or error the server closes the queue, joins the worker and re
 ## Schema exposure
 
 Pair disables public documentation by default. Passing true as the third argument reserves GET /openapi.json and publicly lists the mounted paths and validation metadata. Use only where disclosure is intended. The guard marker describes registration and provides no authentication. Custom guard logic, validation callbacks, response shapes and fault mappers require separate documentation.
+
+## Uploads and browser sessions
+
+See [file handling and sessions](FILES.md) for the multipart subset, private storage requirements, streaming listener limits, signed cookie policy, CSRF checks and revocation responsibilities.

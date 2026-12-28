@@ -1,0 +1,244 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct GroupActor { pub admin: bool = false, pub scope: u64 = 0 }
+
+priv fn member(req: http.Request) -> Result<GroupActor, Fault> { .Ok(GroupActor { admin: false, scope: 1 }) }
+priv fn manager(req: http.Request) -> Result<GroupActor, Fault> { .Ok(GroupActor { admin: true, scope: 2 }) }
+priv fn operator(req: http.Request) -> Result<GroupActor, Fault> { .Ok(GroupActor { admin: true, scope: 3 }) }
+priv fn no_member(req: http.Request) -> Result<GroupActor, Fault> { .Err(.Denied) }
+
+priv fn who(req: http.Request, ctx: GroupActor) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200, "${ctx.scope}/${ctx.admin}"))
+}
+
+priv fn only_manager(req: http.Request, ctx: GroupActor) -> Result<(), Fault> {
+    if !ctx.admin { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn versioned(g: Feature<GroupActor>) -> Feature<GroupActor> { g.clone().get("/items").require(only_manager).handle(who) }
+
+priv layer Grouped(move site: Pair<GroupActor>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+test "nested groups join prefixes and every verifier in the chain runs" {
+    let keys = guard("/keys", manager).get("/rotate").handle(who)
+    let admin = guard("/admin", operator).get("/users").handle(who).mount("/audit", move keys)
+    let root = guard("/api", member).get("/whoami").handle(who).mount("/v1", move admin)
+    let site = pair(health(), move root)
+    let inventory = site.app.inventory()
+    assert inventory.contains("GET /api/whoami")
+    assert inventory.contains("GET /api/v1/admin/users")
+    assert inventory.contains("GET /api/v1/admin/audit/keys/rotate")
+    assert !inventory.contains("GET /api/admin/audit/keys/rotate")
+    provide { Unconfigured, Grouped(move site) } {
+        let public = http.call_req(http.TestReq.get("/health"))
+        assert public.status == 200
+        assert public.header("Cache-Control") == .None
+        let outer = http.call_req(http.TestReq.get("/api/whoami"))
+        assert outer.status == 200
+        assert outer.body_text()? == "1/false"
+        assert http.call_req(http.TestReq.get("/api/v1/admin/users")).body_text()? == "3/true"
+        let deep = http.call_req(http.TestReq.get("/api/v1/admin/audit/keys/rotate"))
+        assert deep.status == 200
+        assert deep.body_text()? == "2/true"
+        assert deep.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(http.TestReq.get("/api/admin/audit/keys/rotate")).status == 404
+        assert http.call_req(http.TestReq.get("/v1/admin/users")).status == 404
+    }
+}
+
+test "an enclosing verifier denial stops before any mounted level runs" {
+    let keys = guard("/keys", no_manager).get("/rotate").handle(who)
+    let root = guard("/api", no_member).get("/whoami").handle(who).mount("/v1", move keys)
+    provide { Unconfigured, Grouped(pair(health(), move root)) } {
+        let blocked = http.call_req(http.TestReq.get("/api/v1/keys/rotate"))
+        assert blocked.status == 403
+        assert blocked.body_text()? == r#"{"error":"denied"}"#
+        assert blocked.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(http.TestReq.get("/api/whoami")).status == 403
+    }
+}
+
+priv fn no_manager(req: http.Request) -> Result<GroupActor, Fault> { .Err(.Missing) }
+
+priv fn role_admin(req: http.Request) -> Result<Public, Fault> {
+    permit(req.header("x-role") == .Some("admin"))
+}
+
+priv fn marker_admin(mut res: http.Response) { header(mut res, "X-Scope", "admin") }
+priv fn marker_open(mut res: http.Response) { header(mut res, "X-Scope", "open") }
+
+priv fn board(g: Feature<Public>) -> Feature<Public> {
+    g.clone().get("/rows").after(marker_admin).handle(ok).post("/rows").limit_body(8).after(marker_admin).handle(ok)
+}
+
+test "a mounted group verifier gates only the routes under it" {
+    let root = public_group("site", "/api").group("/admin", role_admin, board)
+    let site = single(move root)
+    assert site.app.inventory().contains("GET /api/admin/rows site guarded hooks=0 app_checks=0 feature_checks=0 route_checks=0 route_hooks=1")
+    provide { Unconfigured, Serve(move site) } {
+        let denied = http.call_req(http.TestReq.get("/api/admin/rows"))
+        assert denied.status == 403
+        assert denied.body_text()? == r#"{"error":"denied"}"#
+        assert denied.header("X-Scope") == .Some("admin")
+        assert denied.header("Cache-Control") == .Some("no-store")
+        let allowed = http.call_req(http.TestReq.get("/api/admin/rows").header("x-role", "admin"))
+        assert allowed.status == 200
+        assert allowed.header("X-Scope") == .Some("admin")
+        assert http.call_req(http.TestReq.post("/api/admin/rows").header("x-role", "admin")
+            .body_text("12345678")).status == 200
+        assert http.call_req(http.TestReq.post("/api/admin/rows").header("x-role", "admin")
+            .body_text("123456789")).status == 413
+        assert http.call_req(http.TestReq.post("/api/admin/rows").body_text("123456789")).status == 413
+    }
+}
+
+test "a guarded sibling keeps its verifier, hooks and limits out of its public sibling" {
+    let private = public_group("open", "/open")
+    private.after(marker_open)
+    private.add(.Get, "/status", ok)
+    private.add(.Post, "/save", ok)
+    let root = public_group("site", "/api").group("/admin", role_admin, board).mount("", move private)
+    provide { Unconfigured, Serve(single(move root)) } {
+        let open = http.call_req(http.TestReq.get("/api/open/status"))
+        assert open.status == 200
+        assert open.header("X-Scope") == .Some("open")
+        assert open.header("Cache-Control") == .None
+        assert open.header("X-Content-Type-Options") == .Some("nosniff")
+        assert http.call_req(http.TestReq.post("/api/open/save").body_text("123456789012345678")).status == 200
+        assert http.call_req(http.TestReq.get("/api/admin/rows")).status == 403
+        assert http.call_req(http.TestReq.post("/api/admin/rows").header("x-role", "admin")
+            .body_text("123456789")).status == 413
+        let missing = http.call_req(http.TestReq.get("/api/admin/nope"))
+        assert missing.status == 404
+        assert missing.header("X-Scope") == .None
+    }
+}
+
+priv fn tag(mut res: http.Response, mark_with: str) {
+    let seen = res.header("X-Order") ?? ""
+    header(mut res, "X-Order", "${seen}${mark_with}")
+}
+
+priv fn note_route(mut res: http.Response) { tag(mut res, "r") }
+priv fn note_leaf(mut res: http.Response) { tag(mut res, "l") }
+priv fn note_middle(mut res: http.Response) { tag(mut res, "m") }
+priv fn note_root(mut res: http.Response) { tag(mut res, "f") }
+priv fn note_app(mut res: http.Response) { tag(mut res, "a") }
+
+test "group hooks unwind from the route outward through every mounted level" {
+    let leaf = public_group("leaf", "").get("/item").after(note_route).handle(ok)
+    leaf.after(note_leaf)
+    let middle = public_group("middle", "").mount("/a", move leaf)
+    middle.after(note_middle)
+    let root = public_group("root", "/api").mount("/one", move middle)
+    root.after(note_root)
+    let site = single(move root)
+    site.after(note_app)
+    provide { Unconfigured, Serve(move site) } {
+        let hit = http.call_req(http.TestReq.get("/api/one/a/item"))
+        assert hit.status == 200
+        assert hit.header("X-Order") == .Some("rlmfa")
+        assert http.call_req(http.TestReq.get("/api/missing")).header("X-Order") == .Some("a")
+    }
+}
+
+priv fn deny_missing(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Missing) }
+priv fn deny_invalid(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Invalid) }
+priv fn deny_denied(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Denied) }
+priv fn refuse_group(req: http.Request) -> Result<Public, Fault> { .Err(.Missing) }
+
+test "group checks run after the enclosing checks and before the route checks" {
+    let inner = public_group("inner", "").get("/report").require(deny_invalid).handle(ok)
+    inner.before(deny_missing)
+    let root = public_group("site", "").mount("/g", move inner)
+    let site = single(move root)
+    assert site.app.inventory().contains("route_checks=2")
+    provide { Unconfigured, Serve(move site) } {
+        let res = http.call_req(http.TestReq.get("/g/report"))
+        assert res.status == 404
+        assert res.body_text()? == r#"{"error":"missing"}"#
+        assert res.header("Cache-Control") == .Some("no-store")
+    }
+    let strict = public_group("strict", "").get("/report").require(deny_invalid).handle(ok)
+    strict.before(deny_missing)
+    let outer = public_group("site", "").mount("/g", move strict)
+    outer.before(deny_denied)
+    provide { Unconfigured, Serve(single(move outer)) } {
+        assert http.call_req(http.TestReq.get("/g/report")).status == 403
+    }
+}
+
+test "a mounted verifier runs after the enclosing checks and before the route checks" {
+    let root = public_group("site", "/api").mount("/g", guard("/locked", refuse_group)
+        .get("/report").require(deny_invalid).handle(ok))
+    root.before(deny_denied)
+    provide { Unconfigured, Serve(single(move root)) } {
+        assert http.call_req(http.TestReq.get("/api/g/locked/report")).status == 403
+    }
+    let loose = public_group("site", "/api").mount("/g", guard("/locked", refuse_group)
+        .get("/report").require(deny_invalid).handle(ok))
+    provide { Unconfigured, Serve(single(move loose)) } {
+        let res = http.call_req(http.TestReq.get("/api/g/locked/report"))
+        assert res.status == 404
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "limits narrow per level, inherit when unset and never raise the enclosing cap" {
+    let tight = public_group("tight", "").post("/save").limit_body(2).handle(ok)
+    tight.limit_body(8)
+    let wide = public_group("wide", "").post("/save").handle(ok)
+    let roomy = public_group("roomy", "").post("/save").limit_body(64).handle(ok)
+    let root = public_group("root", "/api")
+        .mount("/t", move tight)
+        .mount("/w", move wide)
+        .mount("/r", move roomy)
+    root.limit_body(16)
+    provide { Unconfigured, Serve(single(move root)) } {
+        assert http.call_req(http.TestReq.post("/api/t/save").body_text("12")).status == 200
+        assert http.call_req(http.TestReq.post("/api/t/save").body_text("123")).status == 413
+        assert http.call_req(http.TestReq.post("/api/w/save").body_text("1234567890123456")).status == 200
+        assert http.call_req(http.TestReq.post("/api/w/save").body_text("12345678901234567")).status == 413
+        assert http.call_req(http.TestReq.post("/api/r/save").body_text("12345678901234567")).status == 413
+    }
+}
+
+test "a scope joins paths and checks under the enclosing verifier without replacing it" {
+    let root = guard("/api", member).scope("/v1", versioned).group("/v2", manager, versioned)
+    let site = pair(health(), move root)
+    let inventory = site.app.inventory()
+    assert inventory.contains("GET /api/v1/items")
+    assert inventory.contains("route_checks=1")
+    provide { Unconfigured, Grouped(move site) } {
+        let inherited = http.call_req(http.TestReq.get("/api/v1/items"))
+        assert inherited.status == 403
+        assert inherited.header("Cache-Control") == .Some("no-store")
+        let replaced = http.call_req(http.TestReq.get("/api/v2/items"))
+        assert replaced.status == 200
+        assert replaced.body_text()? == "2/true"
+        assert http.call_req(http.TestReq.get("/v1/items")).status == 404
+    }
+}
+
+test "joining collapses separators and a mounted child keeps its own prefix" {
+    assert join_path("/api", "/v1") == "/api/v1"
+    assert join_path("/api/", "v1") == "/api/v1"
+    assert join_path("/", "/") == "/"
+    assert join_path("", "") == "/"
+    assert join_path("/api", "") == "/api"
+    assert join_path("", "/items") == "/items"
+    assert join_path("/api//v1/", "/items") == "/api/v1/items"
+    let deep = public_group("deep", "/nested").get("").handle(ok)
+    let root = public_group("root", "/").mount("/leaf", move deep).group("", role_admin, board)
+    let site = single(move root)
+    assert site.app.inventory().contains("GET /leaf/nested")
+    provide { Unconfigured, Serve(move site) } {
+        assert http.call_req(http.TestReq.get("/leaf/nested")).status == 200
+        assert http.call_req(http.TestReq.get("/rows")).status == 403
+    }
+}

@@ -1,0 +1,548 @@
+namespace bloodline
+
+priv fn secret() -> Vec<u8> { std.bytes.of_str("unit-test-session-secret-not-a-real-one") }
+
+priv fn other_secret() -> Vec<u8> { std.bytes.of_str("a-different-unit-test-secret-entirely") }
+
+priv fn pad(unit: str, times: u64) -> str {
+    let text = ""
+    for _ in 0..times { text.push(unit) }
+    move text
+}
+
+priv fn cookie_policy(move origin: str) -> CookiePolicy {
+    let made = CookiePolicy.default()
+    made.origin = move origin
+    move made
+}
+
+priv fn verifier(move origin: str) -> Sessions fails { SessionFault } {
+    Sessions.new(secret(), cookie_policy(move origin))?
+}
+
+priv fn principal() -> Actor { Actor.Principal { id: 4242 } }
+
+// A wall clock the test names, so issuance and verification can disagree on purpose.
+priv layer AtTime(secs: u64): std.sys.Clock {
+    fn now() -> u64 { secs * 1_000_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+// A clock before the epoch: a wall reading no session can be trusted against.
+priv layer BrokenClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1_500_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+// A Random that moves on between calls, so issuance can be shown to draw every time.
+priv layer Drawn: std.sys.Random {
+    let step: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = std.sync.Shared.with_mutex(step, { mut k => { k += 1; k } })
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+// Answers each method on /me with the session `Sessions.authorize` handed back, so the
+// request-level API is exercised over a real parsed request.
+priv layer Probe(move app: Sessions): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 0)?
+        b.add(.Post, "/me", 1)?
+        b.add(.Put, "/me", 2)?
+        b.add(.Head, "/me", 3)?
+        b.add(.Options, "/me", 4)?
+        b.add(.Delete, "/me", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match app.authorize(req) {
+            .Ok(session) => http.Response.ok("actor=${session.actor} exp=${session.expires_at}")
+            .Err(fault) => refused(fault),
+        }
+    }
+}
+
+priv layer Notes: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/login", 0)?
+        b.add(.Post, "/login", 1)?
+        b.add(.Get, "/me", 2)?
+        b.add(.Post, "/me", 3)?
+        b.add(.Options, "/me", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.ok("login-form")
+            1 => http.Response.ok("login-done")
+            2 => http.Response.ok("me")
+            3 => http.Response.ok("changed")
+            _ => http.Response.ok("preflight")
+        }
+    }
+}
+
+priv fn jar(app: Sessions, session: Session) -> str fails { SessionFault } {
+    "${app.cookie_name()}=${app.encode(session)?}"
+}
+
+test "an issued session survives signing, encoding and decoding" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        assert session.expires_at == 1_900
+        assert std.enc.is_lower_hex(session.csrf)
+        assert session.csrf.len() == 64
+        let signed = issuer.encode(session)?
+        assert signed.contains(".")
+        assert signed.len() <= issuer.policy.max_cookie_bytes
+        assert issuer.decode(signed, 1_001)? == session
+    }
+}
+
+test "an opaque id round-trips and an unusable one is refused" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let token = Actor.Opaque { id: "deadbeef01" }
+        let session = issuer.issue_at(token, 1_700_000_000)?
+        assert session.actor == token
+        assert issuer.decode(issuer.encode(session)?, 1_700_000_001)? == session
+        assert issuer.issue_at(Actor.Opaque { id: "not-hex-at-all" }, 1_700_000_000).is_err()
+        assert issuer.issue_at(Actor.Opaque { id: "" }, 1_700_000_000).is_err()
+    }
+}
+
+test "a changed byte, a changed length or an empty value is refused" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let signed = issuer.encode(session)?
+        let flipped = "${if signed[0..1] == "0" { "1" } else { "0" }}${signed[1..]}"
+        assert issuer.decode(flipped, 1_001) == .Err(.Tampered)
+        assert issuer.decode(signed[..signed.len() - 1], 1_001) == .Err(.Tampered)
+        assert issuer.decode("", 1_001) == .Err(.Tampered)
+        assert issuer.decode("zz.$signed", 1_001) == .Err(.Tampered)
+        assert issuer.decode(signed, 1_001)? == session
+    }
+}
+
+test "another secret cannot read this app's cookies" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let signed = issuer.encode(session)?
+        let rival = Sessions.new(other_secret(), cookie_policy("https://app.example"))?
+        assert rival.decode(signed, 1_001) == .Err(.Tampered)
+        assert issuer.decode(rival.encode(session)?, 1_001) == .Err(.Tampered)
+    }
+}
+
+test "a session stops being valid at its own second" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let signed = issuer.encode(session)?
+        assert issuer.decode(signed, 999)?.expires_at == 1_900
+        assert issuer.decode(signed, 1_899)? == session
+        assert issuer.decode(signed, 1_900) == .Err(.Expired)
+        assert issuer.decode(signed, 5_000) == .Err(.Expired)
+        assert (issuer.set_cookie(session, 1_899) ?? "").contains("Max-Age=1")
+        assert issuer.set_cookie(session, 1_900).is_none()
+    }
+}
+
+test "a cookie longer than the policy is refused instead of truncated" {
+    provide { std.sys.Random.Fixed } {
+        let tight = cookie_policy("https://app.example")
+        tight.max_cookie_bytes = 352
+        tight.token_bytes = 16
+        let issuer = Sessions.new(secret(), tight)?
+        let roomy = verifier("https://app.example")?
+        let long_id = Actor.Opaque { id: pad("ab", 64) }
+        assert issuer.issue_at(principal(), 1_000).is_ok()
+        assert issuer.issue_at(long_id, 1_000) == .Err(.TooLong)
+        assert issuer.encode(Session { actor: long_id.clone(), expires_at: 1_900, csrf: pad("0", 32) })
+            == .Err(.TooLong)
+        assert roomy.issue_at(long_id, 1_000).is_ok()
+    }
+}
+
+test "a correctly signed payload this code would not issue is malformed" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let pad64 = pad("0", 64)
+        for payload in ["b2|p|1|9999999999|$pad64", "__Host-sid:b1|x|1|9999999999|$pad64",
+            "__Host-sid:b1|p|one|9999999999|$pad64", "__Host-sid:b1|p|1|9999999999|$pad64|extra",
+            "__Host-sid:b1|p|1|-5|$pad64", "__Host-sid:b1|o|Zz|9999999999|$pad64", "__Host-sid:b1|p|+1|9999999999|$pad64",
+            "__Host-sid:b1|p|1|9999999999|${pad64[..62]}zz", "__Host-sid:b1|p||9999999999|$pad64"] {
+            assert issuer.decode(http.Cookie.sign(secret(), payload), 1_000) == .Err(.Malformed)
+        }
+        let right = "__Host-sid:b1|p|1|9999999999|$pad64"
+        assert issuer.decode(http.Cookie.sign(secret(), right), 1_000)?.actor
+            == Actor.Principal { id: 1 }
+    }
+}
+
+test "unsafe methods need the exact configured origin and the session token" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Probe(verifier("https://app.example")?) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue(principal())?
+        let cookie = jar(issuer, session)?
+        let post = http.TestReq.post("/me").header("Cookie", cookie)
+
+        let anon = http.call_req(http.TestReq.post("/me"))
+        assert anon.status == 401
+        assert anon.body_text()?.contains("absent")
+
+        let no_origin = http.call_req(post)
+        assert no_origin.status == 403
+        assert no_origin.body_text()?.contains("origin")
+
+        let hostile = http.call_req(post.clone().header("Origin", "https://evil.example"))
+        assert hostile.status == 403
+        assert hostile.body_text()?.contains("origin")
+
+        let trailed = http.call_req(post.clone().header("Origin", "https://app.example/"))
+        assert trailed.status == 403
+
+        let upper = http.call_req(post.clone().header("Origin", "HTTPS://app.example"))
+        assert upper.status == 403
+
+        let tokenless = http.call_req(post.clone().header("Origin", "https://app.example"))
+        assert tokenless.status == 403
+        assert tokenless.body_text()?.contains("token")
+
+        let stale = http.call_req(post.clone()
+            .header("Origin", "https://app.example")
+            .header("X-CSRF-Token", pad("0", 64)))
+        assert stale.status == 403
+
+        let proven = http.call_req(post.clone()
+            .header("Origin", "https://app.example")
+            .header("X-CSRF-Token", session.csrf))
+        assert proven.status == 200
+        assert proven.body_text()?.contains("4242")
+    }
+}
+
+test "safe methods never ask for a token" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Probe(verifier("https://app.example")?) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue(principal())?
+        let cookie = jar(issuer, session)?
+        for method in [http.Method.Get, http.Method.Head, http.Method.Options] {
+            let answer = http.call_req(http.TestReq.new(method, "/me").header("Cookie", cookie))
+            assert answer.status == 200
+        }
+    }
+}
+
+test "an expired, foreign or misnamed cookie never reaches the handler" {
+    provide { AtTime(5_000), std.sys.Random.Fixed, Probe(verifier("https://app.example")?) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let cookie = jar(issuer, session)?
+        let aged = http.call_req(http.TestReq.get("/me").header("Cookie", cookie))
+        assert aged.status == 401
+        assert aged.body_text()?.contains("expired")
+
+        let forged = http.call_req(http.TestReq.get("/me").header("Cookie", "sid=00.00"))
+        assert forged.status == 401
+        assert forged.body_text()?.contains("absent")
+
+        let foreign = http.call_req(http.TestReq.get("/me")
+            .header("Cookie", "other=${issuer.encode(session)?}"))
+        assert foreign.status == 401
+
+        let split = issuer.encode(issuer.issue_at(principal(), 5_000)?)?
+        let shared = http.call_req(http.TestReq.get("/me")
+            .header("Cookie", "theme=dark; __Host-sid=$split"))
+        assert shared.status == 200
+
+        let twice = http.call_req(http.TestReq.get("/me")
+            .header("Cookie", "__Host-sid=00.00; __Host-sid=$split"))
+        assert twice.status == 401
+    }
+}
+
+test "an app with no configured origin refuses unsafe methods instead of allowing them" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Probe(verifier("")?) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let cookie = jar(issuer, session)?
+        let read = http.call_req(http.TestReq.get("/me").header("Cookie", cookie))
+        assert read.status == 200
+        let write = http.call_req(http.TestReq.post("/me")
+            .header("Cookie", cookie)
+            .header("Origin", "https://app.example")
+            .header("X-CSRF-Token", session.csrf))
+        assert write.status == 500
+        assert write.body_text()?.contains("unconfigured")
+    }
+}
+
+test "a refusal carries no-store, never a token, and a stable reason" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Probe(verifier("https://app.example")?) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue(principal())?
+        let denied = http.call_req(http.TestReq.post("/me")
+            .header("Cookie", jar(issuer, session)?)
+            .header("Origin", "https://app.example"))
+        assert denied.status == 403
+        assert denied.header("Cache-Control") == .Some("no-store")
+        assert denied.header("X-Content-Type-Options") == .Some("nosniff")
+        assert (denied.content_type() ?? "").starts_with("application/json")
+        assert !denied.body_text()?.contains(session.csrf)
+        for fault in [SessionFault.Absent, SessionFault.Tampered, SessionFault.Malformed,
+            SessionFault.Expired, SessionFault.TooLong, SessionFault.Origin, SessionFault.Token,
+            SessionFault.Unconfigured, SessionFault.Entropy] {
+            assert refused(fault).status == fault.status()
+        }
+        assert SessionFault.Absent.to_fault() == Fault.Missing
+        assert SessionFault.Token.to_fault() == Fault.Denied
+        assert SessionFault.Entropy.to_fault() == Fault.Internal
+    }
+}
+
+test "issuance draws a fresh token instead of deriving one from the principal" {
+    provide { AtTime(1_000), Drawn } {
+        let issuer = verifier("https://app.example")?
+        let first = issuer.issue(principal())?
+        let second = issuer.issue(principal())?
+        assert first.csrf != second.csrf
+        assert first.actor == second.actor
+        assert first.expires_at == second.expires_at
+        assert issuer.decode(issuer.encode(first)?, 1_001).is_ok()
+    }
+}
+
+test "issued cookies carry the private defaults" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let line = issuer.set_cookie(session, 1_000) ?? ""
+        assert !line.is_empty()
+        assert line.starts_with("__Host-sid=")
+        for want in ["; Path=/", "; Secure", "; HttpOnly", "; SameSite=Lax", "; Max-Age=900"] {
+            assert line.contains(want)
+        }
+        assert !line.contains("Domain=")
+        assert !line.contains("Expires=")
+        assert issuer.cookie_name() == "__Host-sid"
+        let policy = CookiePolicy.default()
+        assert policy.ttl == 900 && policy.secure && policy.http_only
+        assert policy.host_prefix && policy.path == "/" && policy.same_site == http.SameSite.Lax
+        assert policy.origin == "" && policy.csrf_header == "X-CSRF-Token"
+    }
+}
+
+test "session policies reject insecure or invalid host scope" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let loose = cookie_policy("https://app.example")
+        loose.host_prefix = false
+        loose.secure = false
+        assert Sessions.new(secret(), loose).is_err()
+        let readable = cookie_policy("https://app.example")
+        readable.http_only = false
+        assert Sessions.new(secret(), readable).is_err()
+        let insecure = cookie_policy("https://app.example")
+        insecure.secure = false
+        assert Sessions.new(secret(), insecure).is_err()
+        let deep = cookie_policy("https://app.example")
+        deep.path = "/app"
+        assert Sessions.new(secret(), deep).is_err()
+        let strict = cookie_policy("https://app.example")
+        strict.same_site = http.SameSite.None
+        strict.host_prefix = false
+        assert (Sessions.new(secret(), strict)?.set_cookie(session, 1_000) ?? "").contains("SameSite=None")
+    }
+}
+
+test "clearing the cookie deletes it and detaching writes it" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let line = issuer.clear_cookie() ?? ""
+        assert !line.is_empty()
+        assert line.starts_with("__Host-sid=;")
+        assert line.contains("Max-Age=0")
+        assert line.contains("Secure") && line.contains("HttpOnly")
+        let reply = http.Response.ok("bye")
+        issuer.detach(mut reply)?
+        assert reply.header("Set-Cookie") == .Some(line)
+    }
+}
+
+test "a handler can attach a session cookie and a caller can read it back" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1_000)?
+        let reply = http.Response.ok("made")
+        issuer.attach(mut reply, session, 1_000)?
+        let line = reply.header("Set-Cookie") ?? ""
+        assert line.starts_with("__Host-sid=")
+        assert line.contains("Max-Age=900")
+        let value = http.Cookie.get(line.split(";")[0], issuer.cookie_name())
+            ?? fail SessionFault.Malformed
+        assert issuer.decode(value, 1_001)? == session
+        assert issuer.attach(mut reply, session, 1_900) == .Err(.Expired)
+        assert reply.header("Cache-Control") == .Some("no-store")
+        assert issuer.detach(mut reply).is_err()
+    }
+}
+
+test "a secret or policy that cannot be trusted is refused at construction" {
+    assert Sessions.new(std.bytes.of_str("sixteen"), cookie_policy("https://app.example"))
+        .is_err()
+    assert Sessions.new(std.bytes.of_str("0123456789abcdef0123456789abcdef"), cookie_policy("https://app.example")).is_ok()
+    let tiny = cookie_policy("https://app.example")
+    tiny.max_cookie_bytes = 200
+    assert Sessions.new(secret(), tiny) .is_err()
+    let zero = cookie_policy("https://app.example")
+    zero.ttl = 0
+    assert Sessions.new(secret(), zero) .is_err()
+    let endless = cookie_policy("https://app.example")
+    endless.ttl = 3_153_601
+    assert Sessions.new(secret(), endless) .is_err()
+    let weak = cookie_policy("https://app.example")
+    weak.token_bytes = 8
+    assert Sessions.new(secret(), weak) .is_err()
+    let noisy = cookie_policy("https://app.example")
+    noisy.cookie_name = "sid; Path=/etc"
+    assert Sessions.new(secret(), noisy) .is_err()
+    let header = cookie_policy("https://app.example")
+    header.csrf_header = "X-Token\r\nInjected: yes"
+    assert Sessions.new(secret(), header) .is_err()
+    let trailed = cookie_policy("https://app.example/")
+    assert Sessions.new(secret(), trailed) .is_err()
+    let schemeless = cookie_policy("app.example")
+    assert Sessions.new(secret(), schemeless) .is_err()
+    assert Sessions.new(std.bytes.Bytes.new().into_vec(), cookie_policy("https://app.example")).is_err()
+    assert Sessions.new(std.bytes.of_str("0123456789abcdef"), cookie_policy("https://app.example")).is_err()
+}
+
+test "the guard layer answers 401 without a session and forwards with one" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Notes, Guarded(Guard { sessions: verifier("https://app.example")?, open: ["/login"] }) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue(principal())?
+        let cookie = jar(issuer, session)?
+
+        let anon = http.call_req(http.TestReq.get("/me"))
+        assert anon.status == 401
+        assert anon.body_text()?.contains("absent")
+
+        let known = http.call_req(http.TestReq.get("/me").header("Cookie", cookie))
+        assert known.status == 200
+        assert known.body_text()? == "me"
+        assert known.header("Cache-Control") == .Some("no-store")
+
+        let changed = http.call_req(http.TestReq.post("/me")
+            .header("Cookie", cookie)
+            .header("Origin", "https://app.example")
+            .header("X-CSRF-Token", session.csrf))
+        assert changed.status == 200
+        assert changed.body_text()? == "changed"
+    }
+}
+
+test "the guard rejects invalid origins, tokens and foreign signatures" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Notes, Guarded(Guard { sessions: verifier("https://app.example")?, open: ["/login"] }) } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue(principal())?
+        let cookie = jar(issuer, session)?
+        let post = http.TestReq.post("/me").header("Cookie", cookie)
+
+        let hostile = http.call_req(post.clone().header("Origin", "https://evil.example"))
+        assert hostile.status == 403
+        assert hostile.body_text()?.contains("origin")
+
+        let tokenless = http.call_req(post.clone().header("Origin", "https://app.example"))
+        assert tokenless.status == 403
+        assert tokenless.body_text()?.contains("token")
+
+        let tampered = http.call_req(http.TestReq.get("/me").header("Cookie", "__Host-sid=00.00"))
+        assert tampered.status == 401
+        assert tampered.body_text()?.contains("tampered")
+
+        let short = Sessions.new(std.bytes.of_str("0123456789abcdef0123456789abcdef"), cookie_policy("https://app.example"))?
+        let unsigned = http.call_req(http.TestReq.get("/me")
+            .header("Cookie", "__Host-sid=${short.encode(session)}"))
+        assert unsigned.status == 401
+    }
+}
+
+test "the guard layer requires a session outside explicit open paths" {
+    provide { AtTime(1_000), std.sys.Random.Fixed, Notes, Guarded(Guard { sessions: verifier("https://app.example")?, open: ["/login"] }) } {
+        let pre = http.call_req(http.TestReq.options("/me").header("Origin", "https://app.example"))
+        assert pre.status == 401
+
+        let form = http.call_req(http.TestReq.get("/login"))
+        assert form.status == 200
+        assert form.body_text()? == "login-form"
+
+        let submit = http.call_req(http.TestReq.post("/login").body_text("user=ada"))
+        assert submit.status == 200
+        assert submit.body_text()? == "login-done"
+
+        let nowhere = http.call_req(http.TestReq.get("/nowhere"))
+        assert nowhere.status == 401
+
+        let wrong_case = http.call_req(http.TestReq.get("/Login"))
+        assert wrong_case.status == 401
+    }
+}
+
+test "the guard layer uses the injected clock, so a stale cookie is refused" {
+    let issuer = verifier("https://app.example")?
+    provide { std.sys.Random.Fixed } {
+        let stale = issuer.issue_at(principal(), 1_000)?
+        let cookie = jar(issuer, stale)?
+        provide { AtTime(9_000), Notes, Guarded(Guard { sessions: verifier("https://app.example")?, open: [] }) } {
+            let aged = http.call_req(http.TestReq.get("/me").header("Cookie", cookie))
+            assert aged.status == 401
+            assert aged.body_text()?.contains("expired")
+        }
+    }
+}
+
+test "a clock before the epoch issues at the epoch rather than at a negative time" {
+    provide { BrokenClock, Drawn } {
+        let issuer = verifier("https://app.example")?
+        assert issuer.now_secs() == 0
+        let session = issuer.issue(principal())?
+        assert session.expires_at == 900
+        assert issuer.decode(issuer.encode(session)?, 899)? == session
+        assert issuer.decode(issuer.encode(session)?, 900) == .Err(.Expired)
+    }
+}
+
+test "only GET, HEAD and OPTIONS are safe" {
+    for method in [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete,
+            http.Method.Trace, http.Method.Connect, http.Method.Query] {
+        assert is_unsafe(method)
+    }
+    for method in [http.Method.Get, http.Method.Head, http.Method.Options] {
+        assert !is_unsafe(method)
+    }
+    assert SessionFault.Origin.status() == 403
+    assert SessionFault.Absent.code() == "absent"
+}
+
+test "session signatures are scoped to one cookie name" {
+    provide { std.sys.Random.Fixed } {
+        let issuer = verifier("https://app.example")?
+        let session = issuer.issue_at(principal(), 1000)?
+        let alternate = cookie_policy("https://app.example")
+        alternate.cookie_name = "admin"
+        let other = Sessions.new(secret(), alternate)?
+        assert other.decode(issuer.encode(session)?, 1001).is_err()
+    }
+}

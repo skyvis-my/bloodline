@@ -1,0 +1,159 @@
+namespace bloodline
+
+@derive(Copy)
+pub struct MultipartLimits {
+    pub max_bytes: u64 = 65536,
+    pub max_file_bytes: u64 = 65536,
+    pub max_field_bytes: u64 = 8192,
+    pub max_part_headers: u64 = 8192,
+    pub max_parts: u64 = 64,
+    pub max_files: u64 = 8,
+    pub max_fields: u64 = 56,
+}
+
+pub struct Upload {
+    pub name: str, pub filename: str, pub media_type: str,
+    pub start: u64, pub end: u64,
+}
+pub struct Field { pub name: str, pub value: str }
+pub struct Form { pub files: Vec<Upload> = [], pub fields: Vec<Field> = [] }
+
+pub fn Upload.bytes(file: Upload, body: [u8]) -> [u8] from { body } {
+    if file.start > file.end || file.end > body.len { return body[0..0] }
+    body[file.start..file.end]
+}
+
+/// Repeated scalar names are ambiguous. Use fields directly for repeated values.
+pub fn Form.text(form: Form, name: str) -> Result<str, Fault> {
+    let found: Option<str> = .None
+    for f in form.fields {
+        if f.name == name {
+            if found is .Some(_) { return .Err(.Invalid) }
+            found = .Some(f.value.clone())
+        }
+    }
+    let value = found ?? return .Err(.Invalid)
+    .Ok(move value)
+}
+
+pub fn Form.uint(form: Form, name: str, minimum: u64, maximum: u64) -> Result<u64, Fault> {
+    let raw = form.text(name)?
+    let n = std.num.parse_u64(raw) ?? return .Err(.Invalid)
+    if n < minimum || n > maximum { return .Err(.Invalid) }
+    .Ok(n)
+}
+
+priv fn unquote(value: str) -> Result<str, Fault> {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return .Err(.Invalid) }
+    let inner = value[1..value.len() - 1]
+    if inner.is_empty() || inner.contains("\"") || inner.contains("\\") { return .Err(.Invalid) }
+    for b in std.bytes.of_str(inner) {
+        if b < 32 || b == 127 { return .Err(.Invalid) }
+    }
+    .Ok(inner.clone())
+}
+
+pub fn boundary_of(content_type: str) -> Result<str, Fault> {
+    let parts = content_type.split(";")
+    if parts.len() != 2 || !parts[0].trim().eq_ignore_ascii_case("multipart/form-data") { return .Err(.Invalid) }
+    let at = parts[1].find("=") ?? return .Err(.Invalid)
+    if !parts[1][0..at].trim().eq_ignore_ascii_case("boundary") { return .Err(.Invalid) }
+    let raw = parts[1][at + 1..parts[1].len()].trim()
+    let key = if raw.starts_with("\"") { unquote(raw)? } else { raw.clone() }
+    if key.is_empty() || key.len() > 70 { return .Err(.Invalid) }
+    for b in std.bytes.of_str(key) {
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) || (b >= 48 && b <= 57) ||
+            b == 45 || b == 95 || b == 46 || b == 43) { return .Err(.Invalid) }
+    }
+    .Ok(move key)
+}
+
+priv struct PartInfo { name: str = "", filename: str = "", media: str = "" }
+
+priv fn part_headers(data: [u8]) -> Result<PartInfo, Fault> {
+    let text = std.bytes.to_str(data) ?? return .Err(.Invalid)
+    let info = PartInfo {}
+    for line in text.split("\r\n") {
+        let colon = line.find(":") ?? return .Err(.Invalid)
+        let key = line[0..colon]
+        let value = line[colon + 1..line.len()].trim()
+        if key.eq_ignore_ascii_case("Content-Disposition") {
+            if !info.name.is_empty() { return .Err(.Invalid) }
+            let params = value.split(";")
+            if params.is_empty() || !params[0].trim().eq_ignore_ascii_case("form-data") { return .Err(.Invalid) }
+            for i in 1..params.len() {
+                let p = params[i]
+                let eq = p.find("=") ?? return .Err(.Invalid)
+                let attr = p[0..eq].trim()
+                let v = unquote(p[eq + 1..p.len()].trim())?
+                if attr.eq_ignore_ascii_case("name") && info.name.is_empty() {
+                    info.name = move v
+                } else if attr.eq_ignore_ascii_case("filename") && info.filename.is_empty() {
+                    if v == "." || v == ".." || v.contains("/") || v.contains(":") { return .Err(.Invalid) }
+                    info.filename = move v
+                } else { return .Err(.Invalid) }
+            }
+            if info.name.is_empty() { return .Err(.Invalid) }
+        } else if key.eq_ignore_ascii_case("Content-Type") && info.media.is_empty() && !value.is_empty() {
+            info.media = std.text.lower(value)
+        } else { return .Err(.Invalid) }
+    }
+    if info.name.is_empty() { return .Err(.Invalid) }
+    .Ok(move info)
+}
+
+priv fn delimiter(body: [u8], start: u64, marker: [u8]) -> Result<u64, Fault> {
+    let pos = start
+    while pos <= body.len {
+        let at = std.bytes.find(body, pos, body.len, marker)
+        let after = at + marker.len
+        if after + 2 > body.len { break }
+        let suffix = body[after..after + 2]
+        if std.bytes.eq(suffix, b"--") || std.bytes.eq(suffix, b"\r\n") { return .Ok(at) }
+        pos = at + 1
+    }
+    .Err(.Invalid)
+}
+
+pub fn multipart(req: http.Request, limits: MultipartLimits) -> Result<Form, Fault> {
+    let ct = unique_header(req, "Content-Type") ?? return .Err(.Invalid)
+    let key = boundary_of(ct)?
+    let body = req.body_bytes()
+    if body.len > limits.max_bytes { return .Err(.TooLarge) }
+    let first = "--$key"
+    let marker = "\r\n$first"
+    if !std.bytes.starts_with(body, std.bytes.of_str(first)) { return .Err(.Invalid) }
+    let at = first.len()
+    let form = Form {}
+    while at + 2 <= body.len {
+        if std.bytes.eq(body[at..at + 2], b"--") {
+            let rest = body[at + 2..body.len]
+            if rest.len > 0 && !std.bytes.eq(rest, b"\r\n") { return .Err(.Invalid) }
+            return .Ok(move form)
+        }
+        if !std.bytes.eq(body[at..at + 2], b"\r\n") { return .Err(.Invalid) }
+        if form.fields.len() + form.files.len() >= limits.max_parts { return .Err(.TooLarge) }
+        at += 2
+        let room = body.len - at
+        let stop = if room > 4 && room - 4 > limits.max_part_headers { at + limits.max_part_headers + 4 } else { body.len }
+        let end = std.bytes.find(body, at, stop, b"\r\n\r\n")
+        if end >= stop {
+            if stop < body.len { return .Err(.TooLarge) }
+            return .Err(.Invalid)
+        }
+        let info = part_headers(body[at..end])?
+        let start = end + 4
+        let cut = delimiter(body, start, std.bytes.of_str(marker))?
+        if info.filename.is_empty() {
+            if form.fields.len() >= limits.max_fields || cut - start > limits.max_field_bytes { return .Err(.TooLarge) }
+            let value = std.bytes.to_str(body[start..cut]) ?? return .Err(.Invalid)
+            form.fields.push(Field { name: move info.name, value: move value })
+        } else {
+            if form.files.len() >= limits.max_files || cut - start > limits.max_file_bytes { return .Err(.TooLarge) }
+            form.files.push(Upload { name: move info.name, filename: move info.filename,
+                media_type: move info.media, start, end: cut })
+        }
+        at = cut + marker.len()
+    }
+    .Err(.Invalid)
+}
