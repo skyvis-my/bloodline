@@ -1,0 +1,77 @@
+namespace hp
+
+priv fn project_title_key() -> bloodline.CacheFunction<Lookup> {
+    bloodline.CacheFunction<Lookup> { prefix: "projects.title.v1" }
+}
+
+priv layer CachedProjects(cache: std.sync.Mutex<bloodline.RedisCache<str>>): ProjectStore
+    needs { ProjectStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn title(tenant: str, id: str) -> Result<Option<str>, ProjectFault> {
+        let input = Lookup { tenant: tenant.clone(), id: id.clone() }
+        // Retry a revoked fill once through single-flight. If a second writer
+        // wins, read the database directly without publishing another result.
+        let result = loop (attempt: u64 = 0) {
+            let result = std.sync.Mutex.with(cache, { mut c =>
+                try project_title_key().cached(mut c, input) {
+                    match ProjectStore.title(tenant, id) {
+                        .Ok(.Some(value)) => .Ok(value.clone()),
+                        .Ok(.None) => .Err(.Load),
+                        .Err(.Unavailable) => .Err(.Timeout),
+                        .Err(.Internal) => .Err(.Codec),
+                    }
+                }
+            })
+            if result is .Err(.Superseded) {
+                if attempt == 0 { continue(1) }
+                return ProjectStore.title(tenant, id)
+            }
+            break move result
+        }
+        match result {
+            .Ok(value) => .Ok(.Some(value.clone())),
+            .Err(.Load) => .Ok(.None),
+            .Err(.Codec) => .Err(.Internal),
+            .Err(_) => .Err(.Unavailable),
+        }
+    }
+}
+
+priv layer CachedWorkers(pool: bloodline_borm.Pool, stores: Vec<std.sync.Mutex<bloodline.RedisCache<str>>>, next: std.sync.Atomic<u64>): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        let slot = next.fetch_add(1, .Relaxed)
+        serve_cached(pool, stores[slot], listener, settings, stop)?
+    }
+}
+
+priv fn serve_cached(pool: bloodline_borm.Pool, cache: std.sync.Mutex<bloodline.RedisCache<str>>,
+    listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+        provide { BormProjects, CachedProjects(cache), ProjectBackend, Projects(application()) } {
+            http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+        }
+    }
+}
+
+priv fn run_cached(pool: bloodline_borm.Pool, options: bloodline.RedisCacheConfig, workers: u64, port: u16)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Threads, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let stores = Vec.new_linear<std.sync.Mutex<bloodline.RedisCache<str>>>()
+    defer { stores.drain_with { move store => std.sync.Mutex.into_inner(move store).close() } }
+    for _ in 0..workers {
+        let local = bloodline.RedisCache.connect_background<str>(options) catch { _ => fail std.sys.io(.Invalid, "project Redis cache unavailable") }
+        stores.push_linear(std.sync.Mutex.new(move local))
+    }
+    start_cached(pool, stores, workers, port)?
+}
+
+priv fn start_cached(pool: bloodline_borm.Pool, stores: Vec<std.sync.Mutex<bloodline.RedisCache<str>>>, workers: u64, port: u16)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    provide { CachedWorkers(pool, stores, std.sync.Atomic.new<u64>(0)) } {
+        bloodline.serve_parallel(port, workers, bloodline.StopRequest.new())?
+    }
+}

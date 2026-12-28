@@ -1,0 +1,124 @@
+namespace bloodline
+
+test "warm promotion respects the original deadline" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, str>(TieredCacheConfig { l1_ttl_ms: 5, l2_ttl_ms: 8 })?
+        c.put("x", "one")
+        std.sys.Clock.Test.advance(step_ms(5))
+        assert c.get("x") == .Some("one")
+        assert c.stats().l2.hits == 1
+        assert c.get("x") == .Some("one")
+        assert c.stats().l1.hits == 1
+        std.sys.Clock.Test.advance(step_ms(3))
+        assert c.get("x").is_none()
+    }
+}
+
+test "capacity eviction, replacement and explicit purges span both tiers" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<u64, str>(TieredCacheConfig { l1_entries: 1, l2_entries: 2 })?
+        c.put(1, "old")
+        c.put(1, "new")
+        c.put(2, "two")
+        assert c.get(1) == .Some("new")
+        c.put(3, "three")
+        assert c.get(2).is_none()
+        assert c.stats().l2.evicted_capacity == 1
+        c.invalidate(3)
+        assert c.get(3).is_none()
+        c.clear()
+        assert c.get(1).is_none()
+        assert c.stats().l1.entries == 0
+    }
+}
+
+priv fn missing_value() -> str fails { NotFound } { fail NotFound {} }
+
+test "loader failures retry and hits bypass the loader" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, str>(TieredCacheConfig {})?
+        assert (c.get_or_load("k", missing_value) ?? "failed") == "failed"
+        assert c.get_or_load("k") { "loaded" } == "loaded"
+        assert c.get_or_load("k", missing_value)? == "loaded"
+    }
+}
+
+test "reject invalid bounds and millisecond overflow" {
+    for config in [TieredCacheConfig { l1_entries: 0 }, TieredCacheConfig { l2_entries: 1 },
+        TieredCacheConfig { l1_ttl_ms: 0 }, TieredCacheConfig { l2_ttl_ms: 1 },
+        TieredCacheConfig { l2_ttl_ms: std.u64.MAX }] {
+        let result = try TieredCache.new<str, str>(config)
+        assert result.is_err()
+    }
+}
+
+test "Caffeine and Ehcache: absent invalidation leaves a hot hit entirely in L1" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, str>(TieredCacheConfig {})?
+        c.put("live", "")
+        c.invalidate("absent")
+        assert c.get("live") == .Some("")
+        assert c.stats().l2.hits == 0 && c.stats().l2.misses == 0
+        assert c.stats().l1.removed == 0 && c.stats().l2.removed == 0
+        assert c.get("absent").is_none()
+        assert c.stats().l1.misses == 1 && c.stats().l2.misses == 1
+    }
+}
+
+test "cachetools: updating an existing key makes it most recently used" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, str>(TieredCacheConfig { l1_entries: 2, l2_entries: 2 })?
+        c.put("a", "original")
+        c.put("b", "victim")
+        c.put("a", "updated")
+        c.put("c", "new")
+        assert c.get("b").is_none()
+        assert c.get("a") == .Some("updated")
+        assert c.stats().l1.hits == 1
+    }
+}
+
+test "Moka: lazy expiry reloads and the replacement also expires" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, u64>(TieredCacheConfig { l1_ttl_ms: 10, l2_ttl_ms: 10 })?
+        assert c.get_or_load("k") { 1 } == 1
+        std.sys.Clock.Test.advance(step_ms(9))
+        assert c.get_or_load("k") { 2 } == 1
+        std.sys.Clock.Test.advance(step_ms(2))
+        assert c.get_or_load("k") { 2 } == 2
+        std.sys.Clock.Test.advance(step_ms(10))
+        assert c.get_or_load("k") { 3 } == 3
+    }
+}
+
+test "Ristretto: recaching after expiry grants a fresh write lifetime" {
+    provide { std.sys.Clock.Test } {
+        let c = TieredCache.new<str, str>(TieredCacheConfig { l1_ttl_ms: 2, l2_ttl_ms: 8 })?
+        c.put("k", "old")
+        std.sys.Clock.Test.advance(step_ms(9))
+        assert c.get("k").is_none()
+        c.put("k", "fresh")
+        std.sys.Clock.Test.advance(step_ms(7))
+        assert c.get_or_load("k", missing_value)? == "fresh"
+        std.sys.Clock.Test.advance(step_ms(1))
+        assert c.get("k").is_none()
+    }
+}
+
+@derive(std.Json)
+priv struct ProductLookup { tenant: str, sku: str }
+
+test "function keys retain argument boundaries, tenant, and function identity" {
+    let names = CacheFunction<ProductLookup> { prefix: "catalog.name" }
+    let prices = CacheFunction<ProductLookup> { prefix: "catalog.price" }
+    let input = ProductLookup { tenant: "a:b", sku: "c" }
+    assert names.key(input) == names.key(input.clone())
+    assert names.key(input) != names.key(ProductLookup { tenant: "a", sku: "b:c" })
+    assert names.key(input) != prices.key(input)
+    let c = TieredCache.new<str, str>(TieredCacheConfig {})?
+    provide { std.sys.Clock.Test } {
+        c.put(names.key(input), "tea")
+        c.invalidate(names.key(input))
+        assert c.get(names.key(input)).is_none()
+    }
+}

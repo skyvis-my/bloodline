@@ -9,6 +9,8 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
+[Two-tier application cache](CACHE.md) · Choose local or Redis L2 with cross-worker invalidation and single-flight loading in Redis mode.
+
 **206,694 JSON requests/s** · **2.4 MiB RSS** · **10 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)

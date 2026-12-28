@@ -1,0 +1,79 @@
+namespace bloodline
+
+/// Entry limits and write lifetimes. Both tiers are local to this instance.
+@derive(Copy)
+pub struct TieredCacheConfig {
+    pub l1_entries: u64 = 128,
+    pub l2_entries: u64 = 4096,
+    pub l1_ttl_ms: u64 = 5000,
+    pub l2_ttl_ms: u64 = 60000,
+}
+
+@derive(Copy)
+pub enum TieredCacheError { InvalidConfig }
+
+@derive(Copy)
+priv struct WarmValue<V> { value: V, expires_ns: u64 }
+
+/// A single-owner, write-through pair of bounded LRUs.
+pub struct TieredCache<K, V> {
+    priv hot: cache.Cache<K, V>,
+    priv warm: cache.Cache<K, WarmValue<V>>,
+    priv config: TieredCacheConfig,
+}
+
+pub fn TieredCache.new<K: Eq + Hash, V>(config: TieredCacheConfig) -> TieredCache<K, V> fails { TieredCacheError } {
+    if config.l1_entries == 0 || config.l1_entries > config.l2_entries || config.l2_entries > cache.MAX_ENTRIES ||
+        config.l1_ttl_ms == 0 || config.l1_ttl_ms > config.l2_ttl_ms || config.l2_ttl_ms > std.u64.MAX / 1_000_000 {
+        fail .InvalidConfig
+    }
+    let hot = cache.Cache.new<K, V>(cache.Config { max_entries: config.l1_entries,
+        ttl_ns: config.l1_ttl_ms * 1_000_000 }) catch { cache.Error.InvalidConfig => fail .InvalidConfig }
+    let warm = cache.Cache.new<K, WarmValue<V>>(cache.Config { max_entries: config.l2_entries,
+        ttl_ns: config.l2_ttl_ms * 1_000_000 }) catch { cache.Error.InvalidConfig => fail .InvalidConfig }
+    TieredCache { hot: move hot, warm: move warm, config }
+}
+
+pub fn TieredCache.put<K: Eq + Hash + Clone, V: Clone>(mut c: TieredCache<K, V>, key: K, value: V) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let expires = std.u64.saturating_add(now, c.config.l2_ttl_ms * 1_000_000)
+    let _ = c.warm.put_at(key.clone(), WarmValue { value: value.clone(), expires_ns: expires }, now)
+    let _ = c.hot.put_at(key.clone(), value.clone(), now)
+}
+
+pub fn TieredCache.get<K: Eq + Hash + Clone, V: Clone>(mut c: TieredCache<K, V>, key: K) -> Option<V> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.hot.get_at(key, now) is .Some(value) { return .Some(move value) }
+    let .Some(entry) = c.warm.get_at(key, now) else { return .None }
+    if entry.expires_ns <= now { return .None }
+    let ttl = std.num.min(entry.expires_ns - now, c.config.l1_ttl_ms * 1_000_000)
+    let _ = c.hot.put_with_ttl(key.clone(), entry.value.clone(), ttl, now)
+    .Some(move entry.value)
+}
+
+/// Load only on a double miss. Failed loads leave both tiers empty for this key.
+pub fn TieredCache.get_or_load<K: Eq + Hash + Clone, V: Clone>(
+    mut c: TieredCache<K, V>, key: K, load: || -> V fails E,
+) -> V needs { std.sys.Clock } fails E {
+    if c.get(key) is .Some(value) { return move value }
+    let value = load()?
+    c.put(key, value)
+    move value
+}
+
+pub fn TieredCache.invalidate<K: Eq + Hash, V>(mut c: TieredCache<K, V>, key: K) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let _ = c.hot.remove_at(key, now)
+    let _ = c.warm.remove_at(key, now)
+}
+
+pub fn TieredCache.clear<K, V>(mut c: TieredCache<K, V>) {
+    c.hot.clear()
+    c.warm.clear()
+}
+
+pub struct TieredCacheStats { pub l1: cache.Stats, pub l2: cache.Stats }
+
+pub fn TieredCache.stats<K, V>(c: TieredCache<K, V>) -> TieredCacheStats {
+    TieredCacheStats { l1: c.hot.stats(), l2: c.warm.stats() }
+}
