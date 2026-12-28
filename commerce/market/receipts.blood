@@ -1,0 +1,57 @@
+namespace market.receipts
+
+// The idempotency record for a checkout request. One row states that `subject` spent `request_key` inside
+// `tenant` on cart `cart_id` as that cart stood at version `expected`, and the primary key over those first
+// three columns is what makes spending a key twice impossible: a second request carrying the same key is
+// answered out of the row that beat it instead of out of a second attempt at the charge.
+//
+// Nothing here rewrites a receipt. A row is inserted by whichever request won the key and is read for as
+// long as the request it names can be replayed, so the read takes no lock and a replay cannot observe a
+// receipt half-updated.
+
+/// Reserve `key` for the request that would complete cart `id` at version `version`, or report that an
+/// earlier request already reserved it.
+///
+/// True when this call wrote the reservation, so the caller goes on to do the work the reservation stands
+/// for. False when the key was already spent on exactly this cart at exactly this version. A retried write
+/// and a status read both land on that false, and the caller tells them apart from its own method rather
+/// than from anything this answer carries.
+///
+/// The insert is the arbiter, not a check that runs before it. Two concurrent requests naming one key both
+/// reach `ON CONFLICT DO NOTHING`: one is told it wrote a row and returns true, the other is told it wrote
+/// nothing and is classified from the row that beat it. A read issued first could only have reported what
+/// the row said before the write, which is exactly the window this ordering closes.
+///
+/// `.Conflict` when the key is spent on another cart or another version: the same request key replayed
+/// against a different instruction. It is deliberately not `market.db.Error.Stale`, which invites a caller
+/// to re-read and retry — nothing retries here, since resending this body under this key keeps failing
+/// until the key changes. `.Missing` is reachable only under `read_only`, which asks about a key nothing
+/// reserved; a write that inserted nothing collided with a row and reads that row back.
+///
+/// `read_only` never inserts, so a status read cannot spend a key it is only asking about. The reservation
+/// is the caller's transaction's to keep or undo either way: a checkout that fails after claiming rolls its
+/// receipt back with the rest of its writes, and the retry on the same key then claims again.
+pub fn claim(mut db: pg.Conn, actor: market.identity.Actor, id: str, key: str, version: u64, read_only: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let tenant = pg.Param.text(actor.tenant)
+    let subject = pg.Param.text(actor.subject)
+    let request_key = pg.Param.text(key)
+    let cart = pg.Param.text(id)
+    let want = pg.Param.text("$version")
+    if !read_only {
+        let held = db.exec("""
+            INSERT INTO market.receipts (tenant, subject, request_key, cart_id, expected)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (tenant, subject, request_key) DO NOTHING
+            """, [tenant.clone(), subject.clone(), request_key.clone(), cart.clone(), want.clone()], 0, .None)?
+        if held == 1 { return true }
+    }
+    // Both comparisons are settled in the statement so a receipt whose `cart_id` or `expected` was never
+    // written reads as the mismatch it is rather than as a cell this function would have to guess at.
+    let result = db.query("""
+        SELECT (COALESCE(cart_id = $4, false) AND COALESCE(expected = $5, false))::text
+        FROM market.receipts WHERE tenant = $1 AND subject = $2 AND request_key = $3
+        """, [move tenant, move subject, move request_key, move cart, move want], 0, .None)?
+    if market.db.row(result)? != "true" { fail .Conflict }
+    false
+}
