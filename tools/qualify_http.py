@@ -34,10 +34,10 @@ def call(port, path, data=None):
 
 
 @contextmanager
-def launch(binary, port, path):
+def launch(binary, port, path, *args):
     with socket.socket() as s:
         require(s.connect_ex(("127.0.0.1", port)) != 0, "port in use")
-    with sp.Popen([binary], stdout=sp.DEVNULL) as process:
+    with sp.Popen([binary, *args], stdout=sp.DEVNULL) as process:
         try:
             deadline = time.monotonic() + 10
             while True:
@@ -73,7 +73,11 @@ def allocations(binary):
 
 
 def exercise(binary, duration, interval, log):
-    with launch(binary, 18670, "/items/42") as p:
+    # Keep short release checks independent of long-running catalog soaks.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    with launch(binary, port, "/items/42", str(port)) as p:
         start = time.monotonic()
         while True:
             elapsed = time.monotonic() - start
@@ -87,13 +91,13 @@ def exercise(binary, duration, interval, log):
                     "-c32",
                     f"-d{seconds}s",
                     "--latency",
-                    "http://127.0.0.1:18670/items/42",
+                    f"http://127.0.0.1:{port}/items/42",
                 ],
                 timeout=seconds + 15,
                 text=True,
             )
             require("Socket errors" not in raw and "Non-2xx" not in raw, raw)
-            status, body, _ = call(18670, "/items/42")
+            status, body, _ = call(port, "/items/42")
             require(
                 status == 200 and json.loads(body) == {"id": 42, "name": "Ada"},
                 "probe failed",
