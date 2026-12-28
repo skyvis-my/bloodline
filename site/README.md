@@ -9,3 +9,5 @@ blood-browser screenshot --viewport 390x844 "file://$PWD/docs/index.html" -o bin
 ```
 
 Review generated changes and commit both source and output. No runtime package installation, database or external font provider is needed.
+
+The .NET 11 section uses the JSON table in the root README. The full report and standalone chart come from `bench/net11-matrix`. Regenerate them there with `python3 report.py results > RESULTS.md` and `python3 chart.py results > chart.html` before rebuilding the site. Keep this comparison separate from the five-round TSV.

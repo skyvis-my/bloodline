@@ -99,6 +99,8 @@ Sensitive values, weighted quotas, audited receipts and webhooks are **off by de
 
 ## Performance
 
+[Jump to the .NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
+
 Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine.
 
 [![JSON requests per second on an M4 Pro. Blust 214,417, Bloodline 206,694, Axum 179,248, Gin 141,714, Fastify 114,679, Hono 111,379, Express 78,778, FastAPI 24,308.](assets/json-throughput.svg)](bench/comparison/README.md)
@@ -106,6 +108,22 @@ Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.6
 The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.47 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
+
+### Bloodline vs .NET 11 Minimal API
+
+On the public JSON route, **Native AOT had the highest median throughput and lowest p99 latency**. Bloodline used the least server CPU and memory and served the first response fastest.
+
+| GET /users/42 | Bloodline | .NET JIT | .NET Native AOT |
+|---|---:|---:|---:|
+| Requests/s | 132,878 | 140,125 | 150,211 |
+| p99 latency (ms) | 7.860 | 1.860 | 0.611 |
+| CPU seconds per million requests | 5.63 | 50.50 | 48.18 |
+| First response (ms) | 4.8 | 134.6 | 29.5 |
+| RSS after load (MiB) | 2.38 | 95.91 | 24.77 |
+
+These are three-run medians with 32 keep-alive connections on a shared Apple M4 Pro. Host load varied. Bloodline ranged from 89,212 to 197,318 requests/s. In a separate 60-second JSON run, Bloodline led at 183,101 requests/s. Compare results within each test.
+
+The [full report](bench/net11-matrix/RESULTS.md) covers 87 measurements, including guarded routes, SQLite transactions, large responses and socket errors during connection bursts. [Interactive comparison](https://skyvis-my.github.io/bloodline/net11-chart.html) · [Method and raw data](bench/net11-matrix/README.md)
 
 ## Developer guide
 

@@ -23,6 +23,7 @@ pages = {
     'files': ('Uploads and sessions','FILES.md'),
     'security': ('Security and telemetry','SECURITY.md'),
     'comparison': ('HTTP benchmarks','bench/comparison/README.md'),
+    'net11': ('.NET 11 Minimal API','bench/net11-matrix/RESULTS.md'),
     'results': ('Integration results','bench/next/RESULTS.md'),
     'uploads': ('Upload benchmarks','bench/dx/uploads/README.md'),
     'contributing': ('Contributing','CONTRIBUTING.md'),
@@ -83,6 +84,15 @@ home = (home.replace('JSON_RATE', f'{highlight_metric("rps"):,.0f}')
             .replace('JSON_P99', f'{highlight_metric("p99"):.2f}')
             .replace('JSON_RSS', f'{highlight_metric("rss_mib"):.1f}')
             .replace('FIRST_MS', f'{highlight_metric("startup_ms"):.0f}'))
+# Keep the 32-connection comparison separate from the 64-connection TSV.
+matrix = Path('bench/net11-matrix')
+table = re.search(r'^\| GET /users/42 .*?(?=\n\n)', Path('README.md').read_text(), re.M | re.S)[0]
+home = home.replace('NET11_TABLE', markdown.markdown(table, extensions=['tables']))
+chart = (matrix/'chart.html').read_text().replace('<meta charset="utf-8">', """<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>html{color-scheme:dark;background:#0c0d10;color:#f7f6f7;padding:5vw;--chart-1:#ff536a;--chart-2:#62c6cb;--chart-3:#efb96d;--muted-foreground:#b2b2bd}
+body{max-width:900px;margin-inline:auto!important}a{color:#ff8192}</style>""")
+(out/'net11-chart.html').write_text(chart + '<p><a href="net11.html">Full results and methodology →</a></p></html>\n')
 flow = re.search(r'<svg class="flow".*?</svg>',home)[0]
 (out/'wave.svg').write_text(flow.replace('class="flow"', 'xmlns="http://www.w3.org/2000/svg"')+'\n')
 home = home.replace(flow,'')
@@ -94,6 +104,8 @@ for key,(title,source) in pages.items():
         if url.startswith(('https:', 'http:','#','mailto:')): return m[0]
         path,sep,fragment = url.partition('#')
         path = posixpath.normpath(posixpath.join(posixpath.dirname(source),path))
+        if path == 'bench/net11-matrix/chart.html':
+            return 'href="net11-chart.html"'
         if not Path(path).exists(): raise ValueError((source,path))
         target = next((k+'.html' for k,(_,p) in pages.items() if p==path),repo+'/blob/main/'+path)
         return f'href="{target}{sep}{fragment}"'
