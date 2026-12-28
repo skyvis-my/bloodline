@@ -17,7 +17,7 @@ If dependencies are missing, run `blood pkg fetch` from the workspace root. If `
 ## Choose the shortest appropriate path
 
 - **New application** — Run `python3 <skill-dir>/scripts/new.py <new-directory>` with an existing parent. It copies a local library snapshot, lockfile, license and [starter](assets/starter/api/main.blood). If installed separately, supply `--source /path/to/bloodline-checkout`. Run `blood pkg fetch`, `blood test`, then `blood run api.main` in the new workspace. GET /health returns ready on 127.0.0.1 port 18486. POST /projects/7/preview returns 403 until the application supplies a verified guard. The test identity exists only in [tests](assets/starter/api/tests.blood).
-- **Existing application** — Find the program's `provide` block, then follow `App.mount` to the owning feature. Prefer adding a route there. Keep input types, validation, authorization and handlers together. For a new feature, follow [the typed slice](assets/starter/api/projects.blood) and [composition notes](references/development.md).
+- **Existing application** — Find the program's `provide` block, then follow `pair` or `App.mount` to the owning feature. Prefer adding a route there. Keep input types, validation, authorization and handlers together. For a new feature, follow [the typed slice](assets/starter/api/projects.blood) and [composition notes](references/development.md).
 - **Guard or telemetry change** — Read [defaults and observability](references/defaults.md). Keep the distinction between application responses and rejections before dispatch.
 - **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
 

@@ -4,7 +4,9 @@ import http.client
 import json
 from pathlib import Path
 import re
+import os
 import socket
+import tempfile
 import subprocess as sp
 import time
 from google.protobuf.json_format import ParseDict
@@ -19,12 +21,13 @@ secret = 'omit-this-marker'
 def check(binary, port):
     with socket.socket() as sock:
         assert sock.connect_ex((host,port)) != 0
-    proc = sp.Popen([str(Path('../../bin')/binary)], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+    stdout, stderr = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    proc = sp.Popen([str(Path('../../bin')/binary)], stdout=stdout, stderr=stderr)
     ids = []
     try:
         for _ in range(100):
             if proc.poll() is not None:
-                raise RuntimeError(proc.stderr.read())
+                raise RuntimeError((binary,proc.returncode))
             try:
                 socket.create_connection((host,port),.3).close()
                 break
@@ -56,9 +59,20 @@ def check(binary, port):
             assert res.status==413
             res.read()
             conn.close()
+        if binary=='buffered':
+            deadline = time.monotonic()+3
+            while time.monotonic()<deadline:
+                if os.pread(stdout.fileno(),65536,0).count(b'\n')>=len(cases):
+                    break
+                time.sleep(.002)
     finally:
         proc.terminate()
-        out, err = proc.communicate(timeout=5)
+        proc.wait(timeout=5)
+        stdout.seek(0)
+        stderr.seek(0)
+        out, err = stdout.read().decode(), stderr.read().decode()
+        stdout.close()
+        stderr.close()
     assert secret not in out+err
     events = [json.loads(line) for line in err.splitlines()]
     assert len(events)==len(cases) and len(set(ids))==len(ids)
@@ -68,7 +82,7 @@ def check(binary, port):
         assert event['status']==cases[i][2]
         assert event['route']==('/orders/{id}' if i<2 else '/users' if i==4 else '')
         assert (event['trace_id']==trace)==(binary=='traced' and i==0)
-    if binary!='traced':
+    if binary not in ('traced','buffered'):
         assert not out
     else:
         assert len(out.splitlines())==len(events)
@@ -76,7 +90,7 @@ def check(binary, port):
             obj = json.loads(line)
             span = obj['resourceSpans'][0]['scopeSpans'][0]['spans'][0]
             assert span['traceId']==events[i]['trace_id'] and span['spanId']==ids[i]
-            assert span.get('parentSpanId')==(parent if i==0 else None)
+            assert span.get('parentSpanId')==(parent if i==0 and binary=='traced' else None)
             assert int(span['endTimeUnixNano'])-int(span['startTimeUnixNano'])==events[i]['duration_ns']
             # OTLP JSON encodes identifiers in hex. Protobuf's generic JSON decoder expects base64.
             for key in ('traceId','spanId','parentSpanId'):
@@ -88,3 +102,4 @@ def check(binary, port):
 
 for binary in ['sample','logged','traced']:
     check(binary,18481 if binary=='sample' else 18485)
+check('buffered',18488)

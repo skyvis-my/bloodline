@@ -4,6 +4,9 @@ import json
 import statistics as stats
 import sys
 
+if not __debug__:
+    sys.exit('Use Python without -O for report validation')
+
 folder = Path(sys.argv[1] if len(sys.argv)>1 else 'results')
 rows = [json.loads(line) for line in (folder/'runs.jsonl').read_text().splitlines()]
 labels = dict(bloodline='Bloodline', express='Express', fastify='Fastify', hono='Hono',
@@ -19,8 +22,9 @@ for name,label in labels.items():
     assert [r['limit'] for r in runs]==limits
     assert len({(r['lines'],r['size']) for r in runs})==1
     for r in runs:
-        if name in ('fastapi','litestar'):
+        if name in ('fastapi','litestar') or (name=='bloodline' and 'config' in r):
             assert r['schema']['quantity']['maximum']==r['limit']
+            assert r['schema']['quantity']['minimum']==1
     timed = runs[1:]
     times = [r['total_ms'] for r in timed]
     med = lambda field: stats.median(r[field] for r in timed)

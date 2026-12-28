@@ -34,3 +34,13 @@ By default, each request starts a fresh trace. Only enable trust_parent behind a
 When enabled, stdout carries newline-delimited OTLP/JSON ExportTraceServiceRequest objects containing HTTP server spans. Reserve stdout for those records. The default sampling rate is approximately 1% with all 5xx responses retained. Use 0 for server errors only or 100 for every request. Sampling does not reduce access logging. The wrapper measures application handling only. It does not send network requests, batch, retry, manage an OpenTelemetry Collector or propagate context into downstream calls. Configure a separate local reader to forward records if needed. Use backpressure controls, restricted log access and retention limits suitable for the deployment.
 
 [OWASP REST guidance](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html), [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html), [W3C Trace Context](https://www.w3.org/TR/trace-context/), [OTLP encoding](https://opentelemetry.io/docs/specs/otlp/) and [HTTP span conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/) informed these choices.
+
+## Optional buffered delivery
+
+[The native worker example](sample/buffered.blood) supplies PoolTasks and calls `bloodline.serve_async` in place of `http.serve` and Observe. Use this on native targets with a worker available. The example exports every span for testing. Keep the default sampling policy for a lower volume. Only sanitized records enter the 1,024-slot queue. On saturation the newest access event and its possible span are dropped together. The request still gets its ID. Serialization and normal writes happen on the worker. Entropy diagnostics remain synchronous.
+
+On listener return or error the server closes the queue, joins the worker and reports any overflow count to stderr. A stalled sink can delay that join. Abrupt termination can lose queued events and the drop count. Neither delivery mode is a durable audit log.
+
+## Schema exposure
+
+Pair disables public documentation by default. Passing true as the third argument reserves GET /openapi.json and publicly lists the mounted paths and validation metadata. Use only where disclosure is intended. The guard marker describes registration and provides no authentication. Custom guard logic, validation callbacks, response shapes and fault mappers require separate documentation.

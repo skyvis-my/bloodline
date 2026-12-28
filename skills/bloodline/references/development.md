@@ -23,3 +23,9 @@ A single Feature<Public> can use `bloodline.single(move feature)` and `bloodline
 - Feature hooks run in registration order after fault mapping, including on denials. Use `bloodline.header(mut res, name, value)` for replacement. Matched hooks do not run on router misses.
 
 If the compiler reports an escaping view from a stored callback, inspect its signature and ownership boundary first. Keep borrowed contexts request-local. A mutable response writer can avoid the return-path clone. Do not weaken typed guards to satisfy a callback mismatch.
+
+## Bloodline 0.3
+
+For a public health check plus one typed feature, use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
+
+For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument instead of parsing the body again. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive. For multiple fields keep a derived input type and `bloodline.json`.

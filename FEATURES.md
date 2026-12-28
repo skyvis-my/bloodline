@@ -1,5 +1,7 @@
 # API developer experience and features · 28 December 2026
 
+This historical comparison used commit 895c2c2. See the [0.3 follow-up](ITERATION.md) for the current implementation.
+
 **Bloodline was fastest to recheck an unchanged program and slowest to verify an edit.** Its three-route implementation took 47 nonblank lines. Elysia RC used 20, Hono 22 and the ten peers had a median of 25.5. The clearest opportunities for Bloodline are smaller application wiring, a faster edit loop and a generated API contract.
 
 This is the same cohort as the [guarded GET comparison](DX.md), selected for continuity across Blood, JavaScript and Python. It is not a global popularity ranking. These are measures of code and tool behavior. No developers were timed or surveyed.
@@ -38,7 +40,7 @@ The policy, validation and header columns describe code actually executed. **Liv
 
 | Framework | Shared authorization | JSON validation | Headers | OpenAPI path | Focused testing |
 |---|---|---|---|---|---|
-| [Bloodline](bench/dx/features/bloodline.blood) | Typed feature guard | Derived Draft and domain validator | Framework defaults | Route inventory only in this API | [http.call_req](bloodline/tests.blood) |
+| Bloodline at 895c2c2 | Typed feature guard | Derived Draft and domain validator | Framework defaults | Route inventory only in this API | [http.call_req](bloodline/tests.blood) |
 | [Elysia RC](bench/dx/features/elysia.mjs) | Request hook | TypeBox numeric constraints | Hook | [OpenAPI plugin](https://elysiajs.com/plugins/openapi) | [App handler](https://elysiajs.com/patterns/unit-test) |
 | [Hono](bench/dx/features/hono.mjs) | Path middleware | Manual predicate | Middleware | [Zod OpenAPI adapter](https://hono.dev/examples/zod-openapi) | [app.request](https://hono.dev/docs/guides/testing) |
 | [Express](bench/dx/features/express.mjs) | Prefix middleware | JSON parser and predicate | Middleware | [Annotated schemas](https://github.com/Surnet/swagger-jsdoc) | [Supertest](https://github.com/ladjs/supertest) |

@@ -51,17 +51,19 @@ priv fn sample_span(draw: u64, percent: u8, status: u16) -> bool {
     status >= 500 || draw * 100 < percent.to_u64() * 65536
 }
 
-priv fn emit(cfg: Telemetry, req: http.Request, mut res: http.Response, start: i64, duration: u64)
+priv struct Record { event: AccessEvent, parent: str, sampled: bool }
+
+priv fn capture(cfg: Telemetry, req: http.Request, mut res: http.Response, start: i64, duration: u64) -> Option<Record>
     needs { std.sys.Random, std.sys.Stdio } {
     let bytes = std.sys.Random.bytes(24) ?? {
         std.sys.Stdio.eprintln(r#"{"event":"bloodline.random_unavailable"}"#)
-        return
+        return .None
     }
     let trace = std.enc.hex_str(bytes[0..16])
     let span = std.enc.hex_str(bytes[16..24])
     if trace == "00000000000000000000000000000000" || span == "0000000000000000" {
         std.sys.Stdio.eprintln(r#"{"event":"bloodline.invalid_id"}"#)
-        return
+        return .None
     }
     let parent = ""
     if cfg.trust_parent {
@@ -77,11 +79,15 @@ priv fn emit(cfg: Telemetry, req: http.Request, mut res: http.Response, start: i
     let event = AccessEvent { start_unix_ns: start, duration_ns: duration,
         method: http.method_name(req.method()), route: move route, status: res.status,
         trace_id: move trace, span_id: move span }
-    std.sys.Stdio.eprintln(std.json.encode(event))
-    // Use local entropy even when an upstream trace ID is trusted.
     let draw = bytes[0].to_u64() * 256 + bytes[1].to_u64()
-    if cfg.otlp_stdout && sample_span(draw, cfg.span_percent, event.status) {
-        try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(export_span(cfg.service, event, parent)))? }
+    let sampled = cfg.otlp_stdout && sample_span(draw, cfg.span_percent, event.status)
+    .Some(Record { event: move event, parent: move parent, sampled })
+}
+
+priv fn write_record(cfg: Telemetry, record: Record) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.json.encode(record.event))
+    if record.sampled {
+        try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(export_span(cfg.service, record.event, record.parent)))? }
         catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(r#"{"event":"bloodline.span_dropped"}"#) }
     }
 }
@@ -93,7 +99,60 @@ pub layer Observe(move cfg: Telemetry): http.App needs { http.App, std.sys.Stdio
         let start = std.time.wall_ns()
         let tick = std.sys.Clock.now()
         let res = http.App.handle(mut req)
-        emit(cfg, req, mut res, start, std.sys.Clock.now() - tick)
+        if capture(cfg, req, mut res, start, std.sys.Clock.now() - tick) is .Some(record) {
+            write_record(cfg, record)
+        }
         move res
+    }
+}
+
+priv fn enqueue(queue: std.sync.Channel<Record>, dropped: std.sync.Atomic<u64>, move record: Record) {
+    if queue.try_send(move record) is .Err(_) { let _ = dropped.fetch_add(1, .Relaxed) }
+}
+
+priv layer Buffered(cfg: Telemetry, queue: std.sync.Channel<Record>, dropped: std.sync.Atomic<u64>):
+    http.App needs { http.App, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.time.wall_ns()
+        let tick = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        if capture(cfg, req, mut res, start, std.sys.Clock.now() - tick) is .Some(record) {
+            enqueue(queue, dropped, move record)
+        }
+        move res
+    }
+}
+
+priv fn drain(cfg: Telemetry, queue: std.sync.Channel<Record>) needs { std.sys.Stdio } {
+    loop {
+        let record = queue.recv() ?? break
+        write_record(cfg, record)
+    }
+}
+
+priv fn listen(port: u16, cfg: Telemetry, queue: std.sync.Channel<Record>, dropped: std.sync.Atomic<u64>)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { Buffered(cfg, queue, dropped) } { http.serve(port)? }
+}
+
+/// Native PoolTasks only. Drop the newest sanitized record on saturation.
+/// Close and join the writer before propagating a listener failure.
+pub fn serve_async(port: u16, cfg: Telemetry)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let queue = std.sync.Channel.new<Record>(1024)
+    let dropped = std.sync.Atomic.new<u64>(0)
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let worker = fork { drain(cfg, queue) }
+        defer {
+            queue.close()
+            std.tasks.Task.join_ok(move worker)
+            let n = dropped.load(.Relaxed)
+            if n > 0 { std.sys.Stdio.eprintln("{\"event\":\"bloodline.dropped\",\"count\":$n}") }
+        }
+        listen(port, cfg, queue, dropped)?
     }
 }

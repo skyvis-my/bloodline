@@ -1,35 +1,67 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-blood pkg fetch
-blood test
-blood check
-blood lint
-tmp=$(mktemp -d)
+# A stable path reuses Blood's incremental store. Always regenerate files.
+# A concurrent checkout verification must never share a scratch directory.
+mkdir -p bin
+tmp="$PWD/bin/.verify"
+if ! mkdir "$tmp" 2>/dev/null; then tmp=$(mktemp -d); fi
 trap 'rm -rf "$tmp"' EXIT
-blood build sample.main --release -o "$tmp/server"
-blood build sample.inventory.main -o "$tmp/routes"
-"$tmp/routes" > "$tmp/actual"
-diff -u tests/routes.txt "$tmp/actual"
-mkdir "$tmp/negative"
-cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
-cp tests/no_guard.blood.invalid "$tmp/negative/sample/negative.blood"
-if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
-    echo 'Expected the unguarded member handler to fail type checking' >&2
-    exit 1
-fi
-for pattern in negative.blood Member Public; do
-    grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; exit 1; }
-done
-echo 'Unguarded member handler rejected'
+blood pkg fetch
+export BLOOD_TEST_COHORT=1
 
-# The development skill must generate a working standalone consumer.
-python3 skills/bloodline/scripts/new.py "$tmp/starter"
-(
+# Each lane owns a separate workspace and compiler store. Keep root commands serial.
+root_checks() {
+    blood test
+    blood check
+    blood lint
+    blood build sample.main --release -o "$tmp/server"
+    blood build sample.inventory.main -o "$tmp/routes"
+    "$tmp/routes" > "$tmp/actual"
+    diff -u tests/routes.txt "$tmp/actual"
+    blood build sample.buffered.main --dev -o "$tmp/buffered"
+    python3 tests/buffered.py "$tmp/buffered"
+}
+
+negative() {
+    mkdir "$tmp/negative"
+    cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
+    cp tests/no_guard.blood.invalid "$tmp/negative/sample/negative.blood"
+    if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
+        echo 'Expected the unguarded member handler to fail type checking' >&2
+        exit 1
+    fi
+    for pattern in negative.blood Member Public; do
+        grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; exit 1; }
+    done
+    echo 'Unguarded member handler rejected'
+}
+
+starter() {
+    python3 skills/bloodline/scripts/new.py "$tmp/starter"
     cd "$tmp/starter"
     blood pkg fetch
     blood test
     blood check
     blood lint
     blood build api.main --release -o "$tmp/starter-server"
-)
+}
+
+contract() {
+    python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --check --scratch "$tmp"
+}
+
+pids=""
+for lane in starter root_checks negative contract; do
+    (set -e; "$lane") >"$tmp/$lane.log" 2>&1 &
+    pids="$pids $!"
+done
+status=0
+for pid in $pids; do
+    wait "$pid" || status=1
+done
+for lane in starter root_checks negative contract; do
+    echo "--- $lane"
+    cat "$tmp/$lane.log"
+done
+exit "$status"

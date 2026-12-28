@@ -11,3 +11,5 @@ Apply these paths only in the Bloodline repository that contains them. Use the c
 | Performance | Use bench/README.md for core, scale and payload experiments, or bench/dx/README.md for peer, shortcut and telemetry experiments. Run serially, keep raw output in a new directory and recompute summaries from it. |
 
 The core and peer suites differ in route work, connection count and runtime. Compare within the same matrix. Separate response allocation counters from load measurements. The telemetry microbenchmark uses a null sink, so label the cost accordingly. Report ranges and errors as well as medians. Retain historical evidence.
+
+For the three-route contract use `python3 bench/dx/features/run.py <new-dir> --bloodline-only --check`. To explore quantity limits use `--interactive` and enter one positive integer per line. Restart the command after editing code. The live checks include a schema probe outside the timed interval. The full gate also exercises stalled telemetry pipes and listener failure. It uses loopback ports 18487 and 18488.

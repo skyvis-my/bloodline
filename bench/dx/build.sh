@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p bin
 blood pkg fetch
-for target in dx logged sampled traced quick; do
+for target in dx logged sampled traced buffered quick; do
     blood build "sample.$target.main" --release -o "bin/$target"
 done
 # Compile the same app with just the empty-header fast path removed.

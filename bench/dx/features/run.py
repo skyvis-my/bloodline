@@ -1,5 +1,6 @@
 """Edit one validation constraint, rebuild/restart and run the same local API contract."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import argparse
 import http.client
 import json
 from pathlib import Path
@@ -17,7 +18,25 @@ host, port = '127.0.0.1', 18487
 js = ['elysia', 'express', 'fastify', 'hono', 'koa']
 py = ['django', 'fastapi', 'flask', 'litestar', 'starlette']
 names = ['bloodline', *js, *py]
-out = Path(sys.argv[1]).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('output', type=Path)
+parser.add_argument('--check', action='store_true')
+parser.add_argument('--bloodline-only', action='store_true')
+parser.add_argument('--rules', action='store_true', help='Bloodline only, change launch configuration')
+parser.add_argument('--scratch', type=Path, help='Caller-managed parent for a fresh contract workspace')
+parser.add_argument('--client-pairs', action='store_true', help='Compare connection policies on one live server')
+parser.add_argument('--interactive', action='store_true', help='Read numeric bounds on stdin after the first build')
+parser.add_argument('--fresh', action='store_true', help='Control with one connection per request')
+args = parser.parse_args()
+if args.interactive:
+    args.rules = True
+if args.scratch and not (args.check and args.bloodline_only):
+    parser.error('--scratch requires --check --bloodline-only')
+if args.client_pairs:
+    args.bloodline_only = args.check = True
+if args.bloodline_only or args.rules:
+    names = ['bloodline']
+out = args.output.resolve()
 out.mkdir(parents=True)
 clock = time.perf_counter
 
@@ -25,15 +44,16 @@ def record(file, obj):
     with (out / file).open('a') as f:
         print(json.dumps(obj), file=f)
 
-def request(path, raw=None, role='member'):
-    c = http.client.HTTPConnection(host, port, timeout=4)
+def request(path, raw=None, role='member', connection=None):
+    c = connection or http.client.HTTPConnection(host, port, timeout=4)
     headers = {'x-demo-role': role} if role else {}
     if raw is not None:
         headers['Content-Type'] = 'application/json'
     c.request('GET' if raw is None else 'POST', path, raw, headers)
     r = c.getresponse()
     data = r.read().decode()
-    c.close()
+    if connection is None or args.fresh:
+        c.close()
     return r, data
 
 def contract(limit):
@@ -54,25 +74,40 @@ def contract(limit):
     for title,n in [('minimum',1),('maximum',limit),('original boundary',10)]:
         expected = {'quantity':n} if n<=limit else invalid
         cases.append((title,'/orders',json.dumps({'quantity':n}),'member',201 if n<=limit else 422,expected))
-    cases.append(('declared output','/orders','{"quantity":2,"extra":"discard"}','member',201,{'quantity':2}))
-    for title,path,raw,role,status,body in cases:
-        r,data = request(path,raw,role)
-        actual = (r.status,r.getheader('Cache-Control'),r.getheader('X-Content-Type-Options'),
-                  r.getheader('Content-Type','').split(';')[0],data)
-        if actual[:4] != (status,'no-store','nosniff','application/json') or json.loads(data)!=body:
-            raise RuntimeError((title,actual))
+    value = min(limit,2)
+    extra = '{"quantity":%d,"extra":"discard"}' % value
+    cases.append(('declared output','/orders',extra,'member',201,{'quantity':value}))
+    connection = http.client.HTTPConnection(host, port, timeout=4)
+    try:
+        for title,path,raw,role,status,body in cases:
+            r,data = request(path,raw,role,connection)
+            actual = (r.status,r.getheader('Cache-Control'),r.getheader('X-Content-Type-Options'),
+                      r.getheader('Content-Type','').split(';')[0],data)
+            if (actual[:4] != (status,'no-store','nosniff','application/json') or
+                    json.dumps(json.loads(data),sort_keys=True)!=json.dumps(body,sort_keys=True)):
+                raise RuntimeError((title,actual))
+    finally:
+        connection.close()
     return ['public health']+[c[0] for c in cases]
 
 def spec(name,limit):
-    if name not in ('fastapi','litestar'):
+    if name not in ('bloodline','fastapi','litestar'):
         return None
-    r,data = request('/openapi.json' if name=='fastapi' else '/schema/openapi.json')
+    r,data = request('/openapi.json' if name!='litestar' else '/schema/openapi.json')
     doc = json.loads(data)
     schema = doc['paths']['/orders']['post']['requestBody']['content']['application/json']['schema']
     if '$ref' in schema:
         schema = doc['components']['schemas'][schema['$ref'].split('/')[-1]]
     qty = schema['properties']['quantity']
-    assert r.status==200 and qty['maximum']==limit and qty['minimum']==1
+    if r.status!=200 or qty['maximum']!=limit or qty['minimum']!=1:
+        raise RuntimeError(('stale schema',qty,limit))
+    if name=='bloodline':
+        read = doc['paths']['/orders/{id}']['get']
+        post = doc['paths']['/orders']['post']
+        if (read['parameters'] != [dict(name='id',required=True,schema={'type':'string'},**{'in':'path'})]
+                or not post['x-bloodline-guarded'] or schema['required']!=['quantity']
+                or not {'403','404','422'} <= post['responses'].keys()):
+            raise RuntimeError(('incorrect API description',doc))
     return {'openapi':doc['openapi'],'quantity':qty}
 
 @contextmanager
@@ -131,13 +166,26 @@ def setup(name,base):
 def run(name,setup,trial,limit):
     folder,template,target,cmd = setup
     text,n = re.subn(r'\b10\b',str(limit),template)
-    assert n==1 and (trial<0 or target.read_text()!=text)
+    if n!=1 or (trial>=0 and not args.rules and target.read_text()==text):
+        raise RuntimeError('expected one changed source limit')
     with socket.socket() as s:
         if s.connect_ex((host,port))==0:
             raise RuntimeError('port busy')
     start = clock()
-    target.write_text(text)
-    if name=='bloodline':
+    if args.rules:
+        if trial<0:
+            text = template.replace('maximum: 10', 'maximum: maximum').replace(
+                '    let orders =', """    let maximum = provide { std.sys.Host } {
+        std.num.parse_u64(std.os.args()[0]) ?? return
+    }
+    let orders =""")
+            target.write_text(text)
+        config = folder/'maximum.txt'
+        config.write_text(str(limit))
+        cmd = [*cmd,config.read_text()]
+    else:
+        target.write_text(text)
+    if name=='bloodline' and (not args.rules or trial<0):
         sp.run(['blood','build','api.main','--dev','-o','server'],cwd=folder,check=True)
     launch = clock()
     with server(cmd,folder):
@@ -145,13 +193,27 @@ def run(name,setup,trial,limit):
         cases = contract(limit)
         finish = clock()
         schema = spec(name,limit)
+        if args.client_pairs:
+            original = args.fresh
+            for pair in range(20):
+                for args.fresh in (bool(pair%2), not bool(pair%2)):
+                    tick = clock()
+                    checked = contract(limit)
+                    elapsed = 1000*(clock()-tick)
+                    if checked != cases:
+                        raise RuntimeError('incomplete paired contract')
+                    record('pairs.jsonl',dict(pair=pair,fresh=args.fresh,ms=elapsed,cases=len(checked)-1))
+            args.fresh = original
     # Repeat with no edit or rebuild, isolating first-launch effects.
     restart = clock()
     with server(cmd,folder):
         ready_again = clock()
-        assert contract(limit)==cases
+        if contract(limit)!=cases:
+            raise RuntimeError('restart contract mismatch')
         again_done = clock()
-    row = dict(restart_ms=1000*(ready_again-restart),recheck_ms=1000*(again_done-restart),name=name,trial=trial,limit=limit,lines=sum(bool(x.strip()) for x in template.splitlines()),
+    if args.rules:
+        template = target.read_text()
+    row = dict(fresh=args.fresh,config=args.rules,restart_ms=1000*(ready_again-restart),recheck_ms=1000*(again_done-restart),name=name,trial=trial,limit=limit,lines=sum(bool(x.strip()) for x in template.splitlines()),
                size=len(template.encode()),prepare_ms=1000*(launch-start),ready_ms=1000*(ready-launch),
                contract_ms=1000*(finish-ready),total_ms=1000*(finish-start),cases=cases,schema=schema)
     record('runs.jsonl',row)
@@ -162,7 +224,7 @@ for cmd in ['uname -sm','sw_vers','sysctl machdep.cpu.brand_string hw.ncpu hw.me
     record('env.jsonl',[cmd,sp.getoutput(cmd)])
 record('env.jsonl',['python',sys.version])
 rng = random.Random(20261228)
-with tempfile.TemporaryDirectory(dir=here.parent) as tmp:
+with (nullcontext(args.scratch) if args.scratch else tempfile.TemporaryDirectory(dir=here.parent)) as tmp:
     configs = {name:setup(name,Path(tmp)) for name in names}
     errors=[]
     for name in names:
@@ -173,7 +235,14 @@ with tempfile.TemporaryDirectory(dir=here.parent) as tmp:
             errors.append(name)
     if errors:
         sys.exit('Failed baseline: '+str(errors))
-    if '--check' not in sys.argv:
+    if args.interactive:
+        print('Enter one maximum per line, or EOF to finish.',flush=True)
+        for i,line in enumerate(sys.stdin):
+            if not re.fullmatch('[1-9][0-9]{0,8}',line.strip()):
+                print('Expected a positive integer up to 999999999',flush=True)
+                continue
+            run('bloodline',configs['bloodline'],i,int(line))
+    elif not args.check:
         for i,limit in enumerate([8,12,7,11,9]):
             rng.shuffle(names)
             for name in names:

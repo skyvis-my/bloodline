@@ -6,6 +6,12 @@ A small native Blood library for HTTP APIs. A feature owns its paths, input type
 
 Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The default sample denies protected requests until you supply a verifier. Only test and benchmark fixtures accept a simulated role.
 
+## 0.3.0 development build
+
+[Development and verification results](ITERATION.md) cover the updated three-route app and ten peer frameworks. The [starter](skills/bloodline/assets/starter/api/main.blood) uses typed `pair` composition with a health check and a deny-by-default project guard. [The contract fixture](bench/dx/features/bloodline.blood) shows `post_uint` validation and opt-in OpenAPI. Its simulated identity and public schema are for tests only. See [buffered telemetry](SECURITY.md#optional-buffered-delivery) for delivery tradeoffs.
+
+Run `sh tests/verify.sh` for the complete local gate. To edit limits interactively, run `python3 bench/dx/features/run.py bin/rules-session --interactive` with an unused output directory and enter a positive maximum per line. Rebuild after source changes.
+
 ## v0.2.0 prerelease
 
 The typed feature API changes route registration and application wiring. See [migration from v0.1.0](#migrating-from-v010), [security and observability](SECURITY.md), and the [development skill](skills/bloodline/SKILL.md).
