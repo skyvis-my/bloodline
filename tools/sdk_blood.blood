@@ -1,0 +1,402 @@
+// Generate a std-only typed Blood client from a Bloodline OpenAPI document.
+namespace sdk_blood
+
+priv struct Def { name: str, fields: Vec<str> }
+priv struct Arg { field: str, key: str, place: str, ty: str, required: bool }
+priv struct Op {
+    name: str,
+    tag: str,
+    method: str,
+    path: str,
+    args: Vec<Arg>,
+    body: str,
+    reply: str,
+    untyped: bool,
+    owner: str,
+    max_body: u64,
+    guarded: bool,
+}
+
+priv const RESERVED: str = " type in as is if else for while loop match let move pub priv fn struct enum test needs fails return continue defer namespace use provide const linear layer extern fork try catch guard static impl trait self true false where do not and or "
+priv const VERBS: str = " get post put patch delete head options "
+
+priv struct Piece { param: bool, text: str }
+
+priv fn held(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+
+priv fn members(node: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if node is .Object { keys, values: _ } {
+        for key in keys.view_of() { out.push((key.clone(), node.get(key) ?? .Null)) }
+    }
+    out
+}
+
+priv fn elements(node: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if node is .List { items } {
+        for value in items.view_of() { out.push(value.clone()) }
+    }
+    out
+}
+
+priv fn lower(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    return out.to_str() ?? ""
+}
+
+priv fn words(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let src = lower(value)
+    let word = std.bytes.Bytes.new()
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { word.push_byte(b) } else {
+            if !word.is_empty() { out.push(word.to_str() ?? "") }
+            word.clear()
+        }
+    }
+    if !word.is_empty() { out.push(word.to_str() ?? "") }
+    return out
+}
+
+priv fn pascal(list: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for word in list.view_of() {
+        if word.is_empty() { continue }
+        let first = word.byte(0)
+        out.push_byte(if first >= 97 && first <= 122 { first - 32 } else { first })
+        for i in 1..word.len() { out.push_byte(word.byte(i)) }
+    }
+    return out.to_str() ?? "Item"
+}
+
+priv fn snake(list: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte('_') }
+        out.push_str(list[i])
+    }
+    return out.to_str() ?? "field"
+}
+
+priv fn ident(value: str) -> str {
+    let list = words(value)
+    if list.is_empty() { return "field".clone() }
+    let name = snake(list)
+    let first = name.byte(0)
+    if first >= 48 && first <= 57 { return "f_$name" }
+    if RESERVED.contains(" $name ") { return "${name}_" }
+    return name
+}
+
+priv fn scalar_label(node: std.json.Value) -> str {
+    if node.is_array() {
+        let first = elements(node)
+        if !first.is_empty() { return lower(first[0].as_str() ?? "") }
+        return ""
+    }
+    return lower(node.as_str() ?? "")
+}
+
+priv fn has(list: Vec<Def>, name: str) -> bool {
+    for def in list.view_of() { if def.name == name { return true } }
+    return false
+}
+
+// Map one JSON Schema node to a Blood type, emitting an object struct per named schema.
+priv fn type_of(name: str, schema: std.json.Value, mut defs: Vec<Def>, depth: u64) -> str {
+    if !schema.is_object() || depth > 4 { return "std.json.Value" }
+    let label = scalar_label(held(schema, "type"))
+    if label == "object" {
+        let props = held(schema, "properties")
+        if !props.is_object() || props.len() == 0 || has(defs, name) { return "std.json.Value" }
+        let bag = std.bytes.Bytes.new()
+        for node in elements(held(schema, "required")).view_of() {
+            if node.as_str() is .Some(text) { bag.push_str(" $text ") }
+        }
+        let needed = bag.to_str() ?? " "
+        let fields: Vec<str> = []
+        for (key, child) in members(props) {
+            let tagged = "${name}${pascal(words(key))}"
+            let inner = type_of(tagged, child, mut defs, depth + 1)
+            let field = ident(key)
+            let ty = if needed.contains(" $key ") { inner } else { "Option<$inner>" }
+            if field != key { fields.push("    @std.Json(rename: ${quote(key)})\n    pub $field: $ty,\n") } else {
+                fields.push("    pub $field: $ty,\n")
+            }
+        }
+        defs.push(Def { name: name.clone(), fields: move fields })
+        return name.clone()
+    }
+    if label == "array" { return "Vec<${type_of(name, held(schema, "items"), mut defs, depth + 1)}>" }
+    if label == "string" { return "str" }
+    if label == "boolean" { return "bool" }
+    if label == "number" { return "f64" }
+    if label == "integer" { return if (held(schema, "minimum").as_i64() ?? 0) >= 0 { "u64" } else { "i64" } }
+    return "std.json.Value"
+}
+
+// Split "/users/{id}" into literal segments and path parameters.
+priv fn segments(path: str, args: Vec<Arg>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let rest = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '{' {
+            if !rest.is_empty() { out.push(Piece { param: false, text: rest.to_str() ?? "" }) }
+            rest.clear()
+            let end = path.find_from("}", i + 1) ?? (path.len() - 1)
+            let field = ident(path[i + 1..end])
+            out.push(Piece { param: true, text: if mentioned(args, field) { field } else { "field".clone() } })
+            i = end + 1
+        } else {
+            rest.push_byte(path.byte(i))
+            i += 1
+        }
+    }
+    if !rest.is_empty() { out.push(Piece { param: false, text: rest.to_str() ?? "" }) }
+    return out
+}
+
+priv fn upper(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        out.push_byte(if b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    return out.to_str() ?? ""
+}
+
+priv fn quote(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 34 || b == 92 { out.push_byte('\\'); out.push_byte(b) } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    return out.to_str() ?? "\"\""
+}
+
+priv fn render(arg: Arg, access: str) -> str {
+    if arg.ty == "str" { return "$access.clone()" }
+    if arg.ty == "u64" || arg.ty == "i64" || arg.ty == "f64" || arg.ty == "bool" { return "std.text.show($access)" }
+    return "std.json.encode($access)"
+}
+
+priv fn collect(paths: std.json.Value, mut ops: Vec<Op>, mut defs: Vec<Def>) {
+    for (path, item) in members(paths) {
+        for (method, node) in members(item) {
+            let verb = lower(method)
+            if !VERBS.contains(" $verb ") { continue }
+            let list = words("$verb $path")
+            let name = snake(list)
+            if RESERVED.contains(" $name ") { name = "${name}_op" }
+            let tag = pascal(list)
+            let args: Vec<Arg> = []
+            for raw in elements(held(node, "parameters")).view_of() {
+                let key = held(raw, "name").as_str() ?? ""
+                if key.is_empty() { continue }
+                args.push(Arg {
+                    field: ident(key).clone(),
+                    key: key.clone(),
+                    place: lower(held(raw, "in").as_str() ?? ""),
+                    ty: type_of("${tag}Arg${pascal(words(key))}", held(raw, "schema"), mut defs, 3),
+                    required: (held(raw, "required").as_bool() ?? false) || lower(held(raw, "in").as_str() ?? "") == "path",
+                })
+            }
+            let body_media = held(held(node, "requestBody"), "content")
+            let body = if body_media.is_object() { type_of("${tag}Body", held(held(body_media, "application/json"), "schema"), mut defs, 1) } else { "".clone() }
+            let responses = held(node, "responses")
+            let ok = held(responses, "2XX")
+            if !ok.is_object() {
+                for (code, value) in members(responses) {
+                    if ok.is_object() { continue }
+                    if code.starts_with("2") { ok = value.clone() }
+                }
+            }
+            let content = held(ok, "content")
+            let shape = held(held(content, "application/json"), "schema")
+            let reply = "".clone()
+            let untyped = false
+            if content.is_object() {
+                if shape.is_object() { reply = type_of("${tag}Reply", shape, mut defs, 1) } else { untyped = true }
+            }
+            ops.push(Op {
+                name: move name,
+                tag: tag.clone(),
+                method: verb.clone(),
+                path: path.clone(),
+                args: move args,
+                body: if body == "std.json.Value" { "".clone() } else { body },
+                reply: move reply,
+                untyped: untyped,
+                owner: held(node, "x-bloodline-owner").as_str() ?? "",
+                max_body: held(node, "x-bloodline-max-body").as_u64() ?? 0,
+                guarded: held(node, "x-bloodline-guarded").as_bool() ?? false,
+            })
+        }
+    }
+}
+
+priv fn emit(module: str, ops: Vec<Op>, defs: Vec<Def>, mut out: std.bytes.Bytes) {
+    out.push_str("// Generated by tools/sdk_blood.blood from Bloodline OpenAPI.\n")
+    out.push_str("// Transport is the caller's choice: builders return Request, decoders take a body.\n")
+    out.push_str("namespace $module\n\n")
+    out.push_str("/// One prepared call: method, path template result, query pairs, headers and JSON body.\n")
+    out.push_str("pub struct Request {\n    pub method: str,\n    pub path: str,\n")
+    out.push_str("    pub query: Vec<(str, str)>,\n    pub headers: Vec<(str, str)>,\n    pub body: Option<str>,\n}\n\n")
+    out.push_str("pub struct Api { pub base: str }\n\n")
+    out.push_str("/// Client for one origin, e.g. `Api.new(\"http://127.0.0.1:8080\")`.\n")
+    out.push_str("pub fn Api.new(base: str) -> Api { Api { base: base.clone() } }\n\n")
+    out.push_str("priv const HEX: str = \"0123456789ABCDEF\"\n")
+    out.push_str("priv const ZERO: u8 = 48\npriv const NINE: u8 = 57\npriv const UP_A: u8 = 65\npriv const UP_Z: u8 = 90\n")
+    out.push_str("priv const LOW_A: u8 = 97\npriv const LOW_Z: u8 = 122\npriv const DASH: u8 = 45\npriv const DOT: u8 = 46\n")
+    out.push_str("priv const UNDER: u8 = 95\npriv const TILDE: u8 = 126\npriv const PCT: u8 = 37\n\n")
+    out.push_str("priv fn encoded(value: str) -> str {\n    let out = std.bytes.Bytes.new()\n")
+    out.push_str("    for i in 0..value.len() {\n        let b = value.byte(i)\n")
+    out.push_str("        if (b >= ZERO && b <= NINE) || (b >= UP_A && b <= UP_Z) || (b >= LOW_A && b <= LOW_Z)")
+    out.push_str("|| b == DASH || b == DOT || b == UNDER || b == TILDE {\n            out.push_byte(b)\n        } else {\n")
+    out.push_str("            out.push_byte(PCT)\n            out.push_byte(HEX.byte((b >> 4).to_u64()))\n")
+    out.push_str("            out.push_byte(HEX.byte((b & 15).to_u64()))\n        }\n    }\n    return out.to_str() ?? \"\"\n}\n\n")
+    out.push_str("priv fn joined(move parts: Vec<str>) -> str fails { std.Malformed } {\n    let out = std.bytes.Bytes.new()\n")
+    out.push_str("    for part in parts.view_of() { out.push_str(part) }
+    out.to_str()?
+}\n\n")
+    out.push_str("/// Path with percent-encoded query pairs appended.\n")
+    out.push_str("pub fn Request.target(site: Request) -> str fails { std.Malformed } {\n    let out = std.bytes.Bytes.new()\n")
+    out.push_str("    out.push_str(site.path)\n    let sep: u8 = '?'\n")
+    out.push_str("    for (key, value) in site.query.view_of() {\n        out.push_byte(sep)\n        sep = '&'\n")
+    out.push_str("        out.push_str(key)\n        out.push_byte('=')\n        out.push_str(encoded(value))
+    }
+    out.to_str()?
+}\n\n")
+    for def in defs.view_of() {
+        out.push_str("@derive(std.Json)\npub struct ${def.name} {\n")
+        for line in def.fields.view_of() { out.push_str(line) }
+        out.push_str("}\n\n")
+    }
+    for op in ops.view_of() {
+        out.push_str("/// ${op.method} ${op.path}")
+        if !op.owner.is_empty() { out.push_str(" (owner ${op.owner})") }
+        if op.guarded { out.push_str(", guarded") }
+        if op.max_body > 0 { out.push_str(", max body ${op.max_body} bytes") }
+        out.push_str(".\npub struct ${op.tag}Args {\n")
+        for arg in op.args.view_of() {
+            let ty = if arg.required { arg.ty.clone() } else { "Option<${arg.ty}>" }
+            out.push_str("    pub ${arg.field}: $ty,\n")
+        }
+        if !op.body.is_empty() { out.push_str("    pub body: ${op.body},\n") }
+        out.push_str("}\n\n")
+        out.push_str("pub fn Api.${op.name}(site: Api, args: ${op.tag}Args) -> Request {\n")
+        out.push_str("    let parts: Vec<str> = [site.base.clone()]\n")
+        for piece in segments(op.path, op.args).view_of() {
+            let arg = arg_of(op, piece.text)
+            let access = "args.${arg.field}"
+            let shown = if piece.param { "encoded(${render(arg, access)})" } else { "${quote(piece.text)}.clone()" }
+            out.push_str("    parts.push($shown)\n")
+        }
+        out.push_str("    let path = joined(move parts) ?? \"\"\n    let query: Vec<(str, str)> = []\n    let headers: Vec<(str, str)> = []\n")
+        for arg in op.args.view_of() {
+            let target = if arg.place == "query" { "query" } else if arg.place == "header" { "headers" } else { "" }
+            if target.is_empty() { continue }
+            if arg.ty == "str" || arg.ty == "u64" || arg.ty == "i64" || arg.ty == "f64" || arg.ty == "bool" {
+                let label = quote(arg.key)
+                let shown = render(arg, "args.${arg.field}")
+                let held = render(arg, "value")
+                if arg.required { out.push_str("    $target.push(($label.clone(), $shown))\n") } else {
+                    out.push_str("    if args.${arg.field} is .Some(value) { $target.push(($label.clone(), $held)) }\n")
+                }
+            } else {
+                out.push_str("    // skipped non-scalar ${arg.place} parameter '${arg.key}'\n")
+            }
+        }
+        let verb = quote(upper(op.method))
+        if op.body.is_empty() {
+            out.push_str("    Request { method: $verb.clone(), path: move path, query: move query, headers: move headers, body: .None }\n}\n\n")
+        } else {
+            out.push_str("    let body = std.json.encode(args.body)\n    Request { method: $verb.clone(), path: move path, query: move query, headers: move headers, body: .Some(body) }\n}\n\n")
+        }
+        if !op.reply.is_empty() {
+            out.push_str("pub fn ${op.name}_reply(body: str) -> ${op.reply} fails { std.json.Bad } {\n    std.json.decode<${op.reply}>(body)?\n}\n\n")
+        } else if op.untyped {
+            out.push_str("pub fn ${op.name}_reply(body: str) -> std.json.Value fails { std.json.Bad } {\n    std.json.Value.parse(body)?\n}\n\n")
+        }
+    }
+}
+
+priv fn mentioned(args: Vec<Arg>, field: str) -> bool {
+    for arg in args.view_of() { if arg.field == field { return true } }
+    return false
+}
+
+priv fn arg_of(op: Op, field: str) -> Arg {
+    for arg in op.args.view_of() { if arg.field == field { return Arg { field: arg.field.clone(), key: arg.key.clone(), place: arg.place.clone(), ty: arg.ty.clone(), required: arg.required } } }
+    return Arg { field: "field".clone(), key: "field".clone(), place: "path".clone(), ty: "str".clone(), required: true }
+}
+
+priv fn usage(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("sdk_blood: $message\nUsage: blood run tools/sdk_blood.blood -- OPENAPI.json|-- [--module NAME]\n")?
+    return 2
+}
+
+priv fn slurp(spec: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if spec == "-" { return .Some(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?) }
+        return .Some(std.sys.Fs.read_text(spec)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let spec = "".clone()
+    let module = "sdk".clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            return usage("print a typed client for a Bloodline OpenAPI document")?
+        } else if flag == "--module" || flag == "--module=" {
+            let value = if flag == "--module" {
+                i += 1
+                if i >= args.len() { return usage("--module needs a value")? }
+                args[i].clone()
+            } else { flag[9..flag.len()].clone() }
+            let list = words(value)
+            if list.is_empty() { return usage("invalid module name '$value'")? }
+            module = snake(list)
+        } else if flag.starts_with("-") && flag != "-" {
+            return usage("unknown argument '$flag'")?
+        } else if !spec.is_empty() {
+            return usage("only one document is accepted")?
+        } else { spec = flag.clone() }
+        i += 1
+    }
+    if spec.is_empty() { return usage("an OpenAPI document is required")? }
+    let .Some(text) = slurp(spec) else { return usage("cannot read '${spec.clone()}'")? }
+    let doc = match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(problem) => { return usage("cannot parse ${spec.clone()}: ${problem.format()}")? }
+    }
+    let paths = held(doc, "paths")
+    if !paths.is_object() { return usage("no paths object in '${spec.clone()}'")? }
+    let defs: Vec<Def> = []
+    let ops: Vec<Op> = []
+    collect(paths, mut ops, mut defs)
+    if ops.is_empty() { return usage("no operations found in '${spec.clone()}'")? }
+    let out = std.bytes.Bytes.new()
+    emit(module, ops, defs, mut out)
+    std.sys.Stdio.write_out(out.to_str()?)?
+    return 0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } { run(std.os.args())? }
+}

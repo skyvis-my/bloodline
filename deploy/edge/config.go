@@ -19,6 +19,7 @@ import (
 )
 
 type config struct {
+	limits                        *isolation
 	listen                        string
 	workers                       []*url.URL
 	timeout                       time.Duration
@@ -65,6 +66,12 @@ func settings(get func(string) string) (config, error) {
 		return c, err
 	}
 	c.timeout = time.Duration(ms) * time.Millisecond
+	if spec := get("BLOODLINE_ROUTE_LIMITS"); spec != "" {
+		c.limits, err = newIsolation(spec)
+		if err != nil {
+			return c, fmt.Errorf("invalid BLOODLINE_ROUTE_LIMITS: %w", err)
+		}
+	}
 	ports := get("BLOODLINE_WORKERS")
 	if ports == "" {
 		ports = "18670"

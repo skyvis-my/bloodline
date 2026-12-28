@@ -3,6 +3,23 @@ namespace bloodline
 @derive(Eq, Show)
 pub enum Fault { TooLarge, Invalid, Field { field: str }, Denied, Missing, Method, Internal }
 
+/// The variants App.on_fault replaces. A Field override covers every field name.
+@derive(Eq, Copy)
+pub enum FaultKind { TooLarge, Invalid, Field, Denied, Missing, Method, Internal }
+
+/// Reduce a fault to the variant an override is keyed by, ignoring any payload.
+priv fn kind_of(fault: Fault) -> FaultKind {
+    match fault {
+        .TooLarge => .TooLarge,
+        .Invalid => .Invalid,
+        .Field { .. } => .Field,
+        .Denied => .Denied,
+        .Missing => .Missing,
+        .Method => .Method,
+        .Internal => .Internal,
+    }
+}
+
 @derive(std.Json)
 priv struct ErrorBody { error: str }
 
@@ -20,6 +37,10 @@ pub fn error(fault: Fault) -> http.Response {
 priv const PARAM_SLOTS: u64 = 16
 priv const PARAM_PATTERN_LIMIT: u64 = 65535
 priv const NO_SLOT: SlotSpan = SlotSpan { off: 0u16, len: 0u16 }
+/// Ceiling on the declared names one route may register for field reporting, mirroring the
+/// member count [[Shape]] accepts; names longer than the declaration ceiling are not declared.
+priv const MAX_DECLARED_FIELDS: u64 = 64
+priv const MAX_DECLARED_NAME: u64 = 128
 
 /// Byte range of one capture name inside a pattern. Ranges stay valid when the pattern moves.
 @derive(Copy)
@@ -159,16 +180,69 @@ priv fn extract_uint(req: http.Request, rule: UIntField) -> Result<u64, Fault> {
     require_json(req)?
     let doc = std.json.Doc.parse_bytes(req.body_bytes()) ?? return .Err(.Invalid)
     let root = doc.root()
+    if !root.is_object() { return .Err(.Invalid) }
     let fields = root.fields()
     let found: Option<u64> = .None
     loop {
         let field = fields.next(root) ?? break
         if !field.key_eq(rule.name) { continue }
-        if found is .Some(_) { return .Err(.Invalid) }
-        let value = field.value.as_u64() ?? return .Err(.Invalid)
+        if found is .Some(_) { return .Err(uint_refusal(rule)) }
+        let value = field.value.as_u64() ?? return .Err(uint_refusal(rule))
         found = .Some(value)
     }
-    let n = found ?? return .Err(.Invalid)
-    if n < rule.minimum || n > rule.maximum { return .Err(.Invalid) }
+    let n = found ?? return .Err(uint_refusal(rule))
+    if n < rule.minimum || n > rule.maximum { return .Err(uint_refusal(rule)) }
     .Ok(n)
+}
+
+/// Refusal naming the declared field of `rule`, spelled exactly as declared. A repeated key, a
+/// value of another kind and an out of range number all report it as a missing one does.
+priv fn uint_refusal(rule: UIntField) -> Fault { Fault.Field { field: rule.name.clone() } }
+
+/// Body a field mapper writes: the default reason plus the declared name it refused.
+@derive(std.Json)
+priv struct FieldErrorBody { error: str, field: str }
+
+/// The declared names a route may name in a refusal. Build once from the [[Shape]] and
+/// [[UIntField]] the route actually registers, so a mapper can never echo request text back.
+pub struct FieldNames {
+    priv names: Vec<str>,
+}
+
+/// Names a route declares, from the members a flat document carries.
+pub fn FieldNames.of(shape: Shape) -> FieldNames { FieldNames { names: shape.field_names() } }
+
+/// The one name a [[UIntField]] guard declares.
+pub fn FieldNames.uint(move rule: UIntField) -> FieldNames {
+    let names = FieldNames { names: [] }
+    names.add(rule.name)
+}
+
+/// Register one more declared name. A name beyond the declaration ceilings is not declared, so
+/// it is dropped rather than carried into a response.
+pub fn FieldNames.add(move names: FieldNames, name: str) -> FieldNames {
+    if names.names.len() < MAX_DECLARED_FIELDS && !name.is_empty() && name.len() <= MAX_DECLARED_NAME {
+        names.names.push(name.clone())
+    }
+    move names
+}
+
+/// Whether `name` is one the route declared, matching bytes exactly rather than by prefix.
+pub fn FieldNames.declares(names: FieldNames, name: str) -> bool {
+    for given in names.names {
+        if given == name { return true }
+    }
+    false
+}
+
+/// Opt-in mapper for `App.map_errors`. It keeps every status, reason and body of [[error]], and adds
+/// a `field` member only when the fault names a declared field of a flat document. Malformed JSON, a
+/// non-object document, a nested path and an unknown key of the request all map exactly as the
+/// default mapper does, so nothing the caller sent is written back.
+pub fn field_error(fault: Fault, declared: FieldNames) -> http.Response {
+    match fault {
+        .Field { field } if declared.declares(field) =>
+            http.Response.json(422, FieldErrorBody { error: "invalid", field: field.clone() }),
+        _ => error(fault),
+    }
 }

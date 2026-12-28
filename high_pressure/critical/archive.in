@@ -1,0 +1,70 @@
+namespace critical
+
+pub fn operation_name() -> str { Action.Submit.operation() }
+
+priv fn prepare(req: http.Request, actor: Actor) -> Result<str, bloodline.Fault> {
+    prepare_command(req, actor)
+}
+
+pub fn commands(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>) -> Site {
+    mount(verify, installed())
+}
+
+priv fn mount(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>, move actions: Vec<Action>) -> Site {
+    let feature = bloodline.guarded<Actor>(FEATURE, MOUNT, verify)
+    feature.limit_body(0)
+    for action in actions {
+        feature.service_route(route(action).method, route(action).path, prepare)
+    }
+    Site { actions: move actions, inner: bloodline.locked(move feature) }
+}
+
+priv fn archive_query(c: Command) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    let .Some(archive) = operation_archived(c.operation) else { fail sql.Error.Usage }
+    let stmt = bf_mutations.Update {
+        table: bf_mutations.Table {
+            name: "projects"
+            schema: .Some("hp")
+            columns: [
+                bf_mutations.Column { name: "tenant", kind: .Text },
+                bf_mutations.Column { name: "id", kind: .Text },
+                bf_mutations.Column { name: "version", kind: .Int },
+                bf_mutations.Column { name: "archived", kind: .Bool, has_default: true },
+            ]
+        }
+        sets: [
+            bf_mutations.Assignment.set("archived", .Bool(archive)),
+        ]
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq, "tenant", .Text(c.tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq, "id", .Text(c.resource.clone())),
+            bf_mutations.Predicate.cmp(.Eq, "archived", .Bool(!archive)),
+        ]
+    }
+    bloodline_borm.versioned(move stmt, c.expected)?
+}
+
+priv fn change(s: bf_transactions.Scope, c: Command) -> () needs { bf_transactions.TxState, sql.Db } fails { Aborted, bf_transactions.Error, sql.Error } {
+    if !s.in_transaction() || c.expected < 1 || c.expected == std.i64.MAX { fail .Invalid }
+    let q = archive_query(c)?
+    let rows: i64 = s.exec(move q)?
+    if rows == 0 { fail .Stale }
+    if rows != 1 { fail .Invalid }
+}
+
+// Probe the two readable tables without scanning application data or granting
+// the API read access to audit evidence and delivery queues.
+pub fn check_schema() needs { bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    let _ = bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        let projects = bf_select.Select.new(bf_select.row1(bf_select.count_star()))
+            .from_table("hp.projects")
+            .r#where(bf_select.compare(bf_select.column<str>("tenant"), .Eq, .Text("")))
+            .r#where(bf_select.compare(bf_select.column<i64>("version"), .Eq, .I64(0)))
+            .r#where(bf_select.compare(bf_select.column<bool>("archived"), .Eq, .Bool(false)))
+        let _ = s.scalar<i64>(bloodline_borm.read(projects)?)?
+        let probe = Command { tenant: "", subject: "", operation: operation_name(), resource: "", key: "", expected: 0 }
+        read_receipt(s, probe)?
+    })?
+}

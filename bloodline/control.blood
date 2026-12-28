@@ -1,0 +1,155 @@
+namespace bloodline
+
+/// One sample per reactor interval, independent of request rate. A custom
+/// implementation can forward the same signals to an external worker pool.
+pub service RequestMonitor default NoRequestMonitor {
+    fn tick(gate: ConnectionGate, ms: u64)
+}
+
+pub layer NoRequestMonitor: RequestMonitor {
+    fn tick(gate: ConnectionGate, ms: u64) {}
+}
+
+priv struct ControlState {
+    model: RequestPressure,
+    last: Option<u64> = .None,
+    cpu: u64 = 0,
+    rejected: u64 = 0,
+    p99_ns: u64 = 0,
+    p999_ns: u64 = 0,
+    connections: Option<AdmissionSnapshot> = .None,
+}
+
+/// A single control owns the pressure pool so an updated ceiling always
+/// applies to the very same tickets and running requests.
+pub struct RequestControl {
+    priv pool: Pressure,
+    priv grid: TailGrid,
+    priv state: std.sync.Shared<std.sync.Mutex<ControlState>>,
+}
+
+pub fn RequestControl.new(max: u64, move per_route: Vec<u64>, queue: u64 = 0, per_queue: u64 = 0) -> RequestControl {
+    let grid = tail_grid(TailOptions { precision_bits: 4 })
+    let pool = Pressure.new(max, move per_route, queue, per_queue)
+    std.sync.Shared.with_mutex(pool.state, { mut s => s.latency_bins = Vec.filled<u64>(grid.cells, 0) })
+    RequestControl { pool: move pool, grid, state:
+        std.sync.Shared.new_mutex<ControlState>(ControlState { model: request_pressure(max) }) }
+}
+
+/// Workers can take and resume deadline-bound tickets on the same pool
+/// as synchronous handlers. Release the returned handle after joining them.
+pub fn RequestControl.workers(control: RequestControl) -> Pressure { control.pool.share() }
+
+pub fn RequestControl.release(move control: RequestControl) {
+    control.pool.release()
+    std.sync.Shared.release_mutex(move control.state)
+}
+
+priv fn cpu_percent(elapsed_ms: u64, used_ns: u64, quota: str) -> u64 {
+    if elapsed_ms == 0 { return 0 }
+    // A single reactor has at most one core even on a large host.
+    let fields = quota.trim().split(" ")
+    let units: u64 = 10000
+    if fields.len() == 2 {
+        let budget = std.num.parse_u64(fields[0]) ?? 0
+        let period = std.num.parse_u64(fields[1]) ?? 0
+        if budget > 0 && budget < period {
+            units = std.num.max(1, std.num.min(budget, std.u64.MAX / 10000) * 10000 / period)
+        }
+    }
+    std.num.min(100, used_ns / elapsed_ms / units)
+}
+
+// The pool mutex protects these bins. Reuse Tail's geometry and nearest ranks
+// without maintaining an atomic sum, peak or overflow count on every request.
+priv fn finish_request(control: RequestControl, route: u64, duration: u64) {
+    let at = tail_index(control.grid, std.num.min(duration, control.grid.max_ns))
+    std.sync.Shared.with_mutex(control.pool.state, { mut pool =>
+        release_capacity(mut pool, route)
+        pool.latency_bins[at] += 1
+        pool.observations += 1
+    })
+}
+
+priv fn take_window(mut pool: Capacity, grid: TailGrid) -> (u64, u64) {
+    let remaining = pool.observations
+    if remaining == 0 { return (0, 0) }
+    let rank = tail_rank(remaining, TAIL_P99)
+    let high_rank = tail_rank(remaining, TAIL_P999)
+    let seen: u64 = 0
+    let p99: u64 = 0
+    let p999: u64 = 0
+    for i in 0..pool.latency_bins.len() {
+        let count = pool.latency_bins[i]
+        if count == 0 { continue }
+        pool.latency_bins[i] = 0
+        if seen < rank && seen + count >= rank { p99 = tail_high(grid, i) }
+        if seen < high_rank && seen + count >= high_rank { p999 = tail_high(grid, i) }
+        seen += count
+        if seen == remaining { break }
+    }
+    pool.observations = 0
+    (p99, p999)
+}
+
+pub layer AdaptRequests(control: RequestControl): RequestMonitor needs { std.sys.Fs } {
+    fn tick(gate: ConnectionGate, ms: u64) {
+        let due = std.sync.Shared.with_mutex(control.state, { mut s =>
+            if s.last is .Some(last) && ms >= last && ms - last < 250 { return false }
+            true
+        })
+        if !due { return }
+        let values = accounting("/proc/thread-self/schedstat").trim().split(" ")
+        let used = std.num.parse_u64(values.get_cloned(0) ?? "") ?? 0
+        let quota = accounting("/sys/fs/cgroup/cpu.max")
+        let snapshot = gate.snapshot()
+        let ceiling = std.sync.Shared.with_mutex(control.state, { mut s =>
+            let elapsed = std.u64.saturating_sub(ms, s.last ?? ms)
+            let cpu = cpu_percent(elapsed, std.u64.saturating_sub(used, s.cpu), quota)
+            s.cpu = used
+            s.last = .Some(ms)
+            s.connections = .Some(snapshot)
+            let (p99, p999, active, pending) = std.sync.Shared.with_mutex(control.pool.state, { mut pool =>
+                retire(mut pool, ms)
+                let (low, high) = take_window(mut pool, control.grid)
+                (low, high, pool.total, pool.waiting)
+            })
+            s.p99_ns = p99
+            s.p999_ns = p999
+            let memory = (snapshot.pressure ?? 0) / 10
+            s.model.sample(cpu, memory, snapshot.delay_ms ?? 0, active, pending, s.p99_ns / 1000000)
+        })
+        std.sync.Shared.with_mutex(control.pool.state, { mut pool => pool.limit = ceiling })
+    }
+}
+
+pub layer Controlled(control: RequestControl): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = if req.match_status == 200 { req.route_id.to_u64() } else { std.u64.MAX }
+        if control.pool.enter(id) != .Running {
+            std.sync.Shared.with_mutex(control.state, { mut s => s.rejected = std.u64.saturating_add(s.rejected, 1) })
+            return protect(http.Response.text(503, "busy").with_header("Retry-After", "1"), true)
+        }
+        let start = std.sys.Clock.now()
+        defer finish_request(control, id, std.u64.saturating_sub(std.sys.Clock.now(), start))
+        http.App.handle(mut req)
+    }
+}
+
+/// Attach only to an operator endpoint. The admission snapshot and tail
+/// estimates cover the last sampling interval. In-flight work is live.
+pub fn RequestControl.expose(control: RequestControl) -> str {
+    let out = std.sync.Shared.with_mutex(control.state, { mut s =>
+        let body = ""
+        if s.connections is .Some(snapshot) { body.push(snapshot.expose()) }
+        body.push("bloodline_request_limit ${s.model.limit()}\n")
+        body.push("bloodline_requests_rejected_total ${s.rejected}\n")
+        body.push("bloodline_request_p99_nanoseconds ${s.p99_ns}\n")
+        body.push("bloodline_request_p999_nanoseconds ${s.p999_ns}\n")
+        move body
+    })
+    let (active, queued) = std.sync.Shared.with_mutex(control.pool.state, { mut pool => (pool.total, pool.waiting) })
+    out.push("bloodline_requests_inflight $active\nbloodline_queue_depth $queued\n")
+    move out
+}

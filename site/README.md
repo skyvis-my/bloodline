@@ -14,3 +14,5 @@ blood-browser screenshot --viewport 390x844 "file://$PWD/docs/index.html" -o bin
 The `readme` command updates the README SVGs from the same benchmark data. Review the generated changes and commit the sources and output together. The published site serves self-contained static files.
 
 The .NET 11 section uses the JSON table in the root README. Follow the benchmark instructions in [the full report](../bench/net11-matrix/native/RESULTS.md) to refresh that report and the standalone chart before rebuilding the site. Keep those measurements separate from the five-round TSV.
+
+The managed API section reads the `Managed GET /` table from the root README. Keep the paired changes consistent with [the report and trial data](../bench/managed/README.md). This comparison uses 16 connections per build and a separate workload from the JSON chart.

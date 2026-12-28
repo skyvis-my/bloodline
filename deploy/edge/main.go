@@ -20,16 +20,6 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-type pool struct{ sync.Pool }
-
-func (p *pool) Get() []byte {
-	if b := p.Pool.Get(); b != nil {
-		return b.([]byte)
-	}
-	return make([]byte, 32768)
-}
-func (p *pool) Put(b []byte) { p.Pool.Put(b) }
-
 type worker struct {
 	target   *url.URL
 	proxy    *httputil.ReverseProxy
@@ -67,15 +57,17 @@ func (w *worker) probe(ctx context.Context, client *http.Client) {
 
 type edge struct {
 	reserve reservation
+	routes  http.Handler
+	balance *picker
 	config
-	verify                          verifyToken
-	workers                         []*worker
-	slots                           chan struct{}
-	next, admitted, denied, dropped atomic.Uint64
-	draining                        atomic.Bool
-	mu                              sync.Mutex
-	window                          time.Time
-	used                            int
+	verify                    verifyToken
+	workers                   []*worker
+	slots, authSlots          chan struct{}
+	admitted, denied, dropped atomic.Uint64
+	draining                  atomic.Bool
+	mu                        sync.Mutex
+	window                    time.Time
+	used                      int
 }
 
 func (e *edge) allow(now time.Time) bool {
@@ -95,7 +87,7 @@ func (e *edge) allow(now time.Time) bool {
 type identity struct{}
 
 func newEdge(c config, v verifyToken) *edge {
-	e := &edge{config: c, verify: v, slots: make(chan struct{}, c.capacity)}
+	e := &edge{config: c, verify: v, slots: make(chan struct{}, c.capacity), authSlots: make(chan struct{}, c.capacity)}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
@@ -103,7 +95,12 @@ func newEdge(c config, v verifyToken) *edge {
 	transport.MaxIdleConns = c.capacity
 	transport.MaxResponseHeaderBytes = 32768
 	transport.ResponseHeaderTimeout = c.timeout
-	buffers := new(pool)
+	buffers := newBufferPool(min(c.capacity, 64))
+	e.balance = newPicker(len(c.workers))
+	e.routes = http.HandlerFunc(e.forward)
+	if c.limits != nil {
+		e.routes = c.limits.wrap(e.routes)
+	}
 	for _, target := range c.workers {
 		w := &worker{target: target}
 		w.proxy = &httputil.ReverseProxy{
@@ -169,6 +166,10 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/metrics":
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 			fmt.Fprintf(w, "bloodline_edge_admitted_total %d\nbloodline_edge_denied_total %d\nbloodline_edge_rejected_total %d\nbloodline_edge_inflight %d\n", e.admitted.Load(), e.denied.Load(), e.dropped.Load(), len(e.slots))
+			e.balance.metrics(w, e.workers)
+			if e.limits != nil {
+				e.limits.metrics(w)
+			}
 			return
 		}
 	}
@@ -176,17 +177,17 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(503)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), e.timeout)
+	defer cancel()
 	select {
-	case e.slots <- struct{}{}:
-		defer func() { <-e.slots }()
+	case e.authSlots <- struct{}{}:
 	default:
 		e.dropped.Add(1)
 		w.WriteHeader(503)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), e.timeout)
-	defer cancel()
 	subject, ok := e.authenticate(r.WithContext(ctx), e.verify)
+	<-e.authSlots
 	if !ok {
 		e.denied.Add(1)
 		w.WriteHeader(401)
@@ -200,7 +201,24 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	e.routes.ServeHTTP(w, r.WithContext(context.WithValue(ctx, identity{}, subject)))
+}
+func (e *edge) forward(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if ctx.Err() != nil || e.draining.Load() {
+		w.WriteHeader(503)
+		return
+	}
+	select {
+	case e.slots <- struct{}{}:
+		defer func() { <-e.slots }()
+	default:
+		e.dropped.Add(1)
+		w.WriteHeader(503)
+		return
+	}
 	allowed := false
+
 	if e.reserve != nil {
 		status, err := e.reserve(ctx)
 		if err != nil {
@@ -218,13 +236,14 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(429)
 		return
 	}
-	upstream := e.pick(e.next.Add(1) - 1)
-	if upstream == nil {
+	index := e.balance.pickReady(e.workers)
+	if index < 0 {
 		w.WriteHeader(503)
 		return
 	}
 	e.admitted.Add(1)
-	upstream.proxy.ServeHTTP(w, r.WithContext(context.WithValue(ctx, identity{}, subject)))
+	defer e.balance.done(index)
+	e.workers[index].proxy.ServeHTTP(w, r)
 }
 func (e *edge) monitor(ctx context.Context) {
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

@@ -7,6 +7,7 @@ Usage: bloodline-cli dev [PATH...] [OPTIONS]
   --blood PATH          compiler (default: $$BLOOD, else blood)
   --scope MODE          package (default), reach, or full
   --all                 run all workspace tests
+  --fast                incremental focused pass with per-stage timings
   --max-targets N       widen above N changed files (default: 8)
   --no-check            skip check
   --no-lint             skip lint
@@ -16,8 +17,8 @@ Usage: bloodline-cli dev [PATH...] [OPTIONS]
   --no-starter          disable the starter lane
   --starter-template DIR
                         watch this starter template
-  --interval MS         watch interval (default: 400)
-  --debounce MS         quiet period before a pass (default: 250)
+  --interval MS         watch interval (default: 400, fast: 35)
+  --debounce MS         quiet period before a pass (default: 250, fast: 25)
   --timeout SEC         command timeout (default: 600)
   --tail N              failure lines to show, 0 for all (default: 40)
   --state DIR           verdict cache and starter workspace
@@ -31,6 +32,10 @@ Usage: bloodline-cli dev [PATH...] [OPTIONS]
 
 Package scope follows manifest dependents and widens when the graph changes.
 Reach scope asks the compiler for test cones and falls back to package targets.
+Fast scope narrows check and lint to the changed .blood files, skips build and
+starter lanes untouched by the change, stops at the first failing lane, prints a
+per-stage timing line, and lists error locations as path:line:column. Fast and
+--all or --scope=full cannot be combined; run a full pass as the finish gate.
 Exit status is 1 for a failed lane, 2 for invalid arguments, 3 for an environment
 problem, and 130 when interrupted.
 """
@@ -43,6 +48,7 @@ priv struct Options {
     workspace: str = ".",
     focus: Vec<str> = [],
     scope: str = "package",
+    fast: bool = false,
     max_targets: u64 = 8,
     once: bool = false,
     check: bool = true,
@@ -50,6 +56,7 @@ priv struct Options {
     tests: bool = true,
     builds: Vec<str> = [],
     starter: bool = false,
+    starter_set: bool = false,
     no_starter: bool = false,
     template: str = "",
     interval: f64 = 400.0,
@@ -80,6 +87,8 @@ priv struct Workspace {
 
 priv struct Step { argv: Vec<str>, cwd: str, label: str = "" }
 
+priv struct Stage { name: str, ns: u64 }
+
 priv struct Lane {
     name: str,
     steps: Vec<Step> = [],
@@ -107,7 +116,7 @@ priv struct Context {
     log: str,
 }
 
-priv struct Outcome { ok: bool, text: str, detail: str, interrupted: bool = false }
+priv struct Outcome { ok: bool, text: str, detail: str, took: u64 = 0, interrupted: bool = false }
 
 priv fn integer(name: str, value: str) -> u64 fails { Usage } {
     std.num.parse_u64(value) ?? fail Usage { message: "$name requires a nonnegative integer" }
@@ -126,6 +135,8 @@ priv fn arguments(args: Vec<str>) -> Options needs { std.sys.Env } fails { Usage
     let index: u64 = 0
     let operands = false
     let all = false
+    let interval_set = false
+    let debounce_set = false
     while index < args.len() {
         let arg = args[index]
         index += 1
@@ -135,10 +146,11 @@ priv fn arguments(args: Vec<str>) -> Options needs { std.sys.Env } fails { Usage
             match arg {
                 "--once" => { opts.once = true }
                 "--all" => { all = true }
+                "--fast" => { opts.fast = true }
                 "--no-check" => { opts.check = false }
                 "--no-lint" => { opts.lint = false }
                 "--no-test" => { opts.tests = false }
-                "--starter" => { opts.starter = true }
+                "--starter" => { opts.starter = true; opts.starter_set = true }
                 "--no-starter" => { opts.no_starter = true }
                 "--fresh" => { opts.fresh = true }
                 "--no-cohort" => { opts.cohort = false }
@@ -171,8 +183,8 @@ priv fn arguments(args: Vec<str>) -> Options needs { std.sys.Env } fails { Usage
                         "--max-targets" => { opts.max_targets = integer(name, value)? }
                         "--build" => { opts.builds.push(move value) }
                         "--starter-template" => { opts.template = move value }
-                        "--interval" => { opts.interval = duration(name, value)? }
-                        "--debounce" => { opts.debounce = duration(name, value)? }
+                        "--interval" => { opts.interval = duration(name, value)?; interval_set = true }
+                        "--debounce" => { opts.debounce = duration(name, value)?; debounce_set = true }
                         "--timeout" => { opts.timeout = duration(name, value)? }
                         "--tail" => { opts.tail = integer(name, value)? }
                         "--state" => { opts.state = move value }
@@ -190,6 +202,11 @@ priv fn arguments(args: Vec<str>) -> Options needs { std.sys.Env } fails { Usage
     if opts.color != "auto" && opts.color != "always" && opts.color != "never" {
         fail Usage { message: "--color requires auto, always, or never" }
     }
+    if opts.fast && (all || opts.scope == "full") {
+        fail Usage { message: "--fast narrows the pass; it cannot be combined with --all or --scope=full" }
+    }
+    if opts.fast && !interval_set { opts.interval = 35.0 }
+    if opts.fast && !debounce_set { opts.debounce = 25.0 }
     if all { opts.scope = "full" }
     move opts
 }
@@ -421,9 +438,89 @@ priv fn watch_files(ctx: Context) -> Vec<str> needs { std.sys.Fs } {
     unique(files)
 }
 
+priv fn digits_only(text: str) -> bool {
+    if text.is_empty() { return false }
+    for code in text.chars() {
+        if code < '0' || code > '9' { return false }
+    }
+    true
+}
+
+priv fn trimmed(token: str) -> str {
+    let out = token.clone()
+    while !out.is_empty() {
+        let last = out.byte(out.len() - 1)
+        if last == ',' || last == ';' || last == ':' || last == ')' || last == ']' || last == '}' || last == '"' || last == '\'' || last == '.' {
+            out = out[0..out.len() - 1].clone()
+        } else { break }
+    }
+    move out
+}
+
+priv fn site(token: str, root: str) -> str needs { std.sys.Fs } {
+    let parts = trimmed(token).split(":")
+    if parts.len() < 2 || parts.len() > 3 || !digits_only(parts[1]) { return "" }
+    let head = parts[0]
+    if !head.contains("/") && !head.contains(".") { return "" }
+    let path = if head.starts_with("/") { head.clone() } else { std.path.join(root, head) }
+    if file_kind(path) != .Some(.File) { return "" }
+    let shown = if inside(path, root) { std.path.relative(root, path) } else { path.clone() }
+    if parts.len() == 3 && digits_only(parts[2]) { "$shown:${parts[1]}:${parts[2]}" } else { "$shown:${parts[1]}" }
+}
+
+priv fn sites(text: str, root: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in text.lines() {
+        for token in row.replace("\t", " ").split(" ") {
+            let value = site(token, root)
+            if value.is_empty() || !seen.insert(value.clone()) { continue }
+            found.push(move value)
+            if found.len() >= limit { return move found }
+        }
+    }
+    move found
+}
+
+priv fn touched(inputs: Vec<str>, changed: Vec<str>) -> bool {
+    let names = Set.new<str>()
+    for path in inputs { let _ = names.insert(path.clone()) }
+    for path in changed {
+        if names.contains(path) { return true }
+    }
+    false
+}
+
 priv fn basic_lane(ctx: Context, name: str, note: str) -> Lane {
     Lane { name: name.clone(), note: note.clone(), inputs: ctx.workspace.sources.clone(),
         steps: [Step { argv: [ctx.opts.blood.clone(), name.clone()], cwd: ctx.workspace.root.clone() }] }
+}
+
+priv fn quick_lane(ctx: Context, name: str, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let inputs: Vec<str> = []
+    for path in changed {
+        if !path.ends_with(".blood") || !inside(path, ctx.workspace.root) || manifest_input(path) || file_kind(path) != .Some(.File) {
+            return basic_lane(ctx, name, "$name runs workspace-wide")
+        }
+        files.push(std.path.relative(ctx.workspace.root, path))
+        inputs.push(path.clone())
+    }
+    if files.is_empty() || files.len() > ctx.opts.max_targets { return basic_lane(ctx, name, "$name runs workspace-wide") }
+    let argv: Vec<str> = [ctx.opts.blood.clone(), name.clone()]
+    for file in files { argv.push(file.clone()) }
+    for extra in ["workspace.blood", "package.lock", "blood-lint.json"] {
+        let path = "${ctx.workspace.root}/$extra"
+        if file_kind(path) == .Some(.File) { inputs.push(move path) }
+    }
+    Lane { name: name.clone(), note: "${files.len()} changed file(s)", inputs: unique(inputs),
+        steps: [Step { argv: move argv, cwd: ctx.workspace.root.clone() }] }
+}
+
+priv fn heavy_lane(name: str) -> bool { name == "starter" || name.starts_with("build:") }
+
+priv fn gate_lane(ctx: Context, name: str, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    if ctx.opts.fast { quick_lane(ctx, name, changed) } else { basic_lane(ctx, name, "workspace") }
 }
 
 priv fn test_lane(ctx: Context, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
@@ -527,9 +624,10 @@ priv fn starter_lane(ctx: Context, changed: Vec<str>) -> Lane needs { std.sys.Fs
 
 priv fn plan(ctx: Context, changed: Vec<str>) -> Vec<Lane> needs { std.sys.Fs } {
     let lanes: Vec<Lane> = []
-    if ctx.opts.check { lanes.push(basic_lane(ctx, "check", "workspace")) }
-    if ctx.opts.lint { lanes.push(basic_lane(ctx, "lint", "workspace")) }
-    if ctx.opts.tests { lanes.push(test_lane(ctx, changed)) }
+    if ctx.opts.fast && ctx.opts.tests { lanes.push(test_lane(ctx, changed)) }
+    if ctx.opts.check { lanes.push(gate_lane(ctx, "check", changed)) }
+    if ctx.opts.lint { lanes.push(gate_lane(ctx, "lint", changed)) }
+    if !ctx.opts.fast && ctx.opts.tests { lanes.push(test_lane(ctx, changed)) }
     for entry in ctx.opts.builds {
         let target = "${ctx.opts.state}/bin/${safe_name(entry)}"
         lanes.push(Lane { name: "build:$entry", note: "dev build", inputs: ctx.workspace.sources.clone(),
@@ -558,8 +656,12 @@ priv fn pad(name: str) -> str {
     move text
 }
 
+priv fn mark(ctx: Context, name: str, status: str, code: str, detail: str) needs { std.sys.Stdio } {
+    line("  ${pad(name)}${paint(ctx, status, code)}      $detail")
+}
+
 priv fn verdict(ctx: Context, name: str, status: str, code: str, detail: str) needs { std.sys.Stdio } {
-    note(ctx, "  ${pad(name)}${paint(ctx, status, code)}      $detail")
+    if !ctx.opts.quiet { mark(ctx, name, status, code, detail) }
 }
 
 priv fn elapsed(nanos: u64) -> str {
@@ -568,6 +670,23 @@ priv fn elapsed(nanos: u64) -> str {
     } else {
         "${std.text.fmt_f64_fixed(nanos.to_f64() / 1_000_000_000.0, 1)}s"
     }
+}
+
+priv fn millis(nanos: u64) -> str {
+    if nanos < 1_000_000 { "${std.num.max(nanos / 1000, 1)}µs" } else { elapsed(nanos) }
+}
+
+priv fn stage_summary(stages: Vec<Stage>, total: u64) -> str {
+    let parts: Vec<str> = []
+    let best: u64 = 0
+    let slowest = ""
+    for stage in stages {
+        parts.push("${stage.name} ${millis(stage.ns)}")
+        if stage.ns > best { best = stage.ns; slowest = stage.name.clone() }
+    }
+    if best >= 100_000_000 && !slowest.is_empty() { parts.push("slowest $slowest") }
+    parts.push("total ${millis(total)}")
+    std.text.join(parts, " · ")
 }
 
 priv fn fmt_time() -> str needs { std.sys.Clock } {
@@ -640,11 +759,12 @@ needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } {
     let cmd = std.sys.argv_command(step.argv)
     std.sys.in_dir(mut cmd, step.cwd)
     cmd.env = .Some(ctx.env.clone())
+    let began = std.sys.Clock.now()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .File { path: "${ctx.log}/child.log" }, stderr: .MergeStdout,
         own_group: true, reset_sigpipe: true,
     }) catch {
-        std.sys.IoError { kind, .. } => return Outcome { ok: false, text: "", detail: "cannot launch $kind" },
+        std.sys.IoError { kind, .. } => return Outcome { ok: false, text: "", detail: "cannot launch $kind", took: std.sys.Clock.now() - began },
     }
     let deadline = std.sys.Clock.now() + (timeout * 1_000_000_000.0).to_u64()
     let detail = ""
@@ -659,7 +779,7 @@ needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } {
             ok = exit == (.Code { code: 0 })
             if !ok { detail = status_text(exit) }
             let text = std.sys.Fs.read_text("${ctx.log}/child.log") ?? ""
-            return Outcome { ok, detail: move detail, text: move text }
+            return Outcome { ok, detail: move detail, text: move text, took: std.sys.Clock.now() - began }
         }
         if std.sys.Clock.now() >= deadline {
             detail = "timed out after ${timeout}s"
@@ -672,7 +792,7 @@ needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } {
         }
     }
     std.sys.IoChild.abort(move child)
-    Outcome { ok: false, detail: move detail, interrupted, text: std.sys.Fs.read_text("${ctx.log}/child.log") ?? "" }
+    Outcome { ok: false, detail: move detail, interrupted, took: std.sys.Clock.now() - began, text: std.sys.Fs.read_text("${ctx.log}/child.log") ?? "" }
 }
 
 priv fn summary(text: str) -> Map<str, u64> {
@@ -703,14 +823,17 @@ priv fn echo_output(ctx: Context, output: str, tail: u64) needs { std.sys.Stdio 
     if start > 0 { line(paint(ctx, "    ... $start earlier line(s); pass --tail 0 to see all", "2")) }
 }
 
-priv fn execute_lane(ctx: Context, lane: Lane, mut state: State, watcher: std.sys.SignalWatcher) -> (bool, bool, bool)
+priv fn execute_lane(ctx: Context, lane: Lane, mut state: State, mut stages: Vec<Stage>, watcher: std.sys.SignalWatcher) -> (bool, bool, bool)
 needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let parts: Vec<str> = []
     for step in lane.steps { parts.push(std.text.join(step.argv, " ")) }
     let command = std.text.join(parts, " | ")
+    let hashing = std.sys.Clock.now()
     let key = cache_key(ctx, lane, command)?
+    if ctx.opts.fast { stages.push(Stage { name: "${lane.name} hash", ns: std.sys.Clock.now() - hashing }) }
     if state.lanes.get_view(lane.name) is .Some(saved) {
         if saved.ok && saved.key == key {
+            stages.push(Stage { name: "${lane.name} cached", ns: 0 })
             verdict(ctx, lane.name, "ok", "32", "inputs unchanged")
             return (true, true, false)
         }
@@ -726,25 +849,37 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Std
     let started = std.sys.Clock.now()
     let detail = lane.note.clone()
     let counts = Map.new<str, u64>()
+    let from = stages.len()
     for step in lane.steps {
         let result = command_run(step, ctx, watcher, ctx.opts.timeout)
+        let spent = result.took
         counts = summary(result.text)
         if !result.ok && !result.interrupted && !lane.retry.is_empty() && (counts.lookup("picked") ?? 0) == 0 {
             line(paint(ctx, "  ${pad(lane.name)}widen      ${lane.note} · ${result.detail}; falling back to package targets", "33"))
             result = command_run(Step { argv: lane.retry.clone(), cwd: step.cwd.clone() }, ctx, watcher, ctx.opts.timeout)
+            spent += result.took
             detail = "package targets"
             counts = summary(result.text)
         }
+        let stage_name = if step.label.is_empty() { lane.name.clone() } else { "${lane.name}:${step.label}" }
+        stages.push(Stage { name: move stage_name, ns: spent })
         if !result.ok {
             let stage = if step.label.is_empty() { "" } else { " at ${step.label}" }
             line("  ${lane.name}  ${paint(ctx, "FAIL ${result.detail}$stage", "31")}")
             echo_output(ctx, result.text, ctx.opts.tail)
+            let hits = sites(result.text, ctx.workspace.root, if ctx.opts.fast { 4 } else { 2 })
+            if !hits.is_empty() { mark(ctx, lane.name, "loc", "36", std.text.join(hits, " · ")) }
             let _ = state.lanes.remove(lane.name)
             return (false, false, result.interrupted)
         }
         if ctx.opts.verbose && !ctx.opts.quiet { echo_output(ctx, result.text, 0) }
     }
     let message = elapsed(std.sys.Clock.now() - started)
+    if lane.steps.len() > 1 {
+        let spent: Vec<str> = []
+        for i in from..stages.len() { spent.push("${stages[i].name} ${millis(stages[i].ns)}") }
+        message.push(" · ${std.text.join(spent, " · ")}")
+    }
     if !counts.is_empty() {
         let chosen = counts.lookup("picked") ?? 0
         let picked = if chosen > 0 { chosen } else { counts.lookup("executed") ?? 0 }
@@ -778,11 +913,18 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Std
     let blocked = false
     let failed: Vec<str> = []
     let ran: u64 = 0
-    for lane in plan(ctx, changed) {
+    let began = std.sys.Clock.now()
+    let lanes = plan(ctx, changed)
+    let stages: Vec<Stage> = [Stage { name: "plan", ns: std.sys.Clock.now() - began }]
+    for lane in lanes {
         if !lane.skip.is_empty() { verdict(ctx, lane.name, "skip", "2", lane.skip) }
         else if blocked { verdict(ctx, lane.name, "skip", "2", "check failed") }
+        else if ctx.opts.fast && !failed.is_empty() { verdict(ctx, lane.name, "skip", "2", "fast pass stops after ${failed[0]}") }
+        else if ctx.opts.fast && !changed.is_empty() && heavy_lane(lane.name) && !touched(lane.inputs, changed) {
+            verdict(ctx, lane.name, "skip", "2", "fast pass skips unchanged heavy inputs")
+        }
         else {
-            let (ok, cached, interrupted) = execute_lane(ctx, lane, mut state, watcher)?
+            let (ok, cached, interrupted) = execute_lane(ctx, lane, mut state, mut stages, watcher)?
             if interrupted { return 130 }
             if !cached { ran += 1 }
             if !ok {
@@ -792,6 +934,7 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Std
         }
     }
     let took = elapsed(std.sys.Clock.now() - started)
+    if ctx.opts.fast { note(ctx, "  ${paint(ctx, "timings", "36")} ${stage_summary(stages, std.sys.Clock.now() - started)}") }
     if !failed.is_empty() { line(paint(ctx, "→ FAIL ${std.text.join(failed, ", ")} · $took", "31")) }
     else if ran == 0 { line(paint(ctx, "→ up to date · $took", "2")) }
     else { line(paint(ctx, "→ pass · $ran lane(s) in $took", "32")) }
@@ -885,6 +1028,7 @@ priv fn env_for(opts: Options, color: bool, checkout: str) -> Vec<str> needs { s
     }
     env.push("BLOODLINE_ROOT=$checkout")
     if std.sys.Env.var("BLOOD").is_none() { env.push("BLOOD=${opts.blood}") }
+    if opts.fast && std.sys.Env.var("BLOOD_DAEMON").is_none() { env.push("BLOOD_DAEMON=1") }
     if opts.cohort && std.sys.Env.var("BLOOD_TEST_COHORT").is_none() { env.push("BLOOD_TEST_COHORT=1") }
     if !color && std.sys.Env.var("NO_COLOR").is_none() { env.push("NO_COLOR=1") }
     move env
@@ -903,7 +1047,8 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
         if file_kind(opts.template) != .Some(.Dir) { fail Problem { message: "no such starter template: ${opts.template}" } }
     }
     let auto = file_kind("$root/tests/verify.sh") == .Some(.File) && file_kind("$root/bloodline/package.blood") == .Some(.File)
-    opts.starter = !opts.no_starter && (opts.starter || (auto && !opts.template.is_empty() && file_kind(generator) == .Some(.File)))
+    let auto_lane = auto && !opts.fast && !opts.template.is_empty() && file_kind(generator) == .Some(.File)
+    opts.starter = !opts.no_starter && (opts.starter_set || auto_lane)
     if opts.starter && (opts.template.is_empty() || file_kind(generator) != .Some(.File)) {
         fail Problem { message: "the starter lane needs a starter template and new.blood; pass --no-starter or --starter-template" }
     }
@@ -969,10 +1114,11 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
     for pkg in ctx.workspace.packages { names.push(pkg.name.clone()) }
     names.sort()
     let members = if ctx.workspace.members.is_empty() { "." } else { std.text.join(ctx.workspace.members, ", ") }
+    let mode = if ctx.opts.fast { " (fast)" } else { "" }
     let dry = if ctx.opts.dry { " · dry run" } else { "" }
     note(ctx, "dev · $root")
     note(ctx, "  ${ctx.label} · members [$members] · packages [${std.text.join(names, ", ")}] · ${ctx.workspace.sources.len()} source(s)")
-    note(ctx, "  scope ${ctx.opts.scope} · state ${ctx.opts.state}$dry")
+    note(ctx, "  scope ${ctx.opts.scope} · state ${ctx.opts.state}$dry$mode")
     for problem in ctx.workspace.problems { line(paint(ctx, "  warning: $problem · using the full workspace test scope", "33")) }
     let state = read_state(ctx)
     watch(mut ctx, mut state, watcher)?

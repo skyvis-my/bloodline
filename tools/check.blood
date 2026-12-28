@@ -1,0 +1,767 @@
+// Lint a Bloodline OpenAPI document offline: structure, schema resolution, guard markers, metadata drift.
+priv const SCHEMA: str = "bloodline-check/1"
+priv const GUARD_KEY: str = "x-bloodline-guarded"
+priv const METHODS: [str; 9] = ["connect", "delete", "get", "head", "options", "patch", "post", "put", "trace"]
+priv const ITEM_KEYS: [str; 5] = ["$$ref", "description", "parameters", "servers", "summary"]
+priv struct Problem {
+    message: str,
+    hint: str = "",
+}
+
+priv struct Options {
+    file: str = "",
+    strict: bool = false,
+    json: bool = false,
+    indent: u64 = 2,
+    help: bool = false,
+}
+
+@derive(std.Json)
+priv struct Finding {
+    code: str
+    severity: str
+    method: str
+    path: str
+    pointer: str
+    detail: str
+    remediation: str
+}
+
+@derive(std.Json)
+priv struct Counts {
+    paths: u64
+    operations: u64
+    guarded: u64
+    unguarded: u64
+    exempt: u64
+    errors: u64
+    warnings: u64
+    total: u64
+    by_code: Map<str, u64>
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema: str
+    ok: bool
+    strict: bool
+    source: str
+    openapi: str
+    counts: Counts
+    findings: Vec<Finding>
+}
+
+@derive(std.Json)
+priv struct Failure {
+    schema: str
+    ok: bool
+    error: str
+    @std.Json(omit_empty: true)
+    hint: str
+}
+
+priv struct Pair {
+    key: str
+    value: std.json.Value
+}
+
+priv struct Frame {
+    node: std.json.Value
+    at: str
+}
+
+priv struct OwnerAt {
+    path: str
+    method: str
+}
+
+priv fn prop(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? std.json.Value.Null }
+
+priv fn token(part: str) -> str { part.replace("~", "~0").replace("/", "~1") }
+
+priv fn untoken(part: str) -> str { part.replace("~1", "/").replace("~0", "~") }
+
+priv fn keys(node: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if node is .Object { keys: raw, values: _ } {
+        for key in raw.view_of() {
+            if seen.insert(key.clone()) { result.push(key.clone()) }
+        }
+    }
+    result.sort()
+    result
+}
+
+priv fn pairs(node: std.json.Value) -> Vec<Pair> {
+    let result: Vec<Pair> = []
+    if node is .Object { keys: raw, values: filled } {
+        let names = raw.view_of()
+        let contents = filled.view_of()
+        for i in 0..names.len() {
+            result.push(Pair { key: names[i].clone(), value: contents[i].clone() })
+        }
+    }
+    result
+}
+
+priv fn items(node: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    if node is .List { items: raw } {
+        for entry in raw.view_of() { result.push(entry.clone()) }
+    }
+    result
+}
+
+priv fn strings(node: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    for entry in items(node) {
+        if entry.as_str() is .Some(text) { result.push(text) }
+    }
+    result
+}
+
+priv fn is_method(value: str) -> bool {
+    for candidate in METHODS {
+        if candidate == value { return true }
+    }
+    false
+}
+
+priv fn is_item_key(value: str) -> bool {
+    for candidate in ITEM_KEYS {
+        if candidate == value { return true }
+    }
+    false
+}
+
+priv fn count_byte(value: str, needle: u8) -> u64 {
+    let total: u64 = 0
+    for i in 0..value.len() {
+        if value.byte(i) == needle { total += 1 }
+    }
+    total
+}
+
+priv fn remedy(code: str) -> str {
+    match code {
+        "document_structure" => "Emit the document from the routes you register, or repair the root: it must be a JSON object with an `openapi` version and an object-valued `paths` member."
+        "openapi_version" => "Set the root `openapi` member to a 3.1.x version string; guard and schema semantics are only specified for 3.1."
+        "info_metadata" => "Fill `info.title` and `info.version`; consumers pin the published version."
+        "path_template" => "Path keys must start with '/', use balanced non-nested `{name}` templates, and not repeat a template name."
+        "method_key" => "Name operations with a lowercase HTTP method key; `summary`, `description`, `servers`, `parameters` and `$$ref` are the only non-operation path-item fields."
+        "operation_structure" => "Every method member of a path item must be an operation object."
+        "unguarded_operation" => "Register the route behind a verifier and mark it ${GUARD_KEY}: true, or review it as public and mark it false."
+        "guard_metadata" => "Write ${GUARD_KEY} as a JSON boolean; an ambiguous marker is not evidence of a guard."
+        "dangling_ref" => "Point $$ref at a component that exists in this document, or inline the schema; external references are never fetched."
+        "missing_schema" => "Give every parameter, request body and response media type a schema (or a $$ref) so validation and generated cases stay derivable."
+        "undeclared_required" => "List a member in `required` only when `properties` describes it, or drop it from `required`."
+        "parameter_drift" => "Declare one `in: path` parameter marked `required: true` per template variable, and drop parameters the template does not contain."
+        "operation_id" => "Give each operation a unique lowerCamel `operationId`; clients, generated tests and audit trails key on it."
+        "response_contract" => "Declare at least one 2xx response with a schema, and the error statuses the guard can actually return; 204 carries no body."
+        "security_drift" => "Make `security` and the guard marker agree: a guarded operation needs a scheme plus a 401 or 403, an unguarded one declares none."
+        "tag_drift" => "Declare every tag an operation uses in the root `tags` list, or stop using the undeclared tag."
+        "unused_schema" => "Reference the component schema or delete it; an unreferenced component is dead contract."
+        _ => "Correct the member named by the pointer and re-run this check."
+    }
+}
+
+priv fn push(mut out: Vec<Finding>, code: str, severity: str, method: str, path: str, at: str, detail: str) {
+    out.push(Finding {
+        code: code.clone(),
+        severity: severity.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        pointer: if at.is_empty() { "/" } else { at.clone() },
+        detail: detail.clone(),
+        remediation: remedy(code),
+    })
+}
+
+priv fn owner_at(at: str) -> OwnerAt {
+    if !at.starts_with("/paths/") { return OwnerAt { path: "", method: "" } }
+    let parts = at[7..at.len()].clone().split("/")
+    if parts.len() == 0 { return OwnerAt { path: "", method: "" } }
+    let path = untoken(parts[0])
+    let candidate = if parts.len() > 1 { std.text.ascii_lower_str(parts[1]) } else { "" }
+    let method = if is_method(candidate) { std.text.ascii_upper_str(candidate) } else { "" }
+    OwnerAt { path: move path, method: move method }
+}
+
+priv fn resolve(doc: std.json.Value, target: str) -> bool {
+    if !target.starts_with("#") { return false }
+    let body = target[1..target.len()]
+    if body.is_empty() || body == "/" { return true }
+    if !body.starts_with("/") { return false }
+    let current = doc.clone()
+    let tail = body[1..body.len()].clone()
+    for raw in tail.split("/") {
+        if raw.is_empty() { return false }
+        let key = untoken(raw)
+        let next = if current.is_array() {
+            let index = std.num.parse_u64(key) catch {
+                std.Malformed { .. } => std.u64.MAX
+                std.Overflow { .. } => std.u64.MAX
+            }
+            if index < current.len() { current.at(index) ?? std.json.Value.Null } else { std.json.Value.Null }
+        } else {
+            current.get(key) ?? std.json.Value.Null
+        }
+        if next.is_null() { return false }
+        current = next
+    }
+    true
+}
+
+priv struct Walk {
+    findings: Vec<Finding>
+    targets: Set<str>
+}
+
+priv fn walk(doc: std.json.Value) -> Walk {
+    let findings: Vec<Finding> = []
+    let targets: Set<str> = Set.new()
+    let queue: Vec<Frame> = [Frame { node: doc.clone(), at: "" }]
+    let index: u64 = 0
+    while index < queue.len() {
+        let node = queue[index].node.clone()
+        let at = queue[index].at.clone()
+        index += 1
+        if node is .List { items: raw } {
+            let entries = raw.view_of()
+            for i in 0..entries.len() {
+                queue.push(Frame { node: entries[i].clone(), at: "$at/$i" })
+            }
+            continue
+        }
+        if !node.is_object() { continue }
+        let owner = owner_at(at)
+        let reference = prop(node, "$$ref").as_str() ?? ""
+        if !reference.is_empty() {
+            let _ = targets.insert(reference.clone())
+            if !resolve(doc, reference) {
+                let shape = if reference.starts_with("#") { "a local pointer that is not present in this document" } else { "an external reference, which this check never fetches" }
+                push(mut findings, "dangling_ref", "error", owner.method, owner.path, at, "$$ref \"${reference}\" is $shape")
+            }
+            continue
+        }
+        let required = prop(node, "required")
+        let properties = prop(node, "properties")
+        if required.is_array() && properties.is_object() {
+            let declared = keys(properties)
+            for name in strings(required) {
+                if !declared.contains(name) {
+                    push(mut findings, "undeclared_required", "error", owner.method, owner.path, at, "required member \"$name\" has no matching entry in properties")
+                }
+            }
+        }
+        for pair in pairs(node) {
+            if pair.key == "parameters" && pair.value.is_array() {
+                check_parameters(mut findings, pair.value, at)
+            }
+            if pair.key == "content" && pair.value.is_object() {
+                for media in pairs(pair.value) {
+                    if !media.value.is_object() { continue }
+                    let described = media.value.get_view("schema").is_some() || media.value.get_view("$$ref").is_some()
+                        || media.value.get_view("example").is_some() || media.value.get_view("examples").is_some()
+                    if !described {
+                        push(mut findings, "missing_schema", "error", owner.method, owner.path, "$at/content/${token(media.key)}", "media type \"${media.key}\" declares no schema")
+                    }
+                }
+            }
+            queue.push(Frame { node: pair.value.clone(), at: "$at/${token(pair.key)}" })
+        }
+    }
+    Walk { findings: move findings, targets: move targets }
+}
+
+priv fn check_parameters(mut findings: Vec<Finding>, list: std.json.Value, at: str) {
+    let owner = owner_at("$at/parameters")
+    for i in 0..items(list).len() {
+        let entry = items(list)[i].clone()
+        let spot = "$at/parameters/$i"
+        if !entry.is_object() {
+            push(mut findings, "missing_schema", "error", owner.method, owner.path, spot, "parameter entry is not a JSON object")
+            continue
+        }
+        if entry.get_view("$$ref").is_some() { continue }
+        let name = prop(entry, "name").as_str() ?? ""
+        let location = prop(entry, "in").as_str() ?? ""
+        if name.is_empty() {
+            push(mut findings, "parameter_drift", "error", owner.method, owner.path, spot, "parameter declares no `name`")
+        }
+        if location != "path" && location != "query" && location != "header" && location != "cookie" {
+            push(mut findings, "parameter_drift", "error", owner.method, owner.path, spot, "parameter $name declares an invalid `in` \"$location\"")
+        }
+        let described = entry.get_view("schema").is_some() || entry.get_view("content").is_some()
+        if !described {
+            push(mut findings, "missing_schema", "error", owner.method, owner.path, spot, "parameter $name declares no `schema`")
+        }
+        if location == "path" && !(prop(entry, "required").as_bool() ?? false) {
+            push(mut findings, "parameter_drift", "error", owner.method, owner.path, spot, "path parameter $name is not marked `required: true`")
+        }
+    }
+}
+
+priv fn template_names(path: str, mut findings: Vec<Finding>, at: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '{' {
+            if depth == 0 { start = i + 1 } else { push(mut findings, "path_template", "error", "", path, at, "path template nests braces") }
+            depth += 1
+        }
+        if c == '}' {
+            if depth == 0 { push(mut findings, "path_template", "error", "", path, at, "path template closes a brace it never opened") } else { depth -= 1 }
+            if depth == 0 && i > start { names.push(path[start..i].clone()) }
+        }
+    }
+    if depth != 0 { push(mut findings, "path_template", "error", "", path, at, "path template has an unclosed '{')") }
+    names.sort()
+    let distinct: Vec<str> = []
+    for name in names {
+        if distinct.contains(name) { push(mut findings, "path_template", "error", "", path, at, "path template repeats {${name}}") } else { distinct.push(name.clone()) }
+    }
+    distinct
+}
+
+@derive(Copy)
+priv struct Tally {
+    operations: u64
+    guarded: u64
+    exempt: u64
+}
+
+priv fn check_path(mut findings: Vec<Finding>, doc: std.json.Value, path: str, item: std.json.Value, mut ids: Map<str, u64>, mut tally: Tally) {
+    let at = "/paths/${token(path)}"
+    if !path.starts_with("/") {
+        push(mut findings, "path_template", "error", "", path, at, "path key must start with '/'")
+    }
+    let template = template_names(path, mut findings, at)
+    for key in keys(item) {
+        if is_item_key(key) { continue }
+        let lowered = std.text.ascii_lower_str(key)
+        if !is_method(lowered) {
+            push(mut findings, "method_key", "warn", "", path, "$at/${token(key)}", "\"${key}\" is neither an HTTP method nor a path-item field")
+            continue
+        }
+        if lowered != key {
+            push(mut findings, "method_key", "warn", std.text.ascii_upper_str(key), path, "$at/${token(key)}", "method key must be lowercase")
+        }
+        let method = std.text.ascii_upper_str(key)
+        let spot = "$at/${token(key)}"
+        let operation = prop(item, key)
+        tally.operations += 1
+        if !operation.is_object() {
+            push(mut findings, "operation_structure", "error", method, path, spot, "operation is not a JSON object")
+            continue
+        }
+        let marker = operation.get_view(GUARD_KEY)
+        let marked = marker.is_some()
+        let guarded_flag: Option<bool> = if marker is .Some(value) { value.as_bool() } else { .None }
+        let operation_id = prop(operation, "operationId").as_str() ?? ""
+        let healthy = path == "/health" && (method == "GET" || method == "HEAD")
+        let native = operation.get_view("x-bloodline-owner").is_some()
+        if native && (method == "POST" || method == "PUT" || method == "PATCH") &&
+            operation.get_view("requestBody").is_none() {
+            push(mut findings, "missing_schema", "warn", method, path, spot, "write operation has no input contract")
+        }
+        if !marked {
+            if healthy { tally.exempt += 1 } else {
+                push(mut findings, "unguarded_operation", "error", method, path, spot, "operation declares no $GUARD_KEY marker")
+            }
+        } else if guarded_flag.is_none() {
+            push(mut findings, "guard_metadata", "error", method, path, spot, "$GUARD_KEY is not a JSON boolean")
+        } else if guarded_flag ?? false {
+            tally.guarded += 1
+        } else if healthy { tally.exempt += 1 } else {
+            push(mut findings, "unguarded_operation", "warn", method, path, spot, "$GUARD_KEY is false on a path that is not a health endpoint")
+        }
+        if operation_id.is_empty() && !native {
+            push(mut findings, "operation_id", "warn", method, path, spot, "operation declares no `operationId`")
+        } else if !operation_id.is_empty() {
+            let seen = ids.lookup(operation_id) ?? 0
+            ids.insert(operation_id.clone(), seen + 1)
+        }
+        let responses = prop(operation, "responses")
+        if !responses.is_object() {
+            push(mut findings, "response_contract", "warn", method, path, spot, "operation declares no `responses` object")
+        } else {
+            let codes = keys(responses)
+            let success = codes.contains("2XX")
+            for code in codes {
+                let number = std.num.parse_u64(code) ?? 0
+                if number >= 200 && number < 300 { success = true }
+            }
+            if !success { push(mut findings, "response_contract", "warn", method, path, "$spot/responses", "no 2xx response is declared") }
+            if codes.contains("204") && prop(responses, "204").get_view("content").is_some() {
+                push(mut findings, "response_contract", "warn", method, path, "$spot/responses/204", "204 No Content declares a response body")
+            }
+        }
+        let security = prop(operation, "security")
+        let challenges = responses.is_object() && (responses.get_view("401").is_some() || responses.get_view("403").is_some())
+        if guarded_flag ?? false {
+            if security.is_null() && !native {
+                push(mut findings, "security_drift", "warn", method, path, spot, "guarded operation declares no `security` requirement")
+            } else if !security.is_null() && !security.is_array() {
+                push(mut findings, "security_drift", "error", method, path, "$spot/security", "`security` is not an array")
+            } else if security.is_array() && security.len() == 0 {
+                push(mut findings, "security_drift", "error", method, path, "$spot/security", "guarded operation declares an empty `security` array")
+            }
+            if !challenges {
+                push(mut findings, "security_drift", "warn", method, path, "$spot/responses", "guarded operation declares neither a 401 nor a 403 response")
+            }
+        } else if marked && security.is_array() && security.len() > 0 {
+            push(mut findings, "security_drift", "error", method, path, "$spot/security", "operation marked unguarded also declares `security`")
+        }
+        let declared: Vec<str> = []
+        let lists: Vec<std.json.Value> = [prop(item, "parameters"), prop(operation, "parameters")]
+        for list in lists {
+            for entry in items(list) {
+                if (prop(entry, "in").as_str() ?? "") != "path" { continue }
+                let name = prop(entry, "name").as_str() ?? ""
+                if !name.is_empty() && !declared.contains(name) { declared.push(name.clone()) }
+            }
+        }
+        for name in template {
+            if !declared.contains(name) {
+                push(mut findings, "parameter_drift", "error", method, path, spot, "template variable {$name} has no matching `in: path` parameter")
+            }
+        }
+        for name in declared {
+            if !template.contains(name) {
+                push(mut findings, "parameter_drift", "error", method, path, "$spot/parameters", "declared path parameter \"$name\" is not a variable in $path")
+            }
+        }
+        let published = strings_root(prop(doc, "tags"))
+        for tag in strings(prop(operation, "tags")) {
+            if !published.contains(tag) {
+                push(mut findings, "tag_drift", "warn", method, path, "$spot/tags", "tag \"$tag\" is not declared in the root `tags` list")
+            }
+        }
+    }
+}
+
+priv fn strings_root(node: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    for entry in items(node) {
+        if entry.as_str() is .Some(text) { result.push(text) }
+        let name = prop(entry, "name").as_str()
+        if name is .Some(text) { result.push(text) }
+    }
+    result.sort()
+    result
+}
+
+priv fn by_finding(a: Finding, b: Finding) -> Ordering {
+    if a.severity != b.severity { return a.severity.cmp(b.severity) }
+    if a.code != b.code { return a.code.cmp(b.code) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.method != b.method { return a.method.cmp(b.method) }
+    if a.pointer != b.pointer { return a.pointer.cmp(b.pointer) }
+    a.detail.cmp(b.detail)
+}
+
+priv fn finish(move findings: Vec<Finding>, source: str, strict: bool, version: str, paths: u64, tally: Tally, ids: Map<str, u64>) -> Report {
+    let duplicates: Vec<str> = []
+    for id in ids.keys_view() {
+        if (ids.lookup(id) ?? 0) > 1 { duplicates.push(id.clone()) }
+    }
+    duplicates.sort()
+    for id in duplicates {
+        push(mut findings, "operation_id", "error", "*", "*", "/paths", "`operationId` \"$id\" is shared by ${ids.lookup(id) ?? 0} operations")
+    }
+    findings.sort_by(by_finding)
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let unguarded: u64 = 0
+    for entry in findings {
+        if entry.code == "unguarded_operation" { unguarded += 1 }
+        if entry.severity == "error" { errors += 1 } else { warnings += 1 }
+    }
+    let by_code: Map<str, u64> = Map.new()
+    for entry in findings {
+        let count = by_code.lookup(entry.code) ?? 0
+        by_code.insert(entry.code.clone(), count + 1)
+    }
+    let counts = Counts {
+        paths,
+        operations: tally.operations,
+        guarded: tally.guarded,
+        unguarded,
+        exempt: tally.exempt,
+        errors,
+        warnings,
+        total: findings.len(),
+        by_code: move by_code,
+    }
+    Report {
+        schema: SCHEMA.clone(),
+        ok: errors == 0 && (!strict || warnings == 0),
+        strict,
+        source: source.clone(),
+        openapi: version.clone(),
+        counts,
+        findings: move findings,
+    }
+}
+
+priv fn report(doc: std.json.Value, move source: str, strict: bool) -> Report {
+    let findings: Vec<Finding> = []
+    let tally = Tally { operations: 0, guarded: 0, exempt: 0 }
+    let ids: Map<str, u64> = Map.new()
+    let empty = Tally { operations: 0, guarded: 0, exempt: 0 }
+    if !doc.is_object() {
+        push(mut findings, "document_structure", "error", "", "", "", "document root is not a JSON object")
+        return finish(move findings, source, strict, "", 0, empty, ids)
+    }
+    let version = prop(doc, "openapi").as_str() ?? ""
+    if version.is_empty() {
+        push(mut findings, "document_structure", "error", "", "", "", "document has no root `openapi` version string")
+    } else if !version.starts_with("3.1") {
+        push(mut findings, "openapi_version", "warn", "", "", "/openapi", "openapi $version is not supported; this check derives semantics from 3.1")
+    }
+    let paths = prop(doc, "paths")
+    if !paths.is_object() {
+        push(mut findings, "document_structure", "error", "", "", "/paths", "document has no object-valued `paths` member")
+        return finish(move findings, source, strict, version, 0, empty, ids)
+    }
+    let info = prop(doc, "info")
+    if !info.is_object() {
+        push(mut findings, "info_metadata", "error", "", "", "/info", "document has no `info` object")
+    } else {
+        if (prop(info, "title").as_str() ?? "").is_empty() { push(mut findings, "info_metadata", "warn", "", "", "/info/title", "`info.title` is missing or empty") }
+        if (prop(info, "version").as_str() ?? "").is_empty() { push(mut findings, "info_metadata", "warn", "", "", "/info/version", "`info.version` is missing or empty") }
+    }
+    let list = keys(paths)
+    for path in list {
+        let item = prop(paths, path)
+        if !item.is_object() {
+            push(mut findings, "operation_structure", "error", "*", path, "/paths/${token(path)}", "path item is not a JSON object")
+            continue
+        }
+        check_path(mut findings, doc, path, item, mut ids, mut tally)
+    }
+    let walked = walk(doc)
+    for entry in walked.findings { findings.push(entry.clone()) }
+    for name in keys(prop(prop(doc, "components"), "schemas")) {
+        if walked.targets.contains("#/components/schemas/${token(name)}") { continue }
+        push(mut findings, "unused_schema", "warn", "", "", "/components/schemas/${token(name)}", "component schema \"$name\" is never referenced by a `$$ref`")
+    }
+    finish(move findings, source, strict, version, list.len(), tally, ids)
+}
+
+priv fn render(report: Report) -> str {
+    let counts = report.counts
+    let openapi = if report.openapi.is_empty() { "unknown" } else { report.openapi.clone() }
+    let verdict = if report.ok { "PASS" } else { "FAIL" }
+    let gate = if report.strict { "strict" } else { "default" }
+    let output = "bloodline-check: $verdict\nDocument: ${report.source} (openapi $openapi)\n"
+    output.push("${counts.paths} paths, ${counts.operations} operations: ${counts.guarded} guarded, ${counts.unguarded} unguarded, ${counts.exempt} health-exempt\n")
+    output.push("${counts.errors} errors, ${counts.warnings} warnings (gate: $gate)\n")
+    if report.findings.is_empty() {
+        output.push("no findings\n")
+        return output
+    }
+    for entry in report.findings {
+        let method = if entry.method.is_empty() { "-" } else { entry.method.clone() }
+        let path = if entry.path.is_empty() { "-" } else { entry.path.clone() }
+        let severity = std.text.ascii_upper_str(entry.severity)
+        output.push("  $severity  [${entry.code}] $method $path ${entry.pointer}\n")
+        output.push("           ${entry.detail}\n")
+        output.push("     ->    ${entry.remediation}\n")
+    }
+    output
+}
+
+priv fn encode(doc: Report, indent: u64) -> str {
+    if indent == 0 { return std.json.encode(doc) }
+    std.json.encode_pretty_with(doc, std.json.PrettyOptions { indent, escape_non_ascii: true })
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn failure(problem: Problem, opts: Options) -> u8 needs { std.sys.Stdio } {
+    if opts.json {
+        emit(encode_report(problem, opts.indent))
+    } else {
+        std.sys.Stdio.eprintln("check: ${problem.message}")
+        if !problem.hint.is_empty() { std.sys.Stdio.eprintln("check: ${problem.hint}") }
+    }
+    2
+}
+
+priv fn encode_report(problem: Problem, indent: u64) -> str {
+    let doc = Failure { schema: SCHEMA.clone(), ok: false, error: problem.message.clone(), hint: problem.hint.clone() }
+    let raw = std.json.encode(doc)
+    if indent == 0 { return raw }
+    std.json.encode_pretty_with(std.json.Value.parse(raw) ?? std.json.Value.Null, std.json.PrettyOptions { indent, escape_non_ascii: true })
+}
+
+priv fn options(args: Vec<str>, mut opts: Options) fails { Problem } {
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--json" { opts.json = true; continue }
+        if arg == "--strict" { opts.strict = true; continue }
+        if arg == "--help" || arg == "-h" { opts.help = true; continue }
+        if arg.starts_with("--") {
+            let split = arg.find("=") ?? arg.len()
+            let name = arg[0..split]
+            if name != "--indent" { fail Problem { message: "unexpected argument $arg", hint: "run with --help for the accepted flags" } }
+            let value = if split < arg.len() {
+                arg[split + 1..arg.len()].clone()
+            } else {
+                if index >= args.len() { fail Problem { message: "expected a value for '$arg'" } }
+                let next = args[index]
+                index += 1
+                next.clone()
+            }
+            let parsed = std.num.parse_u64(value) catch {
+                std.Malformed { .. } => fail Problem { message: "invalid integer \"$value\" for --indent" }
+                std.Overflow { .. } => fail Problem { message: "invalid integer \"$value\" for --indent" }
+            }
+            if parsed > 16 { fail Problem { message: "--indent must be between 0 and 16" } }
+            opts.indent = parsed
+            continue
+        }
+        if !opts.file.is_empty() { fail Problem { message: "expected one positional document, got a second operand \"$arg\"" } }
+        opts.file = arg.clone()
+    }
+}
+
+priv fn run(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let label = if opts.file == "-" || opts.file.is_empty() { "<stdin>" } else { opts.file.clone() }
+    let raw = if opts.file == "-" {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    } else {
+        std.sys.Fs.read_text(opts.file)?
+    }
+    let document = std.json.Value.parse(raw) catch {
+        problem => return failure(Problem { message: "cannot parse $label: ${problem.format()}", hint: "the document must be RFC 8259 JSON" }, opts)
+    }
+    let payload = report(document, label, opts.strict)
+    if opts.json { emit(encode(payload, opts.indent)) } else { emit(render(payload).trim()) }
+    if payload.ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = Options { json: args.contains("--json") }
+        options(args, mut opts) catch {
+            Problem { message, hint } => return failure(Problem { message: move message, hint: move hint }, opts)
+        }
+        if opts.help {
+            emit(USAGE)
+            return 0
+        }
+        if opts.file.is_empty() {
+            return failure(Problem { message: "missing the positional OpenAPI document", hint: USAGE }, opts)
+        }
+        run(opts) catch {
+            std.sys.IoError { kind, path } => return failure(Problem { message: "$path: $kind" }, opts)
+            std.Malformed { .. } => return failure(Problem { message: "stdin is not valid UTF-8", hint: "" }, opts)
+        }
+    }
+}
+
+priv fn parse(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+priv fn has(payload: Report, code: str) -> bool {
+    for entry in payload.findings {
+        if entry.code == code { return true }
+    }
+    false
+}
+
+priv const DOC_OK: str = """
+{"openapi":"3.1.0","info":{"title":"T","version":"1"},"paths":{
+ "/health":{"get":{"operationId":"health","responses":{"204":{"description":"alive"}}}},
+ "/things":{"get":{"operationId":"listThings","x-bloodline-guarded":true,"security":[{"bearer":[]}],
+   "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}}},"401":{"description":"nope"}}}}}}
+"""
+
+priv const DOC_BAD: str = """
+{"openapi":"3.0.4","info":{"title":"T"},"paths":{"Things":{"GET":{"operationId":"make","x-bloodline-guarded":false,"security":[{"bearer":[]}],"responses":{"200":{"description":"ok","content":{"application/json":{}}}}}},"/things/{id}":{"post":{"operationId":"make","x-bloodline-guarded":"yes","tags":["secret"],"responses":{"204":{"description":"gone","content":{}}}}},"/status":{"get":{"operationId":"status","responses":{"204":{"description":"alive"}}}},"/invoices":{"get":{"operationId":"make","responses":{"200":{"description":"ok","content":{"application/json":{"$$ref":"#/components/schemas/Broken"}}}}}}},"components":{"schemas":{"Gone":{"$$ref":"#/components/schemas/Away"},"Broken":{"type":"object","properties":{"a":{"type":"string"}},"required":["a","ghost"]}}}}
+"""
+
+priv const DOC_WARN: str = """
+{"openapi":"3.1.0","info":{"title":"T","version":"1"},"paths":{
+ "/health":{"get":{"operationId":"health","responses":{"204":{"description":"alive"}}}}},
+ "components":{"schemas":{"Unused":{"type":"object"}}}}
+"""
+
+test "a guarded document with a health endpoint reports nothing" {
+    let payload = report(parse(DOC_OK), "inline", false)
+    assert payload.ok
+    assert payload.counts.total == 0
+    assert payload.counts.exempt == 1
+    assert payload.counts.guarded == 1
+}
+
+test "unmarked operations fail while health stays exempt" {
+    let payload = report(parse(DOC_BAD), "inline", false)
+    assert !payload.ok
+    assert payload.counts.exempt == 1
+    assert has(payload, "unguarded_operation")
+    assert has(payload, "guard_metadata")
+    assert !has(payload, "openapi_structure")
+}
+
+test "missing schemas and dangling pointers are coded by method and path" {
+    let payload = report(parse(DOC_BAD), "inline", false)
+    assert has(payload, "dangling_ref")
+    assert has(payload, "missing_schema")
+    assert has(payload, "undeclared_required")
+    for entry in payload.findings {
+        assert !entry.remediation.is_empty()
+        assert entry.pointer.starts_with("/")
+        if entry.code == "dangling_ref" { assert entry.method == "" }
+        if entry.code == "missing_schema" {
+            assert entry.method == "GET"
+            assert entry.path == "Things"
+        }
+    }
+}
+
+test "metadata drift is reported against the document it describes" {
+    let payload = report(parse(DOC_BAD), "inline", false)
+    assert has(payload, "openapi_version")
+    assert has(payload, "info_metadata")
+    assert has(payload, "path_template")
+    assert has(payload, "method_key")
+    assert has(payload, "parameter_drift")
+    assert has(payload, "operation_id")
+    assert has(payload, "tag_drift")
+    assert has(payload, "security_drift")
+    assert has(payload, "response_contract")
+}
+
+test "strict turns warnings into failures and default leaves them open" {
+    let loose = report(parse(DOC_WARN), "inline", false)
+    let tight = report(parse(DOC_WARN), "inline", true)
+    assert loose.ok
+    assert loose.counts.errors == 0
+    assert loose.counts.warnings == 1
+    assert !tight.ok
+    assert tight.strict
+}
+
+test "findings are ordered and byte-stable across runs" {
+    let first = report(parse(DOC_BAD), "inline", true)
+    let second = report(parse(DOC_BAD), "inline", true)
+    assert std.json.encode(first) == std.json.encode(second)
+    assert first.findings.len() == first.counts.total
+    let severity: str = ""
+    for entry in first.findings {
+        if severity == "warn" { assert entry.severity == "warn" }
+        severity = entry.severity.clone()
+    }
+}
+priv const USAGE: str = "Usage: blood run tools/check.blood -- OPENAPI_FILE [--strict] [--json] [--indent N]\nLint a Bloodline OpenAPI document for missing schemas, unguarded operations and metadata drift.\nExit codes: 0 clean, 1 findings, 2 could not run.\n"

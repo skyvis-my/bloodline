@@ -148,10 +148,13 @@ priv fn real_literal(value: f64) -> str fails { DeclarationError } {
     if text.contains(".") { text } else { "$text.0" }
 }
 
+priv fn reserved_words() -> Vec<str> {
+    "as break continue derive else enum fails fn for if import in layer let loop match move mut namespace needs priv pub provide return self struct test true false type use while bool str u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 Option Result Vec Map Set".split(" ")
+}
+
 priv fn parse_fields(specs: Vec<str>) -> Vec<Field> fails { DeclarationError } {
-    if specs.is_empty() { reject("declare at least one --field")? }
     if specs.len() > 64 { reject("one shape holds at most 64 members, got ${specs.len()}")? }
-    let reserved = "as break continue derive else enum fails fn for if import in layer let loop match move mut namespace needs priv pub provide return self struct test true false type use while bool str u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 Option Result Vec Map Set".split(" ")
+    let reserved = reserved_words()
     let fields: Vec<Field> = []
     let seen = Set.new<str>()
     for spec in specs {
@@ -165,7 +168,93 @@ priv fn parse_fields(specs: Vec<str>) -> Vec<Field> fails { DeclarationError } {
     fields
 }
 
+/// One wire name, the model field it fills, and whether a request may omit it.
+priv struct SlotSpec {
+    pub from: str
+    pub wire: str
+    pub field: str
+    pub required: bool
+}
+
+/// Header names are HTTP tokens: printable ASCII without the separators a header line belongs to.
+priv fn token_char(byte: u8) -> bool {
+    if std.text.is_ascii_lower(byte) || std.text.is_ascii_upper(byte) || digit(byte) { return true }
+    let marks = "!#$%&'*+-.^_`|~"
+    for i in 0..marks.len() {
+        if marks.byte(i) == byte { return true }
+    }
+    false
+}
+
+/// Query keys may not carry a delimiter that would end the key inside the target.
+priv fn query_char(byte: u8) -> bool {
+    if std.text.is_ascii_lower(byte) || std.text.is_ascii_upper(byte) || digit(byte) { return true }
+    let marks = "-_.~[]()"
+    for i in 0..marks.len() {
+        if marks.byte(i) == byte { return true }
+    }
+    false
+}
+
+/// The default field a wire key fills: runs of letters and digits joined by one underscore, so
+/// `X-Trace-Id` becomes `x_trace_id` rather than the punctuated spelling [[snake]] would leave.
+priv fn wire_field(wire: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..wire.len() {
+        let byte = wire.byte(i)
+        if std.text.is_ascii_lower(byte) || std.text.is_ascii_upper(byte) || digit(byte) {
+            if pending && out.len() > 0 { out.push_byte('_') }
+            pending = false
+            out.push_byte(std.text.ascii_lower(byte))
+        } else {
+            pending = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse one slot spec: `WIRE`, or `WIRE:FIELD`, with a trailing `?` to let a request omit it. A path
+/// wire names a `{capture}`; a header or query wire is the key as the client spells it.
+priv fn parse_slot(from: str, spec: str) -> SlotSpec fails { DeclarationError } {
+    if spec.is_empty() { reject("$from slot is empty")? }
+    let text = spec
+    let required = true
+    if text.ends_with("?") {
+        required = false
+        text = text[0..text.len() - 1]
+    }
+    let split = text.find(":") ?? text.len()
+    let wire = text[0..split]
+    let field = if split < text.len() { text[split + 1..text.len()].clone() } else { wire_field(wire) }
+    if wire.is_empty() { reject("$from slot '$spec' names no wire key")? }
+    if wire.len() > 128 { reject("$from slot '$spec' names a wire key longer than 128 bytes")? }
+    if from == "path" && !snake_case(wire) {
+        reject("path slot '$spec' must name a capture such as id, written without braces")?
+    }
+    if from == "header" {
+        for i in 0..wire.len() {
+            if !token_char(wire.byte(i)) { reject("header slot '$spec' has '$wire'; header names are HTTP tokens without spaces")? }
+        }
+    }
+    if from == "query" {
+        for i in 0..wire.len() {
+            if !query_char(wire.byte(i)) { reject("query slot '$spec' has '$wire'; query keys carry no '=', '&', '#', '%' or spaces")? }
+        }
+    }
+    if !snake_case(field) { reject("$from slot '$spec' fills field '$field', which is not snake_case")? }
+    SlotSpec { from: from.clone(), wire: wire.clone(), field, required }
+}
+
+priv fn parse_slots(from: str, specs: Vec<str>, mut into: Vec<SlotSpec>) fails { DeclarationError } {
+    for spec in specs { into.push(parse_slot(from, spec)?) }
+}
+
 pub fn build_source(ns: str, name: str, specs: Vec<str>) -> str fails { DeclarationError } {
+    build_model(ns, name, specs, [], [], [])
+}
+
+pub fn build_model(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries: Vec<str>, headers: Vec<str>) -> str fails { DeclarationError } {
     if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) {
         reject("model '$name' is not a PascalCase name such as CreateUser")?
     }
@@ -181,9 +270,39 @@ pub fn build_source(ns: str, name: str, specs: Vec<str>) -> str fails { Declarat
         if !snake_case(part) { reject("namespace '$ns' is not dotted snake_case such as api.users")? }
         if part == "bloodline" || part == "std" || part == "http" { reject("namespace '$ns' would shadow $part")? }
     }
+    if specs.is_empty() && paths.is_empty() && queries.is_empty() && headers.is_empty() {
+        reject("declare at least one --field or one --path, --query or --header slot")?
+    }
     let fields = parse_fields(specs)?
+    let slots: Vec<SlotSpec> = []
+    parse_slots("path", paths, mut slots)?
+    parse_slots("query", queries, mut slots)?
+    parse_slots("header", headers, mut slots)?
+    if slots.len() > 32 { reject("one model reads at most 32 slots, got ${slots.len()}")? }
+    if slots.len() + fields.len() > 64 { reject("slots and body members together exceed the 64 field ceiling, got ${slots.len() + fields.len()}")? }
+    let reserved = reserved_words()
+    let taken = Set.new<str>()
+    for field in fields { taken.insert(field.name.clone()) }
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if reserved.contains(slot.field) { reject("field ${slot.field} is a reserved word")? }
+        if slot.field.len() > 128 { reject("field ${slot.field} exceeds 128 bytes")? }
+        if !taken.insert(slot.field.clone()) {
+            reject("field ${slot.field} is filled by a --${slot.from} slot and already declared by the body or another slot")?
+        }
+        for j in 0..i {
+            let other = slots[j]
+            if other.from == slot.from && other.wire == slot.wire {
+                reject("${slot.from} slot '${slot.wire}' is declared twice")?
+            }
+        }
+    }
     let cap: u64 = 2
     let members = ""
+    for slot in slots {
+        let declared = if slot.required { "str" } else { "Option<str>" }
+        members.push("    ${slot.field}: $declared,\n")
+    }
     let steps: Vec<str> = []
     for field in fields {
         if field.width > std.u64.MAX - cap - 4 - field.name.len() {
@@ -197,27 +316,67 @@ pub fn build_source(ns: str, name: str, specs: Vec<str>) -> str fails { Declarat
     let body_cap = std.num.max(4096, cap)
     let shape = "    bloodline.Shape.new()${std.text.join(steps, "")}"
     if shape.len() > 100 { shape = "    bloodline.Shape.new()\n        ${std.text.join(steps, "\n        ")}" }
-    "${emit(ns, name, snake(name), members, shape, body_cap)}\n"
+    let stem = snake(name)
+    let wires: Vec<str> = []
+    let given: Vec<str> = []
+    for slot in slots {
+        let ctor = match slot.from {
+            "path" => "bloodline.from_path"
+            "query" => "bloodline.from_query"
+            _ => "bloodline.from_header"
+        }
+        let opt = if slot.required { "" } else { ".optional()" }
+        wires.push("$ctor(\"${slot.wire}\", [\"${slot.field}\"])$opt")
+        if slot.from != "path" {
+            let at = if slot.from == "query" { ".Query" } else { ".Header" }
+            given.push("bloodline.argument(\"${slot.wire}\", $at).text(0, 0)$opt")
+        }
+    }
+    let slot_block = if wires.is_empty() { "        []" } else { "        [${std.text.join(wires, ",\n            ")}]" }
+    let input = if fields.is_empty() { ".None" } else { ".Some(${stem}_shape())" }
+    let contract = if given.is_empty() {
+        "    bloodline.Contract { input: $input }"
+    } else {
+        "    bloodline.Contract {\n        input: $input,\n        arguments: [\n            ${std.text.join(given, ",\n            ")}\n        ]\n    }"
+    }
+    let places: Vec<str> = []
+    if !fields.is_empty() { places.push("the JSON body") }
+    if !paths.is_empty() { places.push("path captures") }
+    if !queries.is_empty() { places.push("query keys") }
+    if !headers.is_empty() { places.push("headers") }
+    let places_text = if places.len() == 1 { places[0].clone() } else { "${std.text.join(places.slice(0, places.len() - 1), ", ")} and ${places[places.len() - 1]}" }
+    "${emit(ns, name, stem, places_text, members, shape, slot_block, contract, body_cap)}\n"
 }
 
-priv fn emit(ns: str, name: str, stem: str, members: str, shape: str, cap: u64) -> str {
+priv fn emit(ns: str, name: str, stem: str, sources: str, members: str, shape: str, slot_block: str, contract: str, cap: u64) -> str {
     """
-// Generated by tools/model.blood from one field list. Change the declaration and regenerate.
+// Generated by tools/model.blood from one declaration list. Change the declaration and regenerate.
 namespace $ns
 
-/// One flat POST body. A member this model does not name is refused before the handler runs.
+/// One flat request assembled from $sources. A member this model does not name is refused before the handler runs.
 @derive(std.Json)
 priv struct $name {
 $members}
 
-/// The one declaration: it validates the request and exports the OpenAPI request body.
+/// The body declaration on its own, so a hand-written contract can reuse it.
 pub fn ${stem}_shape() -> bloodline.Shape {
 $shape
 }
 
-/// Closed contract, so the body a route accepts is the body it documents.
+/// The one declaration for the whole request: the shape guards the JSON body and the slots fill the rest, so the list that documents the route is the list that accepts it.
+impl bloodline.TypedModel for $name {
+    fn typed_shape() -> bloodline.Shape {
+        ${stem}_shape()
+    }
+
+    fn typed_slots() -> Vec<bloodline.Slot> {
+$slot_block
+    }
+}
+
+/// Closed contract, so the request a route accepts is the request it documents.
 pub fn ${stem}_contract() -> bloodline.Contract {
-    bloodline.Contract { input: .Some(${stem}_shape()) }
+$contract
 }
 
 /// Domain rules a shape cannot state. Every bound above already holds when this runs.
@@ -225,9 +384,11 @@ priv fn check_${stem}(input: $name) -> Result<(), bloodline.Fault> {
     .Ok(())
 }
 
-/// Decode one body under the contract. Use this from a callback handler of your own.
+/// Decode one request under the declaration: every slot merged with the guarded body. Use this from a handler of your own.
 pub fn ${stem}_input(req: http.Request) -> Result<$name, bloodline.Fault> {
-    bloodline.json<$name>(req, check_${stem})
+    let input = bloodline.typed<$name>(req)?
+    check_${stem}(input)?
+    .Ok(input)
 }
 
 /// Business step the application owns. Replace this body, or write your own adapter.
@@ -241,26 +402,29 @@ pub fn ${stem}_handler<C>(req: http.Request, ctx: C) -> Result<http.Response, bl
     on_${stem}(input, ctx)
 }
 
-/// Chain step: body cap, input contract and OpenAPI all come from ${stem}_shape.
+/// Chain step: body cap, input contract and OpenAPI all come from ${stem}_shape and ${stem}_contract.
 pub fn ${stem}_route<C>(move chain: bloodline.Chain<C>) -> bloodline.Feature<C> {
     chain.limit_body($cap).contract(${stem}_contract()).handle(${stem}_handler)
 }
 """
 }
 
-priv const HELP: str = "Usage: model --namespace NAMESPACE --name NAME --field NAME:TYPE:MIN:MAX\n\nEmit Bloodline source for one flat typed POST input model. Repeat --field to add members. A flag uses NAME:flag.\n"
+priv const HELP: str = "Usage: model --namespace NAMESPACE --name NAME [--field NAME:TYPE:MIN:MAX]... [--path CAPTURE[:FIELD]]... [--query KEY[:FIELD]]... [--header NAME[:FIELD]]...\n\nEmit one Bloodline source file for a single typed request model: --field members build the guarded JSON body shape, while --path, --query and --header declare typed slots merged into the same decode and the same contract. Repeat any flag. A body flag field uses NAME:flag. A slot writes WIRE, optionally WIRE:FIELD, and a trailing ? lets a request omit it, so --query 'coupon?' fills an Option<str> field. A path slot names a {capture} without braces and needs no contract argument.\n"
 
 priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
     let ns: Option<str> = .None
     let name: Option<str> = .None
     let fields: Vec<str> = []
+    let paths: Vec<str> = []
+    let queries: Vec<str> = []
+    let headers: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
         if arg == "--help" || arg == "-h" { return HELP.clone() }
         let split = arg.find("=") ?? arg.len()
         let flag = arg[0..split]
-        if flag != "--namespace" && flag != "--name" && flag != "--field" {
+        if flag != "--namespace" && flag != "--name" && flag != "--field" && flag != "--path" && flag != "--query" && flag != "--header" {
             reject("unrecognized arguments: $arg")?
         }
         let value = if split < arg.len() {
@@ -273,6 +437,9 @@ priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
         match flag {
             "--namespace" => { ns = .Some(value) }
             "--name" => { name = .Some(value) }
+            "--path" => { paths.push(value) }
+            "--query" => { queries.push(value) }
+            "--header" => { headers.push(value) }
             _ => { fields.push(value) }
         }
         i += 1
@@ -285,7 +452,7 @@ priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
         reject("the following arguments are required: --name")?
         return ""
     }
-    build_source(namespace_name, model_name, fields)?
+    build_model(namespace_name, model_name, fields, paths, queries, headers)?
 }
 
 pub fn main() -> u8 {

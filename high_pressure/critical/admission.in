@@ -1,0 +1,133 @@
+namespace critical
+
+// Admission lanes index both the pool's per-route ceilings and the quota ledgers. Writes give up
+// one slot so status recovery always has a way in, and anonymous probes get a lane of their own
+// instead of spending the reserve they used to compete with.
+pub const LANE_WRITE: u64 = 0
+pub const LANE_STATUS: u64 = 1
+pub const LANE_HEALTH: u64 = 2
+
+priv const WINDOW_MS: u64 = 60_000
+priv const MAX_ID_BYTES: u64 = 256
+priv const MAX_SUBJECTS: u64 = 4_096
+priv const WRITE_UNITS: u64 = 3
+priv const WRITE_CAPACITY: u64 = 60
+priv const STATUS_UNITS: u64 = 1
+priv const STATUS_CAPACITY: u64 = 120
+priv const HEALTH_UNITS: u64 = 1
+priv const HEALTH_CAPACITY: u64 = 600
+priv const HEALTH_KEY: str = "anonymous"
+// One tenant spends at most five principals' worth of the lane it is charged against, and at most
+// MAX_TENANTS tenants are tracked per lane per window. A full table refuses a new tenant rather
+// than evicting a live one, so a rotating identity cannot reset another tenant's quota.
+priv const TENANT_FACTOR: u64 = 5
+priv const MAX_TENANTS: u64 = 1_024
+priv const MAX_TENANT_BYTES: u64 = 96
+
+priv struct Lanes {
+    submit: bloodline.Ledger,
+    status: bloodline.Ledger,
+    health: bloodline.Ledger,
+    submit_tenants: std.Map<str, u64>,
+    status_tenants: std.Map<str, u64>,
+    window: u64,
+}
+
+pub struct Limits {
+    priv probes: bloodline.Pressure,
+    priv capacity: bloodline.Pressure,
+    priv quota: std.sync.Shared<std.sync.Mutex<Lanes>>,
+}
+
+pub fn limits(workers: u64, pool: u64, wait_ms: u64) -> Limits fails { sql.Error } {
+    let slots = if workers < pool { workers } else { pool }
+    if slots < 2 || workers > bloodline.MAX_POOL_WORKERS || pool > 64 || wait_ms == 0 || wait_ms > 500 { fail sql.Error.Usage }
+    let .Ok(writes) = bloodline.Limits.new(WINDOW_MS, WRITE_CAPACITY, MAX_SUBJECTS, MAX_ID_BYTES) else { fail sql.Error.Usage }
+    let .Ok(reads) = bloodline.Limits.new(WINDOW_MS, STATUS_CAPACITY, MAX_SUBJECTS, MAX_ID_BYTES) else { fail sql.Error.Usage }
+    let .Ok(probes) = bloodline.Limits.new(WINDOW_MS, HEALTH_CAPACITY, 1, HEALTH_KEY.len()) else { fail sql.Error.Usage }
+    let lanes = Lanes { submit: bloodline.Ledger.new(writes), status: bloodline.Ledger.new(reads),
+        health: bloodline.Ledger.new(probes), submit_tenants: std.Map.new<str, u64>(),
+        status_tenants: std.Map.new<str, u64>(), window: 0 }
+    Limits { capacity: bloodline.Pressure.new(slots, [slots-1, slots]),
+        probes: bloodline.Pressure.new(health_slots(slots), [health_slots(slots)]),
+        quota: std.sync.Shared.new_mutex<Lanes>(move lanes) }
+}
+
+priv fn health_slots(slots: u64) -> u64 { if slots < 4 { 1 } else { slots / 4 } }
+
+pub fn Limits.release(move limits: Limits) {
+    limits.probes.release()
+    limits.capacity.release()
+    std.sync.Shared.release_mutex(move limits.quota)
+}
+
+// One decision for both ceilings: the tenant aggregate is read before the principal is debited and
+// written only once that debit lands, so a refusal at either ceiling consumes nothing. A Ledger
+// cannot be inspected without charging and gives no refund, and a copy of one is neither cheap nor
+// available, so the pair is made atomic by living under the same mutex as the principal ledgers
+// rather than by replaying a snapshot. Each lane keeps its own table so a tenant that filled the
+// submit ceiling still has its status recovery headroom counted separately.
+priv fn debit(mut lanes: Lanes, write: bool, subject: bloodline.Subject, tenant: str,
+    units: u64, ceiling: u64, now: u64) -> bool {
+    let window = now / WINDOW_MS
+    if window < lanes.window { return false }
+    let fresh = window > lanes.window
+    let used: u64 = if fresh { 0 } else if write { lanes.submit_tenants.get_cloned_str(tenant) ?? 0 } else { lanes.status_tenants.get_cloned_str(tenant) ?? 0 }
+    let tracked: u64 = if fresh { 0 } else if write { lanes.submit_tenants.len() } else { lanes.status_tenants.len() }
+    if used >= ceiling || ceiling - used < units || (used == 0 && tracked >= MAX_TENANTS) { return false }
+    let verdict = if write { lanes.submit.charge(subject, units, now) } else { lanes.status.charge(subject, units, now) }
+    if !verdict.allowed { return false }
+    if fresh {
+        lanes.submit_tenants = std.Map.new<str, u64>()
+        lanes.status_tenants = std.Map.new<str, u64>()
+        lanes.window = window
+    }
+    if write { lanes.submit_tenants.insert_str_view(tenant, used + units) } else { lanes.status_tenants.insert_str_view(tenant, used + units) }
+    true
+}
+
+priv fn charge(limits: Limits, c: Command, write: bool, now: u64) -> bool {
+    let .Ok(subject) = bloodline.Subject.verify("${c.tenant.len()}.${c.tenant}.${c.subject}", MAX_ID_BYTES) else { return false }
+    if c.tenant.is_empty() || c.tenant.len() > MAX_TENANT_BYTES { return false }
+    let units = if write { WRITE_UNITS } else { STATUS_UNITS }
+    let capacity = if write { WRITE_CAPACITY } else { STATUS_CAPACITY }
+    let ceiling = std.u64.saturating_mul(capacity, TENANT_FACTOR)
+    std.sync.Shared.with_mutex(limits.quota, { mut lanes =>
+        debit(mut lanes, write, subject, "${c.tenant.len()}.${c.tenant}", units, ceiling, now)
+    })
+}
+
+// Anonymous admission, bounded before any identity exists and before provider work: one process
+// wide key, its own ledger, and no tenant debit, so health traffic cannot spend submission quota or
+// the status reserve. Pair it with [[LANE_HEALTH]] on the capacity pool.
+pub fn Limits.admit_health(limits: Limits, now: u64) -> bool {
+    let .Ok(subject) = bloodline.Subject.verify(HEALTH_KEY, HEALTH_KEY.len()) else { return false }
+    let verdict = std.sync.Shared.with_mutex(limits.quota, { mut lanes => lanes.health.charge(subject, HEALTH_UNITS, now) })
+    verdict.allowed
+}
+
+// Writes and anonymous traffic share the non-recovery ceiling.
+priv fn enter_lane(state: Limits, lane: u64) -> bool {
+    if lane != LANE_HEALTH { return state.capacity.enter(lane) == .Running }
+    if state.probes.enter(0) != .Running { return false }
+    if state.capacity.enter(LANE_WRITE) == .Running { return true }
+    state.probes.leave(0)
+    false
+}
+
+priv fn leave_lane(state: Limits, lane: u64) {
+    if lane == LANE_HEALTH {
+        state.capacity.leave(LANE_WRITE)
+        state.probes.leave(0)
+    } else { state.capacity.leave(lane) }
+}
+
+priv service Window {
+    fn expired() -> bool
+    fn admit(c: Command, write: bool) -> bool
+}
+
+priv layer Live(limits: Limits, budget: bloodline.Budget): Window needs { std.sys.Clock } {
+    fn expired() -> bool { budget.exhausted() }
+    fn admit(c: Command, write: bool) -> bool { charge(limits, c, write, bloodline.now_ms()) }
+}

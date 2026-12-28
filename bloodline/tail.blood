@@ -1,0 +1,312 @@
+namespace bloodline
+
+// A mean hides a tail, and a tail number needs either every duration kept or a grid. Keeping every
+// duration is unbounded in both memory and read cost, so this module trades exactness for a table
+// that is allocated once, at construction, and never grows: durations below `head` nanoseconds get
+// one cell each and stay exact, and every octave above spends `span` cells, so a read answers a
+// percentile to within one cell. Recording touches a fixed handful of counters and allocates
+// nothing, and the answer is always the top of the holding cell, so a reported percentile is never
+// better than the truth.
+
+/// Budgets for one tail distribution. Every value is clamped at construction, so no caller can ask
+/// for an unbounded grid or a ceiling that wraps. The effective figures come back in the report.
+@derive(Copy)
+pub struct TailOptions {
+    /// Largest duration the grid tracks, in nanoseconds. A longer duration still counts, still
+    /// raises the peak and still moves a percentile, but reports as this ceiling. Clamped to
+    /// 64ns..1h, which bounds the grid alongside `precision_bits`.
+    pub max_ns: u64 = 60_000_000_000,
+    /// Cells spent per octave above the linear region, as a power of two. One cell is at most
+    /// `1 / 2^bits` wider than the duration it holds, so 7 bounds the answer to 7.9 permille and 12 to
+    /// 0.245. Clamped to 1..12, then lowered until the grid fits the cell budget; the report carries
+    /// the bound the grid actually delivers, rounded up to a whole permille.
+    pub precision_bits: u64 = 7,
+}
+
+/// The bounds construction imposes. 65_536 counters is 512 KiB, and that is the hard ceiling: an
+/// option pair that would need a wider grid loses precision until it fits inside it.
+priv const TAIL_MIN_CEILING: u64 = 64
+priv const TAIL_MAX_CEILING: u64 = 3_600_000_000_000
+priv const TAIL_MIN_BITS: u64 = 1
+priv const TAIL_MAX_BITS: u64 = 12
+priv const TAIL_MAX_CELLS: u64 = 65_536
+
+/// Reported percentiles, in permille. Nearest-rank, so p999 of one observation is that observation.
+priv const TAIL_P50: u64 = 500
+priv const TAIL_P90: u64 = 900
+priv const TAIL_P99: u64 = 990
+priv const TAIL_P999: u64 = 999
+
+priv const TAIL_PERMILLE: u64 = 1000
+
+/// Control cells, boxed in a `Vec` beside the grid: a layer cannot borrow a struct holding an inline
+/// `Atomic` across its `provide` body, and the distribution has to be readable while it is serving.
+priv const TAIL_FIXED: u64 = 4
+priv const TAIL_WINDOW: u64 = 0
+priv const TAIL_SUM: u64 = 1
+priv const TAIL_PEAK: u64 = 2
+priv const TAIL_OVER: u64 = 3
+
+/// The grid geometry, fixed once at construction. `head` is the linear region size, `span` the cells
+/// per octave, `cells` the counter count and `max_ns` the ceiling a duration cannot pass.
+@derive(Copy)
+priv struct TailGrid {
+    bits: u64,
+    span: u64,
+    head: u64,
+    max_ns: u64,
+    cells: u64,
+}
+
+priv fn tail_floor_log2(ns: u64) -> u64 { 63 - std.u64.leading_zeros(ns) }
+
+/// Octaves the grid needs above the linear region. A ceiling narrower than the linear region needs
+/// none, and the grid is then exact for every duration it accepts.
+priv fn tail_octaves(ceiling: u64, bits: u64) -> u64 {
+    let top = tail_floor_log2(ceiling)
+    if top > bits { top - bits } else { 0 }
+}
+
+/// Counter count for one ceiling and precision: the linear region plus one octave band per step in
+/// magnitude. The top value maps to the last cell, so an index computed from a duration within the
+/// ceiling is always inside this count.
+priv fn tail_cells_for(ceiling: u64, bits: u64) -> u64 {
+    let head: u64 = 1 << (bits + 1)
+    let span: u64 = 1 << bits
+    head + tail_octaves(ceiling, bits) * span
+}
+
+/// Clamp the request into a grid that fits. Precision is what gives way when a wide ceiling and a
+/// narrow cell cannot both be honoured, and the reported error bound follows the grid actually built.
+priv fn tail_grid(opts: TailOptions) -> TailGrid {
+    let ceiling = std.num.clamp(opts.max_ns, TAIL_MIN_CEILING, TAIL_MAX_CEILING)
+    let bits = tail_fit_bits(std.num.clamp(opts.precision_bits, TAIL_MIN_BITS, TAIL_MAX_BITS), ceiling)
+    TailGrid { bits, span: 1 << bits, head: 1 << (bits + 1), max_ns: ceiling, cells: tail_cells_for(ceiling, bits) }
+}
+
+priv fn tail_fit_bits(want: u64, ceiling: u64) -> u64 {
+    let bits = want
+    loop {
+        if bits == TAIL_MIN_BITS { break }
+        if tail_cells_for(ceiling, bits) <= TAIL_MAX_CELLS { break }
+        bits -= 1
+    }
+    bits
+}
+
+/// One bounded tail distribution, read and written by borrowing it. Every counter is atomic, so a task
+/// may record while another reads, but the distribution has no second owner: keep it beside whatever
+/// serves the traffic, the way [[Timeline]] is kept.
+pub struct Tail {
+    priv grid: TailGrid,
+    priv cells: Vec<std.sync.Atomic<u64>>,
+    priv fixed: Vec<std.sync.Atomic<u64>>,
+}
+
+/// Build the grid and its counters. This is the only allocation a distribution ever performs.
+pub fn Tail.new(opts: TailOptions) -> Tail {
+    let grid = tail_grid(opts)
+    let cells: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(grid.cells)
+    for _ in 0..grid.cells { cells.push(std.sync.Atomic.new<u64>(0)) }
+    let fixed: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(TAIL_FIXED)
+    for _ in 0..TAIL_FIXED { fixed.push(std.sync.Atomic.new<u64>(0)) }
+    Tail { grid, cells, fixed }
+}
+
+/// Build a distribution with the default ceiling and precision.
+pub fn tail(opts: TailOptions = TailOptions {}) -> Tail { Tail.new(opts) }
+
+/// Grid cell holding one duration. Below `head` the mapping is the identity, so every duration the
+/// linear region covers is exact; above it, `bits + 1` leading digits select the cell and the rest is
+/// the width the answer gives up. A duration past the ceiling shares the last cell with the ceiling.
+priv fn tail_index(g: TailGrid, ns: u64) -> u64 {
+    if ns < g.head { return ns }
+    let shift = tail_floor_log2(ns) - g.bits
+    let octave = shift - 1
+    let sub = (ns >> shift) - g.span
+    let last = g.cells - 1
+    let at = g.head + octave * g.span + sub
+    std.num.min(at, last)
+}
+
+/// Largest duration that maps to this cell, capped at the ceiling because no recorded duration that
+/// lands here can exceed it. Reading a percentile as the top of its cell keeps it an upper bound.
+priv fn tail_high(g: TailGrid, at: u64) -> u64 {
+    if at < g.head { return at }
+    let band = at - g.head
+    let shift = band / g.span + 1
+    let sub = band % g.span
+    let top = ((g.span + sub + 1) << shift) - 1
+    std.num.min(top, g.max_ns)
+}
+
+/// Nearest-rank cutoff: the smallest observation count that reaches this permille, rounded up. A
+/// count this large can never scale past u64, so the product and the rounding stay in range.
+priv fn tail_rank(total: u64, permille: u64) -> u64 {
+    if permille >= TAIL_PERMILLE { return total }
+    let whole = (total / TAIL_PERMILLE) * permille
+    whole + ((total % TAIL_PERMILLE) * permille + TAIL_PERMILLE - 1) / TAIL_PERMILLE
+}
+
+/// Walk the grid until `total` observations are covered and return the top of the holding cell.
+priv fn tail_cut(g: TailGrid, cells: [std.sync.Atomic<u64>], total: u64, permille: u64) -> u64 {
+    if total == 0 { return 0 }
+    let want = tail_rank(total, std.num.clamp(permille, 1, TAIL_PERMILLE))
+    let seen: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= cells.len() { break }
+        seen += cells[i].load(.Acquire)
+        if seen >= want { return tail_high(g, i) }
+        continue (i + 1)
+    }
+    g.max_ns
+}
+
+/// No fetch_max exists, so widen one step at a time and stop when another writer wins the race.
+priv fn tail_raise(cell: std.sync.Atomic<u64>, ns: u64) {
+    loop {
+        let seen = cell.load(.Relaxed)
+        if seen >= ns { return }
+        let (_, won) = cell.compare_exchange(seen, ns, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+/// Saturating accumulate, so a caller that hands over a wrapped clock reading can neither trap nor
+/// roll the mean back to a small value.
+priv fn tail_accumulate(cell: std.sync.Atomic<u64>, ns: u64) {
+    loop {
+        let seen = cell.load(.Relaxed)
+        let next = std.u64.saturating_add(seen, ns)
+        if next == seen { return }
+        let (_, won) = cell.compare_exchange(seen, next, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+/// Account one duration. The counter cell is written first and the window last, so a read that
+/// counted an observation also sees the cell that holds it. Nothing here allocates or grows.
+pub fn Tail.record(tail: Tail, ns: u64) {
+    let at = tail_index(tail.grid, std.num.min(ns, tail.grid.max_ns))
+    let _ = tail.cells[at].fetch_add(1, .Relaxed)
+    tail_accumulate(tail.fixed[TAIL_SUM], ns)
+    tail_raise(tail.fixed[TAIL_PEAK], ns)
+    if ns > tail.grid.max_ns { let _ = tail.fixed[TAIL_OVER].fetch_add(1, .Relaxed) }
+    let _ = tail.fixed[TAIL_WINDOW].fetch_add(1, .Release)
+}
+
+/// Durations recorded in this window.
+pub fn Tail.count(tail: Tail) -> u64 { tail.fixed[TAIL_WINDOW].load(.Acquire) }
+
+/// One percentile, in permille, as an upper bound within the reported error. 0 when nothing is recorded.
+pub fn Tail.percentile(tail: Tail, permille: u64) -> u64 {
+    tail_cut(tail.grid, tail.cells.view_of(), tail.count(), permille)
+}
+
+/// The 99th percentile in nanoseconds.
+pub fn Tail.p99(tail: Tail) -> u64 { Tail.percentile(tail, TAIL_P99) }
+
+/// The 99.9th percentile in nanoseconds.
+pub fn Tail.p999(tail: Tail) -> u64 { Tail.percentile(tail, TAIL_P999) }
+
+/// Mean duration over the window, or 0 with nothing recorded. The sum saturates, so this is a
+/// floor once an unreachable number of nanoseconds has accumulated.
+pub fn Tail.mean_ns(tail: Tail) -> u64 {
+    let total = tail.count()
+    if total == 0 { return 0 }
+    tail.fixed[TAIL_SUM].load(.Relaxed) / total
+}
+
+/// Largest duration recorded, exact and uncapped, so a duration past the ceiling still shows its size.
+pub fn Tail.max_ns(tail: Tail) -> u64 { tail.fixed[TAIL_PEAK].load(.Acquire) }
+
+/// How many durations exceeded the ceiling and were ranked at it.
+pub fn Tail.clamped(tail: Tail) -> u64 { tail.fixed[TAIL_OVER].load(.Relaxed) }
+
+/// One window as data, for a health or admin handler the author registers. Every percentile is an
+/// upper bound within `error_permille` of its true value. `stable` is false when a duration landed
+/// between the reads, so a window that moved while being measured is never presented as a snapshot.
+@derive(std.Json)
+pub struct Tail.Report {
+    pub observations: u64,
+    pub p50_ns: u64,
+    pub p90_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub mean_ns: u64,
+    pub max_ns: u64,
+    pub clamped: u64,
+    pub ceiling_ns: u64,
+    pub cells: u64,
+    pub error_permille: u64,
+    pub stable: bool,
+}
+
+/// Snapshot the window: every rank is cut against one counted total, so the percentiles describe the
+/// same set of durations. `stable` re-reads that count afterwards, which is also the number the ranks
+/// were measured against, so traffic that arrived mid-read shows up instead of blending in.
+pub fn Tail.report(tail: Tail) -> Tail.Report {
+    let cells = tail.cells.view_of()
+    let total = tail.count()
+    let mean = if total == 0 { 0 } else { tail.fixed[TAIL_SUM].load(.Relaxed) / total }
+    let p50 = tail_cut(tail.grid, cells, total, TAIL_P50)
+    let p90 = tail_cut(tail.grid, cells, total, TAIL_P90)
+    let p99 = tail_cut(tail.grid, cells, total, TAIL_P99)
+    let p999 = tail_cut(tail.grid, cells, total, TAIL_P999)
+    let g = tail.grid
+    Tail.Report { observations: total, p50_ns: p50, p90_ns: p90, p99_ns: p99, p999_ns: p999,
+        mean_ns: mean, max_ns: tail.max_ns(), clamped: tail.clamped(), ceiling_ns: g.max_ns,
+        cells: g.cells, error_permille: (1_000 + g.span - 1) / g.span, stable: total == tail.count() }
+}
+
+/// Renders a report as one `observations=… p50_ms=… …` line, for a health or admin handler. Cell
+/// widths mean a coarse grid reports a wide number, so the line carries the error bound beside it.
+pub fn Tail.summary(tail: Tail) -> str {
+    let read = tail.report()
+    let line = "observations=${read.observations}"
+    line.push(" p50_ms=${tail_millis(read.p50_ns)}")
+    line.push(" p90_ms=${tail_millis(read.p90_ns)}")
+    line.push(" p99_ms=${tail_millis(read.p99_ns)}")
+    line.push(" p999_ms=${tail_millis(read.p999_ns)}")
+    line.push(" max_ms=${tail_millis(read.max_ns)}")
+    if read.clamped > 0 { line.push(" clamped=${read.clamped}") }
+    line.push(" error=${read.error_permille}permille stable=${read.stable}\n")
+    move line
+}
+
+priv fn tail_millis(ns: u64) -> str {
+    let text = ""
+    std.text.push_u64(mut text, ns / 1_000_000)
+    text.push(".")
+    let frac = (ns % 1_000_000) / 1_000
+    if frac < 10 { text.push("00") } else if frac < 100 { text.push("0") }
+    std.text.push_u64(mut text, frac)
+    move text
+}
+
+/// Zero the window so the next read covers fresh traffic. The grid and its geometry stay, so a
+/// percentile after a reset is comparable with one before it. Counters are cleared one at a time, so
+/// a duration recorded mid-reset lands in whichever window it reaches; reset while nothing is in
+/// flight, or read `stable` before trusting the numbers.
+pub fn Tail.reset(tail: Tail) {
+    for at in 0..tail.cells.len() { tail.cells[at].store(0, .Relaxed) }
+    tail.fixed[TAIL_WINDOW].store(0, .Relaxed)
+    tail.fixed[TAIL_SUM].store(0, .Relaxed)
+    tail.fixed[TAIL_PEAK].store(0, .Relaxed)
+    tail.fixed[TAIL_OVER].store(0, .Relaxed)
+}
+
+/// Record every response duration into one tail distribution. Opt in by wrapping `http.App` once;
+/// denials, router misses and fallbacks all pass through the same measurement, and the reply is
+/// untouched. Pair with [[Metrics]], which keeps the bounded label sets this module deliberately has none of.
+pub layer Tailed(tail: Tail): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        // A clock that moved backwards would otherwise record a wrapped duration past the ceiling.
+        let elapsed = std.sys.Clock.now()
+        tail.record(if elapsed >= start { elapsed - start } else { 0 })
+        move res
+    }
+}

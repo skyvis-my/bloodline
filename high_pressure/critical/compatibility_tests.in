@@ -1,0 +1,70 @@
+namespace critical
+
+// Recorder fixtures for the C14 compatibility gate. The capability record is fed one
+// column wide, so a probe that also reads back the name it filtered on, or that reaches
+// for an extra column, cannot decode a fixture. These calls prove bindings and ordering;
+// they do not qualify real grants or migration ordering.
+priv fn probe_rows(version: i64) -> sql.Rows {
+    sql.Rows { columns: ["version"], items: [sql.Record { vals: [sql.int(version)] }] }
+}
+
+priv fn probe_no_row() -> sql.Rows {
+    sql.Rows { columns: ["version"], items: [] }
+}
+
+// Refusal has to be a compatibility decision. An unexpected driver or transaction failure
+// propagates instead of being recorded as a refusal.
+priv fn probe_refused() -> bool
+    needs { bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    try { require_schema()?; false } catch {
+        sql.Error.NotFound | sql.Error.MigrationMismatch { .. } | sql.Error.Connection => true,
+        _ => ?,
+    }
+}
+
+// A single transaction-scoped read must commit or roll back without writes.
+priv fn probe_trace(calls: [sql.RecordedCall], success: bool) {
+    assert calls.len() == 4
+    assert calls[0] is .Dialect
+    assert calls[1] is .Begin { .. }
+    if calls[2] is .TxQuery { sql: query, params: values, .. } {
+        assert query.contains("\"hp\".\"capabilities\"")
+        assert query.contains("\"version\"") && !query.contains("*")
+        assert values == [sql.text("critical")]
+    } else { assert false }
+    if success { assert calls[3] is .Commit { .. } } else { assert calls[3] is .Rollback { .. } }
+}
+
+test "only the reviewed schema version permits startup" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(probe_rows(3))
+        require_schema()?
+        probe_trace(sql.RecorderCtrl.calls(), true)
+    }
+    for version in [1i64, 2i64, 4i64] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+            sql.RecorderCtrl.push_rows(probe_rows(version))
+            assert probe_refused()?
+            probe_trace(sql.RecorderCtrl.calls(), false)
+        }
+    }
+}
+
+test "a missing capability record refuses readiness" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(probe_no_row())
+        assert probe_refused()?
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        probe_trace(calls, false)
+    }
+}
+
+test "an unreadable capability record refuses readiness without a retry write" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows_err(sql.Error.Connection)
+        assert probe_refused()?
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        probe_trace(calls, false)
+    }
+}

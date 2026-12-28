@@ -1,0 +1,119 @@
+namespace bloodline
+
+test "request admission uses fractional CPU entitlement without doubling the reactor capacity" {
+    assert cpu_percent(250, 100000000, "50000 100000") == 80
+    assert cpu_percent(250, 100000000, "200000 100000") == 40
+    assert cpu_percent(250, 100000000, "max 100000") == 40
+    assert cpu_percent(0, std.u64.MAX, "") == 0
+}
+
+test "controlled routes account for rejected calls and release admitted slots" {
+    let control = RequestControl.new(2, [0, 1])
+    defer control.release()
+    let routes = guard("", allow).get("/busy").handle(timed_ok).get("/fast").handle(timed_ok)
+    provide { std.sys.Host, Unconfigured, Serve(single(move routes)), Controlled(control) } {
+        assert http.call_req(http.TestReq.get("/busy")).status == 503
+        assert http.call_req(http.TestReq.get("/fast")).status == 200
+        // A rejected request must not contribute a handler duration.
+        std.sync.Shared.with_mutex(control.pool.state, { mut pool => assert pool.observations == 1 })
+        let body = control.expose()
+        assert body.contains("bloodline_requests_inflight 0\n")
+        assert body.contains("bloodline_requests_rejected_total 1\n")
+    }
+}
+
+test "a closed request gate can recover with parked tickets" {
+    let model = request_pressure(1)
+    assert model.sample(0, 99, 0, 1, 1, 0) == 0
+    for _ in 0..4 { let _ = model.sample(0, 0, 0, 0, 1, 0) }
+    assert model.limit() == 1
+}
+
+test "an endpoint queue and the synchronous layer share one budget" {
+    let control = RequestControl.new(2, [1, 1], 2, 1)
+    defer control.release()
+    let workers = control.workers()
+    defer workers.release()
+    assert workers.enter(0) == .Running
+    assert workers.enter(0, true) == .Queued(1)
+    assert workers.enter(0, true) == .Full
+    assert control.expose().contains("bloodline_queue_depth 1\n")
+    let routes = guard("", allow).get("/busy").handle(timed_ok).get("/fast").handle(timed_ok)
+    provide { std.sys.Host, Unconfigured, Serve(single(move routes)), Controlled(control) } {
+        assert http.call_req(http.TestReq.get("/busy")).status == 503
+        assert http.call_req(http.TestReq.get("/fast")).status == 200
+    }
+    workers.leave(0)
+    assert workers.resume(1) == .Running
+    workers.leave(0)
+}
+
+test "tail clamps an outlier inside the exact region without losing its raw peak" {
+    let t = tail(TailOptions { max_ns: 64, precision_bits: 7 })
+    t.record(200)
+    assert t.p999() == 64
+    assert t.max_ns() == 200
+    assert t.clamped() == 1
+}
+
+test "managed windows match Tail ranks and clear bins above p999" {
+    let control = RequestControl.new(1, [1])
+    defer control.release()
+    let reference = tail(TailOptions { precision_bits: 4 })
+    for i in 0..2000 {
+        let ns: u64 = if i < 1980 { 0 } else if i < 1998 { 4321 } else { std.u64.MAX }
+        assert control.pool.enter(0) == .Running
+        finish_request(control, 0, ns)
+        reference.record(ns)
+    }
+    let (low, high) = std.sync.Shared.with_mutex(control.pool.state, { mut pool => take_window(mut pool, control.grid) })
+    assert low == reference.p99()
+    assert high == reference.p999()
+    assert control.pool.enter(0) == .Running
+    finish_request(control, 0, std.u64.MAX)
+    std.sync.Shared.with_mutex(control.pool.state, { mut pool =>
+        for count in pool.latency_bins { assert count <= 1 }
+        let (a, b) = take_window(mut pool, control.grid)
+        assert a == control.grid.max_ns && b == a
+        let (empty, top) = take_window(mut pool, control.grid)
+        assert empty == 0 && top == 0
+    })
+}
+
+test "managed queue depth tracks retirement, cancellation and resume exactly once" {
+    let c = RequestControl.new(1, [1], 4)
+    defer c.release()
+    let workers = c.workers()
+    defer workers.release()
+    assert workers.enter(0) == .Running
+    assert workers.enter_at(0, 10, true, .Some(Deadline.after(10, 5))) == .Queued(1)
+    assert workers.enter(0, true) == .Queued(2)
+    assert workers.enter(0, true) == .Queued(3)
+    assert !workers.cancel(0)
+    assert workers.cancel_at(2, 15)
+    assert !workers.cancel(2)
+    assert c.expose().contains("bloodline_queue_depth 1\n")
+    workers.leave(0)
+    assert workers.enter(0) == .Full
+    assert workers.resume(3) == .Running
+    workers.leave(0)
+    assert c.expose().contains("bloodline_queue_depth 0\n")
+    assert workers.enter(0) == .Running
+    workers.leave(0)
+}
+
+test "managed percentiles cover both edges of every grid span" {
+    let c = RequestControl.new(1, [1])
+    defer c.release()
+    for i in 0..c.grid.cells {
+        if i % c.grid.span != 0 && (i + 1) % c.grid.span != 0 { continue }
+        let ns = tail_high(c.grid, i)
+        assert c.pool.enter(0) == .Running
+        finish_request(c, 0, ns)
+        std.sync.Shared.with_mutex(c.pool.state, { mut pool =>
+            let (p99, p999) = take_window(mut pool, c.grid)
+            assert p99 == ns && p999 == ns
+            assert pool.latency_bins[i] == 0
+        })
+    }
+}

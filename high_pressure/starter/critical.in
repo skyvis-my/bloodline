@@ -1,0 +1,54 @@
+namespace hp
+
+// Implement this application hook with authenticated provider claims. Never trust actor headers.
+priv fn identify(req: http.Request) -> critical.Identity { .Denied }
+
+priv fn permit(principal: critical.Principal, action: critical.Action, resource: str) -> bool { false }
+
+priv fn verify(req: http.Request) -> Result<critical.Actor, bloodline.Fault> {
+    critical.authorize(req, identify, permit)
+}
+
+pub fn application() -> critical.Site { critical.commands(verify) }
+
+priv layer CommandWorkers(pool: bloodline_borm.Pool, state: critical.Limits): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            provide { critical.Silent, critical.Server(application(), state) } {
+                http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+            }
+        }
+    }
+}
+
+pub fn main() fails { sql.Error, NotFound, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !application().valid() { fail sql.Error.Usage }
+        let workers = runtime_workers()?
+        let size = std.num.parse_u64(std.os.env("HP_POOL_SIZE") ?? "10") ?? fail sql.Error.Usage
+        let wait = std.num.parse_u64(std.os.env("HP_POOL_WAIT_MS") ?? "250") ?? fail sql.Error.Usage
+        let state = critical.limits(workers, size, wait)?
+        defer state.release()
+        let pool = runtime_pool(std.os.env("HP_DATABASE_URL")?)?
+        defer pool.close()
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            try { critical.require_schema()?; critical.check_schema()? } catch { _ => {
+                std.sys.Stdio.eprintln("Critical startup refused. Check Borm migrations through 03_capabilities and runtime read grants.")
+                fail sql.Error.Usage
+            } }
+        }
+        provide { CommandWorkers(pool, state) } {
+            bloodline.serve_parallel(runtime_port()?, workers, bloodline.StopRequest.new())?
+        }
+    }
+}
+
+test "the generated guard denies mutations without an identity provider" {
+    let state = critical.limits(2, 2, 250)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, std.sys.Clock.Fixed, critical.Silent, critical.Server(application(), state) } {
+        assert http.call_req(http.TestReq.post("/projects/1/archive").header("Idempotency-Key","first")).status == 403
+    }
+}

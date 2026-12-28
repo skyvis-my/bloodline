@@ -1,0 +1,219 @@
+namespace bloodline
+
+test "tick lateness records only the part past the configured period" {
+    let s = Window { ceiling: 8, limit: 8 }
+    observe_tick(mut s, 1000, 0)
+    assert s.delay_ms.is_none()
+    assert s.last_tick.is_none()
+    observe_tick(mut s, 1000, 50)
+    assert s.delay_ms.is_none()
+    assert s.last_tick == .Some(1000)
+    observe_tick(mut s, 1050, 50)
+    assert s.delay_ms == .Some(0)
+    observe_tick(mut s, 1190, 50)
+    assert s.delay_ms == .Some(90)
+    observe_tick(mut s, 1100, 50)
+    assert s.delay_ms == .Some(0)
+    assert s.last_tick == .Some(1100)
+    observe_tick(mut s, 1100, 50)
+    assert s.delay_ms == .Some(0)
+    assert s.last_tick == .Some(1100)
+}
+
+test "pressure ratio keeps three decimals and never passes one" {
+    assert ratio_permille(0, 1000) == 0
+    assert ratio_permille(753, 1000) == 753
+    assert ratio_permille(999, 1000) == 999
+    assert ratio_permille(1000, 1000) == 1000
+    assert ratio_permille(4096, 1000) == 1000
+    assert ratio_permille(5, 0) == 1000
+    assert ratio_permille(3 * MIB, 4 * MIB) == 750
+    assert ratio_permille(MIB, 3 * MIB) == 333
+    assert ratio_permille(1, std.u64.MAX) == 0
+    assert ratio_permille(std.u64.MAX, std.u64.MAX) == 1000
+    assert ratio_permille(std.u64.MAX - 1, std.u64.MAX) <= 1000
+    assert ratio_permille(std.u64.MAX / 2, std.u64.MAX) == 500
+}
+
+test "admission counts refusals and reclaims a released slot" {
+    let s = Window { ceiling: 2, limit: 2 }
+    assert admit_descriptor(mut s, 11)
+    assert admit_descriptor(mut s, 12)
+    assert !admit_descriptor(mut s, 13)
+    assert s.rejected == 1
+    assert s.open.len() == 2
+    let _ = s.open.remove(12)
+    assert admit_descriptor(mut s, 13)
+    assert s.rejected == 1
+    assert s.open.len() == 2
+    let reused = Window { ceiling: 3, limit: 3 }
+    assert admit_descriptor(mut reused, 21)
+    assert admit_descriptor(mut reused, 21)
+    assert reused.open.len() == 1
+    assert reused.rejected == 0
+    let shut = Window { ceiling: 8, limit: 0 }
+    assert !admit_descriptor(mut shut, 21)
+    assert shut.rejected == 1
+    assert shut.open.len() == 0
+}
+
+test "a sample moves the live limit and the reported ratio together" {
+    let s = Window { ceiling: 64, limit: 64 }
+    apply_sample(mut s, 75, 753)
+    assert s.limit == 32
+    assert s.pressure == .Some(753)
+    apply_sample(mut s, 90, 1000)
+    assert s.limit == 0
+    assert s.pressure == .Some(1000)
+    apply_sample(mut s, 10, 80)
+    assert s.limit == 4
+    assert s.pressure == .Some(80)
+}
+
+test "exposition renders the gate families without labels" {
+    let warm = AdmissionSnapshot { pressure: .Some(753), limit: 48, active: 12, rejected: 3, delay_ms: .Some(250) }
+    let body = warm.expose()
+    assert body.starts_with("# HELP bloodline_memory_pressure_ratio ")
+    assert body.contains("# TYPE bloodline_memory_pressure_ratio gauge")
+    assert body.contains("bloodline_memory_pressure_ratio 0.753\n")
+    assert body.contains("# TYPE bloodline_connection_limit gauge")
+    assert body.contains("bloodline_connection_limit 48\n")
+    assert body.contains("# TYPE bloodline_connections_active gauge")
+    assert body.contains("bloodline_connections_active 12\n")
+    assert body.contains("# TYPE bloodline_connections_rejected_total counter")
+    assert body.contains("bloodline_connections_rejected_total 3\n")
+    assert body.contains("# TYPE bloodline_event_loop_delay_seconds gauge")
+    assert body.contains("bloodline_event_loop_delay_seconds 0.250\n")
+    assert body.ends_with("\n")
+    assert !body.contains("{")
+    assert body.len() <= ADAPTIVE_BODY_MAX
+
+    let cold = AdmissionSnapshot { pressure: .None, limit: 0, active: 0, rejected: 0, delay_ms: .None }
+    let fresh = cold.expose()
+    assert fresh.contains("bloodline_memory_pressure_ratio NaN\n")
+    assert fresh.contains("bloodline_event_loop_delay_seconds NaN\n")
+    assert fresh.contains("bloodline_connection_limit 0\n")
+    assert fresh.contains("bloodline_connections_rejected_total 0\n")
+    assert fresh.len() <= ADAPTIVE_BODY_MAX
+
+    let wide = AdmissionSnapshot { pressure: .Some(1000), limit: std.u64.MAX, active: std.u64.MAX,
+        rejected: std.u64.MAX, delay_ms: .Some(std.u64.MAX) }
+    let full = wide.expose()
+    assert full.contains("bloodline_memory_pressure_ratio 1.000\n")
+    assert full.contains("bloodline_connections_rejected_total 18446744073709551615\n")
+    assert full.contains("bloodline_event_loop_delay_seconds 18446744073709551.615\n")
+    assert full.len() <= ADAPTIVE_BODY_MAX
+}
+
+test "append either adds the whole block or nothing" {
+    let warm = AdmissionSnapshot { pressure: .Some(250), limit: 8, active: 1, rejected: 0, delay_ms: .Some(5) }
+    let block = warm.expose()
+    let head = "bloodline_http_active 0\n"
+    let out = head.clone()
+    assert warm.append(mut out, 4096)
+    assert out.len() == head.len() + block.len()
+    assert out.starts_with("bloodline_http_active 0\n# HELP bloodline_memory_pressure_ratio ")
+    assert out.contains("bloodline_event_loop_delay_seconds 0.005\n")
+    let tight = ""
+    loop (i: u64 = 0) {
+        if i >= 1000 { break }
+        tight.push("x")
+        continue (i + 1)
+    }
+    assert !warm.append(mut tight, 1024)
+    assert tight.len() == 1000
+    let bare = ""
+    assert !warm.append(mut bare, block.len() - 1)
+    assert bare.is_empty()
+    assert warm.append(mut bare, block.len())
+    assert bare == block
+}
+
+test "a shared handle reads the window the listener decides on" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Fs.open("/dev/null", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move listener)
+        let gate = ConnectionGate.new(listener, http.ServeOptions { max_conns: 1 },
+            ConnectionBudget { adaptive: false, memory_mib: .Some(64) })
+        defer gate.release()
+        let probe = gate.share()
+        defer probe.release()
+        assert admit_socket(gate, 31)
+        assert !admit_socket(gate, 32)
+        let seen = probe.snapshot()
+        assert seen.active == 1
+        assert seen.rejected == 1
+        assert seen.limit == 1
+        assert ConnectionGate.limit(probe) == 1
+        assert probe.expose().contains("bloodline_connections_rejected_total 1\n")
+        retire_socket(gate, 31)
+        assert probe.snapshot().active == 0
+    }
+}
+
+test "the gate reports the admission state it holds" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Fs.open("/dev/null", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move listener)
+        let settings = http.ServeOptions { max_conns: 3, tick_ms: .Some(50) }
+        let gate = ConnectionGate.new(listener, settings, ConnectionBudget { adaptive: true, memory_mib: .Some(64) })
+        defer gate.release()
+        let first = gate.snapshot()
+        assert first.pressure.is_none()
+        assert first.limit == 3
+        assert first.active == 0
+        assert first.rejected == 0
+        assert first.delay_ms.is_none()
+        assert admit_socket(gate, 41)
+        assert admit_socket(gate, 42)
+        assert admit_socket(gate, 43)
+        assert !admit_socket(gate, 44)
+        let held = gate.snapshot()
+        assert held.active == 3
+        assert held.rejected == 1
+        assert held.limit == 3
+        retire_socket(gate, 42)
+        let freed = gate.snapshot()
+        assert freed.active == 2
+        assert freed.rejected == 1
+        let body = gate.expose()
+        assert body.contains("bloodline_connections_active 2\n")
+        assert body.contains("bloodline_connections_rejected_total 1\n")
+        assert body.contains("bloodline_connection_limit 3\n")
+        assert body.len() <= ADAPTIVE_BODY_MAX
+        let res = gate.response()
+        assert res.status == 200
+        assert res.content_type == METRICS_CONTENT_TYPE
+        gate.refresh(1000)
+        let once = gate.snapshot()
+        assert once.delay_ms.is_none()
+        assert once.active == 2
+        if once.pressure is .Some(p) { assert p <= 1000 }
+        gate.refresh(1050)
+        assert gate.snapshot().delay_ms == .Some(0)
+        gate.refresh(2000)
+        let later = gate.snapshot()
+        assert later.delay_ms == .Some(900)
+        assert later.active == 2
+        assert later.rejected == 1
+        assert ConnectionGate.limit(gate) <= 3
+    }
+}
+
+test "a gate with adaptive admission off still reports its loop lateness" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Fs.open("/dev/null", .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move listener)
+        let quiet = ConnectionGate.new(listener, http.ServeOptions { max_conns: 4 }, ConnectionBudget { adaptive: false })
+        defer quiet.release()
+        quiet.refresh(1000)
+        quiet.refresh(1400)
+        let off = quiet.snapshot()
+        assert off.pressure.is_none()
+        assert off.limit == 4
+        assert off.delay_ms.is_none()
+        let body = quiet.expose()
+        assert body.contains("bloodline_memory_pressure_ratio NaN\n")
+        assert body.contains("bloodline_connection_limit 4\n")
+    }
+}

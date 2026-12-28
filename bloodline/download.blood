@@ -1,0 +1,149 @@
+namespace bloodline
+
+@derive(Copy, Eq)
+pub enum DownloadType { Ndjson, Csv }
+
+/// Scoped to one nonblocking socket. The transport alone terminates the response.
+pub struct Download {
+    priv started: bool = false,
+    priv kind: DownloadType = .Ndjson,
+    priv pending: std.bytes.Bytes,
+    priv wire: std.bytes.Bytes,
+    priv sent: u64 = 0,
+    priv last_flush: u64 = 0,
+}
+
+pub fn Download.bytes(d: Download) -> u64 { d.sent }
+
+pub service DownloadHandler {
+    /// Authenticate and authorize the exact resource before writing anything.
+    fn download(req: http.Request, fd: std.os.Fd, budget: Budget, mut out: Download)
+        -> Result<DownloadType, Fault>
+}
+
+priv fn send_download(fd: std.os.Fd, budget: Budget, buf: std.bytes.Bytes)
+    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
+    let offset: u64 = 0
+    while offset < buf.len() {
+        if budget.exhausted() { return .Err(.Internal) }
+        let n = std.sys.Net.send_from(fd, buf, offset) catch {
+            err => {
+                if err.kind != .WouldBlock { budget.disconnect(); return .Err(.Internal) }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 { budget.disconnect(); return .Err(.Internal) }
+        offset += n
+    }
+    .Ok(())
+}
+
+priv fn download_start(mut d: Download, fd: std.os.Fd, budget: Budget, kind: DownloadType)
+    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
+    if d.started {
+        if d.kind != kind { return .Err(.Internal) }
+        return .Ok(())
+    }
+    d.started = true
+    d.kind = kind
+    let mime = match kind { .Ndjson => "application/x-ndjson", .Csv => "text/csv; charset=utf-8" }
+    d.wire.clear()
+    d.wire.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: $mime\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n")
+    send_download(fd, budget, d.wire)
+}
+
+pub fn Download.flush(mut d: Download, fd: std.os.Fd, budget: Budget)
+    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
+    let n = d.pending.len()
+    if n == 0 { return .Ok(()) }
+    d.wire.clear()
+    let size: Vec<u8> = [(n / 256).to_u8(), (n % 256).to_u8()]
+    d.wire.push_str(std.enc.hex_str(size))
+    d.wire.push_str("\r\n")
+    d.wire.push_bytes(d.pending.view_of())
+    d.wire.push_str("\r\n")
+    send_download(fd, budget, d.wire)?
+    d.last_flush = std.sys.Clock.now()
+    d.sent += n
+    d.pending.clear()
+    .Ok(())
+}
+
+/// Flush the first payload immediately, then coalesce up to 16 KiB per frame.
+pub fn Download.write(mut d: Download, fd: std.os.Fd, budget: Budget, kind: DownloadType, data: [u8])
+    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
+    if budget.exhausted() { return .Err(.Internal) }
+    if data.len == 0 { return .Ok(()) }
+    download_start(mut d, fd, budget, kind)?
+    let offset: u64 = 0
+    while offset < data.len {
+        let end = offset + std.num.min(data.len - offset, 16384 - d.pending.len())
+        d.pending.push_bytes(data[offset..end])
+        offset = end
+        if d.sent == 0 || d.pending.len() == 16384 || std.sys.Clock.now() - d.last_flush >= 16000000 {
+            d.flush(fd, budget)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn download_request(fd: std.os.Fd, budget: Budget, mut out: Download)
+    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock, DownloadHandler } {
+    let buf = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    loop {
+        if budget.exhausted() || buf.len() >= 16384 { return .Err(.Invalid) }
+        let room = 16384 - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, room) catch {
+            err => {
+                if err.kind != .WouldBlock { return .Err(.Invalid) }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 { return .Err(.Invalid) }
+        let end = http.scan_head(buf.view_of(), mut scan) ?? continue
+        // A chunked response requires HTTP/1.1. Reject older request lines.
+        let eol = std.bytes.find_byte(buf.view_of(), 0, end, '\r')
+        if eol < 9 || eol >= end { return .Err(.Invalid) }
+        let version = std.bytes.to_str(buf.view_of()[eol - 9..eol]) ?? return .Err(.Invalid)
+        if version != " HTTP/1.1" { return .Err(.Invalid) }
+        let head = http.parse_head(buf.view_of(), end) ?? return .Err(.Invalid)
+        if head.method != .Get { return .Err(.Method) }
+        if head.chunked || head.expect_continue || head.content_length != 0 || end != buf.len() {
+            return .Err(.Invalid)
+        }
+        let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }
+        let req = http.Request.from_wire(wire, move buf)
+        let kind = DownloadHandler.download(req, fd, budget, mut out)?
+        download_start(mut out, fd, budget, kind)?
+        out.flush(fd, budget)?
+        out.wire.clear()
+        out.wire.push_str("0\r\n\r\n")
+        return send_download(fd, budget, out.wire)
+    }
+}
+
+/// One GET on a caller-owned nonblocking socket. Close on return, including
+/// failure: after headers, only a clean stream gets the terminating zero chunk.
+pub fn download_exchange(fd: std.os.Fd, budget: Budget) -> Result<u64, Fault>
+    needs { std.sys.Net, std.sys.Clock, DownloadHandler } {
+    let out = Download { pending: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new() }
+    match download_request(fd, budget, mut out) {
+        .Ok(_) => .Ok(out.sent),
+        .Err(e) => {
+            if !out.started {
+                let status = match e {
+                    .Denied => "403 Forbidden", .Missing => "404 Not Found",
+                    .Method => "405 Method Not Allowed", .Invalid => "400 Bad Request",
+                    _ => "500 Internal Server Error"
+                }
+                out.wire.clear()
+                out.wire.push_str("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n")
+                let _ = send_download(fd, budget, out.wire)
+            }
+            .Err(e)
+        }
+    }
+}

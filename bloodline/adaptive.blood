@@ -1,10 +1,21 @@
 namespace bloodline
 
+/// Re-sampling floor for memory pressure, in milliseconds. A tick never asks procfs more often.
+priv const ADAPTIVE_SAMPLE_MS: u64 = 250
+
 priv struct Window {
     open: std.Map<i32, bool> = std.Map.new<i32, bool>(),
     ceiling: u64,
     limit: u64,
     sampled: Option<u64> = .None,
+    /// Memory pressure at the last sample, in per-mille of the smallest visible ceiling.
+    pressure: Option<u64> = .None,
+    /// Connections refused for want of a slot. Saturates, so a counter never wraps back to zero.
+    rejected: u64 = 0,
+    /// How far behind its period the last tick ran, in milliseconds.
+    delay_ms: Option<u64> = .None,
+    /// Monotonic millisecond stamp of the previous tick.
+    last_tick: Option<u64> = .None,
 }
 
 pub struct ConnectionGate {
@@ -12,21 +23,38 @@ pub struct ConnectionGate {
     priv memory: u64,
     priv groups: Vec<MemoryGroup>,
     priv enabled: bool,
+    priv tick_ms: u64,
     priv state: std.sync.Shared<std.sync.Mutex<Window>>,
 }
 
 pub fn ConnectionGate.new(listener: std.os.Fd, settings: http.ServeOptions, budget: ConnectionBudget)
     -> ConnectionGate needs { std.sys.Fs } {
-    let mib = std.num.min(budget.memory_mib ?? 512, 512)
     let groups: Vec<MemoryGroup> = []
+    let detected = discover(mut groups)
+    gate_from_sample(listener, settings, budget, detected, move groups)
+}
+
+priv fn gate_from_sample(listener: std.os.Fd, settings: http.ServeOptions, budget: ConnectionBudget,
+    detected: Option<u64>, move groups: Vec<MemoryGroup>) -> ConnectionGate {
+    let mib = std.num.min(budget.memory_mib ?? 512, 512)
     let fallback = if budget.memory_mib.is_some() { mib } else { 32 }
-    let memory = std.num.min(mib * MIB, discover(mut groups) ?? (fallback * MIB))
+    let memory = std.num.min(mib * MIB, detected ?? (fallback * MIB))
     let limit = settings.max_conns
     ConnectionGate { listener: listener.borrow().raw_fd(), memory, groups: move groups, enabled: budget.adaptive,
-        state: std.sync.Shared.new_mutex<Window>(Window { ceiling: limit, limit }) }
+        tick_ms: settings.tick_ms ?? 0, state: std.sync.Shared.new_mutex<Window>(Window { ceiling: limit, limit }) }
 }
 
 pub fn ConnectionGate.release(move gate: ConnectionGate) { std.sync.Shared.release_mutex(move gate.state) }
+
+/// Handle over the same window, for a scrape route that has to read what the listener's
+/// [[AdaptiveNet]] is deciding. Only the shared window is aliased; release every handle once the
+/// server that owns the listener is done with it.
+pub fn ConnectionGate.share(gate: ConnectionGate) -> ConnectionGate {
+    let groups: Vec<MemoryGroup> = []
+    for group in gate.groups { groups.push(MemoryGroup { file: group.file.clone(), limit: group.limit }) }
+    ConnectionGate { listener: gate.listener, memory: gate.memory, groups: move groups, enabled: gate.enabled,
+        tick_ms: gate.tick_ms, state: gate.state.share() }
+}
 
 pub fn ConnectionGate.limit(gate: ConnectionGate) -> u64 {
     std.sync.Shared.with_mutex(gate.state, { mut s => s.limit })
@@ -47,34 +75,101 @@ priv fn percentage(used: u64, limit: u64) -> u64 {
     std.num.min(100, used / (limit / 100))
 }
 
+/// Pressure as per-mille of the ceiling. Multiplying before dividing keeps three decimals instead
+/// of inheriting `percentage`'s one-percent floor; the guard trades that precision for a bound
+/// rather than a wrap once `used` is within a factor of a thousand of the maximum.
+priv fn ratio_permille(used: u64, limit: u64) -> u64 {
+    if used >= limit || used > std.u64.MAX / 1000 { return percentage(used, limit) * 10 }
+    std.num.min(1000, used * 1000 / limit)
+}
+
+/// Record how late the reactor tick came in. A tick period of zero means the loop wakes per event
+/// with nothing to compare against, so no lateness is claimable and none is stored.
+priv fn observe_tick(mut s: Window, now: u64, period: u64) {
+    if period == 0 { return }
+    if s.last_tick is .Some(last) {
+        let gap = if now > last { now - last } else { 0 }
+        s.delay_ms = .Some(if gap > period { gap - period } else { 0 })
+    }
+    s.last_tick = .Some(now)
+}
+
+priv fn apply_sample(mut s: Window, pressure: u64, ratio: u64) {
+    adjust(mut s, pressure)
+    s.pressure = .Some(ratio)
+}
+
 pub fn ConnectionGate.refresh(gate: ConnectionGate, now: u64) needs { std.sys.Fs } {
-    if !gate.enabled { return }
     let sample = std.sync.Shared.with_mutex(gate.state, { mut s =>
-        if s.sampled is .Some(last) && now >= last && now - last < 250 { return false }
+        observe_tick(mut s, now, gate.tick_ms)
+        if !gate.enabled { return false }
+        if s.sampled is .Some(last) && now >= last && now - last < ADAPTIVE_SAMPLE_MS { return false }
         s.sampled = .Some(now)
         true
     })
     if !sample { return }
     let pressure: u64 = 0
+    let ratio: u64 = 0
     let sampled = false
     if std.perf.rss_bytes() is .Some(n) {
         pressure = percentage(n, gate.memory)
+        ratio = ratio_permille(n, gate.memory)
         sampled = true
     }
     for group in gate.groups {
         let current = std.num.parse_u64(accounting(group.file).trim()) ?? continue
         sampled = true
         pressure = std.num.max(pressure, percentage(current, group.limit))
+        ratio = std.num.max(ratio, ratio_permille(current, group.limit))
     }
-    if sampled { std.sync.Shared.with_mutex(gate.state, { mut s => adjust(mut s, pressure) }) }
+    if sampled { std.sync.Shared.with_mutex(gate.state, { mut s => apply_sample(mut s, pressure, ratio) }) }
+}
+
+/// Take one slot, or account the refusal. Both land in the same critical section as the slot table,
+/// so a connection that was turned away is never missing from the counter and one that was let
+/// through is never counted twice: an fd cannot be reused before the close that drops it.
+priv fn admit_descriptor(mut s: Window, fd: i32) -> bool {
+    if s.open.len() >= s.limit {
+        if s.rejected < std.u64.MAX { s.rejected += 1 }
+        return false
+    }
+    s.open.insert(fd, true)
+    true
 }
 
 priv fn admit_socket(gate: ConnectionGate, fd: i32) -> bool {
-    std.sync.Shared.with_mutex(gate.state, { mut s =>
-        if s.open.len() >= s.limit { return false }
-        s.open.insert(fd, true)
-        true
-    })
+    std.sync.Shared.with_mutex(gate.state, { mut s => admit_descriptor(mut s, fd) })
+}
+
+priv fn retire_socket(gate: ConnectionGate, fd: i32) {
+    std.sync.Shared.with_mutex(gate.state, { mut s => let _ = s.open.remove(fd) })
+}
+
+/// What the gate will answer if asked right now. One short critical section, no syscall and no
+/// allocation past the returned record, so a scrape costs nothing it cannot bound.
+@derive(Copy)
+pub struct AdmissionSnapshot {
+    /// Pressure at the last sample in per-mille, or `.None` before one has landed. A gate with
+    /// adaptive admission off, or a process whose memory cannot be read, never leaves `.None`.
+    pub pressure: Option<u64>,
+    /// Connections the gate accepts at this instant, which is the live ceiling, not the configured one.
+    pub limit: u64,
+    /// Admitted sockets that have not closed yet.
+    pub active: u64,
+    /// Connections refused since the gate opened.
+    pub rejected: u64,
+    /// Milliseconds the last tick ran past its period, or `.None` when the server has no tick
+    /// period, which cannot be told apart from a loop that is keeping up.
+    pub delay_ms: Option<u64>,
+}
+
+pub fn ConnectionGate.snapshot(gate: ConnectionGate) -> AdmissionSnapshot {
+    std.sync.Shared.with_mutex(gate.state, { mut s => window_snapshot(mut s) })
+}
+
+priv fn window_snapshot(mut s: Window) -> AdmissionSnapshot {
+    AdmissionSnapshot { pressure: s.pressure, limit: s.limit, active: s.open.len(), rejected: s.rejected,
+        delay_ms: s.delay_ms }
 }
 
 /// Wrap only the selected listener. Keep its accepts on the poll reactor so
@@ -93,9 +188,91 @@ pub layer AdaptiveNet(gate: ConnectionGate): std.sys.Net needs { std.sys.Net } {
         move fd
     }
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        let raw = fd.borrow().raw_fd()
-        std.sync.Shared.with_mutex(gate.state, { mut s => let _ = s.open.remove(raw) })
+        // Disabled gates never track descriptors, so closing needs no window lock.
+        if gate.enabled { retire_socket(gate, fd.borrow().raw_fd()) }
         std.sys.Net.close(move fd)?
     }
     ..
+}
+
+/// The five families the gate reports, fixed here. None of them carries a label, so the series set
+/// cannot grow with traffic, route count or memory pressure.
+priv const ADAPTIVE_PRESSURE: str = "bloodline_memory_pressure_ratio"
+priv const ADAPTIVE_PRESSURE_HELP: str = "Memory pressure at the last sample, as a fraction of its ceiling."
+priv const ADAPTIVE_LIMIT: str = "bloodline_connection_limit"
+priv const ADAPTIVE_LIMIT_HELP: str = "Connections the admission gate accepts right now."
+priv const ADAPTIVE_ACTIVE: str = "bloodline_connections_active"
+priv const ADAPTIVE_ACTIVE_HELP: str = "Admitted sockets that have not closed yet."
+priv const ADAPTIVE_REJECTED: str = "bloodline_connections_rejected_total"
+priv const ADAPTIVE_REJECTED_HELP: str = "Connections the admission gate refused since it opened."
+priv const ADAPTIVE_DELAY: str = "bloodline_event_loop_delay_seconds"
+priv const ADAPTIVE_DELAY_HELP: str = "How far behind its tick period the last reactor tick ran."
+priv const ADAPTIVE_THOUSAND: u64 = 1000
+
+/// Ceiling on [[AdmissionSnapshot.expose]]. Every family is two header lines of constant length plus
+/// a sample line whose widest value is twenty digits and a fraction, so the bound holds whatever the
+/// counters hold and one scrape can never be cut mid-family.
+pub const ADAPTIVE_BODY_MAX: u64 = 1024
+
+priv fn scaled_text(value: Option<u64>, scale: u64) -> str {
+    let out = ""
+    if value is .Some(v) {
+        std.text.push_u64(mut out, v / scale)
+        out.push(".")
+        let frac = v % scale
+        loop (place: u64 = scale / 10) {
+            if place == 0 { break }
+            std.text.push_u64(mut out, (frac / place) % 10)
+            continue (place / 10)
+        }
+    } else { out.push("NaN") }
+    move out
+}
+
+priv fn admission_count_text(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    move out
+}
+
+/// Prometheus text exposition 0.0.4 for the admission gate, capped at [[ADAPTIVE_BODY_MAX]] bytes.
+/// A gauge the gate never filled reads `NaN` instead of a healthy zero, so an unmeasured pressure, or
+/// a loop with no tick period, cannot be read as a promise that both are fine.
+pub fn AdmissionSnapshot.expose(s: AdmissionSnapshot) -> str {
+    let pressure = scaled_text(s.pressure, ADAPTIVE_THOUSAND)
+    let limit = admission_count_text(s.limit)
+    let active = admission_count_text(s.active)
+    let rejected = admission_count_text(s.rejected)
+    let delay = scaled_text(s.delay_ms, ADAPTIVE_THOUSAND)
+    let out = ""
+    out.push("# HELP ${ADAPTIVE_PRESSURE} ${ADAPTIVE_PRESSURE_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_PRESSURE} gauge\n${ADAPTIVE_PRESSURE} $pressure\n")
+    out.push("# HELP ${ADAPTIVE_LIMIT} ${ADAPTIVE_LIMIT_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_LIMIT} gauge\n${ADAPTIVE_LIMIT} $limit\n")
+    out.push("# HELP ${ADAPTIVE_ACTIVE} ${ADAPTIVE_ACTIVE_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_ACTIVE} gauge\n${ADAPTIVE_ACTIVE} $active\n")
+    out.push("# HELP ${ADAPTIVE_REJECTED} ${ADAPTIVE_REJECTED_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_REJECTED} counter\n${ADAPTIVE_REJECTED} $rejected\n")
+    out.push("# HELP ${ADAPTIVE_DELAY} ${ADAPTIVE_DELAY_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_DELAY} gauge\n${ADAPTIVE_DELAY} $delay\n")
+    move out
+}
+
+/// Append the gate block to an exposition body that already carries one, refusing the whole block
+/// when it would pass `max` bytes. A refusal leaves `out` untouched, so the caller reports a dropped
+/// scrape rather than a half family, and the body never grows past its own budget.
+pub fn AdmissionSnapshot.append(s: AdmissionSnapshot, mut out: str, max: u64) -> bool {
+    let block = expose(s)
+    if out.len() >= max || block.len() > max - out.len() { return false }
+    out.push(block)
+    true
+}
+
+/// Snapshot and render in one call, for a route that serves the gate and nothing else.
+pub fn ConnectionGate.expose(gate: ConnectionGate) -> str { snapshot(gate).expose() }
+
+/// Complete scrape reply for the gate alone. To answer one route with both bodies, take
+/// [[Metrics.expose]] and [[ConnectionGate.snapshot]] and join them with [[AdmissionSnapshot.append]].
+pub fn ConnectionGate.response(gate: ConnectionGate) -> http.Response {
+    http.Response.text(200, expose(gate)).with_header("Content-Type", METRICS_CONTENT_TYPE)
 }

@@ -56,17 +56,14 @@ The link calls return `LinkFault`. Build links after mounting all features. Each
 The following is the registration portion of the example. The verifier produces an application-defined member. The resource check runs before parsing, even for a replay. The action permission runs after selection and before validating the data shape.
 
 ```blood
-let spec = bloodline.CommandSpec { action: "approve",
-    input: bloodline.Shape.new().text("note", 1, 128),
-    output: .Some(bloodline.Shape.new().uint("revision", 1, std.u64.MAX)) }
-let deals = bloodline.guard("/api/deals", authenticate)
-deals.before(owns)
-let routes = deals.commands("/{id}").versioned()
-    .command(move spec, can_approve, approve).finish()
+let note = bloodline.Shape.new().text("note", 1, 128)
+let routes = bloodline.guard("/api/deals", authenticate)
+    .commands("/{id}").require(owns)
+    .revise("approve", move note, can_approve, approve).finish()
     .alias("/api", "/v1")
 ```
 
-Chain additional `.command(spec, permit, run)` calls before `.finish()`. Startup rejects an empty command set, duplicate action names and command routes without a registered verifier. Use `.limit_body(bytes)` to tighten the route limit. OpenAPI describes alternatives with `oneOf`. Response shapes apply to the entire successful JSON body after hooks.
+The [approval handler](sample/business.blood) returns a revision scope. Calling `.revise` declares a positive integer `revision` response and makes the entire command set require `If-Match` and `Idempotency-Key`. Chain more revision actions before `.finish()`. Use a separate set with `.command(spec, permit, run)` for unversioned actions. Each `.require` applies to the entire set, including aliases. Startup rejects an empty command set, duplicate action names and command routes without a registered verifier. Use `.limit_body(bytes)` to tighten the route limit. OpenAPI describes alternatives with `oneOf`. Response shapes apply to the entire successful JSON body after hooks.
 
 A handler receives a typed context and an `Envelope`. Decode its data with `env.decode<Approval>()?`. The decoder and schema validator are separate steps. Keep the application type consistent with the declared shape.
 

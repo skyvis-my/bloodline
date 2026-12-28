@@ -1,0 +1,58 @@
+namespace hp
+
+/// Trusted provider output. Bind the issuer and subject to a server-authorized tenant.
+pub struct VerifiedPrincipal { pub tenant: str, pub issuer: str, pub subject: str, pub may_post: bool }
+
+@derive(std.Json)
+pub struct Posting { pub tenant: str, pub issuer: str, pub subject: str, pub instruction: str, pub request_id: str }
+
+priv fn prepare(req: http.Request, actor: VerifiedPrincipal) -> Result<str, bloodline.Fault> {
+    if !actor.may_post || actor.tenant.trim().is_empty() || actor.issuer.trim().is_empty() || actor.subject.trim().is_empty() { return .Err(.Denied) }
+    let .Some(key) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") else { return .Err(.Invalid) }
+    let id = bloodline.param(req, "id")?
+    if !key_valid(key) || !key_valid(id) || !req.body_bytes().is_empty() { return .Err(.Invalid) }
+    .Ok(std.json.encode(Posting { tenant: actor.tenant.clone(), issuer: actor.issuer.clone(), subject: actor.subject.clone(), instruction: id, request_id: key.clone() }))
+}
+
+pub fn transfers(verify: fn(http.Request) -> Result<VerifiedPrincipal, bloodline.Fault>) -> bloodline.Locked<VerifiedPrincipal> {
+    let feature = bloodline.guarded<VerifiedPrincipal>("transfers", "/transfers", verify)
+    feature.service_route(.Get, "/{id}/status", prepare)
+    feature.service_route(.Post, "/{id}/post", prepare)
+    bloodline.locked(move feature)
+}
+
+pub layer Transfers(move site: bloodline.Locked<VerifiedPrincipal>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StoreFault { Unknown, Internal }
+
+pub service TransferStore {
+    fn save(cmd: Posting) -> Result<PostOutcome, StoreFault>
+    fn lookup(cmd: Posting) -> ReceiptState
+}
+
+pub layer TransferBackend: bloodline.Backend needs { TransferStore } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let cmd = std.json.decode<Posting>(key) ?? return .Err(.Internal)
+        if req.method() == .Get { return resolve_outcome(cmd, false) }
+        match TransferStore.save(cmd) {
+            .Ok(saved) => .Ok(http.Response.text(saved.status(), saved.token())),
+            .Err(.Unknown) => resolve_outcome(cmd, true),
+            .Err(.Internal) => .Err(.Internal),
+        }
+    }
+}
+
+// A failed acknowledgement can follow a commit. Only read back the receipt.
+priv fn resolve_outcome(cmd: Posting, after_failure: bool) -> Result<http.Response, bloodline.Fault>
+    needs { TransferStore } {
+    match TransferStore.lookup(cmd) {
+        .Confirmed => .Ok(http.Response.text(200, if after_failure { "replayed" } else { "confirmed" })),
+        .Denied => .Err(.Denied),
+        .Conflict => .Ok(http.Response.text(409, "conflict")),
+        .Unknown => .Ok(http.Response.text(503, "outcome_unknown")),
+    }
+}

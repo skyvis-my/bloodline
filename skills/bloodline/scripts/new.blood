@@ -7,29 +7,39 @@ priv struct Options {
     source: str,
     destination: str,
     addons: Vec<str>,
+    template: str,
+    template_given: bool,
 }
 
 priv fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Invalid } {
     let source = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
     let destination = ""
     let addons: Vec<str> = []
+    let template = "rest"
+    let template_given = false
     let index: u64 = 0
     let operands_only = false
     while index < args.len() {
         let arg = args[index]
         if !operands_only && arg == "--" {
             operands_only = true
-        } else if !operands_only && (arg == "--source" || arg == "--with") {
+        } else if !operands_only && (arg == "--source" || arg == "--with" || arg == "--template") {
             index += 1
             if index == args.len() || args[index].starts_with("--") {
                 fail Invalid { message: "Expected a value for $arg." }
             }
             if arg == "--source" { source = args[index].clone() }
-            else { addons.push(args[index].clone()) }
+            else if arg == "--template" {
+                template = args[index].clone()
+                template_given = true
+            } else { addons.push(args[index].clone()) }
         } else if !operands_only && arg.starts_with("--source=") {
             source = arg[9..arg.len()].clone()
         } else if !operands_only && arg.starts_with("--with=") {
             addons.push(arg[7..arg.len()].clone())
+        } else if !operands_only && arg.starts_with("--template=") {
+            template = arg[11..arg.len()].clone()
+            template_given = true
         } else if (!operands_only && arg.starts_with("-")) || !destination.is_empty() {
             fail Invalid { message: "Unexpected argument $arg." }
         } else {
@@ -38,6 +48,9 @@ priv fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Invalid
         index += 1
     }
     if destination.is_empty() { fail Invalid { message: "A destination is required." } }
+    if template != "minimal" && template != "rest" && template != "managed" {
+        fail Invalid { message: "Unknown template $template. Use minimal, rest or managed." }
+    }
     for name in addons {
         let known = false
         for candidate in ADDONS {
@@ -48,7 +61,10 @@ priv fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Invalid
     if addons.contains("webhooks") && !addons.contains("receipts") {
         fail Invalid { message: "webhooks requires receipts. Enable both explicitly or disable webhooks first." }
     }
-    Options { source: move source, destination: move destination, addons: move addons }
+    Options {
+        source: move source, destination: move destination, addons: move addons,
+        template: move template, template_given,
+    }
 }
 
 priv fn copy_tree(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -81,7 +97,209 @@ priv fn addon_files(source: str, names: Vec<str>) -> Vec<(str, str)> needs { std
     files
 }
 
-priv fn create(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+// Templates below render into <workspace>/api. $service, $port and $drain are substituted by render.
+priv const API_PACKAGE: str = r###"Package {
+    name: "api"
+    version: "0.1.0"
+    entry: "api.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodline", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
+"###
+
+priv const MINIMAL_MAIN: str = r###"namespace api
+
+// Health only: no business routes, guards or add-ons. Replace with a typed slice when the model appears.
+priv layer Live(move site: bloodline.Modules<bloodline.Public>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+pub fn application() -> bloodline.Modules<bloodline.Public> {
+    let site = bloodline.modules<bloodline.Public>()
+    site.bind(bloodline.health())
+    site.declare(.Get, "/health")
+    site
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host, bloodline.Unconfigured, Live(application()),
+        bloodline.Observe(bloodline.Telemetry { service: "$service" })
+    } { bloodline.serve_auto($port)? }
+}
+"###
+
+priv const MINIMAL_TESTS: str = r###"namespace api
+
+test "the health probe answers and nothing else is mounted" {
+    provide { bloodline.Unconfigured, Live(application()) } {
+        let ready = http.call_req(http.TestReq.get("/health"))
+        assert ready.status == 200
+        assert ready.body_text()? == "ready"
+        assert http.call_req(http.TestReq.get("/projects/7")).status == 404
+        assert http.call_req(http.TestReq.post("/health").body_json("{}")).status != 200
+    }
+}
+"###
+
+priv const MANAGED_MAIN: str = r###"namespace api
+
+priv fn status(req: http.Request, ctx: bloodline.Public) -> Result<http.Response, bloodline.Fault> {
+    .Ok(http.Response.ok("$service"))
+}
+
+// Every timed route needs a route timeout; the site default caps the whole request.
+pub fn application() -> bloodline.Modules<bloodline.Public> {
+    let site = bloodline.modules<bloodline.Public>()
+    site.bind(bloodline.public_group("$service", "").get("/").timeout(250).handle(status))
+    site.declare(.Get, "/")
+    site
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        // One gate for the reactor, the probes and this frame: all handles share the same phase.
+        let gate = bloodline.Drain.new($drain)
+        defer gate.release()
+        let pool = bloodline.RequestControl.new(64, [16])
+        defer pool.release()
+        provide { bloodline.Unconfigured, bloodline.StrictTimedServe(application().timed(1000), bloodline.Strict.new()),
+            bloodline.Controlled(pool), bloodline.AdaptRequests(pool),
+            bloodline.Shutdown(gate) } {
+            // SIGTERM/SIGINT, or any stop handle, drains admitted work for $drain ms, then returns.
+            bloodline.serve_managed($port, gate, bloodline.StopRequest.new(),
+                bloodline.DrainOptions { drain_ms: $drain })?
+        }
+    }
+}
+"###
+
+priv const MANAGED_TESTS: str = r###"namespace api
+
+test "the lifecycle only moves forward and waits for admitted work" {
+    let gate = bloodline.Drain.new(1500)
+    assert gate.phase() == .Startup
+    assert gate.mark_live() == .Live
+    assert gate.mark_ready() == .Ready
+    assert gate.admit() == .Accepted
+    assert gate.begin_drain(100) == .Draining
+    assert gate.admit() == .Refused
+    assert gate.settle(120) == .Waiting { inflight: 1, remaining_ms: 1480 }
+    // The last admitted request of a drain is the moment the listener may close.
+    assert gate.leave() == true
+    assert gate.settle(120) == .Quiet
+    assert gate.mark_stopped() == .Stopped
+    assert gate.begin_drain(130) == .Stopped
+    gate.release()
+}
+
+test "probes answer the phase and the public route still serves" {
+    let gate = bloodline.Drain.new(1500)
+    defer gate.release()
+    let pool = bloodline.RequestControl.new(64, [16])
+    defer pool.release()
+    provide { std.sys.Host, bloodline.Unconfigured,
+        bloodline.StrictTimedServe(application().timed(1000), bloodline.Strict.new()),
+        bloodline.Controlled(pool), bloodline.AdaptRequests(pool), bloodline.Shutdown(gate) } {
+        assert http.call_req(http.TestReq.get("/health/startup")).status == 503
+        assert http.call_req(http.TestReq.get("/health/ready")).status == 503
+        assert gate.mark_ready() == .Ready
+        assert http.call_req(http.TestReq.get("/health/ready")).status == 200
+        assert http.call_req(http.TestReq.get("/health/live")).status == 200
+        assert http.call_req(http.TestReq.get("/")).body_text()? == "$service"
+        assert gate.inflight() == 0
+        assert gate.begin_drain(1000) == .Draining
+        let draining = http.call_req(http.TestReq.get("/health/ready"))
+        assert draining.status == 503
+        assert draining.header("Retry-After").is_some()
+        assert http.call_req(http.TestReq.get("/")).status == 503
+    }
+}
+"###
+
+priv fn render(text: str, service: str, port: str, drain: str) -> str {
+    text.replace(r"$service", service).replace(r"$port", port).replace(r"$drain", drain)
+}
+
+// Files the starter does not provide: minimal and managed replace the whole api package.
+priv fn generated(template: str) -> Vec<(str, str)> {
+    if template == "minimal" {
+        [("package.blood", API_PACKAGE), ("main.blood", MINIMAL_MAIN), ("tests.blood", MINIMAL_TESTS)]
+    } else if template == "managed" {
+        [("package.blood", API_PACKAGE), ("main.blood", MANAGED_MAIN), ("tests.blood", MANAGED_TESTS)]
+    } else {
+        []
+    }
+}
+
+priv fn port_of(template: str) -> u16 {
+    if template == "minimal" { 18487 } else if template == "managed" { 18643 } else { 18486 }
+}
+
+priv fn write_generated(dest: str, template: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if template == "rest" { return }
+    let port = std.text.show(port_of(template))
+    // The inventory and contract entry points work with all three application types.
+    for name in ["projects.blood", "playground.blood"] {
+        std.sys.Fs.remove("$dest/api/$name")?
+    }
+    for file in generated(template) {
+        let (name, body) = file
+        std.sys.write_text("$dest/api/$name", render(body, "api", port, "1500"))?
+    }
+}
+
+// Explicit --template asks the toolchain for the dependencies, so the workspace runs without a second step.
+priv fn pkg_fetch(dest: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = dest.clone()
+    cmd.timeout_ns = 300_000_000_000
+    std.sys.arg(mut cmd, "pkg")
+    std.sys.arg(mut cmd, "fetch")
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Some("blood pkg fetch could not run: $kind"),
+        std.sys.Nonzero { output } => {
+            let detail = if output.stderr.is_empty() { "blood pkg fetch failed." } else { output.stderr }
+            return .Some(detail)
+        },
+    }
+    if output.status == (.Code { code: 0 }) { .None } else { .Some("blood pkg fetch reported a non-zero status.") }
+}
+
+priv fn next_steps(dest: str, opts: Options, fetch: Option<str>) -> Vec<str> {
+    let port = std.text.show(port_of(opts.template))
+    let steps: Vec<str> = []
+    if opts.template != "rest" { steps.push("Next steps:") }
+    steps.push("  cd $dest")
+    match fetch {
+        .Some(warning) => {
+            steps.push("  blood pkg fetch  (automatic fetch failed: $warning)")
+        }
+        .None => if opts.template_given { steps.push("  dependencies fetched automatically by blood pkg fetch") }
+        else { steps.push("  blood pkg fetch") }
+    }
+    steps.push("  blood test")
+    steps.push("  blood run api.main")
+    if opts.template == "managed" {
+        steps.push("  curl -i http://127.0.0.1:$port/health/ready")
+        steps.push("  curl -s http://127.0.0.1:$port/health/live")
+        steps.push("  kill -TERM <pid> drains for 1500 ms, then exits 0")
+    } else {
+        steps.push("  curl -i http://127.0.0.1:$port/health")
+    }
+    if opts.template == "minimal" {
+        steps.push("  Minimal template: health only. Edit api/main.blood to add a route.")
+    } else if opts.template == "rest" {
+        steps.push("  POST /projects/7/preview stays 403 until application() supplies a verified guard.")
+    }
+    for name in opts.addons { steps.push("  Add-on $name: see DEVELOPMENT.md for the layer it installs.") }
+    steps
+}
+
+priv fn create(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, Invalid } {
     let opts = options(args)?
     let source = std.sys.Fs.resolve(opts.source)?
     let library = "$source/bloodline"
@@ -103,6 +321,7 @@ priv fn create(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.S
     std.sys.Fs.create_dir(dest)?
     errdefer { std.sys.Fs.remove_tree(dest) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("new: Could not clean up $path") } }
     copy_tree(starter, dest)?
+    write_generated(dest, opts.template)?
     let target = "$dest/bloodline"
     std.sys.Fs.create_dir(target)?
     for entry in std.sys.Fs.list(library)? {
@@ -117,7 +336,13 @@ priv fn create(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.S
     }
     let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve("$source/LICENSE")?, "$target/LICENSE")?
     let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve("$source/package.lock")?, "$dest/package.lock")?
-    "Created ${std.sys.Fs.resolve(dest)?} with a local snapshot of $library\n"
+    let resolved = std.sys.Fs.resolve(dest)?
+    let fetch: Option<str> = if opts.template_given { pkg_fetch(resolved.clone()) } else { .None }
+    let label = if opts.template_given { " (${opts.template})" } else { "" }
+    let message = "Created $resolved with a local snapshot of $library$label\n"
+    let lines: Vec<str> = []
+    for step in next_steps(resolved, opts, fetch) { lines.push("$step\n") }
+    "$message${std.text.join(lines, "")}"
 }
 
 pub fn main() -> u8 {
@@ -125,7 +350,13 @@ pub fn main() -> u8 {
         let args = std.os.args()
         for arg in args {
             if arg == "--help" || arg == "-h" {
-                std.sys.Stdio.write_out("Usage: bloodline-cli new DESTINATION [--source CHECKOUT] [--with ADDON]...\n") catch { std.sys.IoError { .. } => return 1 }
+                std.sys.Stdio.write_out("""
+Usage: bloodline-cli new DESTINATION [--template minimal|rest|managed] [--source CHECKOUT] [--with ADDON]...
+  --template rest      Starter REST workspace with a guarded projects slice (default)
+  --template minimal   Health-only app: /health on 127.0.0.1:18487, no guards or add-ons
+  --template managed   Drain-gated service on 127.0.0.1:18643: probes, shedding, SIGTERM
+An explicit --template also runs blood pkg fetch in the new workspace.
+""") catch { std.sys.IoError { .. } => return 1 }
                 return 0
             }
         }

@@ -1,0 +1,379 @@
+namespace critical
+
+priv fn reviewed(rows: str) -> bool { covered(rows, installed()) }
+
+priv fn test_actor(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: matched(req), resource: "i" })
+}
+
+// Verified identity with no action grant at all.
+priv fn unauthorized(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: .None, resource: "i" })
+}
+
+priv fn submit_only(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: .Some(.Submit), resource: "i" })
+}
+
+priv fn status_only(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: .Some(.Status), resource: "i" })
+}
+
+// Both actions granted for a resource the caller never named on the request.
+priv fn foreign_resource(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: matched(req), resource: "other" })
+}
+
+priv layer Fake(write: Decision, read: Decision): CommandStore {
+    fn apply(c: Command) -> Decision {
+        assert std.json.encode(c) == std.json.encode(cmd())
+        write
+    }
+    fn status(c: Command) -> Decision {
+        assert std.json.encode(c) == std.json.encode(cmd())
+        read
+    }
+}
+
+priv fn post_request() -> http.TestReq {
+    http.TestReq.post("/projects/i/archive").header("Idempotency-Key", "k").header("If-Match", "\"1\"")
+}
+
+priv fn status_request() -> http.TestReq {
+    http.TestReq.get("/projects/i/status").header("Idempotency-Key", "k").header("If-Match", "\"1\"")
+}
+
+test "command identity is supplied by the verifier and status never applies a command" {
+    provide { Fake(.Replayed, .Confirmed), CommandBackend, Commands(commands(test_actor)) } {
+        let res = http.call_req(post_request().header("X-Tenant", "other").header("X-Subject", "someone"))
+        assert res.status == 200
+        assert (res.body_text() ?? "") == "replayed"
+        let status = http.call_req(status_request())
+        assert status.status == 200
+        assert (status.body_text() ?? "") == "confirmed"
+    }
+}
+
+test "command responses separate stale versions, key conflicts and ambiguous outcomes" {
+    provide { Fake(.Stale, .Unknown), CommandBackend, Commands(commands(test_actor)) } {
+        assert http.call_req(post_request()).status == 412
+        let status = http.call_req(status_request())
+        assert status.status == 503
+        assert (status.body_text() ?? "") == "outcome_unknown"
+    }
+    provide { Fake(.Conflict, .Conflict), CommandBackend, Commands(commands(test_actor)) } {
+        assert http.call_req(post_request()).status == 409
+        assert http.call_req(status_request()).status == 409
+    }
+    provide { Fake(.Confirmed, .Applied), CommandBackend, Commands(commands(test_actor)) } {
+        assert http.call_req(post_request()).status == 500
+        assert http.call_req(status_request()).status == 500
+    }
+}
+
+test "authorization precedes replay and receipt lookup" {
+    provide { bloodline.Unconfigured, Commands(commands(unauthorized)) } {
+        assert http.call_req(post_request()).status == 403
+        assert http.call_req(status_request()).status == 403
+    }
+}
+
+test "commands require exactly one key and strong version with no body" {
+    provide { bloodline.Unconfigured, Commands(commands(test_actor)) } {
+        assert http.call_req(post_request().header("if-match", "\"1\"")).status == 422
+        assert http.call_req(status_request().header("IDEMPOTENCY-KEY", "k")).status == 422
+        assert http.call_req(post_request().body_text("extra")).status == 413
+        assert http.call_req(status_request().body_text("extra")).status == 413
+        assert http.call_req(http.TestReq.post("/projects/i/archive").header("Idempotency-Key", "k")).status == 422
+        assert http.call_req(http.TestReq.get("/projects/i/status").header("If-Match", "\"1\"")).status == 422
+    }
+}
+
+test "strong versions leave room for a signed increment" {
+    assert parse_version("\"9223372036854775806\"") == .Some(std.i64.MAX - 1)
+    for tag in ["1", "*", "W/\"1\"", "\"0\"", "\"01\"", "\"-1\"", "\"1\",\"2\"", "\"9223372036854775807\"", "\"99999999999999999999\""] {
+        assert parse_version(tag).is_none()
+    }
+}
+
+test "each action requires its own current grant for this resource" {
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(commands(submit_only)) } {
+        assert http.call_req(post_request()).status == 200
+        assert http.call_req(status_request()).status == 403
+    }
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(commands(status_only)) } {
+        assert http.call_req(post_request()).status == 403
+        assert http.call_req(status_request()).status == 200
+        assert http.call_req(status_request().header("Cookie", "sid=123")).status == 403
+    }
+    provide { bloodline.Unconfigured, Commands(commands(foreign_resource)) } {
+        assert http.call_req(post_request()).status == 403
+        assert http.call_req(status_request()).status == 403
+    }
+}
+
+// C4: every command reply is uncacheable, so a shared cache can never hold a
+// receipt, a denial or an outcome the caller has not resolved. One test per
+// stack: success needs the store, denial must stop before it, 503 is unknown.
+priv fn uncacheable(res: http.TestRes) {
+    assert res.header("Cache-Control") == .Some("no-store")
+    assert res.headers_all("cache-control").len() == 1
+    assert res.header("X-Content-Type-Options") == .Some("nosniff")
+}
+
+test "a protected command reply is uncacheable on success" {
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(commands(test_actor)) } {
+        let write = http.call_req(post_request())
+        assert write.status == 200
+        assert (write.body_text() ?? "") == "applied"
+        uncacheable(write)
+        let status = http.call_req(status_request())
+        assert status.status == 200
+        assert (status.body_text() ?? "") == "confirmed"
+        uncacheable(status)
+    }
+}
+
+test "a denial and an unknown outcome stay uncacheable and leak nothing" {
+    provide { bloodline.Unconfigured, Commands(commands(unauthorized)) } {
+        let write = http.call_req(post_request())
+        assert write.status == 403
+        assert (write.body_text() ?? "") == r#"{"error":"denied"}"#
+        uncacheable(write)
+        let status = http.call_req(status_request())
+        assert status.status == 403
+        assert (status.body_text() ?? "") == r#"{"error":"denied"}"#
+        uncacheable(status)
+    }
+    provide { Fake(.Unknown, .Unknown), CommandBackend, Commands(commands(test_actor)) } {
+        let write = http.call_req(post_request())
+        assert write.status == 503
+        assert (write.body_text() ?? "") == "outcome_unknown"
+        uncacheable(write)
+        let status = http.call_req(status_request())
+        assert status.status == 503
+        assert (status.body_text() ?? "") == "outcome_unknown"
+        uncacheable(status)
+    }
+}
+
+test "registration rejects extra mounts and changes in authorization" {
+    let site = commands(test_actor)
+    assert site.valid()
+    let rows = site.inventory()
+    assert !reviewed("${rows}GET /other health public hooks=0\n")
+    assert !reviewed("${rows}${rows}")
+    assert !reviewed(rows.replace("hooks=0", "hooks=1"))
+    assert !reviewed("GET /health health public hooks=0\n")
+}
+
+priv fn only_this_project(p: Principal, action: Action, resource: str) -> bool {
+    p.tenant == "t" && p.subject == "s" && action == .Submit && resource == "i"
+}
+
+priv fn trusted(req: http.Request) -> Identity { .Verified(Principal { tenant: "t", subject: "s" }) }
+priv fn outage(req: http.Request) -> Identity { .Unavailable }
+
+priv fn verified(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    authorize(req, trusted, only_this_project)
+}
+
+priv fn provider_down(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    authorize(req, outage, only_this_project)
+}
+
+test "current permission precedes replay and provider downtime never discloses a receipt" {
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(commands(verified)) } {
+        assert http.call_req(post_request()).status == 200
+        assert http.call_req(status_request()).status == 403
+    }
+    provide { Fake(.Replayed, .Confirmed), CommandBackend, Commands(commands(unauthorized)) } {
+        assert http.call_req(post_request()).status == 403
+    }
+    provide { Fake(.Replayed, .Confirmed), CommandBackend, Commands(commands(provider_down)) } {
+        let res = http.call_req(status_request().header("Authorization", "SENTINEL"))
+        assert res.status == 503
+        assert (res.body_text() ?? "") == "unavailable"
+        uncacheable(res)
+    }
+}
+
+test "production throttling stops before storage and releases admission permits" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, std.sys.Clock.Fixed,
+              Silent, Server(commands(verified), state) } {
+        for _ in 0..20 { assert charge(state, cmd(), true, bloodline.now_ms()) }
+        let denied = http.call_req(post_request())
+        assert denied.status == 429
+        uncacheable(denied)
+        assert state.capacity.active() == 0
+        assert state.capacity.enter(0) == .Running
+        assert http.call_req(post_request()).status == 503
+        state.capacity.leave(0)
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "different routes cannot share an operation ID or reuse the public health name" {
+    assert !distinct_names("archiveProject", "archiveProject")
+    assert !distinct_names("health", "commandStatus")
+    assert !distinct_names("project.archive", "")
+    assert distinct_names("project.archive", "project.receipt.read")
+}
+
+test "unsupported credential shapes are rejected before the provider" {
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(commands(provider_down)) } {
+        assert http.call_req(post_request().header("Cookie", "sid=x")).status == 403
+        assert http.call_req(post_request().header("Authorization", "a").header("authorization", "b")).status == 403
+        assert http.call_req(post_request().header("Authorization", "a")).status == 503
+    }
+}
+
+test "payload and live policy modes require capabilities beyond the v1 mapping" {
+    let payload = route(.Submit)
+    payload.body_limit = 1
+    assert !supported(payload)
+    let resource = route(.Status)
+    resource.live_acl = true
+    assert !supported(resource)
+    assert supported(route(.Submit))
+}
+
+priv fn pair_fixture(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>) -> Site {
+    mount(verify, [.Submit, .Status, .Restore, .RestoreStatus])
+}
+
+priv fn restore_request() -> http.TestReq {
+    http.TestReq.post("/projects/i/restore").header("Idempotency-Key", "k").header("If-Match", "\"1\"")
+}
+
+test "two POST operations use independent grants and receipt namespaces" {
+    assert !commands(test_actor).inventory().contains("restore")
+    assert pair_fixture(test_actor).inventory().contains("/projects/{id}/restore")
+    provide { Fake(.Applied, .Confirmed), CommandBackend, Commands(pair_fixture(verified)) } {
+        assert http.call_req(post_request()).status == 200
+        assert http.call_req(restore_request()).status == 403
+    }
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed,
+              TestWindow(false), BormStore, CommandBackend, Commands(pair_fixture(test_actor)) } {
+        for _ in 0..8 { sql.RecorderCtrl.push_exec(1) }
+        assert http.call_req(post_request().header("X-Operation", "project.restore")).status == 200
+        assert http.call_req(restore_request().header("X-Operation", "project.archive")).status == 200
+        let writes: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .TxExec { tx_id: _, sql: _, params: values } {
+                if writes == 0 { assert values[2] == sql.text("project.archive") }
+                if writes == 4 { assert values[2] == sql.text("project.restore") }
+                if writes == 1 { assert values[0] == sql.bool(true) }
+                if writes == 5 { assert values[0] == sql.bool(false) }
+                writes += 1
+            }
+        }
+        assert writes == 8
+    }
+}
+
+priv layer RedactionProbe(tally: std.sync.Shared<std.sync.Atomic<u64>>): Observer {
+    fn record(event: Observation) {
+        let index = std.sync.Shared.with(tally, { n => n.fetch_add(1, .Relaxed) })
+        let expected = match index {
+            0 => r#"{"operation_id":"archiveProject","status":403}"#,
+            1 => r#"{"operation_id":"archiveProject","status":503}"#,
+            2 => r#"{"operation_id":"archiveProject","status":200}"#,
+            3 => r#"{"operation_id":"unmatched","status":404}"#,
+            4 => r#"{"operation_id":"health","status":200}"#,
+            5 => r#"{"operation_id":"archiveProject","status":429}"#,
+            _ => "",
+        }
+        assert std.json.encode(event) == expected
+    }
+}
+
+test "production observations contain only registered names and bounded statuses" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    let tally = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move tally)
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, std.sys.Clock.Fixed,
+              RedactionProbe(tally), Server(commands(verified), state) } {
+        let res = http.call_req(http.TestReq.post("/projects/SENTINEL/archive")
+            .header("Authorization","SENTINEL").header("Idempotency-Key","SENTINEL").header("If-Match","\"1\""))
+        assert res.status == 403
+        assert !(res.body_text() ?? "").contains("SENTINEL")
+        assert state.capacity.enter(0) == .Running
+        let busy = http.call_req(post_request().header("Authorization","SENTINEL"))
+        state.capacity.leave(0)
+        assert busy.status == 503
+        uncacheable(busy)
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        let accepted = http.call_req(post_request().header("Authorization","SENTINEL"))
+        assert accepted.status == 200
+        assert (accepted.body_text() ?? "") == "applied"
+        uncacheable(accepted)
+        assert http.call_req(http.TestReq.get("/projects/SENTINEL/other")).status == 404
+        assert http.call_req(http.TestReq.get("/health")).status == 200
+        for _ in 0..19 { assert charge(state, cmd(), true, bloodline.now_ms()) }
+        assert http.call_req(post_request().header("X-Request-Id", "SENTINEL")).status == 429
+        assert std.sync.Shared.with(tally, { n => n.load(.Relaxed) }) == 6
+    }
+}
+
+test "issuer aliases with separators cannot collide with subject suffixes" {
+    let .Verified(a) = federated("t", "one:two", "three") else { fail sql.Error.Usage }
+    let .Verified(b) = federated("t", "one", "two:three") else { fail sql.Error.Usage }
+    assert a.subject != b.subject
+    assert federated("t", "", "three") is .Denied
+}
+
+test "receipt reads bind the matched operation and never mutate" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed,
+              TestWindow(false), BormStore, CommandBackend, Commands(pair_fixture(test_actor)) } {
+        sql.RecorderCtrl.push_rows(saved("i", 1))
+        let res = http.call_req(http.TestReq.get("/projects/i/restore/status")
+            .header("Idempotency-Key","k").header("If-Match","\"1\""))
+        assert res.status == 200 && (res.body_text() ?? "") == "confirmed"
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 4
+        if calls[2] is .TxQuery { params: values, .. } {
+            assert values[2] == sql.text("project.restore")
+        } else { assert false }
+    }
+}
+
+test "the anonymous probe budget cannot spend status quota" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, std.sys.Clock.Fixed,
+              Silent, Server(commands(test_actor), state) } {
+        for _ in 0..600 { assert state.admit_health(bloodline.now_ms()) }
+        let refused = http.call_req(http.TestReq.get("/health"))
+        assert refused.status == 503 && (refused.body_text() ?? "") == "unavailable"
+        assert sql.RecorderCtrl.call_count() == 0
+        sql.RecorderCtrl.push_rows(saved("i", 1))
+        assert http.call_req(status_request()).status == 200
+        assert state.capacity.active() == 0 && state.probes.active() == 0
+    }
+}
+
+test "equivalent parameterized routes are caught as one shape" {
+    assert equivalent("/{a}/x", "/{b}/x")
+    assert equivalent("/{id}/restore", "/{id}/restore")
+    assert !equivalent("/{id}/restore", "/{id}/status")
+    assert !equivalent("/{id}/x", "/id/x")
+    assert !equivalent("/{id}", "/{id}/x")
+    assert !equivalent("/{id}x", "/{id}/x")
+    assert !equivalent("/{id}/{sub}", "/{id}/{sub}/{tail}")
+}
+
+test "registration requires complete operation pairs and the declared resource capture" {
+    assert !mount(test_actor, [.Status]).valid()
+    assert !mount(test_actor, [.Submit, .Status, .Status]).valid()
+    let missing = route(.Submit)
+    missing.resource = "other"
+    assert !supported(missing)
+    let misplaced = route(.Submit)
+    misplaced.lane = LANE_STATUS
+    assert !supported(misplaced)
+    assert operation_archived("project.rename").is_none()
+}

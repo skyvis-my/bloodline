@@ -28,6 +28,11 @@ pub fn Commands.command<C>(move set: Commands<C>, move spec: CommandSpec,
     move set
 }
 
+pub fn Commands.require<C>(move set: Commands<C>, check: fn(http.Request, C) -> Result<(), Fault>) -> Commands<C> {
+    set.chain.policy.checks.push(check)
+    move set
+}
+
 pub fn Commands.after<C>(move set: Commands<C>, hook: fn(mut http.Response) -> ()) -> Commands<C> {
     set.chain.policy.hooks.push(hook)
     move set
@@ -42,6 +47,17 @@ pub fn Commands.limit_body<C>(move set: Commands<C>, limit: u64) -> Commands<C> 
 pub fn Commands.versioned<C>(move set: Commands<C>) -> Commands<C> {
     set.chain.policy.versioned = true
     move set
+}
+
+/// Register a revision action. The whole set requires If-Match and Idempotency-Key.
+/// The action permit runs before validation of its data.
+pub fn Commands.revise<C>(move set: Commands<C>, move action: str, move input: Shape,
+    permit: fn(http.Request, C) -> Result<(), Fault>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    let output = Shape.new().uint("revision", 1, std.u64.MAX)
+    let spec = CommandSpec { action: move action, input: move input, output: .Some(move output) }
+    let opened = Commands.versioned(move set)
+    Commands.command(move opened, move spec, permit, run)
 }
 
 pub fn Commands.finish<C>(move set: Commands<C>) -> Feature<C> {
@@ -70,13 +86,17 @@ priv fn run_command<C>(policy: Policy<C>, req: http.Request, ctx: C, mut selecte
         return .Ok(problem(415, "content_type", "Expected JSON.").json())
     }
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return .Err(.Invalid)
-    let env = parse_command(raw)?
+    let doc = std.json.Doc.parse_with(raw, ENVELOPE_PARSE) ?? return .Err(.Invalid)
+    let root = doc.root()
+    let env = command_root(root)?
     for i in 0..policy.operations.len() {
         let op = policy.operations[i]
         if op.spec.action != env.action { continue }
         let permit = op.permit
         if permit(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
-        op.spec.input.validate(env.data)?
+        if op.spec.input.void { return .Err(.Invalid) }
+        let data = root.get("data") ?? return .Err(.Invalid)
+        scan(op.spec.input, data, "")?
         if policy.versioned {
             if if_match(req) is .Err(reason) { return .Ok(revision_problem(reason)) }
             let .Some(key) = unique_header(req, "idempotency-key") else { return .Err(.Invalid) }
@@ -85,14 +105,14 @@ priv fn run_command<C>(policy: Policy<C>, req: http.Request, ctx: C, mut selecte
         selected = .Some(i)
         let run = op.run
         let decision = run(req, ctx, env).clone()?
-        match decision {
+        match move decision {
             .Revise(scope) => {
                 if !policy.versioned { return .Err(.Internal) }
                 return Backend.execute(scope.key(env.action)?, req)
             },
             .Reply(res) => {
                 if policy.versioned { return .Err(.Internal) }
-                return .Ok(res.clone())
+                return .Ok(move res)
             },
             .Service(key) => {
                 if policy.versioned { return .Err(.Internal) }
@@ -124,9 +144,14 @@ pub struct CommandScope {
 }
 
 pub fn CommandScope.key(scope: CommandScope, action: str) -> Result<str, Fault> {
-    if scope.tenant.trim().is_empty() || scope.actor.trim().is_empty() ||
-        scope.resource.trim().is_empty() || action.trim().is_empty() { return .Err(.Denied) }
+    // `trim_view` lends the same ASCII-trimmed bytes `trim` copies, and a blank field has an
+    // empty view whatever it holds, so no scope string is allocated just to be refused.
+    if scope.tenant.trim_view().len() == 0 || scope.actor.trim_view().len() == 0 ||
+        scope.resource.trim_view().len() == 0 || action.trim_view().len() == 0 { return .Err(.Denied) }
     let identity = std.json.encode(scope)
     identity.push(std.json.encode(action))
-    .Ok(std.enc.hex_32(std.hash.blake3(std.bytes.of_str(identity))))
+    // The hash reads the identity where it lies: copying it to a fresh `Vec<u8>` first would be
+    // one more allocation and one more pass over the same bytes per command.
+    let bytes: [u8] = identity
+    .Ok(std.enc.hex_32(std.hash.blake3(bytes)))
 }

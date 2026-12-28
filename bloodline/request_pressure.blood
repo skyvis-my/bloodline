@@ -1,0 +1,155 @@
+namespace bloodline
+
+// Host usage saturates at 100, so a multicore total reads as full load.
+priv const IDLE_BAND: u64 = 60
+priv const SHED_BAND: u64 = 75
+priv const CRIT_BAND: u64 = 92
+
+priv const LAG_SHED_MS: u64 = 200
+priv const LAG_CRIT_MS: u64 = 800
+priv const P99_SHED_MS: u64 = 400
+priv const P99_CRIT_MS: u64 = 1600
+
+// A queue this deep is critical however idle the host looks. Shorter than this
+// it only counts when every admitted slot is already busy.
+priv const QUEUE_FLOOR: u64 = 32
+
+// Shed once this many hot samples have piled up, and move one step per this
+// many clean samples. Each counter is capped by its own threshold.
+priv const BUSY_HOLD: u64 = 2
+priv const CLEAR_HOLD: u64 = 4
+
+// Recovery takes sixteenths of the ceiling, then thirty-seconds for the last
+// quarter, so the limit lands on the ceiling instead of ringing around it.
+priv const COARSE_DIVISOR: u64 = 16
+priv const FINE_DIVISOR: u64 = 32
+
+/// How far one sample sits past the shed bands. A queue is judged against the
+/// live limit, so it means something at every point in the range.
+@derive(Copy)
+priv enum Backlog {
+    /// Nothing is waiting, or slots are free even though something is.
+    Free,
+    /// Requests are waiting while every admitted slot is busy.
+    Bound,
+    /// The queue has grown as deep as the live budget.
+    Deep,
+}
+
+/// What one sample says about the process. `Held` is the dead band between the
+/// recovery and shed thresholds: it takes no action of its own.
+@derive(Copy)
+priv enum Load {
+    /// Everything is comfortably inside every band.
+    Relaxed,
+    /// Between the recovery and shed thresholds.
+    Held,
+    /// Past a shed threshold but not yet critical.
+    Rising,
+    /// Past a critical threshold, or a queue as deep as the limit.
+    Critical,
+}
+
+priv fn percent(value: u64) -> u64 { std.num.min(100, value) }
+
+priv fn backlog_of(queued: u64, inflight: u64, limit: u64) -> Backlog {
+    if queued > 0 && queued >= std.num.max(QUEUE_FLOOR, limit) { return .Deep }
+    if queued > 0 && inflight >= limit { return .Bound }
+    .Free
+}
+
+priv fn classify(limit: u64, cpu_pct: u64, memory_pct: u64, lag_ms: u64, inflight: u64, queued: u64, p99_ms: u64) -> Load {
+    let hot = std.num.max(percent(cpu_pct), percent(memory_pct))
+    // Parked tickets cannot drain while the gate is shut. Permit a
+    // recovery probe when the host is healthy again, even with a backlog.
+    let queue = if limit == 0 { Backlog.Free } else { backlog_of(queued, inflight, limit) }
+    if hot >= CRIT_BAND || lag_ms >= LAG_CRIT_MS || p99_ms >= P99_CRIT_MS || queue is .Deep { return .Critical }
+    if hot >= SHED_BAND || lag_ms >= LAG_SHED_MS || p99_ms >= P99_SHED_MS || queue is .Bound { return .Rising }
+    if hot < IDLE_BAND && lag_ms < LAG_SHED_MS && p99_ms < P99_SHED_MS && (queued == 0 || limit == 0) { return .Relaxed }
+    .Held
+}
+
+/// Take a quarter off, keeping at least one slot. Ordinary pressure never
+/// closes the gate on its own; only a critical sample does.
+priv fn trim(mut p: RequestPressure) {
+    if p.limit == 0 { return }
+    p.limit = std.num.max(1, p.limit - std.num.max(1, p.limit / 4))
+}
+
+/// Halve at once. The last slot goes to zero, so sustained overload empties
+/// the gate rather than holding a single request that cannot finish in time.
+priv fn collapse(mut p: RequestPressure) { p.limit = p.limit / 2 }
+
+/// Raise the limit by one recovery step, never past the ceiling.
+priv fn recover(mut p: RequestPressure) {
+    if p.limit >= p.ceiling { return }
+    let near = p.limit >= p.ceiling - p.ceiling / 4
+    let step = if near { p.ceiling / FINE_DIVISOR } else { p.ceiling / COARSE_DIVISOR }
+    p.limit += std.num.min(p.ceiling - p.limit, std.num.max(1, step))
+}
+
+/// Adaptive ceiling on concurrently admitted requests, updated from samples
+/// instead of a fixed budget. The controller is pure arithmetic: no clock, no
+/// random choice, no allocation, and no capability, so the same sample sequence
+/// always produces the same limits in a test and in production.
+///
+/// A sample is scored against host usage, scheduler lag, tail latency and the
+/// queue it would have to absorb, then lands in one of four bands. Shedding is
+/// conservative in three ways: it needs `BUSY_HOLD` consecutive hot samples
+/// before the first cut, it halves immediately on a critical sample, and it
+/// never closes the gate below one slot for ordinary pressure. Recovery is
+/// slower still, one step per `CLEAR_HOLD` consecutive clean samples, and a
+/// single sample back in the dead band restarts that streak. The band between
+/// the recovery and shed thresholds is therefore deliberate: a process sitting
+/// at 70% keeps the limit it already has rather than hunting.
+@derive(Copy)
+pub struct RequestPressure {
+    priv ceiling: u64,
+    priv limit: u64,
+    priv rising: u64 = 0,
+    priv clear: u64 = 0,
+}
+
+/// A controller that starts wide open at `max`. Zero admits nothing: the limit
+/// cannot rise on its own above a zero ceiling, so the gate stays shut.
+pub fn request_pressure(max: u64) -> RequestPressure {
+    RequestPressure { ceiling: max, limit: max }
+}
+
+/// The largest number of requests to admit right now. Callers hold the
+/// difference between this and their own ceiling as shed capacity.
+pub fn RequestPressure.limit(p: RequestPressure) -> u64 { p.limit }
+
+/// Feed one sample and return the limit it implies, which is also readable
+/// later with `limit`. Percentages are of total capacity and clamp at 100;
+/// `lag_ms` is scheduler or loop lag and `p99_ms` the tail request latency,
+/// both in milliseconds; `inflight` is the count already admitted and `queued`
+/// the requests waiting behind it.
+pub fn RequestPressure.sample(mut p: RequestPressure, cpu_pct: u64, memory_pct: u64, lag_ms: u64,
+    inflight: u64, queued: u64, p99_ms: u64) -> u64 {
+    match classify(p.limit, cpu_pct, memory_pct, lag_ms, inflight, queued, p99_ms) {
+        .Relaxed => {
+            p.rising = 0
+            p.clear += 1
+            if p.clear >= CLEAR_HOLD {
+                recover(mut p)
+                p.clear = 0
+            }
+        }
+        .Held => { p.clear = 0; p.rising = 0 }
+        .Rising => {
+            p.clear = 0
+            p.rising += 1
+            if p.rising >= BUSY_HOLD {
+                trim(mut p)
+                p.rising = 0
+            }
+        }
+        .Critical => {
+            p.clear = 0
+            p.rising = 0
+            collapse(mut p)
+        }
+    }
+    p.limit
+}

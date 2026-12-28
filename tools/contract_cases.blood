@@ -11,6 +11,8 @@ priv const BEYOND_U64: str = "18446744073709551616"
 priv const UNDERIVABLE: str = "the document describes no body for this refusal, so the vector asserts the status and the protective headers only"
 priv const OPEN_OBJECT: str = "the object schema does not set additionalProperties:false, so an undeclared member is contract-permitted"
 priv const OPEN_VECTOR: str = "additionalProperties is not false, so an undeclared member is contract-permitted; the vector asserts the absence of a 4xx rather than any specific success shape"
+priv const BOUNDARY_VALID: str = "the body sits on the declared boundary and breaks no other constraint the document states, so the vector asserts the absence of a 4xx rather than any specific success shape"
+priv const TEXT_FILLER_CAP: u64 = 1024
 
 priv struct DocumentError { pub message: str }
 
@@ -91,8 +93,11 @@ pub struct Payload {
 priv struct Field {
     pub name: str
     pub integer: bool
+    pub text: bool
     pub minimum: Option<str>
     pub maximum: Option<str>
+    pub min_length: Option<str>
+    pub max_length: Option<str>
     pub pointer: str
 }
 
@@ -139,6 +144,7 @@ priv struct Spec {
     pub where_at: str
     pub headers: Option<Vec<Header>> = .None
     pub status: u64 = 422
+    pub advisory: Option<str> = .None
 }
 
 priv struct Fault {
@@ -206,12 +212,15 @@ priv fn schema_fields(schema: std.json.Value, pointer: str, label: str, mut warn
         } else {
             let kind = prop(node, "type")
             let integer = (kind.as_str() ?? "") == "integer" || strings(kind).contains("integer")
+            let text = (kind.as_str() ?? "") == "string" || strings(kind).contains("string")
             let minimum = limit(node, "minimum", name, mut warnings)
             let maximum = limit(node, "maximum", name, mut warnings)
+            let min_length = limit(node, "minLength", name, mut warnings)
+            let max_length = limit(node, "maxLength", name, mut warnings)
             if !integer {
-                warning(mut warnings, "$label required member $name is not an integer; bounds cases are omitted")
+                warning(mut warnings, "$label required member $name is not an integer; integer bounds cases are omitted")
             }
-            fields.push(Field { name: name.clone(), integer, minimum, maximum, pointer: "$pointer/properties/${token(name)}" })
+            fields.push(Field { name: name.clone(), integer, text, minimum, maximum, min_length, max_length, pointer: "$pointer/properties/${token(name)}" })
         }
     }
     fields
@@ -486,7 +495,9 @@ priv fn record(mut cases: Vec<Case>, op: Operation, spec: Spec) {
         403 => std.json.Value.parse(r#"{"error":"denied"}"#) ?? .Null
         _ => .Null
     }
-    let advisory: Option<str> = if !penalty {
+    let advisory: Option<str> = if spec.advisory.is_some() {
+        spec.advisory.clone()
+    } else if !penalty {
         .Some(OPEN_VECTOR.clone())
     } else if error.is_null() {
         .Some(UNDERIVABLE.clone())
@@ -713,6 +724,100 @@ priv fn field_bounds(mut cases: Vec<Case>, op: Operation, field: Field, variant:
     }
 }
 
+priv fn filler(len: u64) -> str {
+    let out = ""
+    for _ in 0..len { out.push("x") }
+    out
+}
+
+priv fn bound_length(field: Field, bound: Option<str>, key: str, mut warnings: Vec<str>) -> Option<u64> {
+    let .Some(text) = bound else { return .None }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    if value.is_none() {
+        warning(mut warnings, "member ${field.pointer} declares a $key that is not a non-negative integer; that bound is not derivable")
+        return .None
+    }
+    value
+}
+
+priv fn boundary_value(field: Field) -> str {
+    if !field.text { return member_value(field) }
+    let len: u64 = 1
+    if field.min_length is .Some(text) {
+        len = std.num.max(std.num.parse_u64(text) ?? 1, 1)
+    }
+    if field.max_length is .Some(text) { len = std.num.min(len, std.num.parse_u64(text) ?? len) }
+    json_quote(filler(std.num.clamp(len, 0, TEXT_FILLER_CAP)))
+}
+
+priv fn boundary_body(fields: Vec<Field>, target: Field, value: str) -> str {
+    let members: Vec<str> = []
+    for field in fields {
+        let item = if field.name == target.name { value.clone() } else { boundary_value(field) }
+        members.push("${json_quote(field.name)}:$item")
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+priv fn boundary_case(mut cases: Vec<Case>, op: Operation, field: Field, variant: Option<Variant>, kind: str, summary: str, value: str, key: str, status: u64) {
+    let at = "${field.pointer}/$key"
+    if variant is .Some(branch) {
+        let data = boundary_body(branch.fields, field, value)
+        record(mut cases, op, Spec {
+            category: "bounds", kind: "variant_$kind", summary: "Action ${branch.tag} carries member ${field.name} $summary",
+            body: .Some(envelope(branch.tag, data)), where_at: at, status, advisory: if status < 400 { .Some(BOUNDARY_VALID.clone()) } else { .None }
+        })
+    } else {
+        record(mut cases, op, Spec {
+            category: "bounds", kind: kind.clone(), summary: "Member ${field.name} $summary",
+            body: .Some(boundary_body(op.fields, field, value)), where_at: at, status,
+            advisory: if status < 400 { .Some(BOUNDARY_VALID.clone()) } else { .None }
+        })
+    }
+}
+
+priv fn boundary_cases(mut cases: Vec<Case>, op: Operation, field: Field, variant: Option<Variant>, mut warnings: Vec<str>) {
+    if field.integer {
+        if field.minimum is .Some(low) {
+            boundary_case(mut cases, op, field, variant, "at_minimum", "equals the declared minimum ($low)", low.clone(), "minimum", 200)
+        }
+        if field.maximum is .Some(high) {
+            let low = field.minimum.clone() ?? ""
+            if low != high {
+                boundary_case(mut cases, op, field, variant, "at_maximum", "equals the declared maximum ($high)", high.clone(), "maximum", 200)
+            }
+        }
+        return
+    }
+    if !field.text { return }
+    let minimum = bound_length(field, field.min_length, "minLength", mut warnings)
+    let maximum = bound_length(field, field.max_length, "maxLength", mut warnings)
+    if minimum is .Some(len) {
+        if len == 0 {
+            warning(mut warnings, "member ${field.pointer} declares a minimum length of 0; no shorter string exists, so no below vector is derived")
+        } else if len > TEXT_FILLER_CAP {
+            warning(mut warnings, "member ${field.pointer} declares a minimum length of $len; samples are capped at $TEXT_FILLER_CAP characters, so no length vector is derived")
+        } else {
+            boundary_case(mut cases, op, field, variant, "at_min_length", "has the declared minimum length ($len)", json_quote(filler(len)), "minLength", 200)
+            boundary_case(mut cases, op, field, variant, "below_min_length", "is one character shorter than the declared minimum length ($len)", json_quote(filler(len - 1)), "minLength", 422)
+        }
+    }
+    if maximum is .Some(len) {
+        if len > TEXT_FILLER_CAP {
+            warning(mut warnings, "member ${field.pointer} declares a maximum length of $len; samples are capped at $TEXT_FILLER_CAP characters, so no length vector is derived")
+            return
+        }
+        if minimum != .Some(len) {
+            boundary_case(mut cases, op, field, variant, "at_max_length", "has the declared maximum length ($len)", json_quote(filler(len)), "maxLength", 200)
+        }
+        if len + 1 > TEXT_FILLER_CAP {
+            warning(mut warnings, "member ${field.pointer} declares a maximum length of $len; samples are capped at $TEXT_FILLER_CAP characters, so the over-length vector is not derived")
+        } else {
+            boundary_case(mut cases, op, field, variant, "above_max_length", "is one character longer than the declared maximum length ($len)", json_quote(filler(len + 1)), "maxLength", 422)
+        }
+    }
+}
+
 priv fn extra_cases(mut cases: Vec<Case>, op: Operation) {
     for variant in op.variants {
         let data = object_body(variant.fields)
@@ -809,7 +914,7 @@ priv fn kind_rank(category: str, kind: str) -> u64 {
     let order = match category {
         "required" => "omit_required_member unknown_member_instead_of_required command_action_omitted command_data_omitted command_no_branch_selected"
         "malformed" => "member_type_string member_type_boolean member_type_null member_type_decimal member_beyond_u64 member_duplicate_key member_escaped_alias root_array root_null root_number root_string root_boolean truncated_json trailing_tokens empty_body media_type_text_plain media_type_lookalike media_type_missing command_action_type command_action_spacing command_action_overlong command_action_unknown command_action_duplicate command_action_escaped_alias command_data_type command_no_inventory variant_member_type variant_duplicate_key header_if_match_missing header_if_match_weak header_if_match_unquoted header_if_match_wildcard header_if_match_list header_if_match_padded header_if_match_overflow header_if_match_empty header_idempotency_missing header_idempotency_empty header_idempotency_spacing header_idempotency_del header_idempotency_non_ascii header_idempotency_overlong envelope_precedes_revision"
-        "bounds" => "below_minimum above_maximum far_above_maximum variant_below_minimum variant_above_maximum variant_far_above_maximum"
+        "bounds" => "below_minimum above_maximum far_above_maximum variant_below_minimum variant_above_maximum variant_far_above_maximum at_minimum at_maximum variant_at_minimum variant_at_maximum at_min_length at_max_length below_min_length above_max_length variant_at_min_length variant_at_max_length variant_below_min_length variant_above_max_length"
         "extra" => "undeclared_member_closed undeclared_member_open undeclared_member_envelope undeclared_member_variant"
         "denial" => "anonymous_denial anonymous_denial_precedes_validation"
         _ => ""
@@ -860,7 +965,7 @@ pub fn load_document(text: str) -> std.json.Value fails { DocumentError } {
     doc
 }
 
-pub fn build_cases(doc: std.json.Value, categories: Option<Vec<str>> = .None) -> Payload fails { DocumentError } {
+pub fn build_cases(doc: std.json.Value, categories: Option<Vec<str>> = .None, boundaries: bool = false) -> Payload fails { DocumentError } {
     let wanted = categories.clone() ?? ["required", "malformed", "bounds", "extra", "denial"]
     let unknown: Vec<str> = []
     for category in wanted {
@@ -897,9 +1002,15 @@ pub fn build_cases(doc: std.json.Value, categories: Option<Vec<str>> = .None) ->
                     }
                     if wanted.contains("bounds") {
                         for branch in op.variants {
-                            for field in branch.fields { field_bounds(mut cases, op, field, .Some(branch.clone()), mut warnings) }
+                            for field in branch.fields {
+                                field_bounds(mut cases, op, field, .Some(branch.clone()), mut warnings)
+                                if boundaries { boundary_cases(mut cases, op, field, .Some(branch.clone()), mut warnings) }
+                            }
                         }
-                        for field in op.fields { field_bounds(mut cases, op, field, .None, mut warnings) }
+                        for field in op.fields {
+                            field_bounds(mut cases, op, field, .None, mut warnings)
+                            if boundaries { boundary_cases(mut cases, op, field, .None, mut warnings) }
+                        }
                     }
                     if wanted.contains("extra") { extra_cases(mut cases, op) }
                 } else if wanted.contains("malformed") {
@@ -907,6 +1018,15 @@ pub fn build_cases(doc: std.json.Value, categories: Option<Vec<str>> = .None) ->
                 }
             }
         }
+    }
+    if boundaries {
+        let seen = Set.new<str>()
+        let unique: Vec<Case> = []
+        for entry in cases {
+            let id = "${entry.id}|${entry.provenance.pointer}|${entry.summary}"
+            if seen.insert(move id) { unique.push(entry.clone()) }
+        }
+        cases = unique
     }
     if advertises_413 {
         warning(mut warnings, "advertised 413 responses cannot be turned into vectors: the document publishes no body-size limit")
@@ -974,12 +1094,13 @@ priv struct Args {
     pub output: Option<str> = .None
     pub format: str = "json"
     pub categories: Vec<str> = []
+    pub boundaries: bool = false
     pub indent: u64 = 2
     pub quiet: bool = false
     pub help: bool = false
 }
 
-priv const HELP: str = "Usage: contract_cases [document] [--out PATH] [--format json|jsonl|md] [--category NAME] [--indent N] [--quiet]\n\nGenerate deterministic OpenAPI 3.1 validation vectors. Use - or omit document to read stdin. Offline only: no requests are sent.\n"
+priv const HELP: str = "Usage: contract_cases [document] [--out PATH] [--format json|jsonl|md] [--category NAME] [--boundaries] [--indent N] [--quiet]\n\nGenerate deterministic OpenAPI 3.1 validation vectors. Use - or omit document to read stdin. Offline only: no requests are sent. With --boundaries, also derive the in-range boundary vectors for integer minimum/maximum and text minLength/maxLength constraints, plus the out-of-range vectors text constraints need; cases already derived without the flag are dropped.\n"
 
 priv fn read_args(args: Vec<str>) -> Args fails { DocumentError } {
     let out = Args {}
@@ -996,6 +1117,8 @@ priv fn read_args(args: Vec<str>) -> Args fails { DocumentError } {
             flags = false
         } else if flags && arg == "--quiet" {
             out.quiet = true
+        } else if flags && arg == "--boundaries" {
+            out.boundaries = true
         } else if flags && arg.starts_with("--") {
             let split = arg.find("=") ?? arg.len()
             let flag = arg[0..split]
@@ -1047,7 +1170,7 @@ priv fn output(path: Option<str>, text: str) needs { std.sys.Fs, std.sys.Stdio }
 priv fn generate(args: Args, text: str) -> Payload fails { DocumentError } {
     let doc = load_document(text)?
     let wanted: Option<Vec<str>> = if args.categories.is_empty() { .None } else { .Some(args.categories.clone()) }
-    let payload = build_cases(doc, wanted)?
+    let payload = build_cases(doc, wanted, args.boundaries)?
     if args.document != "-" { payload.source = .Some(args.document.clone()) }
     payload
 }

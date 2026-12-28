@@ -41,9 +41,17 @@ priv struct Context {
 priv const HELP: str = """
 Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
 
-  new DESTINATION               Create a standalone workspace
+  new DESTINATION [--template minimal|rest|managed]
+  new DESTINATION (--with borm | --profile high-pressure [--critical]) [--db postgres]
+  client generate|check --lang typescript|blood [--out FILE]
+  check [--strict] [--json]     Review application contracts
+  feedback OUTPUT [--rounds N]  Benchmark focused check and test edits
+  dev --fast | --reload [--hot | --resident | --logic (resident fixtures)] | --playground
+  add resource NAME --field SPEC [--guard member]
+  inspect METHOD PATH --trace --fixture owner|anonymous [--body JSON]
+  test --contracts --execute [--boundaries] [--base URL] [--fixture FILE]
   dev [ARGS]                    Run the development loop
-  add KIND NAMES                Scaffold a feature, route, slice, or command
+  add KIND NAMES                Scaffold a feature, route, resource, slice, or command
   doctor [--full]               Check the compiler, workspace, entry points, and ports
   routes [SLICE] [--explain]    Print registered routes
   inspect [SLICE | METHOD PATH] Inspect a slice or resolve an HTTP route
@@ -99,14 +107,16 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
                 break
             }
             if !includes(["new", "addons", "dev", "add", "doctor", "routes", "openapi", "inspect",
-                 "policy", "size", "model", "test", "bench"], part) {
+                 "policy", "size", "model", "test", "bench", "client", "check", "feedback"], part) {
                 fail .Usage { message: "Unknown command $part. Run bloodline-cli --help." }
             }
             config.verb = part.clone()
             continue
         }
         let verb = config.verb
-        if verb == "size" || verb == "model" {
+        if includes(["size", "model", "client", "check", "feedback"], verb) ||
+            (verb == "add" && config.words.get_cloned(0) == .Some("resource")) ||
+            (verb == "test" && config.contracts && (part == "--execute" || config.forward.contains("--execute"))) {
             config.forward.push(part.clone())
             continue
         }
@@ -131,7 +141,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
         let option = (part.split("="))[0]
         if (verb == "bench" && option == "--out") ||
             (verb == "policy" && option == "--allowlist") ||
-            (verb == "new" && includes(["--source", "--with"], option)) {
+            (verb == "new" && includes(["--source", "--with", "--template"], option)) {
             let value = if part.len() > option.len() {
                 part[option.len() + 1..part.len()].clone()
             } else {
@@ -145,6 +155,10 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
                 "--out" => { config.out = value },
                 "--allowlist" => { config.allowlist = value },
                 "--source" => { config.source = value },
+                "--template" => {
+                    config.forward.push("--template")
+                    config.forward.push(value.clone())
+                },
                 _ => { config.addons.push(move value) },
             }
             continue
@@ -158,8 +172,8 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
         if !part.starts_with("-") && config.words.len() < capacity {
             config.words.push(part.clone())
             if verb == "add" && config.words.len() == 1 &&
-                !includes(["feature", "route", "slice", "command"], part) {
-                fail .Usage { message: "add expects feature, route, slice, or command." }
+                !includes(["feature", "route", "slice", "command", "resource"], part) {
+                fail .Usage { message: "add expects feature, route, resource, slice, or command." }
             }
             if verb == "openapi" && config.words.len() == 1 && part != "diff" {
                 fail .Usage { message: "openapi expects diff or no arguments." }
@@ -182,7 +196,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
             fail .Usage { message: "new requires a destination directory." }
         }
         if config.verb == "add" && config.words.is_empty() {
-            fail .Usage { message: "add expects feature, route, slice, or command." }
+            fail .Usage { message: "add expects feature, route, resource, slice, or command." }
         }
         if config.verb == "policy" && config.words.get_cloned(0) != .Some("check") {
             fail .Usage { message: "policy expects check." }
@@ -209,7 +223,7 @@ priv fn quoted_fields(text: str) -> Vec<str> {
 }
 
 priv fn port_of(text: str) -> u16 {
-    let markers = ["serve(", "serve_auto("]
+    let markers = ["serve(", "serve_auto(", "serve_managed("]
     for marker in markers {
         let start = text.find(marker) catch { std.NotFound { .. } => continue }
         let tail = text[start + marker.len()..text.len()].trim()
@@ -573,6 +587,10 @@ priv fn diagnostics(args: Arguments, ctx: Context, ws: Workspace) -> Option<u8>
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError, std.sys.IoError } {
     let command_args: Vec<str> = []
     match args.verb {
+        "check" => {
+            command_args = tool(ctx, "check")?
+            command_args.push("-")
+        },
         "routes" if args.explain => {
             if !args.words.is_empty() {
                 fail .Usage { message: "Use routes --explain without a slice name." }
@@ -999,6 +1017,151 @@ priv fn doctor(args: Arguments, ctx: Context, ws: Workspace) -> u8
     if failures > 0 { 1 } else { 0 }
 }
 
+@derive(std.Json)
+priv struct TraceInput { method: str, path: str, fixture: str, body: Option<str> }
+
+// Run the normal offline inspection and exactly one fixture request. Keep the input
+// in a private file, never in generated Blood source or the child's printed argv.
+priv fn trace_request(args: Arguments, ctx: Context, ws: Workspace) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError, std.sys.IoError } {
+    if ws.repository || args.words.len() != 2 {
+        fail .Usage { message: "Use inspect METHOD PATH --trace in a REST starter." }
+    }
+    let method = std.text.ascii_upper_str(args.words[0])
+    if !includes(["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"], method) ||
+        !args.words[1].starts_with("/") {
+        fail .Usage { message: "Expected an HTTP method and a path beginning with /." }
+    }
+    let request = TraceInput { method, path: args.words[1].clone(), fixture: "anonymous", body: .None }
+    let i: u64 = 0
+    while i < args.forward.len() {
+        let flag = args.forward[i]
+        i += 1
+        if flag == "--trace" { continue }
+        if i == args.forward.len() { fail .Usage { message: "Missing value for $flag" } }
+        match flag {
+            "--fixture" => { request.fixture = args.forward[i].clone() },
+            "--body" => { request.body = .Some(args.forward[i].clone()) },
+            _ => { fail .Usage { message: "Unknown trace option $flag" } },
+        }
+        i += 1
+    }
+    if !includes(["owner", "anonymous"], request.fixture) {
+        fail .Usage { message: "Choose --fixture owner or anonymous." }
+    }
+    let inspect = args.clone()
+    inspect.forward = []
+    let code = diagnostics(inspect, ctx, ws)? ?? 0
+    if code != 0 { return code }
+    let scratch = std.r#test.TempDir.with_prefix("bloodline-request-")?
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    let file = std.path.join(scratch.path(), "input.json")
+    if !args.dry { std.sys.write_text(file, std.json.encode(request))? }
+    let argv: Vec<str> = ["env", "BLOOD_NO_VERDICT_CACHE=1", "BLOODLINE_TRACE_FILE=$file",
+        ctx.compiler.clone(), "test", "api", "-k", "trace one local request", "--show-output"]
+    execute(argv, ws.root, args.dry)?
+}
+
+priv fn captured(argv: Vec<str>, cwd: str, dry: bool) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    trace(argv, cwd, dry)?
+    if dry { return "" }
+    let cmd = command(argv, cwd)
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if status(result.status) != 0 {
+        fail .Blocked { message: "Generation failed.", remedy: "Check the diagnostics above." }
+    }
+    result.stdout
+}
+
+priv fn sdk(args: Arguments, ctx: Context, schema: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let parts = args.forward
+    let action = parts.get_cloned(0) ?? ""
+    let language = ""
+    let destination = ""
+    let index: u64 = 1
+    while index < parts.len() {
+        let value = parts.get_cloned(index + 1) ?? ""
+        if value.is_empty() || value.starts_with("-") {
+            fail .Usage { message: "Expected a value after ${parts[index]}" }
+        }
+        match parts[index] {
+            "--lang" => { language = value.clone() },
+            "--out" => { destination = value.clone() },
+            _ => { fail .Usage { message: "Unexpected client option ${parts[index]}" } },
+        }
+        index += 2
+    }
+    if !includes(["generate", "check"], action) || !includes(["typescript", "blood"], language) ||
+        (action == "check" && destination.is_empty()) {
+        fail .Usage { message: "client generate|check --lang typescript|blood [--out FILE]" }
+    }
+    let argv = tool(ctx, if language == "blood" { "sdk_blood" } else { "sdk_ts" })?
+    argv.push(schema.clone())
+    let source = captured(argv, ctx.here, args.dry)?
+    if args.dry { return 0 }
+    if source.trim().is_empty() { fail .Blocked { message: "Empty SDK output.", remedy: "Check the API document." } }
+    if action == "check" {
+        if (std.sys.Fs.read_text(destination) ?? "") != source {
+            std.sys.Stdio.eprintln("BL402: Missing or stale client $destination. Run client generate --lang $language --out $destination")
+            return 1
+        }
+    } else if destination.is_empty() {
+        output(source)?
+    } else {
+        std.sys.write_text(destination, source)?
+    }
+    0
+}
+
+// Keep intermediate contracts private to this invocation. Never start an application here.
+priv fn document_tool(args: Arguments, ctx: Context, ws: Workspace) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let exporter: Vec<str> = [ctx.compiler.clone(), "run", entry(ws, "openapi", ctx.here)?]
+    let document = captured(exporter, ws.root, args.dry)?
+    let scratch = std.r#test.TempDir.with_prefix("bloodline-dx-")?
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    let file = std.path.join(scratch.path(), "openapi.json")
+    if !args.dry { std.sys.write_text(file, document)? }
+    match args.verb {
+        "client" => sdk(args, ctx, file)?,
+        "dev" => {
+            if args.forward.len() != 1 { fail .Usage { message: "Use dev --playground alone." } }
+            let argv: Vec<str> = [ctx.compiler.clone(), "run", "sample.explorer.main", "--", file.clone()]
+            execute(argv, ctx.checkout, args.dry)?
+        },
+        "test" => {
+            if !args.words.is_empty() { fail .Usage { message: "Contract execution takes no filters." } }
+            let generate = tool(ctx, "contract_cases")?
+            generate.push(file.clone())
+            let local = !ws.repository && !args.forward.contains("--base") && !args.forward.contains("--fixture")
+            let replay: Vec<str> = if local { [] } else { tool(ctx, "replay")? }
+            let cases = std.path.join(scratch.path(), "cases.json")
+            replay.push(cases.clone())
+            for arg in args.forward {
+                if arg == "--boundaries" { generate.push(arg.clone()) }
+                else if arg != "--execute" { replay.push(arg.clone()) }
+            }
+            if !local && !args.forward.contains("--base") {
+                replay.push("--base")
+                replay.push("http://127.0.0.1:${ws.port}")
+            }
+            let vectors = captured(generate, ctx.here, args.dry)?
+            if !args.dry { std.sys.write_text(cases, vectors)? }
+            if local {
+                if replay.len() != 1 { fail .Usage { message: "Unknown contract execution option" } }
+                let test_args: Vec<str> = ["env", "BLOOD_NO_VERDICT_CACHE=1", "BLOODLINE_CONTRACT_CASES=$cases",
+                    ctx.compiler.clone(), "test", "api", "-k", "generated contract fixture", "--show-output"]
+                return execute(test_args, ws.root, args.dry)?
+            }
+            execute(replay, ctx.here, args.dry)?
+        },
+        _ => fail .Usage { message: "Unknown document command" },
+    }
+}
+
 priv fn run(args: Arguments, ctx: Context) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { CliError, std.sys.IoError } {
@@ -1015,6 +1178,28 @@ priv fn run(args: Arguments, ctx: Context) -> u8
     let ws = discover(ctx.here)?
     if args.verb == "doctor" {
         return doctor(args, ctx, ws)?
+    }
+    if args.verb == "client" ||
+        (args.verb == "dev" && args.forward.contains("--playground")) ||
+        (args.contracts && args.forward.contains("--execute")) {
+        return document_tool(args, ctx, ws)?
+    }
+    if args.verb == "dev" && args.forward.contains("--reload") {
+        let argv = tool(ctx, "reload")?
+        argv.push("${ws.app}.main")
+        for part in args.forward {
+            if part != "--reload" { argv.push(part.clone()) }
+        }
+        return execute(argv, ws.root, args.dry)?
+    }
+    if args.verb == "inspect" && args.forward.contains("--trace") {
+        return trace_request(args, ctx, ws)?
+    }
+    if args.verb == "add" && args.words[0] == "resource" {
+        let argv = skill(ctx, "resource", "resource")?
+        append(mut argv, args.forward)
+        if args.dry { argv.push("--dry-run") }
+        return execute(argv, ws.root, false)?
     }
     if diagnostics(args, ctx, ws)? is .Some(code) {
         return code
@@ -1054,6 +1239,24 @@ priv fn run(args: Arguments, ctx: Context) -> u8
             }
             argv = skill(ctx, "addons", "addons")?
             append(mut argv, args.words)
+        },
+        "feedback" => {
+            if args.forward.len() != 1 && args.forward.len() != 3 {
+                fail .Usage { message: "feedback OUTPUT [--rounds 1..5]" }
+            }
+            let dest = args.forward[0]
+            if dest.is_empty() || dest.starts_with("-") {
+                fail .Usage { message: "Choose a new output directory." }
+            }
+            argv = helper(ctx, "bench/dx/features/edits.blood", "feedback", false)?
+            argv.push("--feedback")
+            argv.push(if dest.starts_with("/") { dest.clone() } else { std.path.join(ctx.here, dest) })
+            if args.forward.len() == 3 {
+                if args.forward[1] != "--rounds" { fail .Usage { message: "Expected --rounds 1..5" } }
+                argv.push("--rounds")
+                argv.push(args.forward[2].clone())
+            }
+            return execute(argv, ctx.checkout, args.dry)?
         },
         "model" | "size" => {
             argv = tool(ctx, args.verb)?

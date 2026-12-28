@@ -1,43 +1,84 @@
 namespace bloodline
 
-// One absolute monotonic deadline and one cooperative cancellation flag, handed down a request tree by
+// One absolute monotonic deadline and one cooperative cancellation cause, handed down a request tree by
 // value. Nothing here preempts a running handler: every check is a question the caller asks at a yield
 // point, so a stage that never asks overruns in silence. Where [[Deadline]] only refuses at admission, a
-// Budget also retires work that is already in flight.
+// Budget also retires work that is already in flight, and it says why.
 //
-// The deadline is nanoseconds on the injected [[std.sys.Clock]] and the flag is one shared atomic, so a
-// handle moves between tasks without a lock. [[share]] and [[narrow]] mint the extra handles; the flag
-// lives until every one of them is released.
+// The deadline is nanoseconds on the injected [[std.sys.Clock]] and the cause is one shared atomic, so a
+// handle moves between tasks without a lock. [[share]], [[narrow]] and [[until]] mint the extra handles;
+// the cause lives until every one of them is released.
 
 priv const BUDGET_NS_PER_MS: u64 = 1_000_000
 // Release on cancel, acquire on read: a task started after the cancel must see it.
 priv const BUDGET_WRITE: std.sync.Ordering = .Release
 priv const BUDGET_READ: std.sync.Ordering = .Acquire
+// One word holds every cause that has landed: or-ing a cause in never overwrites one that raced it, so no
+// signal is lost, and [[stopped]] reads the bits in the order a caller can act on them.
+priv const BUDGET_LIVE: u64 = 0
+priv const BUDGET_CANCEL: u64 = 1
+priv const BUDGET_GONE: u64 = 2
 
 /// A monotonic time budget and the cancellation token that travels with it.
 pub struct Budget {
     priv at_ns: u64,
-    priv token: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv token: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Why work under a [[Budget]] must stop. One question answers all three, so a stage cannot report a
+/// deadline it was never given or blame a peer for a decision this process made.
+@derive(Eq, Show, Copy)
+pub enum Stop {
+    /// The deadline passed on the injected clock and nobody signalled anything.
+    Expired,
+    /// [[Budget.cancel]] landed on some handle sharing this flag: the caller no longer wants a result.
+    Cancelled,
+    /// [[Budget.disconnect]] landed on some handle sharing this flag: nobody is left to read the reply.
+    Disconnect,
+}
+
+/// The status a stopped budget's work answers with. 408 for our own clock, matching [[timed_out]], 499
+/// for a peer that went away mid-request, and 503 for work this process abandoned, matching [[Drain]].
+pub fn Stop.status(cause: Stop) -> u16 {
+    match cause { .Expired => 408, .Disconnect => 499, .Cancelled => 503 }
+}
+
+/// The stable machine-readable reason for a stop, for an error body, a log field or a metric label.
+pub fn Stop.code(cause: Stop) -> str {
+    match cause { .Expired => "deadline", .Disconnect => "client_gone", .Cancelled => "cancelled" }
 }
 
 priv fn span_ns(ms: u64) -> u64 { std.u64.saturating_mul(ms, BUDGET_NS_PER_MS) }
+
+/// Land one cause on the shared flag. Later causes still set their bit, so a cancel that races a
+/// disconnect leaves both recorded and [[stopped]] picks the one the caller can act on.
+priv fn record(b: Budget, code: u64) {
+    std.sync.Shared.with(b.token, { a => { a.fetch_or(code, BUDGET_WRITE); () } })
+}
 
 /// Open `ms` milliseconds of budget on a fresh flag, from the current instant. `0` is expired at the next
 /// check. A `ms` past the clock's range saturates to [[std.u64.MAX]], so a generous budget never wraps
 /// into the past.
 pub fn Budget.start(ms: u64) -> Budget needs { std.sys.Clock } {
     Budget { at_ns: std.u64.saturating_add(std.sys.Clock.now(), span_ns(ms)),
-        token: std.sync.Shared.new_atomic<bool>(false) }
+        token: std.sync.Shared.new_atomic<u64>(BUDGET_LIVE) }
+}
+
+/// Open a budget at an absolute injected-clock instant, `Budget.start` for a deadline somebody else
+/// already fixed: the receiving end of a [[propagate]]d hop, or a [[Deadline]] converted through
+/// [[Deadline.budget]]. No duration is added, so nothing can re-base a caller's deadline by accident.
+pub fn Budget.until(at_ns: u64) -> Budget {
+    Budget { at_ns, token: std.sync.Shared.new_atomic<u64>(BUDGET_LIVE) }
 }
 
 /// A second handle on the same deadline and flag, for another task or another stage.
 pub fn Budget.share(b: Budget) -> Budget { Budget { at_ns: b.at_ns, token: b.token.share() } }
 
 /// A child budget for one stage: its own `ms` limit, clamped to the parent's deadline, sharing the
-/// parent's flag so one cancel reaches every stage under it. A child can only narrow; asking for more
-/// time than the parent still has is answered with the parent's deadline. Expiry stays per handle, so a
-/// stage that runs out on its own never marks the flag, and a stage that must be stoppable apart from
-/// its caller needs a separate [[start]].
+/// parent's flag so one cancel or disconnect reaches every stage under it. A child can only narrow; asking
+/// for more time than the parent still has is answered with the parent's deadline. Expiry stays per
+/// handle, so a stage that runs out on its own never marks the flag, and a stage that must be stoppable
+/// apart from its caller needs a separate [[start]].
 pub fn Budget.narrow(b: Budget, ms: u64) -> Budget needs { std.sys.Clock } {
     let want = std.u64.saturating_add(std.sys.Clock.now(), span_ns(ms))
     Budget { at_ns: std.num.min(want, b.at_ns), token: b.token.share() }
@@ -53,8 +94,8 @@ pub fn Budget.deadline(b: Budget) -> Deadline {
     Deadline { at_ms: std.u64.saturating_add(b.at_ns, BUDGET_NS_PER_MS - 1) / BUDGET_NS_PER_MS }
 }
 
-/// Nanoseconds of budget left, or `.None` when nothing may be spent: the flag is set or the deadline has
-/// passed. Checked arithmetic, so a live budget always reports strictly more than zero.
+/// Nanoseconds of budget left, or `.None` when nothing may be spent: a cause has landed or the deadline
+/// has passed. Checked arithmetic, so a live budget always reports strictly more than zero.
 pub fn Budget.remaining_ns(b: Budget) -> Option<u64> needs { std.sys.Clock } {
     if b.cancelled() { return .None }
     let now = std.sys.Clock.now()
@@ -84,17 +125,72 @@ pub fn Budget.timeout_ms(b: Budget, want_ms: u64) -> Option<u64> needs { std.sys
     .Some(ns / BUDGET_NS_PER_MS)
 }
 
+/// Why work under this budget must stop at `now_ns`, or `.None` while it may run. Injected time, like
+/// [[Ledger.check]], so a caller that already read the clock does not read it a second time and get a
+/// different answer. A recorded cause outranks the clock, and a peer that went away outranks a caller
+/// that gave up: if both landed, the reply nobody reads is the sharper of the two facts.
+pub fn Budget.stopped_at(b: Budget, now_ns: u64) -> Option<Stop> {
+    let code = std.sync.Shared.with(b.token, { a => a.load(BUDGET_READ) })
+    if (code & BUDGET_GONE) != 0 { return .Some(.Disconnect) }
+    if (code & BUDGET_CANCEL) != 0 { return .Some(.Cancelled) }
+    if now_ns >= b.at_ns { return .Some(.Expired) }
+    .None
+}
+
+/// [[stopped_at]] on the injected clock.
+pub fn Budget.stopped(b: Budget) -> Option<Stop> needs { std.sys.Clock } {
+    b.stopped_at(std.sys.Clock.now())
+}
+
+/// The one question a downstream step asks: may it run, for how long, and if not, why. The step's own
+/// `want_ns` or the budget left, whichever is smaller, and `.Err(cause)` when the step must not start.
+/// Prefer this over [[timeout_ns]] wherever the caller has something to report for a refusal: one clock
+/// reading decides both the answer and the reason, so a step never measures its wait against a `now`
+/// that has already moved past the deadline and underflows.
+pub fn Budget.step_ns(b: Budget, want_ns: u64) -> Result<u64, Stop> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now) is .Some(cause) { return .Err(cause) }
+    .Ok(std.num.min(b.at_ns - now, want_ns))
+}
+
+/// [[step_ns]] for the APIs that take milliseconds, floored the same way as [[timeout_ms]]. The wait may
+/// come back `0` while the step is still allowed to run once with no wait; a refusal is always an `.Err`.
+pub fn Budget.step_ms(b: Budget, want_ms: u64) -> Result<u64, Stop> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now) is .Some(cause) { return .Err(cause) }
+    .Ok(std.num.min(b.at_ns - now, span_ns(want_ms)) / BUDGET_NS_PER_MS)
+}
+
+/// The absolute deadline to advertise to a downstream hop, in injected clock nanoseconds, or `.None` once
+/// work must stop. Refusing to hand out a deadline for work that is already abandoned is the point: a
+/// peer that reconstructs the budget with [[until]] starts a timer for a caller that has stopped
+/// listening. Share the flag across the hop with [[share]], so disconnecting here also stops the call
+/// there rather than only after it returns.
+pub fn Budget.propagate(b: Budget) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now).is_some() { return .None }
+    .Some(b.at_ns)
+}
+
 /// Ask every handle on this flag to stop, including the ones already narrowed from it. Cooperative: a
 /// stage only stops where it checks.
-pub fn Budget.cancel(b: Budget) { std.sync.Shared.with(b.token, { a => a.store(true, BUDGET_WRITE) }) }
+pub fn Budget.cancel(b: Budget) { record(b, BUDGET_CANCEL) }
 
-/// Whether [[cancel]] has run on this handle or on any handle sharing its flag.
-pub fn Budget.cancelled(b: Budget) -> bool { std.sync.Shared.with(b.token, { a => a.load(BUDGET_READ) }) }
+/// The peer on this budget's request went away, for whoever watches the connection: the accept loop, a
+/// poller that saw the socket close, a signal handler. No reply will be read, so every stage under the
+/// flag should abandon work rather than finish it. Same reach as [[cancel]], a distinct cause, so a stage
+/// can tell "stop, nobody is waiting" from "stop, we changed our mind" in its own telemetry.
+pub fn Budget.disconnect(b: Budget) { record(b, BUDGET_GONE) }
+
+/// Whether [[cancel]] or [[disconnect]] has run on this handle or on any handle sharing its flag. A
+/// reason-free gate for the callers that stop either way; use [[stopped]] to report which.
+pub fn Budget.cancelled(b: Budget) -> bool { std.sync.Shared.with(b.token, { a => a.load(BUDGET_READ) != 0 }) }
 
 /// Whether the deadline has passed on the injected clock. Independent of [[cancelled]].
 pub fn Budget.expired(b: Budget) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= b.at_ns }
 
-/// Whether any work under this budget must stop: the deadline passed or the flag is set.
+/// Whether any work under this budget must stop: the deadline passed or a cause landed. [[stopped]] is
+/// the same question with the reason attached.
 pub fn Budget.exhausted(b: Budget) -> bool needs { std.sys.Clock } { b.cancelled() || b.expired() }
 
 /// Live handles sharing this flag. Each one is released with [[release]].

@@ -70,3 +70,9 @@ Default cookies are host-only, Secure, HttpOnly, SameSite=Lax and Path=/. Use HT
 4. Unsafe requests require both the exact Origin and X-CSRF-Token. Missing origin configuration fails closed. GET and HEAD must be read-only. Handle browser preflight in an outer CORS layer. The default __Host-sid expires after 900 seconds. Clear it with `sessions.detach(mut reply)?` on logout. Stateless cookies remain replayable until expiry if copied. Use a server-side revocation check when immediate invalidation is required.
 
 Additional guidance from OWASP covers [file uploads](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html), [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) and [CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
+
+## Outbound streaming
+
+For a dedicated HTTP/1.1 GET transport, see the [Bloodflow export integration](integrations/bloodflow/README.md).
+It exercises NDJSON and CSV with a disposable PostgreSQL database. The listener
+has its own authorization handler and leaves ordinary application responses unchanged.

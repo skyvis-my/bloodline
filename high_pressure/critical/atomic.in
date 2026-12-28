@@ -1,0 +1,88 @@
+namespace critical
+
+@derive(Copy, Eq, Show)
+pub enum Aborted {
+    Stale,
+    Expired,
+    Invalid,
+}
+
+priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
+    needs { Window, std.sys.Random, bf_transactions.TxState, sql.Db }
+    fails { bf_transactions.Error, sql.Error, Aborted } {
+    if !s.in_transaction() { fail Aborted.Invalid }
+
+    if Window.expired() { fail Aborted.Expired }
+    let claim = record_query(cmd, .Receipt, "")?
+    let reserved = s.exec(move claim)?
+    if reserved != 0i64 && reserved != 1i64 { fail Aborted.Invalid }
+    if reserved == 0i64 {
+        let replay: Decision = match read_receipt(s, cmd)? {
+            .Confirmed => .Replayed,
+            .Conflict => .Conflict,
+            _ => .Unknown,
+        }
+        return replay
+    }
+
+    if Window.expired() { fail Aborted.Expired }
+    change(s, cmd)?
+    let raw = std.sys.Random.bytes(16) ?? fail Aborted.Invalid
+    let event_id = std.enc.hex_str(raw.view_of())
+    for target in [RecordTarget.Audit, RecordTarget.Event] {
+        let q = record_query(cmd, target, event_id)?
+        if s.exec(move q)? != 1 { fail Aborted.Invalid }
+    }
+    if Window.expired() { fail Aborted.Expired }
+    .Applied
+}
+
+priv fn receipt_status(cmd: Command) -> Decision needs { Window, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    if Window.expired() { return .Unknown }
+    let seen: Decision = bf_transactions.transaction(|mut tx| {
+        read_receipt(tx.scope(), cmd)?
+    }) ?? return .Unknown
+    seen
+}
+
+priv fn replayed(seen: Decision) -> Decision {
+    match seen {
+        .Confirmed => .Replayed,
+        .Conflict => .Conflict,
+        _ => .Unknown,
+    }
+}
+
+priv fn submit_command(cmd: Command) -> Decision
+    needs { Window, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    // Borm calls the body only after begin succeeds. Recovery is useful
+    // only once the body has returned and commit may have been attempted.
+    let ready = false
+    bf_transactions.transaction(|mut tx| {
+        let decision = run_atomic(tx.scope(), cmd)?
+        ready = true
+        decision
+    }) catch {
+        Aborted.Expired => .Unavailable,
+        Aborted.Stale => .Stale,
+        Aborted.Invalid => .Internal,
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.Transaction |
+        sql.Error.Internal | sql.Error.Decode => if ready { replayed(receipt_status(cmd)) } else { .Unavailable },
+        _ => ?,
+    }
+}
+
+priv layer BormStore: CommandStore needs { Window, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    fn apply(cmd: Command) -> Decision {
+        if Window.expired() { return .Unavailable }
+        if !Window.admit(cmd, true) { return .Limited }
+        submit_command(cmd) ?? .Internal
+    }
+
+    fn status(cmd: Command) -> Decision {
+        if Window.expired() { return .Unavailable }
+        if !Window.admit(cmd, false) { return .Limited }
+        receipt_status(cmd)
+    }
+}

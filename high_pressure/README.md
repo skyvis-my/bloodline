@@ -1,10 +1,50 @@
-# Bloodline High Pressure
+# Bloodline High Pressure and Critical
 
-Generate with `./bloodline-cli new sky --profile high-pressure --db postgres`. Set BORM_ROOT to a Borm checkout containing the revision in [borm.rev](borm.rev). See the [starter guide](starter/README.md) and [cache benchmarks](cache_bench/README.md).
+[Enforcement criteria C7–C14](CRITICAL_NEXT.md) · [Ten-framework comparison](CRITICAL_RESEARCH.md)
+
+[Baseline implementation C1–C6](CRITICAL_IMPLEMENTATION.md)
+
+[Implementation plan and release gates](PLAN.md) · [Generated project guide](starter/README.md) · [Transaction coordinator](critical/atomic.in)
+
+Minimal uses the core starter without adding SQL or Borm. Choose Borm alone for a PostgreSQL project lookup, High Pressure for profile checks and database preflight, or Critical for guarded versioned commands. These are experimental local starters for synthetic data.
+
+## Generate an application
+
+Run one of these commands from the Bloodline checkout. Each requires a fresh destination.
+
+```sh
+./bloodline-cli new hello --template minimal
+./bloodline-cli new inventory --with borm --db postgres
+./bloodline-cli new sky --profile high-pressure --db postgres
+./bloodline-cli new commands --profile high-pressure --critical --db postgres
+./bloodline-cli --dry-run new preview --profile high-pressure --critical
+```
+
+The PostgreSQL options need Blood 0.0.25 and a Git checkout at BORM_ROOT (default $HOME/Projects/bloodflow) containing the commit in [borm.rev](borm.rev). Generation copies local Bloodline sources and extracts Borm transactions, select, mutations, expressions, relations and the SQL adapter using git archive. Migration checks build the Borm CLI from the same commit. Uncommitted Borm edits stay outside both snapshots.
+
+Follow the generated README to provision roles and review migrations. Keep BORM_DB_URL for migration ownership separate from HP_DATABASE_URL for the application. The generated server listens on 127.0.0.1:18526. Health is public and protected requests are denied until the application supplies a verifier.
+
+## Persistence boundary
+
+Application code uses Borm builders and transaction scopes. The local [bloodline_borm runtime](runtime/queries.blood) adapts the pinned Borm packages to Bloodline. Its [driver](runtime/driver.blood) owns URL parsing, pool configuration and the implementation of Borm’s underlying `sql.Db` interface. Only this adapter imports `pg` and `sql.pg`. Each HTTP worker receives a Borm session and fresh transaction state over the shared pool.
+
+The current adapter targets PostgreSQL. Database grants and migrations remain specific to that backend. Adding another backend would require equivalent transaction and concurrency guarantees.
+
+## Critical execution
+
+The [command adapter](critical/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](critical/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](critical/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
+
+The [project archive example](critical/archive.in) uses Borm’s version increment and guards the update by tenant, resource and current state. The optional [registry](critical/registry.in) binds each action to its method and path. [Admission](critical/admission.in) shares capacity and quota across workers. The opt-in [delivery worker](critical/delivery.in) publishes a restricted event after commit. The [starter guide](starter/README.md#critical-commands) covers permissions, request examples and response semantics.
+
+## Verification
+
+Run `sh high_pressure/verify.sh --borm` or `sh high_pressure/verify.sh` with Blood, Git, Python 3 and the pinned Borm checkout. Both generate all optional starters, check and lint them, run in-process tests, build release servers and compare OpenAPI, route inventories and authorization policies. The Critical tests use a recorder under Borm to check query order, rollback and recovery without a database.
+
+Use `sh high_pressure/verify.sh --starters` for optional database integration. The [financial reference application](finance/README.md) has its own schema and drills. Its historical qualification results do not apply to the new command starter.
 
 ## Optional Redis cache for High Pressure
 
-The High Pressure project starter enables caching when you set `HP_REDIS_URL`. Omit it to use the Borm store without caching. Set `HP_CACHE_PREFIX` to a unique application and environment name (default `hp.projects`). Plain Borm is unaffected.
+The High Pressure project starter enables caching when you set `HP_REDIS_URL`. Omit it to use the Borm store without caching. Set `HP_CACHE_PREFIX` to a unique application and environment name (default `hp.projects`). Plain Borm and Critical commands are unaffected.
 
 ```sh
 export HP_REDIS_URL=redis://127.0.0.1:6379/0

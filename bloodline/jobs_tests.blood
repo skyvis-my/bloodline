@@ -2,6 +2,13 @@ namespace bloodline
 
 priv fn consume_job(move value: str) {}
 
+priv fn refused_value(move outcome: Result<(), std.sync.SendError<str>>) -> str {
+    match move outcome {
+        .Err(err) => match move err { .Full { item } | .Closed { item } => move item },
+        .Ok(_) => "accepted",
+    }
+}
+
 test "bounded jobs drain accepted work and reject overload" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let jobs = Jobs.new<str>(1)
@@ -15,4 +22,232 @@ test "bounded jobs drain accepted work and reject overload" {
         }
         assert jobs.offer("closed").is_err()
     }
+}
+
+/// Count room is not memory room: a queue six slots deep still sheds the job that would carry it past its
+/// ceiling, and the shed job leaves no charge behind, so the room it was refused for stays available.
+test "byte ceiling sheds jobs the count limit still had room for" {
+    let jobs = Jobs.bounded<str>(8, 6, 3)
+    assert jobs.offer("a").is_ok()
+    assert jobs.used_bytes() == 3
+    assert jobs.headroom_bytes() == 3
+    assert jobs.admits(3)
+    assert !jobs.admits(4)
+    assert jobs.offer("b").is_ok()
+    assert jobs.headroom_bytes() == 0
+    assert jobs.queued() == 2
+    let over = jobs.offer("c")
+    assert over.is_err()
+    assert refused_value(move over) == "c"
+    assert jobs.used_bytes() == 6
+    assert jobs.queued() == 2
+    assert jobs.refused() == 1
+    jobs.release()
+}
+
+/// One job may not be larger than the whole ceiling: it never enters and books nothing, a job of exactly the
+/// ceiling fills it, and an empty job still fits, because zero bytes cannot deepen pressure.
+test "a job larger than the ceiling never enters and an empty job fits" {
+    let jobs = Jobs.bounded<str>(8, 4, 1)
+    assert jobs.bytes_per_job() == 1
+    let far = jobs.offer_bytes("far", 5)
+    assert far.is_err()
+    assert refused_value(move far) == "far"
+    assert jobs.used_bytes() == 0
+    assert jobs.queued() == 0
+    assert jobs.offer_bytes("fill", 4).is_ok()
+    assert jobs.headroom_bytes() == 0
+    assert jobs.offer_bytes("more", 1).is_err()
+    assert jobs.offer_bytes("", 0).is_ok()
+    assert jobs.queued() == 2
+    assert jobs.used_bytes() == 4
+    assert jobs.refused() == 2
+    jobs.release()
+}
+
+/// A queue that outlives its work closes, drains and returns every queued charge: bytes are booked against the
+/// payloads the process actually holds, so releasing a queue with jobs still waiting must not strand them.
+test "release hands back the bytes of the jobs still queued" {
+    let quota = JobQuota.new(64)
+    let jobs = Jobs.shared<str>(8, quota, 4)
+    assert jobs.offer("a").is_ok()
+    assert jobs.offer("b").is_ok()
+    assert quota.used() == 8
+    assert quota.refused() == 0
+    jobs.release()
+    assert quota.used() == 0
+    JobQuota.release(move quota)
+}
+
+/// A closed queue is another terminal path: it takes nothing, so it books nothing, and it hands the caller the
+/// value it refused.
+test "a closed queue takes nothing and books nothing" {
+    let quota = JobQuota.new(64)
+    let jobs = Jobs.shared<str>(8, quota, 8)
+    jobs.close()
+    let late = jobs.offer("late")
+    assert late.is_err()
+    assert refused_value(move late) == "late"
+    assert quota.used() == 0
+    assert jobs.refused() == 1
+    jobs.release()
+    assert quota.used() == 0
+    JobQuota.release(move quota)
+}
+
+/// The limited number is the aggregate, not the per-queue total: two queues on one ceiling fill it together,
+/// and the bytes a released queue gives back become room in the queue that is still running.
+test "one ceiling bounds every queue sharing it" {
+    let quota = JobQuota.new(8)
+    let events = Jobs.shared<str>(8, quota, 4)
+    let reports = Jobs.shared<str>(8, quota, 4)
+    assert events.offer("e1").is_ok()
+    assert reports.offer("r1").is_ok()
+    assert quota.used() == 8
+    assert quota.headroom() == 0
+    let blocked = reports.offer("r2")
+    assert blocked.is_err()
+    assert refused_value(move blocked) == "r2"
+    assert quota.used() == 8
+    assert quota.refused() == 1
+    events.release()
+    assert quota.used() == 4
+    assert reports.offer("r2").is_ok()
+    assert quota.used() == 8
+    reports.release()
+    assert quota.used() == 0
+    JobQuota.release(move quota)
+}
+
+/// A worker's job stays charged while its handler runs and is handed back exactly once: two workers split the
+/// queue, every value reaches one of them, and the ceiling is empty again once both have joined.
+test "workers hand back each charge once the job is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let quota = JobQuota.new(64)
+        let jobs = Jobs.shared<str>(16, quota, 3)
+        loop (i: u64 = 0) {
+            if i == 8 { break }
+            assert jobs.offer("job").is_ok()
+            continue (i + 1)
+        }
+        assert jobs.queued() == 8
+        assert quota.used() == 24
+        scope {
+            let first = fork { jobs.run(consume_job) }
+            let second = fork { jobs.run(consume_job) }
+            jobs.close()
+            let handled = std.tasks.Task.join_ok(move first)
+            assert std.u64.saturating_add(handled, std.tasks.Task.join_ok(move second)) == 8
+        }
+        assert quota.used() == 0
+        jobs.release()
+        assert quota.used() == 0
+        assert quota.refused() == 0
+        JobQuota.release(move quota)
+    }
+}
+
+/// A ceiling is a knob, not a verdict: tightening it below the bytes in hand stops admission without evicting a
+/// queued job, and lifting it again resumes admission from what is actually held.
+test "moving the ceiling stops and resumes admission without evicting" {
+    let jobs = Jobs.bounded<str>(8, 0, 4)
+    assert jobs.limit_bytes() == 0
+    assert jobs.headroom_bytes() == std.u64.MAX
+    assert jobs.offer("a").is_ok()
+    assert jobs.offer("b").is_ok()
+    assert jobs.used_bytes() == 8
+    jobs.set_limit_bytes(6)
+    assert jobs.limit_bytes() == 6
+    assert jobs.headroom_bytes() == 0
+    assert jobs.offer("c").is_err()
+    assert jobs.queued() == 2
+    assert jobs.used_bytes() == 8
+    jobs.set_limit_bytes(12)
+    assert jobs.headroom_bytes() == 4
+    assert jobs.offer("c").is_ok()
+    assert jobs.used_bytes() == 12
+    jobs.release()
+}
+
+/// Producers price their own payloads, so a queue whose estimate is far from the truth still bounds the bytes
+/// it holds and settles the same amounts back on the paths a job ends on.
+test "the producer's stated cost overrides the per-job estimate" {
+    let quota = JobQuota.new(10)
+    let jobs = Jobs.shared<str>(16, quota, 1)
+    assert jobs.bytes_per_job() == 1
+    assert jobs.offer("small").is_ok()
+    assert quota.used() == 1
+    assert jobs.offer_bytes("a much larger body", 8).is_ok()
+    assert quota.used() == 9
+    let over = jobs.offer_bytes("one more", 2)
+    assert over.is_err()
+    assert refused_value(move over) == "one more"
+    assert quota.used() == 9
+    jobs.release()
+    assert quota.used() == 0
+    JobQuota.release(move quota)
+}
+
+/// Usage never wraps downward. A charge settled twice, or larger than everything held, lands on zero instead of
+/// a phantom that strands the ceiling: an accounting slip must not become a queue that never admits again.
+test "settling more than is held lands on zero" {
+    let quota = JobQuota.new(16)
+    assert quota.claim(12)
+    assert quota.used() == 12
+    quota.unclaim(4_000)
+    assert quota.used() == 0
+    assert quota.headroom() == 16
+    assert quota.claim(16)
+    assert !quota.claim(1)
+    assert quota.headroom() == 0
+    quota.release()
+}
+
+/// A queue built by [[Jobs.new]] is the queue that already existed: bounded by count, shedding overflow with
+/// the caller's value back in hand, and charging no bytes at all.
+test "unpriced queues keep their count-only behaviour" {
+    let jobs = Jobs.new<str>(2)
+    assert jobs.bytes_per_job() == 0
+    assert jobs.limit_bytes() == 0
+    assert jobs.headroom_bytes() == std.u64.MAX
+    assert jobs.admits(std.u64.MAX)
+    assert jobs.offer("a").is_ok()
+    assert jobs.offer("b").is_ok()
+    assert jobs.used_bytes() == 0
+    assert jobs.queued() == 2
+    assert jobs.offer("c").is_err()
+    assert jobs.refused() == 1
+    jobs.release()
+}
+
+/// A job the channel would not take is a job the producer already paid for: the charge is taken before the
+/// value enters the queue, so a queue full by count must hand those bytes back with the value.
+test "a count refusal hands its charge back with the value" {
+    let quota = JobQuota.new(100)
+    let jobs = Jobs.shared<str>(1, quota, 4)
+    assert jobs.offer("a").is_ok()
+    assert quota.used() == 4
+    let stuck = jobs.offer("b")
+    assert stuck.is_err()
+    assert refused_value(move stuck) == "b"
+    assert quota.used() == 4
+    assert jobs.queued() == 1
+    assert jobs.refused() == 1
+    jobs.release()
+    assert quota.used() == 0
+    JobQuota.release(move quota)
+}
+
+/// [[Jobs.run]] settles each job in a deferred action inside its loop, which only bounds the memory a worker
+/// holds if a deferred action runs at the end of the pass that registered it rather than at the end of the
+/// worker. Pin that, because a worker keeping every job it ever handled charged would strand the ceiling.
+test "deferred work runs at the end of each loop pass" {
+    let hits: u64 = 0
+    loop (i: u64 = 0) {
+        if i == 3 { break }
+        defer { hits += 1 }
+        assert hits == i
+        continue (i + 1)
+    }
+    assert hits == 3
 }

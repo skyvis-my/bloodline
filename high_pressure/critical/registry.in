@@ -1,0 +1,182 @@
+namespace critical
+
+@derive(Copy, Eq)
+pub enum Action { Submit, Status, Restore, RestoreStatus }
+
+priv const MOUNT: str = "/projects"
+priv const FEATURE: str = "commands"
+priv const HEALTH: str = "/health"
+
+priv struct Route {
+    method: http.Method, path: str, id: str, grant: str, operation: str,
+    write: bool, body_limit: u64 = 0, live_acl: bool = false,
+    resource: str = "id", lane: u64, archived: bool,
+}
+
+// The published pair. Restore and RestoreStatus exist so a test fixture can mount a
+// second POST over the same dispatcher; only installed() contributes routes to the
+// generated application and its public contract.
+pub fn installed() -> Vec<Action> { [.Submit, .Status] }
+
+priv fn route(a: Action) -> Route {
+    match a {
+        .Submit => Route { method: .Post, path: "/{id}/archive", id: "archiveProject", grant: "project.archive", operation: "project.archive", write: true, lane: LANE_WRITE, archived: true },
+        .Status => Route { method: .Get, path: "/{id}/status", id: "commandStatus", grant: "project.receipt.read", operation: "project.archive", write: false, lane: LANE_STATUS, archived: true },
+        .Restore => Route { method: .Post, path: "/{id}/restore", id: "restoreProject", grant: "project.restore", operation: "project.restore", write: true, lane: LANE_WRITE, archived: false },
+        .RestoreStatus => Route { method: .Get, path: "/{id}/restore/status", id: "restoreStatus", grant: "project.restore.read", operation: "project.restore", write: false, lane: LANE_STATUS, archived: false },
+    }
+}
+
+// Every row the dispatcher can bind, installed or not. A row missing here can only ever
+// be refused, so an unbound action fails closed instead of serving unreviewed.
+priv fn table() -> Vec<Action> { [Action.Submit, Action.Status, Action.Restore, Action.RestoreStatus] }
+
+pub fn Action.permission(a: Action) -> str { route(a).grant }
+pub fn Action.operation_id(a: Action) -> str { route(a).id }
+pub fn Action.operation(a: Action) -> str { route(a).operation }
+pub fn Action.resource(a: Action) -> str { route(a).resource }
+pub fn Action.lane(a: Action) -> u64 { route(a).lane }
+pub fn Action.writes(a: Action) -> bool { route(a).write }
+pub fn Action.installs(a: Action) -> bool { route(a).archived }
+pub fn Action.pattern(a: Action) -> str { "${MOUNT}${route(a).path}" }
+pub fn Action.verb(a: Action) -> str { http.method_name(route(a).method).lower() }
+
+// The router reports the canonical template it matched, and only for a matched route,
+// so this binding cannot be steered by client text. The mount prefix is compared once
+// and the remainder is matched segment for segment against the declared path.
+priv fn matched(req: http.Request) -> Option<Action> {
+    let path = req.pattern
+    if !path.starts_with(MOUNT) { return .None }
+    let tail = path[MOUNT.len() .. path.len()]
+    for a in table() {
+        if req.method() == route(a).method && route(a).path == tail { return .Some(a) }
+    }
+    .None
+}
+
+// Admission spends the lane the descriptor named, and an unbound request the reserve
+// health keeps for itself.
+priv fn admitted(req: http.Request) -> u64 {
+    match matched(req) {
+        .Some(a) => a.lane(),
+        .None => LANE_HEALTH,
+    }
+}
+
+// The one way a request yields the resource its operation reads.
+priv fn capture(req: http.Request, a: Action) -> Result<str, bloodline.Fault> {
+    bloodline.param(req, a.resource())
+}
+
+// The receipt namespace decides the state an operation installs, so a store write never
+// lists the operations it accepts.
+priv fn operation_archived(operation: str) -> Option<bool> {
+    for a in table() {
+        if a.writes() && route(a).operation == operation { return .Some(route(a).archived) }
+    }
+    .None
+}
+
+priv fn declared(r: Route) -> bool {
+    bloodline.param_slots("${MOUNT}${r.path}").slot(r.resource).is_some()
+}
+
+// Fail closed until an operation supplies semantic equivalence and a typed payload
+// mapping, or a synchronized Borm authorization predicate. A row that spends the wrong
+// lane restates the method, so it counts as incomplete, and a capture the router would
+// not resolve for the pattern is unbindable.
+priv fn supported(r: Route) -> bool {
+    r.body_limit == 0 && !r.live_acl && key_valid(r.operation) && key_valid(r.resource) &&
+    r.method == (if r.write { http.Method.Post } else { http.Method.Get }) && r.lane == (if r.write { LANE_WRITE } else { LANE_STATUS }) &&
+    declared(r)
+}
+
+priv fn distinct_names(first: str, second: str) -> bool {
+    key_valid(first) && key_valid(second) && first != second && first != "health" && second != "health"
+}
+
+// Two patterns are equivalent when every segment is a capture on both sides or the same
+// literal. The router rejects an equivalent pair itself; the review rejects it first so
+// the descriptor table stays the only route grammar in the Critical service.
+priv fn equivalent(first: str, second: str) -> bool {
+    let a = first.split("/")
+    let b = second.split("/")
+    if a.len() != b.len() { return false }
+    for at in 0..a.len() {
+        let x = a[at]
+        let y = b[at]
+        let cap = x.starts_with("{") && x.ends_with("}")
+        if cap != (y.starts_with("{") && y.ends_with("}")) { return false }
+        if !cap && x != y { return false }
+    }
+    true
+}
+
+// Structured review: every inventory row is parsed and matched to exactly one
+// descriptor, and every descriptor has to appear. No formatted inventory is compared.
+priv fn covered(inventory: str, actions: [Action]) -> bool {
+    if actions.len() == 0 { return false }
+    let health = false
+    let seen = Set.new<str>()
+    for line in inventory.lines() {
+        let fields = line.split(" ")
+        if fields.len() != 5 || fields[4] != "hooks=0" { return false }
+        if fields[0] == "GET" && fields[1] == HEALTH && fields[2] == "health" && fields[3] == "public" {
+            if health { return false }
+            health = true
+            continue
+        }
+        if fields[2] != FEATURE || fields[3] != "guarded" { return false }
+        let found = false
+        for a in actions {
+            if fields[0] != http.method_name(route(a).method) || fields[1] != a.pattern() { continue }
+            if found || seen.contains(a.operation_id()) { return false }
+            seen.insert(a.operation_id())
+            found = true
+        }
+        if !found { return false }
+    }
+    if !health { return false }
+    for a in actions {
+        if !supported(route(a)) || !seen.contains(a.operation_id()) { return false }
+        let paired = false
+        for b in actions {
+            if a == b { continue }
+            if !distinct_names(a.operation_id(), b.operation_id()) { return false }
+            if !distinct_names(a.permission(), b.permission()) { return false }
+            if route(a).method == route(b).method && equivalent(route(a).path, route(b).path) { return false }
+            if a.operation() == b.operation() {
+                if paired || a.writes() == b.writes() || a.installs() != b.installs() || a.resource() != b.resource() { return false }
+                paired = true
+            }
+        }
+        if !paired { return false }
+    }
+    true
+}
+
+pub struct Site { priv inner: bloodline.Locked<Actor>, priv actions: Vec<Action> }
+
+pub fn Site.valid(site: Site) -> bool {
+    if !covered(site.inner.inventory(), site.actions) { return false }
+    let policy = bloodline.Strict.new()
+    for a in site.actions {
+        if a.writes() { policy = policy.review(route(a).method, a.pattern()) }
+    }
+    site.inner.strict_audit(policy) is .Ok(_)
+}
+pub fn Site.inventory(site: Site) -> str {
+    if !site.valid() { return "" }
+    site.inner.inventory()
+}
+pub fn Site.openapi(site: Site) -> str {
+    if !site.valid() { return "{}" }
+    site.inner.openapi()
+}
+
+priv fn register_site(site: Site, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    if !site.valid() {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: MOUNT, reason: "unreviewed Critical route or guard" }
+    }
+    site.inner.register(mut b)?
+}

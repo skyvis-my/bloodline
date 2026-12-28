@@ -1,0 +1,230 @@
+namespace critical
+
+priv layer TestWindow(expired_now: bool): Window {
+    fn expired() -> bool { expired_now }
+    fn admit(c: Command, write: bool) -> bool { true }
+}
+
+test "expiration before acquisition makes no driver call" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(true), BormStore } {
+        assert CommandStore.apply(cmd()) is .Unavailable
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+priv fn cmd() -> Command {
+    Command { tenant: "t", subject: "s", operation: "project.archive", key: "k", resource: "i", expected: 1 }
+}
+
+priv fn saved(resource: str, expected: i64) -> sql.Rows {
+    sql.Rows { columns: ["resource", "expected"], items: [sql.Record { vals: [sql.text(resource), sql.int(expected)] }] }
+}
+priv fn tx_write_statements(calls: [sql.RecordedCall], want: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in calls {
+        let text: str = match c {
+            .TxExec { tx_id: _, sql: t, params: _ } => t,
+            _ => "",
+        }
+        if text.len() > 0u64 { out.push(text.clone()) }
+    }
+    let n: u64 = out.len()
+    assert n == want
+    out
+}
+
+test "an applied archive commits reserve, CAS, audit and outbox writes in that order" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_begin(1u64)
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1i64) }
+        sql.RecorderCtrl.push_commit_ok()
+        assert CommandStore.apply(cmd()) is .Applied
+        let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+        assert calls.len() == 7u64
+        assert calls[0] == sql.RecordedCall.Dialect
+        assert calls[1] == sql.RecordedCall.Begin { mode: sql.TxMode.Deferred }
+        assert calls[6] == sql.RecordedCall.Commit { tx_id: 1u64 }
+        let writes: Vec<str> = tx_write_statements(calls, 4u64)
+        assert writes[0].starts_with("INSERT INTO \"hp\".\"receipts\"") && writes[0].ends_with("DO NOTHING")
+        assert writes[1].starts_with("UPDATE \"hp\".\"projects\"")
+        assert writes[2].starts_with("INSERT INTO \"hp\".\"audit\"")
+        assert writes[3].starts_with("INSERT INTO \"hp\".\"outbox\"")
+    }
+}
+
+test "a stale version or failed evidence write rolls back the entire command" {
+    for n in 1..4 {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+            sql.RecorderCtrl.push_begin(1)
+            for _ in 0..n { sql.RecorderCtrl.push_exec(1) }
+            if n == 1 { sql.RecorderCtrl.push_exec(0) }
+            else { sql.RecorderCtrl.push_exec_err(sql.Error.Constraint) }
+            sql.RecorderCtrl.push_rollback_ok()
+            let result = CommandStore.apply(cmd())
+            if n == 1 { assert result is .Stale } else { assert result is .Internal }
+            let calls = sql.RecorderCtrl.calls()
+            assert calls[calls.len()-1] == sql.RecordedCall.Rollback { tx_id: 1 }
+            let _ = tx_write_statements(calls, n + 1)
+        }
+    }
+}
+
+test "a duplicate checks resource and expected version without invoking the mutation" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        for row in [saved("i", 1), saved("another", 1), saved("i", 2)] {
+            sql.RecorderCtrl.push_exec(0)
+            sql.RecorderCtrl.push_rows(row)
+        }
+        assert CommandStore.apply(cmd()) is .Replayed
+        assert CommandStore.apply(cmd()) is .Conflict
+        assert CommandStore.apply(cmd()) is .Conflict
+        let calls = sql.RecorderCtrl.calls()
+        let writes = tx_write_statements(calls, 3)
+        for stmt in writes { assert stmt.contains("receipts") }
+    }
+}
+
+test "an ambiguous commit resolves in a fresh transaction and never repeats a write" {
+    for found in [true, false] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+            sql.RecorderCtrl.push_begin(1)
+            for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+            sql.RecorderCtrl.push_commit_err(sql.Error.Connection)
+            sql.RecorderCtrl.push_rollback_ok()
+            sql.RecorderCtrl.push_begin(2)
+            if found { sql.RecorderCtrl.push_rows(saved("i", 1)) }
+            else { sql.RecorderCtrl.push_rows(sql.Rows { columns: ["resource", "expected"], items: [] }) }
+            sql.RecorderCtrl.push_commit_ok()
+            let result = CommandStore.apply(cmd())
+            if found { assert result is .Replayed } else { assert result is .Unknown }
+            let calls = sql.RecorderCtrl.calls()
+            let _ = tx_write_statements(calls, 4)
+            assert calls[calls.len()-2] is .TxQuery { tx_id: 2, .. }
+            assert calls[calls.len()-1] == sql.RecordedCall.Commit { tx_id: 2 }
+        }
+    }
+}
+
+test "Borm binds every receipt discriminator and scopes the version increment" {
+    let c = cmd()
+    let lookup = receipt_query(c)?.render_all(.Postgres)?
+    assert lookup.params == [sql.text("t"), sql.text("s"), sql.text("project.archive"), sql.text("k")]
+    let reserve = record_query(c, .Receipt, "")?.render_all(.Postgres)?
+    assert reserve.sql.contains("ON CONFLICT (\"tenant\", \"subject\", \"operation\", \"request_key\") DO NOTHING")
+    let update = archive_query(c)?.render_all(.Postgres)?
+    assert update.sql.contains("\"version\" = \"version\" + 1")
+    assert update.sql.contains("\"tenant\" = $2")
+    assert update.sql.contains("\"id\" = $3")
+    assert update.sql.contains("\"version\" = $5")
+    assert update.params == [sql.bool(true), sql.text("t"), sql.text("i"), sql.bool(false), sql.int(1)]
+}
+
+test "archive rejects a direct connection before issuing a mutation" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+        let direct = bf_transactions.Scope.conn()
+        let before = sql.RecorderCtrl.call_count()
+        assert (try { change(direct, cmd())?; false } catch { Aborted.Invalid => true, _ => ? })
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "a mutation affecting multiple resources rolls back before recording evidence" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_exec(1)
+        sql.RecorderCtrl.push_exec(2)
+        sql.RecorderCtrl.push_rollback_ok()
+        assert CommandStore.apply(cmd()) is .Internal
+        let calls = sql.RecorderCtrl.calls()
+        let _ = tx_write_statements(calls, 2)
+        assert calls[calls.len()-1] == sql.RecordedCall.Rollback { tx_id: 1 }
+    }
+}
+
+test "the same resource and key remain scoped on reads and changes" {
+    for tenant in ["first", "second"] {
+        let c = Command { tenant: tenant.clone(), subject: "owner", operation: operation_name(), resource: "same", key: "same", expected: 1 }
+        let lookup = receipt_query(c)?.render_all(.Postgres)?
+        assert lookup.params == [sql.text(tenant), sql.text("owner"), sql.text(operation_name()), sql.text("same")]
+        let update = archive_query(c)?.render_all(.Postgres)?
+        assert update.params[1] == sql.text(tenant)
+    }
+}
+
+test "exhausted submit capacity and quota preserve a recovery slot" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    assert state.capacity.enter(0) == .Running
+    assert state.capacity.enter(0) == .Full
+    assert state.capacity.enter(1) == .Running
+    state.capacity.leave(1)
+    state.capacity.leave(0)
+    assert state.capacity.active() == 0
+    for _ in 0..20 { assert charge(state, cmd(), true, 1) }
+    assert !charge(state, cmd(), true, 1)
+    assert charge(state, cmd(), false, 1)
+    assert charge(state, cmd(), true, 60000)
+}
+
+// The recorder has seen dialect, begin and four writes before commit.
+// An elapsed budget after the commit attempt forbids another acquisition.
+priv layer ExpireOnCommit: Window needs { sql.RecorderCtrl } {
+    fn expired() -> bool { sql.RecorderCtrl.call_count() >= 7 }
+    fn admit(c: Command, write: bool) -> bool { true }
+}
+
+test "lost commit acknowledgement after deadline stays unknown without another transaction" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, ExpireOnCommit, BormStore } {
+        sql.RecorderCtrl.push_begin(1)
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_commit_err(sql.Error.Connection)
+        sql.RecorderCtrl.push_rollback_ok()
+        assert CommandStore.apply(cmd()) is .Unknown
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[6] == sql.RecordedCall.Commit { tx_id: 1 }
+        let transactions: u64 = 0
+        for call in calls {
+            if call is .Begin { .. } { transactions += 1 }
+            assert !(call is .TxQuery { .. })
+        }
+        assert transactions == 1
+    }
+}
+
+test "begin failure never starts a recovery transaction" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_begin_err(sql.Error.Connection)
+        assert CommandStore.apply(cmd()) is .Unavailable
+        assert sql.RecorderCtrl.call_count() == 2
+    }
+}
+
+test "anonymous work and writes together preserve the recovery reservation" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    assert enter_lane(state, LANE_WRITE)
+    assert !enter_lane(state, LANE_HEALTH)
+    assert enter_lane(state, LANE_STATUS)
+    leave_lane(state, LANE_STATUS)
+    leave_lane(state, LANE_WRITE)
+    assert enter_lane(state, LANE_HEALTH)
+    assert !enter_lane(state, LANE_WRITE)
+    leave_lane(state, LANE_HEALTH)
+    assert state.probes.active() == 0 && state.capacity.active() == 0
+}
+
+test "refused principal debits leave tenant quota intact and recovery independent" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    for i in 0..5 {
+        let c = Command { tenant: "alpha", subject: "p${i}", operation: operation_name(), key: "k", resource: "i", expected: 1 }
+        for _ in 0..20 { assert charge(state, c, true, 1) }
+        assert !charge(state, c, true, 1)
+    }
+    let fresh = Command { tenant: "alpha", subject: "next", operation: operation_name(), key: "k", resource: "i", expected: 1 }
+    assert !charge(state, fresh, true, 1)
+    assert charge(state, fresh, false, 1)
+    assert charge(state, cmd(), true, 1)
+    assert charge(state, fresh, true, 60000)
+    assert !charge(state, fresh, false, 1)
+}

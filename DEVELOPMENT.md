@@ -1,5 +1,7 @@
 # Working on a protected API
 
+See [DX workflows](DX_WORKFLOWS.md) for starter templates, generated clients, request fixtures and the local playground.
+
 Use Blood 0.0.25 and run the CLI from this checkout. The CLI finds the workspace from your current directory. You can keep the CLI in the checkout and work in a separate starter.
 
 ```sh
@@ -31,6 +33,30 @@ blood run tools/contract_cases.blood -- bin/sample.json --format md
 ```
 
 The access gate treats a registered verifier as evidence that a guard is present. It cannot establish that the verifier implements your application's authorization rules. Generic middleware alone does not count as an identity verifier. Generated cases are offline test inputs. Supply application-specific values and an authorized fixture for cases that should reach validation.
+
+## Write a typed endpoint
+
+The [users feature](sample/users.blood) binds a path value once and returns JSON directly.
+
+```blood
+priv fn find(ctx: bloodline.Public, id: u64) -> Result<http.Response, bloodline.Fault> {
+    bloodline.ok(User { id, name: "Ada" })
+}
+
+pub fn routes() -> bloodline.Feature<bloodline.Public> {
+    bloodline.public_group("users", "/users")
+        .get("/{id}").named("users.show").path_uint("id").handle(find)
+        .post("").write(create)
+}
+```
+
+- Use `.path_uint("id", 1, 100)` for inclusive bounds. Omitting both accepts the entire unsigned 64-bit range. Declare that argument once. Other arguments in the contract are still checked. A handler receives the verified context and the selected number. Use `.write` to fill a mutable response directly, as in `sample/orders.blood`. Returning a fault discards any partial response. Use `.lookup` on the bound path to return a model through the existing `Lookup` trait.
+- After mounting, `site.links().url("users.show", [("id", "42")])?` renders the canonical path. Aliases remain callable. Registration rejects invalid and duplicate names. Explicit `Links.bind` remains available.
+- For a large JSON response, use `.write` and assign the response to the handler’s `mut reply` parameter. The [user creation handler](sample/users.blood) writes its 201 response this way to avoid copying the body on return.
+- Return `ok(value)`, `created(value)` or `accepted(value)` for JSON with status 200, 201 or 202. Use `no_content()` for an empty 204.
+- Use [create_checked](bloodline/created_tests.blood) with a shape and one type implementing `Domain` and `Create`. The shape checks the wire body, the domain rule checks the decoded draft, and creation receives the verified context. A successful model becomes JSON with status 201.
+- Use [Feature.crud](sample/catalog.blood) when you want all three operations together. It registers a single-item GET, a paginated collection GET and a collection POST. The same body limit applies to each. Use individual registrations for subsets.
+- Use [on_fault](bloodline/fault_override_tests.blood) to replace one fault kind. All other kinds use the configured mapper. To expose field names, pass an explicit allowlist to [field_error](bloodline/field_faults_tests.blood) in the field callback. The default 422 response stays generic.
 
 ## Choose a route adapter
 

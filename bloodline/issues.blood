@@ -1,0 +1,310 @@
+namespace bloodline
+
+/// Findings one answer may carry. A walk that reaches the ceiling stops early and says so in
+/// [[Issues.truncated]], so a hostile document cannot lengthen the answer past it.
+pub const ISSUES_MAX: u64 = 32
+/// Longest path written into an answer, in UTF-8 bytes. A finding deeper than this is counted,
+/// never quoted.
+pub const ISSUES_PATH_LIMIT: u64 = 128
+/// Path naming the document itself rather than a member of it.
+pub const ISSUES_ROOT: str = "$"
+/// Placeholder for an undeclared member whose submitted name is not echoable.
+pub const ISSUES_GHOST: str = "*"
+
+/// The document is not readable JSON, or the declaration was voided. Reported at [[ISSUES_ROOT]].
+pub const ISSUE_MALFORMED: str = "malformed"
+/// A member, or the document itself, holds a kind the declaration cannot name: a string where a
+/// number is declared, an object where an array is declared, or a number too wide to place.
+pub const ISSUE_TYPE: str = "type"
+/// A required member is absent.
+pub const ISSUE_MISSING: str = "missing"
+/// A declared key appears more than once, so which value was meant is ambiguous.
+pub const ISSUE_DUPLICATE: str = "duplicate"
+/// A member the declaration does not name, in a strict shape.
+pub const ISSUE_UNKNOWN: str = "unknown"
+/// A string shorter than its `minLength`, or an array shorter than its `minItems`.
+pub const ISSUE_TOO_SHORT: str = "too_short"
+/// A string longer than its `maxLength`, or an array longer than its `maxItems`.
+pub const ISSUE_TOO_LONG: str = "too_long"
+/// A number inside an integer field's range that the field cannot hold exactly, such as `1.5`.
+pub const ISSUE_NOT_INTEGER: str = "not_integer"
+/// A number below its declared minimum, including a sign the field cannot carry.
+pub const ISSUE_BELOW_MIN: str = "below_min"
+/// A number above its declared maximum.
+pub const ISSUE_ABOVE_MAX: str = "above_max"
+
+/// One finding: where in the document, and why. A [[path]] is built from declared member names,
+/// array indices and [[ISSUES_GHOST]], so no value or undeclared key the caller submitted is ever
+/// carried in it.
+@derive(Eq, Show, std.Json)
+pub struct Issue {
+    pub path: str,
+    pub code: str,
+}
+
+/// Every reason a document was refused, gathered in one walk. Where [[Shape.validate]] stops at the
+/// first [[Fault]], this is the opt-in detailed answer: it names all findings up to [[ISSUES_MAX]].
+///
+/// The ten codes are stable tokens in `[a-z_]`, exported as `ISSUE_*` constants: [[ISSUE_MALFORMED]],
+/// [[ISSUE_TYPE]], [[ISSUE_MISSING]], [[ISSUE_DUPLICATE]], [[ISSUE_UNKNOWN]], [[ISSUE_TOO_SHORT]],
+/// [[ISSUE_TOO_LONG]], [[ISSUE_NOT_INTEGER]], [[ISSUE_BELOW_MIN]] and [[ISSUE_ABOVE_MAX]]. Nothing
+/// here quotes the submitted document, so an answer built from it cannot echo user input.
+pub struct Issues {
+    /// Findings in declaration order: members first, then the undeclared keys of this node.
+    pub items: Vec<Issue>,
+    /// Whether the walk stopped early, so further findings may exist beyond [[items]].
+    pub truncated: bool = false,
+}
+
+/// An empty set, which is what a document that validates arrives as.
+pub fn Issues.new() -> Issues { Issues { items: [] } }
+
+/// Whether the document satisfied the declaration entirely.
+pub fn Issues.is_ok(issues: Issues) -> bool { issues.items.is_empty() && !issues.truncated }
+
+/// Findings carried, never more than [[ISSUES_MAX]].
+pub fn Issues.len(issues: Issues) -> u64 { issues.items.len() }
+
+/// The machine codes gathered, in finding order, comma separated. For logging and assertions:
+/// an answer never sends it.
+pub fn Issues.codes(issues: Issues) -> str {
+    let out = ""
+    let comma = false
+    for i in issues.items {
+        if comma { out.push(",") }
+        comma = true
+        out.push(i.code)
+    }
+    move out
+}
+
+/// Carry one finding. Past [[ISSUES_MAX]], or for a path longer than [[ISSUES_PATH_LIMIT]], the
+/// finding is counted in [[Issues.truncated]] instead of quoted, so the answer stays bounded.
+pub fn Issues.report(move issues: Issues, path: str, code: str) -> Issues {
+    if issues.items.len() >= ISSUES_MAX || path.len() > ISSUES_PATH_LIMIT {
+        issues.truncated = true
+        return move issues
+    }
+    issues.items.push(Issue { path: path.clone(), code: code.clone() })
+    move issues
+}
+
+/// Whether the ceiling is reached, which is how a walk stops instead of collecting more.
+priv fn saturated(issues: Issues) -> bool { issues.items.len() >= ISSUES_MAX }
+
+/// End the walk at the ceiling. Whatever the answer carries, unexamined members and elements remain,
+/// so [[Issues.truncated]] says findings may exist beyond the ones quoted.
+priv fn iss_stop(move issues: Issues) -> Issues {
+    issues.truncated = true
+    move issues
+}
+
+@derive(std.Json)
+priv struct IssuesBody {
+    error: str,
+    status: u16,
+    issues: Vec<Issue>,
+    truncated: bool,
+}
+
+/// The findings as a 422 JSON answer. The body keeps the fields [[error]] already sends — `error`
+/// first, still `invalid` — then names every finding, so a client reading the old envelope is
+/// unaffected and one reading the new detail can locate the field. Nothing submitted is echoed, and
+/// the refusal is uncacheable and unsniffable like every other answer here.
+pub fn Issues.json(move issues: Issues) -> http.Response {
+    let more = issues.truncated
+    let items = move issues.items
+    let body = IssuesBody { error: "invalid", status: 422, issues: move items, truncated: more }
+    let reply = http.Response.json(422, body)
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    header(mut reply, "X-Error-Code", "invalid")
+    move reply
+}
+
+/// Validate a raw JSON document against the declaration and gather every finding. Malformed JSON and
+/// a voided declaration arrive as one [[ISSUE_MALFORMED]] at [[ISSUES_ROOT]]; a document that is not
+/// an object as one [[ISSUE_TYPE]] there. Paths are dot separated from the document root with
+/// bracketed array indices, for example `billing.postcode` or `phones[1].ext`.
+///
+/// This is the opt-in detailed form of [[Shape.validate]]: a document validates exactly when the set
+/// comes back empty, so nothing about the declaration's own rules changes.
+pub fn Shape.issues(shape: Shape, raw: str) -> Issues {
+    shape.issues_bytes(raw)
+}
+
+pub fn Shape.issues_bytes(shape: Shape, raw: [u8]) -> Issues {
+    let issues = Issues.new()
+    if shape.void { return issues.report(ISSUES_ROOT, ISSUE_MALFORMED) }
+    if flat_object(shape, raw) ?? false { return move issues }
+    let doc = std.json.Doc.parse_bytes(raw) ?? return issues.report(ISSUES_ROOT, ISSUE_MALFORMED)
+    let root = doc.root()
+    if !root.is_object() { return issues.report(ISSUES_ROOT, ISSUE_TYPE) }
+    iss_harvest(shape, root, "", move issues)
+}
+
+/// One object node against its declaration, collecting instead of refusing.
+priv fn iss_harvest(shape: Shape, node: std.json.DocNode, trail: str, move issues: Issues) -> Issues {
+    if !node.is_object() { return issues.report(iss_here(trail), ISSUE_TYPE) }
+    let out = move issues
+    for m in shape.members {
+        let here = track(trail, m.name)
+        if node.get(m.name) is .Some(value) {
+            if occurrences(node, m.name) > 1 { out = out.report(here, ISSUE_DUPLICATE) }
+            else { out = iss_member(m, value, here, move out) }
+        } else if m.required {
+            out = out.report(here, ISSUE_MISSING)
+        }
+        if saturated(out) { return iss_stop(out) }
+    }
+    if !shape.strict { return move out }
+    let fields = node.fields()
+    loop {
+        let .Some(field) = fields.next(node) else { break }
+        if !listed(shape, field) { out = out.report(track(trail, ISSUES_GHOST), ISSUE_UNKNOWN) }
+        if saturated(out) { return iss_stop(out) }
+    }
+    move out
+}
+
+priv fn iss_member(member: ShapeMember, node: std.json.DocNode, trail: str, move issues: Issues) -> Issues {
+    match member.kind {
+        .Scalar { of } => iss_scalar(of, node, trail, move issues),
+        .Scalars { of, minimum, maximum } => {
+            if !node.is_array() { return issues.report(trail, ISSUE_TYPE) }
+            let out = iss_size(node, minimum, maximum, trail, move issues)
+            let at: u64 = 0
+            let elems = node.elems()
+            loop {
+                let .Some(item) = elems.next(node) else { break }
+                out = iss_scalar(of, item, "$trail[$at]", move out)
+                at += 1
+                if saturated(out) { return iss_stop(out) }
+            }
+            move out
+        },
+        .Object { of } => iss_harvest(of, node, trail, move issues),
+        .Objects { of, minimum, maximum } => {
+            if !node.is_array() { return issues.report(trail, ISSUE_TYPE) }
+            let out = iss_size(node, minimum, maximum, trail, move issues)
+            let at: u64 = 0
+            let elems = node.elems()
+            loop {
+                let .Some(item) = elems.next(node) else { break }
+                out = iss_harvest(of, item, "$trail[$at]", move out)
+                at += 1
+                if saturated(out) { return iss_stop(out) }
+            }
+            move out
+        },
+    }
+}
+
+priv fn iss_scalar(of: Scalar, node: std.json.DocNode, trail: str, move issues: Issues) -> Issues {
+    match of {
+        .Text { minimum, maximum } => {
+            let .Some(text) = node.as_str() else { return issues.report(trail, ISSUE_TYPE) }
+            let width = code_points(text)
+            if width < minimum { return issues.report(trail, ISSUE_TOO_SHORT) }
+            if width > maximum { return issues.report(trail, ISSUE_TOO_LONG) }
+            move issues
+        },
+        .UInt { minimum, maximum } => iss_uint(node, minimum, maximum, trail, move issues),
+        .Int { minimum, maximum } => iss_int(node, minimum, maximum, trail, move issues),
+        .Real { minimum, maximum } => {
+            let .Some(value) = node.as_f64() else { return issues.report(trail, ISSUE_TYPE) }
+            if !std.f64.is_finite(value) { return issues.report(trail, ISSUE_TYPE) }
+            if value < minimum { return issues.report(trail, ISSUE_BELOW_MIN) }
+            if value > maximum { return issues.report(trail, ISSUE_ABOVE_MAX) }
+            move issues
+        },
+        .Flag => {
+            if node.is_bool() { return move issues }
+            issues.report(trail, ISSUE_TYPE)
+        },
+    }
+}
+
+/// An unsigned member whose exact value the parser could not name is still classified: magnitude
+/// decides whether the number is out of bounds or merely an unusable spelling.
+priv fn iss_uint(node: std.json.DocNode, minimum: u64, maximum: u64, trail: str, move issues: Issues) -> Issues {
+    if whole_u64(node) is .Some(value) {
+        if value < minimum { return issues.report(trail, ISSUE_BELOW_MIN) }
+        if value > maximum { return issues.report(trail, ISSUE_ABOVE_MAX) }
+        return move issues
+    }
+    iss_unplaced(node, minimum.to_f64(), maximum.to_f64(), trail, move issues)
+}
+
+priv fn iss_int(node: std.json.DocNode, minimum: i64, maximum: i64, trail: str, move issues: Issues) -> Issues {
+    if whole_i64(node) is .Some(value) {
+        if value < minimum { return issues.report(trail, ISSUE_BELOW_MIN) }
+        if value > maximum { return issues.report(trail, ISSUE_ABOVE_MAX) }
+        return move issues
+    }
+    iss_unplaced(node, minimum.to_f64(), maximum.to_f64(), trail, move issues)
+}
+
+/// A number the field could not name exactly. Magnitude still decides: outside the declared bounds is
+/// a bound finding, and only a number sitting inside them is called an unusable spelling.
+priv fn iss_unplaced(node: std.json.DocNode, minimum: f64, maximum: f64, trail: str, move issues: Issues) -> Issues {
+    if !node.is_number() { return issues.report(trail, ISSUE_TYPE) }
+    if node.as_f64() is .Some(guess) {
+        if guess > maximum { return issues.report(trail, ISSUE_ABOVE_MAX) }
+        if guess < minimum { return issues.report(trail, ISSUE_BELOW_MIN) }
+        return issues.report(trail, ISSUE_NOT_INTEGER)
+    }
+    issues.report(trail, ISSUE_TYPE)
+}
+
+priv fn iss_size(node: std.json.DocNode, minimum: u64, maximum: u64, trail: str, move issues: Issues) -> Issues {
+    if node.len() < minimum { return issues.report(trail, ISSUE_TOO_SHORT) }
+    if node.len() > maximum { return issues.report(trail, ISSUE_TOO_LONG) }
+    move issues
+}
+
+/// The document root, which the walk carries as an empty trail and the answer names `$`.
+priv fn iss_here(trail: str) -> str {
+    if trail.is_empty() { return ISSUES_ROOT.clone() }
+    trail.clone()
+}
+
+/// Include bounded, schema-derived JSON body issues for this route after authorization.
+/// Other failures still use the application's error mapper.
+pub fn Chain.detailed_validation<C>(move chain: Chain<C>) -> Chain<C> {
+    chain.policy.detailed_validation = true
+    move chain
+}
+
+/// Read the path and code pairs returned by detailed validation.
+pub fn Reply.issues(reply: Reply) -> Vec<Issue> {
+    let listed: Vec<Issue> = []
+    let .Some(root) = tree(reply) else { return move listed }
+    let members = root.get("issues") ?? .Null
+    if !members.is_array() { return move listed }
+    for at in 0..members.len() {
+        let node = members.at(at) ?? .Null
+        let field = node.get("path") ?? .Null
+        let code = node.get("code") ?? .Null
+        let .Some(named) = field.as_str() else { continue }
+        let .Some(reason) = code.as_str() else { continue }
+        listed.push(Issue { path: named.clone(), code: reason.clone() })
+    }
+    move listed
+}
+
+/// The code the answer reports for `field`, or `None` when it names no issue for it.
+pub fn Reply.issue(reply: Reply, field: str) -> Option<str> {
+    for entry in reply.issues() {
+        if entry.path == field { return .Some(entry.code.clone()) }
+    }
+    .None
+}
+
+/// Assert the answer names `field` with `code` among its issues. Only the pair is pinned, so a rule may
+/// carry further issues, a `detail` member or another status rendering.
+pub fn Reply.expect_issue(reply: Reply, field: str, code: str) needs { std.test.Asserts } {
+    let got = reply.issue(field) ?? "(absent)"
+    std.test.assert_msg(got == code,
+        "issue $field got $got want $code across ${reply.issues().len()} in ${shown(reply)}")
+}

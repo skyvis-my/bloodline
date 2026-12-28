@@ -15,6 +15,43 @@ Each trial captures preparation, readiness and the same 18 protected contract ch
 
 ## Iteration modes
 
+### Save to live response
+
+Run `sh tests/hot_reload.sh /tmp/bloodline-hot` with a new output path. This tests literal handling, then runs the actual development watcher with `--hot` and requires five executable reuses. For separate HTTP connections, use `blood run bench/dx/features/edits.blood -- /tmp/bloodline-hot-fresh --hot --fresh`.
+
+The initial build serves the original bound of 10 before timing. Each timer starts before writing the edited Blood source. It includes polling, settling, slot extraction, restart, waiting for the matching OpenAPI schema, health and all 18 protected checks. A previous worker cannot satisfy the new schema. The resulting `hot.jsonl` is separate from the full rebuild report. The watcher log records builds and reuse. The hot lane does not run the unchanged restart control.
+
+On Darwin arm64 with Blood 0.0.25, the five edits took a median of **82.8 ms** (75.2–95.4 ms) with [connection reuse](hot-results/reuse/hot.jsonl) and **65.6 ms** (56.6–67.1 ms) with [fresh connections](hot-results/fresh/hot.jsonl). The [ordinary rebuild lane](hot-results/rebuild/runs.jsonl) recorded **864.2 ms** (829.0–1194.0 ms) with schema verification outside its timer. Each run passed all 19 checks per edit. These samples describe warm numeric edits on one machine. They do not establish a latency guarantee or a preference between connection policies.
+
+### Native handler changes and cold builds
+
+Run these separately, each with a new output directory.
+
+```sh
+blood run bench/dx/features/edits.blood -- /tmp/bloodline-handlers --handlers
+blood run bench/dx/features/edits.blood -- /tmp/bloodline-cold --cold
+blood run bench/dx/features/edits.blood -- /tmp/bloodline-resident-edits --resident
+blood run bench/dx/features/edits.blood -- /tmp/bloodline-logic-edits --logic
+```
+
+The macOS resident run uses the [resident demo](../../../DX_WORKFLOWS.md#reload-a-handler-in-a-resident-process) and the same five GET computations. Each timed interval includes compiling, publishing and loading the library, waiting for the changed response and checking all 19 cases. Outside the timer, the harness uses `lsof` to verify the listener PID is unchanged and checks OpenAPI. Run `sh tests/resident_reload.sh` separately for failed builds, recovery and host invalidation.
+
+The `--logic` lane uses the same timer, expressions, listener and checks with only the typed lookup in a separate Blood workspace. The host owns HTTP and serialization. Run `sh tests/resident_reload.sh --logic` for recovery and invalidation.
+
+The handler and resident lanes poll the edited GET over a native loopback socket, requiring status 200, the expected content length and the exact body. A connection error during a swap triggers another poll. The timer still includes the save, this probe, curl health verification and the full protected cases. Initial watcher setup has a separate 90-second limit. The first host and library builds are untimed. Cold trials retain their original timer. Earlier handler results used a curl process per poll, so use [compare.sh](../toolchain/compare.sh) to compare two compiler builds with the same probe.
+
+The handler run warms the real `dev --reload --hot` watcher at a fixed quantity limit. Each timed save changes the GET handler computation using arithmetic, branching, or parsing. The probe waits for the expected authenticated response before checking health and the protected cases. The expected IDs are 43, 44, 42, 46 and 47. The cold run starts the timer before each native development build with a new `--db` directory, a new output executable and `BLOOD_DAEMON=0`. Package fetch and workspace setup happen first. Installed dependencies, host object caches and OS caches remain available. Both timers end after all 19 HTTP checks. OpenAPI is verified separately.
+
+| Darwin arm64, Blood 0.0.25 | Median | Range across five trials |
+| --- | ---: | ---: |
+| [Handler edits with a new workspace per build](native-results/before/handlers.jsonl) | 5,632 ms | 3,473–14,634 ms |
+| [Handler edits with a persistent workspace](native-results/after/handlers.jsonl) | 725 ms | 610–1,162 ms |
+| [Cold compiler store](native-results/cold/cold.jsonl) | 3,576 ms | 2,819–4,485 ms |
+
+Every trial passed the HTTP checks and missed 200 ms. Machine load varied between runs. The samples cover five handler changes in one application. They cannot establish a general speedup. Separate compiler profiles show [3,547 ms checking a fresh store](native-results/cold/profile.txt) and [589 ms for an incremental native build](native-results/after/incremental-profile.txt), before HTTP startup. The latter profile used a direct arithmetic edit outside the watcher.
+
+### Other modes
+
 ```sh
 blood run bench/dx/features/edits.blood -- /tmp/bloodline-edit-check --bloodline-only --check
 blood run bench/dx/features/edits.blood -- /tmp/bloodline-edit-rules --rules

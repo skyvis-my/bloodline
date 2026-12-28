@@ -1,0 +1,414 @@
+namespace bloodline
+
+// Every case here is a boundary where a naive ledger would wrap: the end of the u64 range, a cap lowered
+// under what is already held, a release that claims more than its column holds, and tasks booking the same
+// ceiling at once. The clock is not involved, so the assertions are exact rather than timing-dependent.
+
+priv fn churn(pool: Reserve, kind: ReserveKind, rounds: u64, chunk: u64) -> u64 {
+    let booked: u64 = 0
+    for _ in 0..rounds {
+        let .Ok(held) = pool.grant(kind, chunk) else { continue }
+        booked += 1
+        assert held.bytes() == chunk
+        assert held.release() == chunk
+    }
+    booked
+}
+
+// A refusal carries a linear grant type, so the value has to be consumed even on the arm that should not
+// hold one. Both helpers release anything they did not expect, which fails the test while leaving the
+// ledger clean enough for the assertions that follow.
+priv fn reservation_refused(move grant: Result<Reservation, Decline>, want: Decline) {
+    match move grant {
+        .Err(reason) => assert reason == want,
+        .Ok(held) => {
+            let _ = held.release()
+            assert false
+        },
+    }
+}
+
+priv fn reservation_empty(move grant: Option<Reservation>) {
+    match move grant {
+        .None => (),
+        .Some(held) => {
+            let _ = held.release()
+            assert false
+        },
+    }
+}
+
+/// A grant that lands must move both the kind's column and the aggregate by the same amount, and a grant
+/// that does not must move nothing at all. Without the aggregate check, four kinds each inside their own
+/// ceiling still over-commit the process, which is the whole reason one cap is shared.
+test "one aggregate cap bounds every kind at once and each kind keeps its own column" {
+    let pool = Reserve.new(1_024)
+    defer pool.release()
+    assert pool.headroom(.Response) == 1_024
+    let .Ok(body) = pool.grant(.Response, 200) else {
+        assert false
+        return
+    }
+    defer body.release()
+    let .Ok(upload) = pool.grant(.Upload, 300) else {
+        assert false
+        return
+    }
+    defer upload.release()
+    let .Ok(parked) = pool.grant(.Queued, 400) else {
+        assert false
+        return
+    }
+    defer parked.release()
+    assert pool.used() == 900
+    assert pool.kind_used(.Response) == 200
+    assert pool.kind_used(.Queued) == 400
+    assert pool.kind_used(.Job) == 0
+    assert pool.remaining() == 124
+    reservation_refused(pool.grant(.Job, 200), .AggregateFull)
+    let .Ok(job) = pool.grant(.Job, 124) else {
+        assert false
+        return
+    }
+    assert pool.remaining() == 0
+    assert pool.headroom(.Upload) == 0
+    assert job.release() == 124
+    assert pool.used() == 900
+    assert pool.live() == 3
+    assert pool.peak() == 1_024
+    assert pool.granted() == 1_024
+    assert body.bytes() == 200
+    assert body.kind() == .Response
+    assert pool.snapshot() == ReserveAccount { cap: 1_024, used: 900, peak: 1_024, granted: 1_024,
+        declined: 1, live: 3, response: 200, upload: 300, queued: 400, job: 0 }
+}
+
+/// A ceiling on one class of traffic has to refuse that class and no other, and it must not lend out
+/// aggregate room the caller was never given. Refusal reasons carry distinct statuses: 413 tells the
+/// caller to send something smaller, 503 tells them the process is the one that is full.
+test "a kind ceiling refuses with 413 while the other kinds still grant" {
+    let pool = Reserve.new(8_192, KindLimits { upload: 1_024 })
+    defer pool.release()
+    assert pool.limit(.Upload) == 1_024
+    assert pool.limit(.Response) == std.u64.MAX
+    reservation_refused(pool.grant(.Upload, 2_048), .KindFull)
+    assert pool.headroom(.Upload) == 1_024
+    let .Ok(first) = pool.grant(.Upload, 1_024) else {
+        assert false
+        return
+    }
+    defer first.release()
+    reservation_refused(pool.grant(.Upload, 1), .KindFull)
+    assert pool.remaining() == 7_168
+    assert pool.headroom(.Upload) == 0
+    let .Ok(other) = pool.grant(.Queued, 7_168) else {
+        assert false
+        return
+    }
+    defer other.release()
+    assert pool.used() == 8_192
+    reservation_refused(pool.grant(.Job, 1), .AggregateFull)
+    assert Decline.status(.KindFull) == 413
+    assert Decline.code(.KindFull) == "too_large"
+    assert Decline.status(.AggregateFull) == 503
+    assert Decline.status(.Disabled) == 503
+    assert Decline.code(.Disabled) == "capacity"
+}
+
+/// Zero is not "no limit" anywhere in this API: a zero cap or a zero ceiling closes granting, and closing
+/// one kind leaves the others alone. A refusal must not touch the bytes column, the live count, or the
+/// granted total, only the refusal counter.
+test "a zero cap or a zero ceiling closes a kind without booking anything" {
+    let closed = Reserve.new(0)
+    defer closed.release()
+    reservation_refused(closed.grant(.Response, 0), .Disabled)
+    reservation_empty(closed.admit(.Response, 10))
+    assert closed.headroom(.Job) == 0
+    assert closed.remaining() == 0
+    assert closed.used() == 0
+    assert closed.live() == 0
+    assert closed.granted() == 0
+    assert closed.declined() == 2
+    let muted = Reserve.new(4_096, KindLimits { job: 0 })
+    defer muted.release()
+    reservation_refused(muted.grant(.Job, 0), .Disabled)
+    reservation_empty(muted.admit(.Job, 1))
+    assert muted.headroom(.Job) == 0
+    let .Ok(body) = muted.grant(.Response, 4_096) else {
+        assert false
+        return
+    }
+    assert body.release() == 4_096
+    assert muted.headroom(.Job) == 0
+    assert muted.headroom(.Upload) == 4_096
+    // A request for nothing needs no room, so it is granted even at a full ledger. [[admit]] is the
+    // variant that answers "nothing" when no byte can move, which is what a streaming caller branches on.
+    let .Ok(slot) = muted.grant(.Upload, 0) else {
+        assert false
+        return
+    }
+    assert slot.is_empty()
+    assert slot.release() == 0
+    assert muted.live() == 0
+    assert muted.granted() == 4_096
+    assert muted.used() == 0
+}
+
+/// A response body grows a chunk at a time and an upload stops early. Growth is all-or-nothing, extension
+/// is short, and shrink cannot give back more than the ticket holds: a caller that over-releases must not
+/// hand the next request room that another request is still using.
+test "a streaming holder grows all-or-nothing, extends short and shrinks only what it holds" {
+    let pool = Reserve.new(1_000)
+    defer pool.release()
+    let .Ok(part) = pool.grant(.Response, 100) else {
+        assert false
+        return
+    }
+    assert part.grow(200)
+    assert part.bytes() == 300
+    assert pool.used() == 300
+    assert pool.live() == 1
+    assert !part.grow(800)
+    assert part.bytes() == 300
+    assert pool.used() == 300
+    assert part.extend(900) == 700
+    assert part.bytes() == 1_000
+    assert pool.used() == 1_000
+    assert pool.remaining() == 0
+    assert part.extend(1) == 0
+    assert !part.is_empty()
+    assert part.shrink(4_000) == 1_000
+    assert part.bytes() == 0
+    assert part.is_empty()
+    assert part.shrink(1) == 0
+    assert pool.granted() == 1_000
+    assert pool.peak() == 1_000
+    assert part.release() == 0
+    assert pool.used() == 0
+    assert pool.live() == 0
+}
+
+/// Memory pressure arrives while requests are already running. Lowering the cap cannot evict a live
+/// reservation, so the budget has to read as empty and stay refusing until the held bytes come back on
+/// their own; a ledger that computed ceiling minus used here would report a huge free balance instead.
+test "a cap lowered below what is held keeps the bytes and refuses until they return" {
+    let pool = Reserve.new(8_192)
+    defer pool.release()
+    let .Ok(upload) = pool.grant(.Upload, 6_000) else {
+        assert false
+        return
+    }
+    assert pool.used() == 6_000
+    pool.resize(4_096)
+    assert pool.cap() == 4_096
+    assert pool.remaining() == 0
+    assert pool.headroom(.Job) == 0
+    reservation_refused(pool.grant(.Job, 1), .AggregateFull)
+    assert !upload.grow(1)
+    assert upload.shrink(2_000) == 2_000
+    assert pool.used() == 4_000
+    assert pool.remaining() == 96
+    let .Ok(job) = pool.grant(.Job, 96) else {
+        assert false
+        return
+    }
+    assert job.release() == 96
+    assert pool.used() == 4_000
+    assert upload.release() == 4_000
+    assert pool.live() == 0
+    pool.resize(std.u64.MAX)
+    assert pool.remaining() == std.u64.MAX
+    let .Ok(open) = pool.grant(.Response, 1) else {
+        assert false
+        return
+    }
+    assert open.release() == 1
+    assert pool.used() == 0
+}
+
+/// The failure this exists to prevent: `used + want` overflowing into a small number and turning an
+/// impossible request into a grant. Nothing is added before it is compared, so a request the ledger
+/// cannot represent is refused, and a partial extension stops at the last representable byte.
+test "a request at the end of the u64 range is refused instead of wrapping into a grant" {
+    let pool = Reserve.new(std.u64.MAX)
+    defer pool.release()
+    let .Ok(wide) = pool.grant(.Upload, std.u64.MAX - 10) else {
+        assert false
+        return
+    }
+    assert pool.remaining() == 10
+    assert pool.headroom(.Upload) == 10
+    assert !wide.grow(std.u64.MAX)
+    assert wide.extend(std.u64.MAX) == 10
+    assert wide.bytes() == std.u64.MAX
+    assert pool.used() == std.u64.MAX
+    assert pool.remaining() == 0
+    assert pool.granted() == std.u64.MAX
+    reservation_refused(pool.grant(.Job, 1), .AggregateFull)
+    assert wide.release() == std.u64.MAX
+    assert pool.used() == 0
+    assert pool.remaining() == std.u64.MAX
+    let .Ok(last) = pool.grant(.Job, 1) else {
+        assert false
+        return
+    }
+    assert pool.granted() == std.u64.MAX
+    assert last.release() == 1
+
+    let sized = Reserve.new(64)
+    defer sized.release()
+    reservation_refused(sized.grant(.Response, std.u64.MAX), .AggregateFull)
+    let .Ok(one) = sized.grant(.Response, 64) else {
+        assert false
+        return
+    }
+    assert !one.grow(std.u64.MAX)
+    assert one.shrink(std.u64.MAX) == 64
+    assert sized.used() == 0
+    assert sized.live() == 1
+    assert one.release() == 0
+    assert sized.live() == 0
+}
+
+/// An unbounded aggregate is the case a summed ceiling would get wrong: four kinds each allowed
+/// [[std.u64.MAX]] bytes must not add up to a budget that rewound to a small number. With no aggregate
+/// ceiling the kind ceilings alone hold the line, and the last representable byte is still grantable.
+test "an unbounded aggregate still stops at each kind's own ceiling" {
+    let pool = Reserve.new(std.u64.MAX, KindLimits { response: 1_024, queued: 256 })
+    defer pool.release()
+    reservation_refused(pool.grant(.Response, std.u64.MAX), .KindFull)
+    reservation_refused(pool.grant(.Queued, 257), .KindFull)
+    let .Ok(one) = pool.grant(.Response, 1_024) else {
+        assert false
+        return
+    }
+    assert pool.remaining() == std.u64.MAX - 1_024
+    assert pool.headroom(.Response) == 0
+    assert pool.headroom(.Upload) == std.u64.MAX - 1_024
+    reservation_refused(pool.grant(.Job, std.u64.MAX), .AggregateFull)
+    assert one.release() == 1_024
+    let .Ok(all) = pool.grant(.Job, std.u64.MAX) else {
+        assert false
+        return
+    }
+    assert pool.used() == std.u64.MAX
+    assert pool.remaining() == 0
+    assert pool.granted() == std.u64.MAX
+    assert all.release() == std.u64.MAX
+    assert pool.used() == 0
+    assert pool.live() == 0
+}
+
+/// Counters that only ever climb have to stop rather than rewind, and a release runs in a `defer`, so a
+/// bad claim must not trap and abandon the rest of a handler's cleanup. Clamping is what keeps a ledger
+/// whose columns disagree with itself readable instead of negative.
+test "cumulative counters stop at the end of the range and a release cannot drive the ledger negative" {
+    let full = ReservationLedger { cap: RESERVE_UNBOUNDED,
+        ceiling: Vec.filled<u64>(RESERVE_KINDS, RESERVE_UNBOUNDED),
+        used: Vec.filled<u64>(RESERVE_KINDS, 0), granted: std.u64.MAX,
+        declined: std.u64.MAX, live: std.u64.MAX }
+    book(mut full, .Job, 5)
+    assert full.used[3] == 5
+    assert full.total == 5
+    assert full.granted == std.u64.MAX
+    assert full.live == std.u64.MAX
+    assert settle_reservation(mut full, .Job, 5) == 5
+    assert full.total == 0
+    assert full.live == std.u64.MAX - 1
+
+    let thin = ReservationLedger { cap: 16, ceiling: [16, 16, 16, 16], used: [0, 2, 0, 0], total: 2 }
+    assert credit(mut thin, .Response, 9) == 0
+    assert settle_reservation(mut thin, .Response, 9) == 0
+    assert thin.total == 2
+    assert thin.live == 0
+    assert credit(mut thin, .Upload, 40) == 2
+    assert thin.used[1] == 0
+    assert thin.total == 0
+    assert refuse_reservation(thin, .Job, 8).is_none()
+    assert refuse_reservation(thin, .Job, 17) is .Some(.AggregateFull)
+}
+
+/// A handler hands the budget to another task, and a request can outlive the listener that admitted it.
+/// The ledger is reference-counted with its reservations, so releasing the pool early must still return
+/// the bytes to the same ledger rather than a fresh one.
+test "the ledger outlives the pool handle until every reservation is released" {
+    let pool = Reserve.new(1_024)
+    let peer = pool.share()
+    let .Ok(held) = pool.grant(.Upload, 512) else {
+        assert false
+        return
+    }
+    assert pool.holders() == 3
+    pool.release()
+    assert peer.holders() == 2
+    assert peer.used() == 512
+    assert held.bytes() == 512
+    assert held.release() == 512
+    assert peer.used() == 0
+    assert peer.live() == 0
+    assert peer.holders() == 1
+    peer.release()
+}
+
+/// Two stages taking one ticket each must not both be believed by the ledger. The count is checked from
+/// the pool side, so a reservation that leaked its handle shows up before it shows up as memory.
+test "admit books only what fits and refuses instead of handing out an empty ticket" {
+    let pool = Reserve.new(100, KindLimits { upload: 40 })
+    defer pool.release()
+    let .Some(head) = pool.admit(.Upload, 1_000) else {
+        assert false
+        return
+    }
+    assert head.bytes() == 40
+    assert pool.kind_used(.Upload) == 40
+    reservation_empty(pool.admit(.Upload, 1))
+    let .Ok(slot) = pool.grant(.Job, 0) else {
+        assert false
+        return
+    }
+    assert slot.is_empty()
+    assert slot.release() == 0
+    let .Some(job) = pool.admit(.Job, 60) else {
+        assert false
+        return
+    }
+    assert pool.used() == 100
+    reservation_empty(pool.admit(.Response, 1))
+    assert pool.headroom(.Response) == 0
+    assert head.release() == 40
+    assert job.release() == 60
+    assert pool.granted() == 100
+    assert pool.declined() == 2
+    assert pool.peak() == 100
+    assert pool.live() == 0
+}
+
+/// Concurrent holders are the reason the ledger is behind one lock: a check-then-add done outside it
+/// would let two tasks both see enough room. Total bytes ever booked must equal what the tasks report,
+/// every chunk must be released, and the high-water mark must never exceed the cap.
+test "tasks sharing one ledger book exact totals with no lost or double-counted bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = Reserve.new(16_384)
+        defer pool.release()
+        let won: u64 = 0
+        scope {
+            let bodies = fork { churn(pool, .Response, 40, 8_192) }
+            let uploads = fork { churn(pool, .Upload, 40, 8_192) }
+            let parked = fork { churn(pool, .Queued, 40, 8_192) }
+            let behind = fork { churn(pool, .Job, 40, 8_192) }
+            won = ((std.tasks.Task.join_ok(move bodies) + std.tasks.Task.join_ok(move uploads))
+                + std.tasks.Task.join_ok(move parked)) + std.tasks.Task.join_ok(move behind)
+        }
+        assert won > 0
+        assert won <= 160
+        assert pool.used() == 0
+        assert pool.live() == 0
+        assert pool.holders() == 1
+        assert pool.peak() <= 16_384
+        assert pool.granted() == won * 8_192
+        assert pool.declined() == 160 - won
+        let book = pool.snapshot()
+        assert book.response == 0 && book.upload == 0 && book.queued == 0 && book.job == 0
+        assert book.cap == 16_384 && book.granted == won * 8_192
+    }
+}

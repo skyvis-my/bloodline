@@ -2,7 +2,7 @@ namespace bloodline
 
 test "denied identity unwinds route, feature and app hooks into one final header set" {
     let g = guard("/locked", deny_identity)
-        .get("/session").require(missing_step).after(conflicting).handle(ok)
+        .get("/session").require(missing_step).after(conflicting).handle(hello_fixture)
     g.after(conflicting)
     let site = single(move g)
     site.after(conflicting)
@@ -34,9 +34,9 @@ test "single-value uint range accepts one value and reports the invalid fault ex
 
 test "route hooks stay with the method that registered them" {
     let group = guard("/", allow)
-        .post("shared").require(refuse).after(route_marker).after(feature_marker).handle(ok)
-        .get("shared").require(allow_step).handle(ok)
-        .get("ordered").after(feature_marker).after(route_marker).handle(ok)
+        .post("shared").require(refuse).after(route_marker).after(feature_marker).handle(hello_fixture)
+        .get("shared").require(allow_step).handle(hello_fixture)
+        .get("ordered").after(feature_marker).after(route_marker).handle(hello_fixture)
     let site = single(move group)
     provide { Unconfigured, Serve(move site) } {
         let post = http.call_req(http.TestReq.post("/shared"))
@@ -94,7 +94,7 @@ test "openapi marks the guarded post range, path param and public sibling" {
     let gate = guarded<Public>("gate", "", allow)
     gate.post_uint("/order/{id}", UIntField { name: "n", minimum: 7, maximum: 9 }, quantity)
     let desk = public_group("desk", "")
-    desk.add(.Get, "/order/{id}", ok)
+    desk.add(.Get, "/order/{id}", hello_fixture)
     let app = App.new()
     let _ = app.mount(move gate)
     let _ = app.mount(move desk)
@@ -155,7 +155,7 @@ test "query values cannot replace path captures" {
 }
 
 test "wrong method lists allowed methods while missing path omits Allow" {
-    let g = public_group("items", "").get("/item").handle(ok).post("/item").handle(ok)
+    let g = public_group("items", "").get("/item").handle(hello_fixture).post("/item").handle(hello_fixture)
     provide { Unconfigured, Serve(single(move g)) } {
         let wrong = http.call_req(http.TestReq.delete("/item"))
         assert wrong.status == 405
@@ -174,10 +174,105 @@ test "wrong method lists allowed methods while missing path omits Allow" {
 
 test "middleware alone cannot mark a public route as authenticated in the export" {
     let app = App.new()
-    let home = public_group("home", "").get("/").require(allow_step).handle(ok)
+    let home = public_group("home", "").get("/").require(allow_step).handle(hello_fixture)
     app.before(app_gate)
     let _ = app.mount(move home)
     let doc = std.json.Doc.parse(app.openapi())?
     let get = doc.root().get("paths").get()?.get("/").get()?.get("get").get()?
     assert get.get("x-bloodline-guarded").get()?.as_bool() is .Some(false)
+}
+
+@derive(Copy)
+priv struct Updated {}
+
+impl StaticRoutes<Public> for Updated {
+    fn select(index: u64, method: http.Method, req: http.Request, ctx: Public)
+        -> Option<Result<http.Response, Fault>> { .None }
+    fn select_validated(index: u64, method: http.Method, req: http.Request, ctx: Public, capture: Option<u64>)
+        -> Option<Result<http.Response, Fault>> {
+        if method != .Get || index > 2 { return .None }
+        if capture is .Some(n) { return .Some(.Ok(http.Response.ok("validated $n"))) }
+        .Some(.Ok(http.Response.ok("plain")))
+    }
+}
+
+@derive(Copy)
+priv struct Preselect {}
+
+/// The reply a table writes when it reads the capture by name, the way a table that never heard of
+/// the validated capture does.
+priv fn extracted(req: http.Request, second: bool) -> Result<http.Response, Fault> {
+    let n = number(req, "id")?
+    if !second { return .Ok(http.Response.ok("extracted $n")) }
+    let other = number(req, "other")?
+    .Ok(http.Response.ok("extracted $n/$other"))
+}
+
+impl StaticRoutes<Public> for Preselect {
+    fn select(index: u64, method: http.Method, req: http.Request, ctx: Public)
+        -> Option<Result<http.Response, Fault>> {
+        if method != .Get || index > 1 { return .None }
+        .Some(extracted(req, index == 1))
+    }
+}
+
+priv fn written(req: http.Request, ctx: Public, mut out: http.Response) -> Result<(), Fault> {
+    out = http.Response.ok("writer")
+    .Ok(())
+}
+
+priv fn capture_routes() -> Feature<Public> {
+    let id = argument("id", .Path).integer(1, std.u64.MAX)
+    public_group("capture", "/capture")
+        .get("/one/{id}").contract(Contract { arguments: [id.clone()] }).write(written)
+        .get("/two/{id}/{other}").contract(Contract { arguments: [id.clone(),
+            argument("other", .Path).integer(1, std.u64.MAX)] }).write(written)
+        .get("/text/{id}").contract(Contract { arguments: [argument("id", .Path).text(1, 8)] }).write(written)
+        .get("/none/{id}").contract(Contract { arguments: [move id] }).write(written)
+}
+
+priv layer Reuse(move site: Pair<Public>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle_static<Public, Updated>(req) }
+}
+
+priv layer Legacy(move site: Pair<Public>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle_static<Public, Preselect>(req) }
+}
+
+/// A numeric capture the contract bounded reaches the writer as a value, so the reply needs no
+/// second scan. A route with two captures, a text capture, or a table that never claims the route
+/// keeps its own extraction or its registered writer, and an out-of-range or overflowing capture
+/// is refused before any table sees a number.
+test "the bounded capture is handed to the table that reuses it" {
+    provide { Unconfigured, Reuse(pair(health(), capture_routes())) } {
+        let client = Client.new()
+        client.get("/capture/one/42").send().expect_body("validated 42")
+        client.get("/capture/one/0042").send().expect_body("validated 42")
+        client.get("/capture/two/7/9").send().expect_body("plain")
+        client.get("/capture/text/abc").send().expect_body("plain")
+        client.get("/capture/none/42").send().expect_body("writer")
+        for path in ["/capture/one/0", "/capture/one/x", "/capture/one/18446744073709551616",
+                     "/capture/two/7/0", "/capture/text/abcdefghi", "/capture/none/%ff"] {
+            client.get(path).send().expect_status(422)
+        }
+        client.post("/capture/one/42").send().expect_status(405)
+    }
+}
+
+/// A table written against `select` alone keeps answering its routes: the validated capture is an
+/// opt-in, and every accepted and refused id resolves exactly as it did before the reuse hook.
+test "a table that ignores the validated capture still extracts by name" {
+    provide { Unconfigured, Legacy(pair(health(), capture_routes())) } {
+        let client = Client.new()
+        client.get("/capture/one/42").send().expect_body("extracted 42")
+        client.get("/capture/two/7/9").send().expect_body("extracted 7/9")
+        client.get("/capture/text/abc").send().expect_body("writer")
+        client.get("/capture/none/42").send().expect_body("writer")
+        for path in ["/capture/one/0", "/capture/one/x", "/capture/one/18446744073709551616",
+                     "/capture/two/7/x"] {
+            client.get(path).send().expect_status(422)
+        }
+    }
 }

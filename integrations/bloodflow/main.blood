@@ -1,0 +1,64 @@
+namespace flow_export
+
+/// Disposable loopback test fixture. Authorization maps a per-run credential
+/// to a fixed tenant. Never take the tenant, role or SQL from a request.
+priv layer Probe(url: str, credential: str): bloodline.DownloadHandler needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots
+} {
+    fn download(req: http.Request, fd: std.os.Fd, budget: bloodline.Budget, mut out: bloodline.Download)
+        -> Result<bloodline.DownloadType, bloodline.Fault> {
+        if req.header("authorization") != .Some(credential.clone()) { return .Err(.Denied) }
+        let path = std.bytes.to_str(req.path()) ?? return .Err(.Invalid)
+        let sql = match path {
+            "/rows" => "SELECT id, label FROM bf_export WHERE id >= $1 ORDER BY id",
+            "/empty" => "SELECT id FROM bf_export WHERE id < $1",
+            "/timeout" => "SELECT $1::int AS id FROM pg_sleep(2)",
+            "/late" => "SELECT 1 / (n - 65) AS v FROM generate_series($1::int, 80) n",
+            "/large" => "SELECT n, repeat('x', 32768) AS label FROM generate_series($1::int, 4096) n",
+            "/csv" => "",
+            _ => return .Err(.Missing)
+        }
+        let conn = bf_postgres.connect(url) ?? return .Err(.Internal)
+        defer pg.Conn.close(move conn)
+        let .Ok(ms) = budget.step_ms(if path == "/timeout" { 50 } else { 5000 }) else { return .Err(.Internal) }
+        if ms == 0 { return .Err(.Internal) }
+        let _ = bf_postgres.raw(mut conn, "BEGIN READ ONLY; SET LOCAL ROLE bf_reader; SET LOCAL bf.tenant = 'alpha'; SET LOCAL statement_timeout = $ms") ?? return .Err(.Internal)
+        let kind: bloodline.DownloadType = if path == "/csv" {
+            let _ = csv(mut conn, "COPY (SELECT id, label FROM bf_export ORDER BY id) TO STDOUT WITH (FORMAT CSV, HEADER)", fd, budget, mut out) ?? return .Err(.Internal)
+            .Csv
+        } else {
+            let stmt = bf_postgres.Stmt.of(sql) ?? return .Err(.Internal)
+            let _ = ndjson(mut conn, stmt, [bf_postgres.bind.text("1")], 64, fd, budget, mut out) ?? return .Err(.Internal)
+            .Ndjson
+        }
+        let _ = bf_postgres.raw(mut conn, "ROLLBACK") ?? return .Err(.Internal)
+        .Ok(kind)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, NotFound } {
+    provide { std.sys.Host } {
+        let url = std.os.env("BORM_TEST_URL")?
+        let token = std.os.env("BF_EXPORT_TOKEN")?
+        assert !token.is_empty()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("$port\n")?
+        provide { Probe(url, "Bearer $token") } {
+            while true {
+                let fd = std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                let budget = bloodline.Budget.start(10000)
+                defer budget.release()
+                let started = std.sys.Clock.now()
+                let result = bloodline.download_exchange(fd, budget)
+                let elapsed = std.sys.Clock.now() - started
+                match result {
+                    .Ok(bytes) => std.sys.Stdio.write_out("complete bytes=$bytes elapsed_ns=$elapsed\n")?,
+                    .Err(_) => std.sys.Stdio.write_out("failed cancelled=${budget.cancelled()} elapsed_ns=$elapsed\n")?
+                }
+            }
+        }
+    }
+}

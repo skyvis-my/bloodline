@@ -26,6 +26,7 @@ root_checks() {
     blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
     blood build sample.managed.main --dev -o "$tmp/managed"
     blood run tests/managed.blood -- "$tmp/managed"
+    blood run tests/graceful.blood -- "$tmp/managed"
     blood build sample.business.main --dev -o "$tmp/business"
     (cd tests/integration && blood run integration.business.main -- "$tmp/business")
     blood build sample.buffered.main --dev -o "$tmp/buffered"

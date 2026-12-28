@@ -27,6 +27,11 @@ priv fn owns(req: http.Request, who: Member) -> Result<(), bloodline.Fault> {
     .Ok(())
 }
 
+priv fn can_approve(req: http.Request, who: Member) -> Result<(), bloodline.Fault> {
+    if who.actor != 42 { return .Err(.Denied) }
+    .Ok(())
+}
+
 priv fn approve(req: http.Request, who: Member, env: bloodline.Envelope) -> Result<bloodline.Decision, bloodline.Fault> {
     let draft = env.decode<Approval>()?
     if draft.note.trim().is_empty() { return .Err(.Invalid) }
@@ -34,23 +39,18 @@ priv fn approve(req: http.Request, who: Member, env: bloodline.Envelope) -> Resu
         tenant: "${who.tenant}", actor: "${who.actor}", resource: "deal/${who.deal}" }))
 }
 
-priv fn site() -> bloodline.Locked<Member> {
-    let spec = bloodline.CommandSpec { action: "approve",
-        input: bloodline.Shape.new().text("note", 1, 128),
-        output: .Some(bloodline.Shape.new().uint("revision", 1, std.u64.MAX)) }
-    let deals = bloodline.guard("/api/deals", authenticate)
-    deals.before(owns)
-    let routes = deals.commands("/{id}").versioned()
-        .command(move spec, can_approve, approve).finish()
+priv fn approval_routes() -> bloodline.Feature<Member> {
+    let note = bloodline.Shape.new().text("note", 1, 128)
+    bloodline.guard("/api/deals", authenticate)
+        .commands("/{id}").require(owns)
+        .revise("approve", move note, can_approve, approve).finish()
         .alias("/api", "/v1")
-    let app = bloodline.locked(move routes)
-    app.map_errors(bloodline.business_error)
-    move app
 }
 
-priv fn can_approve(req: http.Request, who: Member) -> Result<(), bloodline.Fault> {
-    if who.actor != 42 { return .Err(.Denied) }
-    .Ok(())
+priv fn site() -> bloodline.Locked<Member> {
+    let app = bloodline.locked(approval_routes())
+    app.map_errors(bloodline.business_error)
+    move app
 }
 
 priv layer Live(move app: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
@@ -99,4 +99,27 @@ test "the versioned command exposes both aliases and observable decisions" {
         assert summary.contains("bloodline_workflow_outcomes_total{outcome=\"$outcome\"} 1")
     }
     assert !summary.contains("attempt") && !summary.contains("deals/7")
+}
+
+test "approval spec, domain rule and ownership check refuse independently before any revision" {
+    let store = bloodline.ReplayStore.new(8, 60000)
+    defer bloodline.ReplayStore.release(move store)
+    let gate = bloodline.VersionGate.new(1)
+    defer bloodline.VersionGate.release(move gate)
+    let metrics = bloodline.Workflow.new()
+    let app = site()
+    provide { std.sys.Host, bloodline.RevisionBackend(store, gate, metrics), Live(move app), bloodline.MonitorCommands(metrics) } {
+        let client = bloodline.Client.new()
+        client.post("/v1/deals/9").header("X-Demo-Role", "member")
+            .match_etag("1").idempotent("other-deal")
+            .command("approve", Approval { note: "ok" }).send().expect_status(403)
+        client.post("/api/deals/7").header("X-Demo-Role", "member")
+            .command("approve", Approval { note: "" }).send().expect_status(422)
+        client.post("/api/deals/7").header("X-Demo-Role", "member")
+            .match_etag("1").idempotent("blank-note")
+            .command("approve", Approval { note: "   " }).send().expect_status(422)
+    }
+    assert gate.current() == 1
+    let summary = metrics.expose()
+    assert summary.contains("bloodline_workflow_outcomes_total{outcome=\"applied\"} 0")
 }

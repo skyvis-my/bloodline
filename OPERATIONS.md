@@ -32,7 +32,9 @@ For collections, authorize and filter by tenant before slicing. `page_window(req
 
 Use [`json_bytes(req)`](bloodline/borrow.blood) to read a validated JSON slice for the lifetime of the request. Pass it to `std.json.Pull` to inspect fields without building a model. The parser checks UTF-8, nesting, trailing input and duplicate decoded keys. Plain strings borrow the request. Escaped keys can use scratch space. Objects with more than 16 fields or matching key fingerprints fall back to exact document validation. The [allocation test](bloodline/borrow_tests.blood) covers unescaped text including Unicode. Typed decoding still owns model strings and HTTP responses still own their output.
 
-The [catalog](sample/catalog.blood) specializes `Pair.handle_static<Public, Catalog>` with a [StaticRoutes](bloodline/static_routes.blood) implementation. The compiler can call each selected writer directly. The HTTP router still matches paths at runtime. Keep index, registered method and pattern together in each branch. Return `.None` on a mismatch to use the registered writer. Guards and input checks run before selection. Hooks and output validation run afterward. Routes with scoped checks keep their regular dispatch path.
+The [catalog](sample/catalog.blood) specializes `Pair.handle_static<Public, Catalog>` with a [StaticRoutes](bloodline/static_routes.blood) implementation. The compiler can call each selected writer directly. The HTTP router still matches paths at runtime. Use `RouteName.matches` to check the method and pattern together. The feature-local index changes when routes are reordered. Return `.None` on a mismatch to use the registered writer. Guards and input checks run before selection. Hooks and output validation run afterward. Routes with scoped checks keep their regular dispatch path.
+
+Implement `StaticRoutes.select_validated` to receive the numeric capture when the contract validates exactly one integer path argument. The catalog uses `crud_select` to match a method and pattern, pass the checked ID to `lookup_id`, and fall back to the registered writer for other routes. Existing tables can keep implementing `select`. For typed client responses, `reply.decode<T>(contract)` checks the declared output shape before decoding. Failures return a structured `Problem`.
 
 ### Coming from another framework
 
@@ -48,9 +50,45 @@ The [catalog](sample/catalog.blood) specializes `Pair.handle_static<Public, Cata
 
 [Process](bloodline/process.blood) owns one state, tenant and revision. Pass authenticated tenant and actor IDs, a permission function and an allowed transition function. Denial precedes the revision check. Only a successful application emits a Change containing numeric audit fields. Send this to an application-chosen sink. Finish consumes the machine. Use a single writer. Neither queues nor transitions provide durable delivery or synchronization across replicas.
 
+## Request admission
+
+Run `blood run sample.managed.main` and inspect `http://127.0.0.1:18643/metrics`.
+The [managed sample](sample/managed.blood) pairs `Controlled(pool)` with
+`AdaptRequests(pool)`. Use the same `RequestControl` for both layers. The
+first enforces the current limit and records handler time. The second samples
+from the managed reactor at most once every 250 ms. It considers Linux reactor
+CPU usage, memory pressure, tick delay, pending work and p99 handler latency.
+The CPU signal uses the current thread's scheduler accounting and a fractional
+CPU quota when available at the cgroup root. Missing CPU readings contribute
+zero. Connection admission remains independent.
+
+The synchronous layer returns 503 and Retry-After when full. It never waits
+on the event loop or interrupts an admitted handler. Put probes outside this
+layer. Use separate workers for blocking or CPU-heavy handlers. A request
+deadline only stops downstream work that checks it. Convert a handler deadline
+with `deadline.budget()`, share or narrow it for children and release each
+handle. Call `budget.disconnect()` when your transport detects a disconnect.
+The synchronous HTTP handler has no automatic peer-disconnect callback.
+
+For worker queues use `Pressure.enter_at` with a deadline, `resume_at` and
+`cancel_at` with the same monotonic clock. Pair every running ticket with
+`leave`. Keep queue sizes small. `Reserve` accounts for declared bytes across
+responses, uploads, parked work and jobs. Acquire before allocating and release
+after the last use. Application allocations outside a reservation still count
+toward process memory. `Jobs.bounded` limits queued and running payloads.
+The [upload sample](sample/concurrent.blood) chooses up to four workers with
+`recommended_workers`. Lower `PoolOptions.max_buffered_bytes` to constrain
+simultaneous upload readers.
+
+The metrics endpoint reports the sampled connection limit, pressure ratio,
+live request count, refusals, queue depth and windowed p99 and p99.9 handler
+time. Client-side latency also includes sockets, queuing and response writes.
+Keep operational metrics on a private listener.
+
 ## Optional gateway
 
-The [Go gateway](deploy/edge/main.go) is separate from the Blood executable. It distributes requests round-robin across ready workers, reuses buffers and connections, and applies one admission limit and one per-second tenant quota across those workers. By default each gateway instance has independent counters. Keep stateful operations on one authority. Shared quotas are optional. No worker state or replay history is shared.
+
+The [Go gateway](deploy/edge/main.go) is separate from the Blood executable. It selects the ready worker with the fewest active requests and rotates ties, reuses buffers and connections, and applies one admission limit and one per-second tenant quota across those workers. By default each gateway instance has independent counters. Keep stateful operations on one authority. Shared quotas are optional. No worker state or replay history is shared.
 
 Build with Go 1.27.5 and run each worker in its own terminal. The last command starts the gateway in a third terminal. Supply a private file containing a randomly generated high-entropy key of 32 to 256 non-whitespace characters. Never put credentials in source control.
 
@@ -75,10 +113,27 @@ Send the key in X-Api-Key. For signed JWT access tokens configure BLOODLINE_ISSU
 | BLOODLINE_INFLIGHT | 256 | Concurrent admission slots |
 | BLOODLINE_PER_SECOND | 1000 | Fixed one-second window |
 | BLOODLINE_TIMEOUT_MS | 3000 | Request deadline |
+| BLOODLINE_ROUTE_LIMITS | unset | Optional path budgets, longest matching path prefix first |
 
 The gateway is intended for small JSON requests with a known length up to 64 KiB. It excludes upgrades and streaming bodies. Keep /metrics and /health/live and /health/ready private at the ingress. A worker must pass /health/ready. Three upstream failures open its circuit for five seconds. An active probe restores eligibility. SIGTERM stops admission and drains active requests within the configured grace. Terminate TLS at a trusted ingress. The [container recipe](deploy/Catalog.Dockerfile) builds a loopback worker for a shared network namespace. A standalone published Docker port cannot reach a loopback-only process.
 
+For example, reserve capacity for short requests by setting the following
+variables before starting the gateway.
+
+```sh
+export BLOODLINE_INFLIGHT=32
+export BLOODLINE_ROUTE_LIMITS='/reports max=4,queue=8,wait=50ms,timeout=2s,body=64KiB;/ max=28'
+```
+
+The global timeout includes authentication and queue time. A route timeout can
+shorten the remaining deadline. The gateway checks the 64 KiB maximum first.
+The explicit root rule keeps unrelated paths out of the reports queue.
+`bloodline_worker_utilization` is the fraction of configured workers handling
+at least one request. An unhealthy worker must pass a probe to rejoin.
+For rolling updates see the [Kubernetes sample](deploy/kubernetes/README.md).
+
 ## Shared quotas and telemetry
+
 
 To share a tenant limit across gateways, run the same edge binary as a single quota authority with BLOODLINE_QUOTA_LISTEN set to a private host and port, BLOODLINE_TENANT set to the tenant and BLOODLINE_PER_SECOND set to its budget. On each gateway, set BLOODLINE_QUOTA_URL to that HTTPS origin without a trailing slash. Set BLOODLINE_QUOTA_CA, BLOODLINE_QUOTA_CERT and BLOODLINE_QUOTA_KEY to PEM files on both sides. Use a dedicated CA per trust boundary with a server certificate matching the authority hostname and separate client certificates issued only to trusted gateways.
 
@@ -106,6 +161,21 @@ The [multi-stage build](deploy/Catalog.Dockerfile) verifies Blood, caches locked
 | 512 simultaneous connections by default | Close excess connections before allocating another handler. |
 | 2 seconds without read progress, 10 seconds total read, 5 seconds write | Reclaim stalled connections. |
 | 3 seconds of drain time | SIGTERM stops acceptance and allows active requests to finish within the grace period. |
+
+### Parallel HTTP workers
+
+For a stateless API, [serve_parallel](bloodline/parallel.blood) runs independent HTTP reactors on one listener. Each connection stays on the worker that accepted it. Start with two workers and compare throughput, CPU, memory and tail latency against one worker at the same connection count. A client with one persistent connection uses one worker.
+
+The [local fixture](sample/fixture.blood) uses one worker by default. To try two on loopback port 18481, run the following from the repository root. The fixture uses a demo identity and is only for local testing.
+
+```sh
+blood build sample.fixture.main --release -o bin/fixture
+bin/fixture 2
+```
+
+Provide `std.tasks.PoolTasks` and a `bloodline.WorkerFactory` layer. Build the same routes inside each worker, pass the borrowed listener and settings to `http.serve_on`, and return `stop.tick()` from the tick callback. A worker that returns or fails asks its peers to drain. A supervisor can call `stop.stop()` on the same handle. The parallel helper does not install signal handlers. Keep `serve_managed` for automatic signal handling, pressure control and readiness.
+
+Choose 1 to 63 workers and a total `max_conns` at least as large as the worker count. The helper divides that ceiling among workers, pausing accepts at each worker’s share so its peers can accept pending connections. It caps the tick interval at 50 ms for shutdown. Apply a static connection budget before serving if required. Account for per-worker app instances and reactor buffers. Independent in-memory sessions, replay stores and revision gates do not coordinate across workers. Keep stateful routes on one worker unless their backing store supports shared atomic operations.
 
 ### Sizing connections
 
@@ -166,6 +236,8 @@ The [container recovery test](tests/catalog_container.sh) fills all but one slot
 The optional gateway bounds open client connections to the configured in-flight limit plus 32, including clients still sending headers. It caps upstream response headers at 32 KiB. The separate quota service permits 256 connections. Apply separate resource budgets for these Go processes.
 
 ## Release checks
+
+Use the [short mixed benchmark](bench/catalog/tail/README.md) to check per-route p99 and p99.9 alongside unexpected statuses and transport failures. Run `sh tests/graceful.sh` to exercise SIGTERM on the managed sample. The standard verification suite runs the same drain check.
 
 Run `sh tests/qualification.sh` from the root with Blood, Go, OpenSSL and wrk installed. It checks the reviewed catalog schema, race tests, two-worker outage and recovery, the shared mTLS quota, failed and successful edits, allocation counts, RSS, p99 and throughput. The default throughput and latency budgets catch severe failures on shared runners. Set tighter values on controlled hardware. Inspect the recorded intervals in the [performance dashboard](https://skyvis-my.github.io/bloodline/history.html). Add `--baseline previous.jsonl --tolerance 0.20` to compare median throughput, p99 and RSS with a matching local run. The comparison fails on a regression above 20% in any metric.
 

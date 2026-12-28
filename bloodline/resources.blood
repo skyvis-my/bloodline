@@ -32,13 +32,14 @@ pub fn Chain.create_json<C, B: std.Json, T: std.Json, H: Create<C, B, T>>(
 @derive(Copy, Eq, std.Json)
 pub struct PageWindow { pub offset: u64, pub limit: u64 }
 
+/// Query decoding already checked all names for duplicates. Read each bound in place.
 pub fn page_window(req: http.Request, default_size: u64 = 20, maximum: u64 = 100) -> Result<PageWindow, Fault> {
     if default_size == 0 || default_size > maximum { return .Err(.Internal) }
     let fields = query_fields(req)?
     let page = PageWindow { offset: 0, limit: default_size }
     for field in fields.form.fields {
-        if field.name == "offset" { page.offset = fields.uint("offset", 0, std.u64.MAX)? }
-        if field.name == "limit" { page.limit = fields.uint("limit", 1, maximum)? }
+        if field.name == "offset" { page.offset = bounded_uint(field.value, 0, std.u64.MAX)? }
+        else if field.name == "limit" { page.limit = bounded_uint(field.value, 1, maximum)? }
     }
     .Ok(page)
 }
@@ -54,7 +55,12 @@ pub fn PageWindow.next(page: PageWindow, count: u64) -> Option<u64> {
 }
 
 pub fn lookup_reply<C, T: std.Json, H: Lookup<C, T>>(req: http.Request, ctx: C) -> Result<http.Response, Fault> {
-    let item = Lookup.find<H>(ctx, number(req, "id")?)?
+    lookup_id<C, T, H>(ctx, number(req, "id")?)
+}
+
+/// Reply from an identifier already checked by the route contract.
+pub fn lookup_id<C, T: std.Json, H: Lookup<C, T>>(ctx: C, id: u64) -> Result<http.Response, Fault> {
+    let item = Lookup.find<H>(ctx, id)?
     .Ok(http.Response.json(200, item))
 }
 
@@ -62,4 +68,64 @@ pub fn create_reply<C, B: std.Json, T: std.Json, H: Create<C, B, T>>(req: http.R
     let draft = body<B>(req)?
     let item = Create.create<H>(ctx, move draft)?
     .Ok(http.Response.json(201, item))
+}
+
+/// The read returns the caller's authorized slice of the collection. [[page_window]] already
+/// refused any bound outside the declared window, so the handler only offsets and truncates.
+pub trait List<C, T> {
+    fn page(ctx: C, window: PageWindow) -> Result<Vec<T>, Fault>
+}
+
+/// Reply from a window already bounded by the route contract, so a static table and the ordinary
+/// writer agree on one page. The body is the JSON array of items, and no output shape is declared
+/// because a shape describes one object.
+pub fn list_reply<C, T: std.Json, H: List<C, T>>(req: http.Request, ctx: C) -> Result<http.Response, Fault> {
+    let items = List.page<H>(ctx, page_window(req, DEFAULT_PAGE, MAX_PAGE)?)?
+    .Ok(http.Response.json(200, items))
+}
+
+priv const DEFAULT_PAGE: u64 = 20
+priv const MAX_PAGE: u64 = 100
+
+/// What one [[Feature.crud]] registration declares: the shared item output shape, the create input
+/// shape, the collection and item paths joined onto the feature prefix, and the body limit every
+/// route it registers accepts. Constructing it registers nothing.
+pub struct Crud {
+    /// Item shape declared as the successful output of lookup and create.
+    pub output: Shape,
+    /// Shape the create body must satisfy, unknown members refused.
+    pub input: Shape,
+    /// Path for the paginated list and create routes, usually the collection itself.
+    pub collection: str = "",
+    /// Path for the lookup route, which must capture `{id}` as the contract declares it.
+    pub item: str = "/{id}",
+    /// Bytes any request to these routes may carry, shared so one resource has one ceiling.
+    pub max_body: u64 = 1024,
+}
+
+/// Register the three CRUD routes of one resource on a public or guarded feature. Nothing is
+/// registered until this is called, and it registers exactly those three: lookup on `item`, a
+/// paginated list and create on `collection`, in that order. No other verb, path or implicit
+/// replacement route appears, so a feature keeps answering 404 or 405 for anything else, and the
+/// indexes stay where a [[StaticRoutes]] table expects them. Lookup and create are writers, so a
+/// table can answer them from a validated capture; the list stays an ordinary handler.
+///
+/// The list window is the shared [[page_window]] default and ceiling, declared as arguments on the
+/// list route and read back by [[list_reply]], so a bound the contract did not name is refused before
+/// the handler runs. A resource with other bounds registers its own list route instead.
+pub fn Feature.crud<C, B: std.Json, T: std.Json, H: Lookup<C, T> + List<C, T> + Create<C, B, T>>(
+    move feature: Feature<C>, move spec: Crud) -> Feature<C> {
+    let listed = feature
+        .get(spec.item).limit_body(spec.max_body).contract(Contract { output: .Some(Shape.reuse(spec.output)) }).lookup<C, T, H>()
+        .get(spec.collection).limit_body(spec.max_body).contract(Contract { arguments: [
+            argument("offset", .Query).integer(0, std.u64.MAX).optional(),
+            argument("limit", .Query).integer(1, MAX_PAGE).optional(),
+        ] }).handle(list_page<C, T, H>)
+    listed.post(spec.collection).limit_body(spec.max_body)
+        .contract(Contract { output: .Some(Shape.reuse(spec.output)) })
+        .create_json<C, B, T, H>(move spec.input)
+}
+
+priv fn list_page<C, T: std.Json, H: List<C, T>>(req: http.Request, ctx: C) -> Result<http.Response, Fault> {
+    list_reply<C, T, H>(req, ctx)
 }

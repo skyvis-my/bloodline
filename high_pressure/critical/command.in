@@ -1,0 +1,152 @@
+namespace critical
+
+pub struct Principal { pub tenant: str, pub subject: str }
+
+pub enum Identity { Verified(Principal), Denied, Unavailable }
+
+// Use a stable, verified issuer alias for every identity in a federated tenant.
+pub fn federated(tenant: str, issuer: str, subject: str) -> Identity {
+    if !identity_shape_ok(tenant, 96) || !identity_shape_ok(issuer, 150) || !identity_shape_ok(subject, 150) { return .Denied }
+    let scoped = "i${issuer.len()}:${issuer}:${subject}"
+    if scoped.len() > 150 { return .Denied }
+    .Verified(Principal { tenant: tenant.clone(), subject: move scoped })
+}
+
+pub struct Actor {
+    priv tenant: str, priv subject: str, priv grant: Option<Action>, priv resource: str,
+    priv unavailable: bool = false,
+}
+
+// The verifier supplies claims and a separate decision function. Only the
+// requested action and the exact matched resource can receive a grant.
+pub fn authorize(req: http.Request, identify: fn(http.Request) -> Identity,
+    policy: fn(Principal, Action, str) -> bool) -> Result<Actor, bloodline.Fault> {
+    if req.header("Cookie").is_some() { return .Err(.Denied) }
+    if req.header("Authorization").is_some() {
+        let .Some(value) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Authorization") else { return .Err(.Denied) }
+        if value.trim().is_empty() { return .Err(.Denied) }
+    }
+    let principal = match identify(req) {
+        .Denied => return .Err(.Denied),
+        .Unavailable => return .Ok(Actor { tenant: "", subject: "", resource: "", grant: .None, unavailable: true }),
+        .Verified(p) => p,
+    }
+    if !identity_shape_ok(principal.tenant, 96) || !identity_shape_ok(principal.subject, 150) { return .Err(.Denied) }
+    let .Some(action) = matched(req) else { return .Err(.Denied) }
+    let resource = capture(req, action)?
+    if !key_valid(resource) { return .Err(.Invalid) }
+    if !policy(principal, action, resource) { return .Err(.Denied) }
+    .Ok(Actor { tenant: principal.tenant.clone(), subject: principal.subject.clone(), resource: resource.clone(),
+                grant: .Some(action) })
+}
+
+@derive(std.Json)
+priv struct Prepared { pub command: Option<Command> }
+
+@derive(std.Json)
+priv struct Command {
+    pub tenant: str, pub subject: str, pub operation: str,
+    pub resource: str, pub key: str, pub expected: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Applied, Replayed, Confirmed, Conflict, Stale, Unknown, Limited, Unavailable, Internal }
+
+priv service CommandStore {
+    fn apply(c: Command) -> Decision
+    fn status(c: Command) -> Decision
+}
+
+priv fn parse_version(value: str) -> Option<i64> {
+    let wide = value.len()
+    if wide < 3 || wide > 21 { return .None }
+    let quote: u8 = 34
+    if value.byte(0) != quote || value.byte(wide - 1) != quote { return .None }
+    let count = wide - 2
+    if value.byte(1) == '0' { return .None }
+    let top: i64 = std.i64.MAX - 1
+    let version: i64 = 0
+    for at in 0..count {
+        let digit = value.byte(1 + at)
+        if digit < '0' || digit > '9' { return .None }
+        let next = (digit - '0').to_i64()
+        if version > (top - next) / 10 { return .None }
+        version = version * 10 + next
+    }
+    .Some(version)
+}
+
+priv fn prepare_command(req: http.Request, actor: Actor) -> Result<str, bloodline.Fault> {
+    let .Some(action) = matched(req) else { return .Err(.Denied) }
+    if actor.unavailable { return .Ok(std.json.encode(Prepared { command: .None })) }
+    if !identity_shape_ok(actor.tenant, 96) || !identity_shape_ok(actor.subject, 150) || req.header("Cookie").is_some() { return .Err(.Denied) }
+    let .Some(key) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") else { return .Err(.Invalid) }
+    let .Some(tag) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "If-Match") else { return .Err(.Invalid) }
+    let id = capture(req, action)?
+    if actor.grant != .Some(action) || actor.resource != id { return .Err(.Denied) }
+    if !key_valid(key) || !key_valid(id) || !req.body_bytes().is_empty() { return .Err(.Invalid) }
+    let .Some(expected) = parse_version(tag) else { return .Err(.Invalid) }
+    .Ok(std.json.encode(Prepared { command: .Some(Command { tenant: actor.tenant.clone(), subject: actor.subject.clone(), operation: action.operation(), resource: id.clone(), key: key.clone(), expected }) }))
+}
+
+priv fn respond(d: Decision) -> Result<http.Response, bloodline.Fault> {
+    if d is .Internal { return .Err(.Internal) }
+    .Ok(http.Response.text(d.status(), d.label()))
+}
+
+priv layer CommandBackend: bloodline.Backend needs { CommandStore } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let .Some(action) = matched(req) else { return .Err(.Denied) }
+        let prepared = std.json.decode<Prepared>(key) ?? return .Err(.Internal)
+        let .Some(cmd) = prepared.command else { return respond(.Unavailable) }
+        if cmd.operation != action.operation() { return .Err(.Denied) }
+        let decision = if action.writes() { CommandStore.apply(cmd) } else { CommandStore.status(cmd) }
+        respond(gate(action, decision))
+    }
+}
+
+priv fn gate(action: Action, d: Decision) -> Decision {
+    for allowed in decisions(action) {
+        if d == allowed { return d }
+    }
+    .Internal
+}
+
+priv layer Commands(move site: Site): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_site(site, mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.inner.handle(req) }
+}
+
+priv fn identity_shape_ok(value: str, wide: u64) -> bool {
+    if value.is_empty() || value.len() > wide { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        let letter = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let digit = b >= '0' && b <= '9'
+        if !letter && !digit && b != '.' && b != ':' && b != '_' && b != '@' && b != '~' && b != '-' { return false }
+    }
+    true
+}
+
+pub layer Server(move site: Site, state: Limits): http.App
+    needs { Observer, std.sys.Clock, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_site(site, mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let budget = bloodline.Budget.start(2000)
+        defer budget.release()
+        let lane: u64 = admitted(req)
+        if budget.exhausted() || (lane == LANE_HEALTH && !state.admit_health(bloodline.now_ms())) || !enter_lane(state, lane) {
+            let res = http.Response.text(503, "unavailable")
+            bloodline.header(mut res, "X-Content-Type-Options", "nosniff")
+            bloodline.header(mut res, "Cache-Control", "no-store")
+            observe(req, 503)
+            return move res
+        }
+        defer leave_lane(state, lane)
+        provide { Live(state, budget), BormStore, CommandBackend } {
+            let res = site.inner.handle(req)
+            observe(req, res.status)
+            return move res
+        }
+    }
+}

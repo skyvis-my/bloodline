@@ -32,6 +32,8 @@ priv enum Action<C> {
     Until(fn(http.Request, C, Deadline) -> Result<http.Response, Fault>),
     Files(fn(http.Request, C, Form) -> Result<http.Response, Fault>),
     UInt(fn(http.Request, C, u64) -> Result<http.Response, Fault>),
+    Capture(u64, fn(C, u64) -> Result<http.Response, Fault>),
+    WriteCapture(u64, fn(C, u64, mut http.Response) -> Result<(), Fault>),
     Return(fn(http.Request, C) -> Result<http.Response, Fault>),
     Write(fn(http.Request, C, mut http.Response) -> Result<(), Fault>),
     Service(fn(http.Request, C) -> Result<str, Fault>),
@@ -84,21 +86,52 @@ pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
 priv struct Entry {
     timeout_ms: Option<u64> = .None,
     requires_clock: bool = false,
+    needs_access: bool = false,
     actions: Vec<CommandSpec>, commands: bool, versioned: bool,
     contract: Contract,
     feature_checks: u64, route_checks: u64, route_hooks: u64,
     field: Option<UIntField>, max_body: u64, method: http.Method,
     path: str, owner: str, guarded: bool, verified: bool, hooks: u64,
+    name: Option<str> = .None,
 }
+@derive(Copy)
+priv struct FaultCase { kind: FaultKind, mapper: fn(Fault) -> http.Response }
+
 pub struct App {
     priv clocked: bool = false,
     priv checks: Vec<fn(http.Request) -> Result<(), Fault>> = [],
     priv hooks: Vec<fn(mut http.Response) -> ()> = [],
     priv entries: Vec<Entry> = [],
+    priv faults: Vec<FaultCase> = [],
     priv mapper: fn(Fault) -> http.Response,
 }
 pub fn App.new() -> App { App { mapper: error } }
 pub fn App.map_errors(mut app: App, mapper: fn(Fault) -> http.Response) { app.mapper = mapper }
+
+/// Replace one fault variant's reply while the configured map_errors mapper keeps answering the
+/// rest. Repeating a kind replaces that override, and registration happens before listening.
+pub fn App.on_fault(mut app: App, kind: FaultKind, mapper: fn(Fault) -> http.Response) {
+    for i in 0..app.faults.len() {
+        if app.faults[i].kind == kind {
+            app.faults[i].mapper = mapper
+            return
+        }
+    }
+    app.faults.push(FaultCase { kind, mapper })
+}
+
+/// Map a fault through its selective override, falling back to the configured app mapper.
+priv fn answer(app: App, fault: Fault) -> http.Response {
+    let kind = kind_of(fault)
+    for case in app.faults {
+        if case.kind == kind {
+            let selected = case.mapper
+            return selected(fault).clone()
+        }
+    }
+    let fallback = app.mapper
+    fallback(fault).clone()
+}
 
 pub struct Mounted<C> {
     priv start: u64,
@@ -115,10 +148,10 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
         let r = feature.routes[i]
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
         app.entries.push(Entry { timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
-            actions: operation_specs(r.policy), commands: r.action is .Commands,
-            versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len(),
+            needs_access: !r.policy.access.is_empty(), actions: operation_specs(r.policy), commands: r.action is .Commands,
+            versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
-            guarded, verified: has_guard(feature, r.policy), hooks: feature.hooks.len() })
+            guarded, verified: has_guard(feature, r.policy), hooks: feature.hooks.len(), name: r.policy.name.clone() })
     }
     Mounted<C> { start, feature: move feature }
 }
@@ -138,11 +171,29 @@ pub fn App.inventory(app: App) -> str {
 
 /// Register the inventory into an empty router builder before listening.
 pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let seen = Set.new<str>()
     for i in 0..app.entries.len() {
         let r = app.entries[i]
+        match r.name {
+            .Some(name) => {
+                if !link_named(name) {
+                    fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                        reason: "link names stay within ASCII letters, digits, '_', '-' and '.'" }
+                }
+                if !seen.insert(name.clone()) {
+                    fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                        reason: "a link name points at exactly one route" }
+                }
+            }
+            .None => {}
+        }
         if (r.timeout_ms.is_some() || r.requires_clock) && (!app.clocked || r.timeout_ms == .Some(0)) {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "timed routes require a timed site and a positive timeout" }
+        }
+        if r.needs_access && !r.verified {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                reason: "permissions require a verifier" }
         }
         if r.commands && (!r.verified || !valid_commands(r.actions)) {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
@@ -168,13 +219,12 @@ priv fn protect(move response: http.Response, guarded: bool) -> http.Response {
 }
 
 pub fn App.fallback(app: App, req: http.Request) -> http.Response {
-    let map = app.mapper
     let response = if req.match_status == 405 {
-        map(.Method).clone().with_header("Allow", req.allow)
+        answer(app, .Method).with_header("Allow", req.allow)
     } else if req.match_status == 200 {
-        map(.Internal).clone()
+        answer(app, .Internal)
     } else {
-        map(.Missing).clone()
+        answer(app, .Missing)
     }
     for hook in app.hooks { hook(mut response) }
     protect(move response, true)
@@ -240,16 +290,28 @@ priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64,
 }
 
 priv fn dispatch<C>(m: Mounted<C>, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
-    dispatch_table<C, Dynamic>(m, req, ctx, mut execution)
+    let index = req.route_id.to_u64() - m.start
+    dispatch_table<C, Dynamic>(m.feature.routes[index], index, req, ctx, mut execution)
 }
 
-priv fn dispatch_table<C, H: StaticRoutes<C>>(m: Mounted<C>, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
-    let index = req.route_id.to_u64() - m.start
-    let route = m.feature.routes[index]
+priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
+    for rule in route.policy.access {
+        if !access_allowed(rule, ctx) { return .Err(.Denied) }
+    }
     for check in route.policy.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
-    if route.plan.input { check_contract(route.policy.contract, req, route.plan.slots)? }
+    let validated: Option<u64> = .None
+    if route.plan.input {
+        let checked = check_contract(route.policy.contract, req, route.plan.slots, route.plan.capture)
+        if checked is .Err(_) && route.policy.detailed_validation {
+            if route.policy.contract.input is .Some(shape) && require_json(req).is_ok() {
+                let issues = shape.issues_bytes(req.body_bytes())
+                if !issues.is_ok() { return .Ok(issues.json()) }
+            }
+        }
+        validated = checked?
+    }
     match route.action {
         .Commands => run_command(route.policy, req, ctx, mut execution.selected),
         .Files(handler) => {
@@ -262,10 +324,20 @@ priv fn dispatch_table<C, H: StaticRoutes<C>>(m: Mounted<C>, req: http.Request, 
             let n = extract_uint(req, rule)?
             handler(req, ctx, n).clone()
         },
+        .Capture(_, handler) => {
+            let .Some(n) = validated else { return .Err(.Invalid) }
+            handler(ctx, n).clone()
+        },
+        .WriteCapture(_, handler) => {
+            let .Some(n) = validated else { return .Err(.Invalid) }
+            let response = http.Response.empty(500)
+            if handler(ctx, n, mut response) is .Err(fault) { return .Err(fault.clone()) }
+            .Ok(move response)
+        },
         .Until(handler) => handler(req, ctx, execution.deadline).clone(),
         .Return(handler) => handler(req, ctx).clone(),
         .Write(handler) => {
-            let selected = StaticRoutes.select<H>(index, route.method, req, ctx)
+            let selected = StaticRoutes.select_validated<H>(index, route.method, req, ctx, validated)
             if move selected is .Some(result) { return move result }
             let response = http.Response.empty(500)
             if handler(req, ctx, mut response) is .Err(fault) { return .Err(fault.clone()) }
@@ -291,7 +363,6 @@ priv fn run_until<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request, dead
 priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req: http.Request, deadline: Deadline)
     -> http.Response needs { Backend } {
     if !m.matches(req) { return app.fallback(req) }
-    let map = app.mapper
     let id = req.route_id.to_u64()
     let route = m.feature.routes[id - m.start]
     let guarded = route.protected
@@ -301,24 +372,24 @@ priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req
     }
     let execution = Execution { deadline }
     let response = if req.body_bytes().len > app.entries[id].max_body {
-        map(.TooLarge).clone()
+        answer(app, .TooLarge)
     } else if route.plan.simple && m.feature.checks.is_empty() && app.checks.is_empty() {
         let guard = m.feature.guard
         let verified = guard(req).clone()
         match verified {
-            .Err(fault) => map(fault).clone(),
-            .Ok(ctx) => dispatch_table<C, H>(m, req, ctx, mut execution).unwrap_or_else { move fault => map(fault).clone() },
+            .Err(fault) => answer(app, fault),
+            .Ok(ctx) => dispatch_table<C, H>(route, id - m.start, req, ctx, mut execution).unwrap_or_else { move fault => answer(app, fault) },
         }
     } else {
-        invoke(m, app, req, mut execution).unwrap_or_else { move fault => map(fault).clone() }
+        invoke(m, app, req, mut execution).unwrap_or_else { move fault => answer(app, fault) }
     }
     for hook in route.policy.hooks { hook(mut response) }
     for hook in m.feature.hooks { hook(mut response) }
     for hook in app.hooks { hook(mut response) }
     if route.action is .Commands && !valid_command_reply(route.policy, execution.selected, response) {
-        return protect(map(.Internal).clone(), true)
+        return protect(answer(app, .Internal), true)
     }
-    if route.plan.output && !allows_response(route.policy.contract, response) { return protect(map(.Internal).clone(), true) }
+    if route.plan.output && !allows_response(route.policy.contract, response) { return protect(answer(app, .Internal), true) }
     protect(move response, guarded || !app.checks.is_empty())
 }
 

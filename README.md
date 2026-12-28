@@ -8,14 +8,13 @@
 </p>
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
-
 [Two-tier application cache](CACHE.md) · Choose local or Redis L2 with cross-worker invalidation and single-flight loading in Redis mode.
 
 **206,694 JSON requests/s** · **2.4 MiB RSS** · **10 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
-[Run the catalog](OPERATIONS.md) · [Distroless Docker](OPERATIONS.md#distroless-docker-sample) · [Automatic connection limits](OPERATIONS.md#sizing-connections) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
+[Run the catalog](OPERATIONS.md) · [Distroless Docker](OPERATIONS.md#distroless-docker-sample) · [Automatic connection limits](OPERATIONS.md#sizing-connections) · [Overload protection](OPERATIONS.md#request-admission) · [Kubernetes](deploy/kubernetes/README.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
 
 ## One route, one access policy
 
@@ -38,8 +37,9 @@ The guard supplies a typed `Member`. The ownership check runs before the handler
 The [business API example](BUSINESS.md) checks ownership before replaying a saved reply. A fresh update must match the resource revision. The example uses a bounded in-memory store that resets on restart.
 
 ```blood
-let routes = deals.commands("/{id}").versioned()
-    .command(move spec, can_approve, approve).finish()
+let note = bloodline.Shape.new().text("note", 1, 128)
+let routes = deals.commands("/{id}").require(owns)
+    .revise("approve", move note, can_approve, approve).finish()
     .alias("/api", "/v1")
 ```
 
@@ -73,14 +73,14 @@ curl -i http://127.0.0.1:18481/orders/42  # 403 Forbidden
 Ready to build your own? Generate a standalone workspace with a health check, protected project preview and tests. Run these commands from the repository root.
 
 ```sh
-./bloodline-cli new ../my-api
+./bloodline-cli doctor
+./bloodline-cli new ../my-api --template rest
 cd ../my-api
-blood pkg fetch
 blood test
 blood run api.main
 ```
 
-Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
+Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. See [DX workflows](DX_WORKFLOWS.md) for the minimal and managed templates, contract replay, typed SDKs and the API playground. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
 
 ## Optional add-ons
 
@@ -111,7 +111,7 @@ See the [security regression report](https://github.com/skyvis-my/bloodline/blob
 
 [HTTP benchmark results](bench/http/RESULTS.md) cover four request types, 10 to 10,000 static routes and the cost of opt-in instrumentation.
 
-[Jump to the .NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
+[Managed API latency](#managed-api-latency) · [.NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
 Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine.
 
@@ -120,6 +120,20 @@ Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.6
 The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.47 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
+
+### Managed API latency
+
+Bloodline now tracks waiting requests so it can skip scanning an empty queue. With **4,096 queue slots configured and none occupied**, p99 latency fell and throughput rose in all eight pairs. With the default queue disabled, performance was essentially unchanged.
+
+| Managed GET / | Default | 4,096 empty slots |
+|---|---:|---:|
+| p99 latency | +0.21% | −27.13% |
+| Throughput | −0.02% | +23.33% |
+| CPU time per request | +0.17% | −24.91% |
+
+Each change is the median of eight paired runs on a shared Apple M4 Pro with 16 keep-alive connections per build. Both configurations kept adaptive limits and telemetry enabled. Across **9,922,244 requests**, there were no unexpected HTTP statuses or transport errors. The test did not measure a full queue.
+
+[Method, absolute values and raw trials](bench/managed/README.md) · [Website results](https://skyvis-my.github.io/bloodline/#managed-api)
 
 ### Bloodline vs .NET 11 Minimal API
 
