@@ -221,6 +221,57 @@ def plan_run(ws, verb, forward):
     return [([blood(), 'run'] + forward + [target], str(ws.root))]
 
 
+def tool(name):
+    path = ROOT / 'tools' / (name + '.py')
+    if not path.is_file():
+        raise Blocked(f'Missing {path}. Use a complete Bloodline checkout.')
+    return [interpreter(), '-B', str(path)]
+
+
+def diagnostics(ns, ws, forward, dry):
+    """Run the workspace's contract exporter directly into a read-only consumer."""
+    args = []
+    if ns.command == 'routes' and ns.explain:
+        if ns.slice:
+            raise Usage('Use routes --explain without a slice name.')
+        args = tool('explain') + ['-']
+    elif ns.command == 'inspect' and ns.path:
+        args = tool('explain') + ['-', ns.slice.upper(), ns.path]
+    elif ns.command == 'policy':
+        if '--openapi' in forward:
+            raise Usage('policy check uses the workspace OpenAPI entry point')
+        args = tool('policy') + ['--allowlist', ns.allowlist or
+              str(ROOT / 'tests' / ('public-allowlist.txt' if ws.kind == 'repository' else 'starter-public.txt'))]
+    elif ns.command == 'openapi' and ns.operation:
+        if not ns.baseline or ns.baseline == '-':
+            raise Usage('openapi diff requires a baseline JSON file')
+        args = tool('openapi_diff') + [ns.baseline, '-']
+    elif ns.command == 'test' and ns.contracts:
+        if ns.filter:
+            raise Usage('test --contracts takes no test filter')
+        args = tool('contract_cases') + ['-']
+        native = [blood(), 'test', '-k', 'contract']
+        trace(native, ws.root, sys.stdout if dry else sys.stderr)
+        code = 0 if dry else subprocess.run(native, cwd=ws.root, stdout=sys.stderr).returncode
+        if code:
+            return code
+    else:
+        return None
+    exporter = [blood(), 'run', entry_target(ws, 'openapi')]
+    trace(exporter, ws.root, sys.stdout if dry else sys.stderr)
+    trace(args + forward, Path.cwd(), sys.stdout if dry else sys.stderr)
+    if dry:
+        return 0
+    done = subprocess.run(exporter, cwd=ws.root, stdout=subprocess.PIPE)
+    if done.returncode:
+        return done.returncode
+    return subprocess.run(args + forward, input=done.stdout).returncode
+
+
+def plan_tool(ns, ws, forward, dry):
+    return [(tool(ns.command) + forward, ws.root)]
+
+
 def plan_routes(ns, ws, forward, dry):
     if not ns.slice:
         return plan_run(ws, 'routes', forward)
@@ -305,6 +356,11 @@ def bench_blockers(root, forward, build):
 
 
 def plan_bench(ns, ws, forward, dry):
+    if ns.smoke:
+        if ns.out or ns.build or ns.summary:
+            raise Usage('bench --smoke runs separately from the load suite')
+        return [(tool('smoke') + ['--entry', ws.app + '.main', '--port', str(ws.port),
+                                  '--path', '/' if ws.kind == 'repository' else '/health'] + forward, ws.root)]
     if ws.kind != 'repository':
         raise Blocked(f'{rel(ws.root)} is a generated workspace; it has no bench harness.',
                       f'Run `{PROG} bench` inside the Bloodline checkout. For in-workspace microbenchmarks use '
@@ -505,23 +561,34 @@ def parser():
     p = sub.add_parser('routes', help='print the registered route inventory, or one slice\'s routes',
                        description='Runs the workspace inventory entry point with `blood run`. With a slice path it '
                                    'asks skills/bloodline/scripts/inspect_slices.py --routes instead.')
-    p.add_argument('slice', nargs='?', help='slice path, such as finance/invoices')
+    p.add_argument('slice', nargs='?', help='slice path or HTTP method')
+    p.add_argument('--explain', action='store_true', help='show OpenAPI registration details')
     p.set_defaults(handler=plan_routes)
 
     p = sub.add_parser('openapi', help='print the generated OpenAPI document',
                        description='Runs the workspace contract entry point with `blood run`.')
+    p.add_argument('operation', nargs='?', choices=['diff'])
+    p.add_argument('baseline', nargs='?', help='previous OpenAPI file for diff')
     p.set_defaults(handler=plan_openapi)
 
-    p = sub.add_parser('inspect', help='print the slice registry as JSON',
-                       description='Runs skills/bloodline/scripts/inspect_slices.py --root <workspace> [SLICE] and '
-                                   'prints the JSON it emits.')
-    p.add_argument('slice', nargs='?', help='slice path, such as finance/invoices')
+    p = sub.add_parser('inspect', help='inspect a slice or resolve METHOD /path',
+                       description='Inspect [SLICE] as JSON or inspect METHOD /path against the current OpenAPI document.')
+    p.add_argument('slice', nargs='?', help='slice path or HTTP method')
+    p.add_argument('path', nargs='?', help='inspect METHOD /path using the current OpenAPI document')
     p.set_defaults(handler=plan_inspect)
+
+    p = sub.add_parser('policy', help='check the current route allowlist')
+    p.add_argument('operation', choices=['check'])
+    p.add_argument('--allowlist', help='reviewed public routes file')
+    for name, description in [('size', 'measure the release binary'), ('model', 'generate typed Blood source')]:
+        p = sub.add_parser(name, help=description, add_help=False)
+        p.set_defaults(handler=plan_tool)
 
     p = sub.add_parser('test', help='run workspace tests, optionally filtered',
                        description='Runs `blood test`, passing each filter through -k. A positional with a / is a '
                                    'slice path: the inspector picks its test substring, which is then passed to -k.')
     p.add_argument('filter', nargs='*', help='substring filter passed to `blood test -k`')
+    p.add_argument('--contracts', action='store_true', help='run native contract tests and generate offline cases')
     p.set_defaults(handler=plan_test)
 
     p = sub.add_parser('bench', help='build and run the repository benchmark harness',
@@ -531,6 +598,7 @@ def parser():
     p.add_argument('--out', type=Path, help='new results directory, default bench/local/<timestamp>')
     p.add_argument('--build', action='store_true', help='run sh bench/build.sh first')
     p.add_argument('--summary', action='store_true', help='run bench/summarize.py after a load run')
+    p.add_argument('--smoke', action='store_true', help='run a short local GET smoke test')
     p.set_defaults(handler=plan_bench)
     return top
 
@@ -552,6 +620,9 @@ def main(argv):
     ws = None if ns.command == 'new' else discover(here)
     if ns.command == 'doctor':
         return doctor(ws, dry, ns.full)
+    status = diagnostics(ns, ws, forward, dry)
+    if status is not None:
+        return status
     return execute(ns.handler(ns, ws, forward, dry), dry)
 
 

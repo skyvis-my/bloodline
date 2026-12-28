@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Derive deterministic negative validation vectors from a Bloodline OpenAPI 3.1 document."""
+"""Derive deterministic negative validation vectors from a Bloodline OpenAPI 3.1 document.
+
+Three document shapes are covered: a plain object body, an action-tagged command body (the
+``oneOf`` over closed ``{action, data}`` branches that ``bloodline/command_schema.blood``
+emits), and the ``If-Match`` / ``Idempotency-Key`` header parameters a
+``commands(...).versioned()`` route declares.
+
+Every vector derived here expects a 4xx. Envelope and revision vectors necessarily carry a
+body that is otherwise well formed, because the refusal under test happens after the
+envelope gates, so the generator emits no case that asks a state-changing route to succeed.
+"""
 
 import argparse
 import hashlib
@@ -8,14 +18,28 @@ import sys
 
 CATEGORIES = ("required", "malformed", "bounds", "extra", "denial")
 KIND_ORDER = {
-    "required": ("omit_required_member", "unknown_member_instead_of_required"),
+    "required": ("omit_required_member", "unknown_member_instead_of_required",
+                 "command_action_omitted", "command_data_omitted", "command_no_branch_selected"),
     "malformed": ("member_type_string", "member_type_boolean", "member_type_null",
                   "member_type_decimal", "member_beyond_u64", "member_duplicate_key",
                   "member_escaped_alias", "root_array", "root_null", "root_number", "root_string",
                   "root_boolean", "truncated_json", "trailing_tokens", "empty_body",
-                  "media_type_text_plain", "media_type_lookalike", "media_type_missing"),
-    "bounds": ("below_minimum", "above_maximum", "far_above_maximum"),
-    "extra": ("undeclared_member_closed", "undeclared_member_open"),
+                  "media_type_text_plain", "media_type_lookalike", "media_type_missing",
+                  "command_action_type", "command_action_spacing", "command_action_overlong",
+                  "command_action_unknown", "command_action_duplicate",
+                  "command_action_escaped_alias", "command_data_type", "command_no_inventory",
+                  "variant_member_type", "variant_duplicate_key",
+                  "header_if_match_missing", "header_if_match_weak", "header_if_match_unquoted",
+                  "header_if_match_wildcard", "header_if_match_list", "header_if_match_padded",
+                  "header_if_match_overflow", "header_if_match_empty",
+                  "header_idempotency_missing", "header_idempotency_empty",
+                  "header_idempotency_spacing", "header_idempotency_del",
+                  "header_idempotency_non_ascii", "header_idempotency_overlong",
+                  "envelope_precedes_revision"),
+    "bounds": ("below_minimum", "above_maximum", "far_above_maximum", "variant_below_minimum",
+               "variant_above_maximum", "variant_far_above_maximum"),
+    "extra": ("undeclared_member_closed", "undeclared_member_open", "undeclared_member_envelope",
+              "undeclared_member_variant"),
     "denial": ("anonymous_denial", "anonymous_denial_precedes_validation"),
 }
 METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
@@ -26,6 +50,47 @@ OPEN_OBJECT_NOTE = ("the object schema does not set additionalProperties:false, 
 OPEN_VECTOR_NOTE = ("additionalProperties is not false, so an undeclared member is "
                     "contract-permitted; the vector asserts the absence of a 4xx rather than any "
                     "specific success shape")
+# The two members bloodline/envelope.blood accepts at the top level of a command body, and the
+# longest action name its parser will carry.
+ROOT_BODIES = [("root_array", "Body is a JSON array", "[]"),
+                 ("root_null", "Body is null", "null"),
+                 ("root_number", "Body is a bare number", "42"),
+                 ("root_string", "Body is a bare string", "\"x\""),
+                 ("root_boolean", "Body is a bare boolean", "true"),
+                 ("truncated_json", "Body is truncated JSON", "{\"a\":"),
+                 ("trailing_tokens", "Body has trailing tokens after one value", "{\"a\":1} true"),
+                 ("empty_body", "Body is empty", "")]
+
+COMMAND_MEMBERS = ("action", "data")
+ENVELOPE_ACTION_LIMIT = 128
+# The header pair bloodline/schema.blood emits for commands(...).versioned(). Their refusal
+# statuses come from bloodline/revision.blood and bloodline/commands.blood, and no other header
+# name has documented refusal semantics, so nothing else is derived from `in: header`.
+IF_MATCH = "if-match"
+IDEMPOTENCY_KEY = "idempotency-key"
+STRONG_TAG = '"1"'
+BODY_UNDERIVABLE_NOTE = ("the document describes no body for this refusal, so the vector asserts "
+                         "the status and the protective headers only")
+# Representative bodies for the media-type and empty-inventory vectors of a route whose schema
+# accepts nothing, so the media gate is isolated rather than the parse gate.
+EMPTY_INVENTORY_BODY = '{"action":"unlisted","data":{}}'
+# Every If-Match spelling bloodline/revision.blood names as Precondition.Invalid, and the id of
+# the refusal each one documents.
+IF_MATCH_FAULTS = (
+    ("header_if_match_weak", 'W/"1"', "a weak tag"),
+    ("header_if_match_unquoted", "1", "an unquoted decimal"),
+    ("header_if_match_wildcard", "*", "the wildcard"),
+    ("header_if_match_list", '"1","2"', "a comma list"),
+    ("header_if_match_padded", '"01"', "a decimal with a redundant leading zero"),
+    ("header_if_match_overflow", '"%s"' % ("9" * 30), "a tag wider than the decimal bound"),
+    ("header_if_match_empty", '""', "an empty tag"),
+)
+IDEMPOTENCY_FAULTS = (
+    ("header_idempotency_empty", "", "an empty key"),
+    ("header_idempotency_spacing", "ok 1", "an embedded space"),
+    ("header_idempotency_del", "ok\x7f1", "the DEL byte"),
+    ("header_idempotency_non_ascii", "ok\xe91", "a byte above 0x7f"),
+)
 
 
 class ContractDocumentError(Exception):
@@ -144,6 +209,176 @@ def _limit(node, key, field, path, method, warnings):
     return value
 
 
+def _schema_fields(schema, pointer, path, method, warnings):
+    """One entry per required member the schema declares with a usable schema."""
+    required = schema.get("required")
+    if isinstance(required, list):
+        required = sorted(r for r in required if isinstance(r, str))
+    else:
+        required = []
+    properties = schema.get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+    fields = []
+    for name in required:
+        node = properties.get(name)
+        where = pointer + "/properties/" + _token(name)
+        if not isinstance(node, dict):
+            warnings.add("%s %s declares required member %s with no usable schema"
+                         % (method.upper(), path, name))
+            continue
+        fields.append({"name": name, "integer": _integer(node), "pointer": where,
+                       "minimum": _limit(node, "minimum", name, path, method, warnings),
+                       "maximum": _limit(node, "maximum", name, path, method, warnings)})
+        if not fields[-1]["integer"]:
+            warnings.add("%s %s required member %s is not an integer; bounds cases are omitted"
+                         % (method.upper(), path, name))
+    return fields
+
+
+def _refuses_all(schema):
+    """The empty command inventory: `{"not":{}}`, the schema that accepts nothing."""
+    return schema.get("not") == {}
+
+
+def _valid_tag(tag):
+    """Whether bloodline/envelope.blood would carry the tag at all."""
+    if not tag.strip() or len(tag.encode("utf-8")) > ENVELOPE_ACTION_LIMIT:
+        return False
+    return all(ord(ch) >= 0x21 and ord(ch) != 0x7f for ch in tag)
+
+
+def _declares_action(branch):
+    """True for a branch written in the command envelope shape, even with an unusable tag."""
+    if not isinstance(branch, dict):
+        return False
+    properties = branch.get("properties")
+    return isinstance(properties, dict) and "action" in properties and "data" in properties
+
+
+def _const_tag(branch):
+    """The action a branch pins with a string const, or None."""
+    properties = branch.get("properties")
+    action = properties.get("action") if isinstance(properties, dict) else None
+    if not isinstance(action, dict) or not isinstance(action.get("const"), str):
+        return None
+    return action["const"]
+
+
+def _command_variants(schema, pointer, path, method, warnings):
+    """Branches of an action-tagged `oneOf`, in declaration order, or nothing at all."""
+    branches = schema.get("oneOf")
+    if branches is None:
+        return []
+    if not isinstance(branches, list) or not branches:
+        raise ContractDocumentError("%s %s declares oneOf that is not a non-empty list"
+                                    % (method.upper(), path))
+    envelope = [branch for branch in branches if _declares_action(branch)]
+    if not envelope:
+        warnings.add("%s %s declares oneOf alternatives that are not action-tagged command "
+                     "envelopes; no vectors are derived from them" % (method.upper(), path))
+        return []
+    if len(envelope) != len(branches):
+        raise ContractDocumentError(
+            "%s %s mixes action-tagged oneOf branches with alternatives the envelope parser "
+            "cannot select" % (method.upper(), path))
+    where = pointer + "/oneOf"
+    seen = {}
+    out = []
+    for index, branch in enumerate(envelope):
+        at = "%s/%d" % (where, index)
+        tag = _const_tag(branch)
+        if tag is None:
+            raise ContractDocumentError(
+                "branch %s does not pin action with a string const; Bloodline emits a const for "
+                "every command so a document cannot name one it does not dispatch" % at)
+        if tag in seen:
+            raise ContractDocumentError(
+                "%s %s declares the action tag %s in branches %s and %s; a body that matches two "
+                "branches is one oneOf refuses" % (method.upper(), path, tag, seen[tag], index))
+        seen[tag] = index
+        names = branch.get("required")
+        names = sorted(n for n in names if isinstance(n, str)) if isinstance(names, list) else []
+        if not set(COMMAND_MEMBERS) <= set(names):
+            raise ContractDocumentError("branch %s does not require both action and data" % at)
+        properties = branch["properties"]
+        data = properties.get("data")
+        if not isinstance(data, dict):
+            raise ContractDocumentError("branch %s declares no data schema" % at)
+        if not _valid_tag(tag):
+            warnings.add("branch %s pins the action tag %r, which the envelope parser refuses; "
+                         "no request can ever select it" % (at, tag))
+        if branch.get("additionalProperties") is not False:
+            warnings.add("branch %s leaves additionalProperties unset, so an extra envelope "
+                         "member is contract-permitted; no envelope extra case is derived for it"
+                         % at)
+        data_at = "%s/properties/data" % at
+        if data.get("additionalProperties") is not False:
+            warnings.add("data for action %s leaves additionalProperties unset, so an undeclared "
+                         "member inside it is contract-permitted and the command would run; no "
+                         "extra case is derived for that envelope" % tag)
+        out.append({"tag": tag, "pointer": at,
+                    "action": "%s/properties/action/const" % at,
+                    "required": "%s/required" % at,
+                    "closed": branch.get("additionalProperties") is False,
+                    "data": {"fields": _schema_fields(data, data_at, path, method, warnings),
+                             "closed": data.get("additionalProperties") is False,
+                             "pointer": data_at}})
+    return out
+
+
+def _field_value(field):
+    """The smallest text that satisfies a declared member, matching `_valid_body`."""
+    if not field["integer"]:
+        return '"x"'
+    return "%d" % (field["minimum"] if field["minimum"] is not None else 0)
+
+
+def _other_value(field):
+    """A second spelling of a declared member, so a repeated key is visibly a repeat."""
+    if not field["integer"]:
+        return '"y"'
+    return "%d" % ((field["minimum"] if field["minimum"] is not None else 0) + 1)
+
+
+def _add_member(text, extra):
+    """Insert one member into the JSON object text `text`, which is at minimum `{}`."""
+    return "{" + (text[1:-1] + "," if len(text) > 2 else "") + extra + "}"
+
+
+def _unlisted(tags):
+    taken = set(tags)
+    name = "unlisted"
+    while name in taken:
+        name += "_"
+    return name
+
+
+def _header_parameters(operation, path, method, warnings):
+    """The versioned header parameters a document declares, in declaration order."""
+    out = []
+    entries = operation.get("parameters") or []
+    for position, entry in enumerate(entries if isinstance(entries, list) else []):
+        if not isinstance(entry, dict) or entry.get("in") != "header":
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or name.lower() not in (IF_MATCH, IDEMPOTENCY_KEY):
+            if isinstance(name, str) and entry.get("required") is True:
+                warnings.add("%s %s requires the header %s, which is not one of Bloodline's "
+                             "versioned headers; its refusal is not derivable, so no case names "
+                             "it" % (method.upper(), path, name))
+            continue
+        schema = entry.get("schema") if isinstance(entry.get("schema"), dict) else {}
+        maximum = schema.get("maxLength")
+        limit = maximum if isinstance(maximum, int) and not isinstance(maximum, bool) else None
+        out.append({"name": name.lower(), "declared": name,
+                    "required": entry.get("required") is True,
+                    "max_length": min(limit, ENVELOPE_ACTION_LIMIT) if limit is not None
+                                    else ENVELOPE_ACTION_LIMIT,
+                    "sample": STRONG_TAG if name.lower() == IF_MATCH else "contract-case",
+                    "pointer": "/paths/%s/%s/parameters/%d" % (_token(path), method, position)})
+    return out
+
+
 def _request_body(operation, path, method, warnings):
     body = operation.get("requestBody")
     if body is None:
@@ -169,29 +404,21 @@ def _request_body(operation, path, method, warnings):
     pointer = _pointer(path, method, "requestBody", "content", _token(media), "schema")
     if not isinstance(schema, dict):
         raise ContractDocumentError("schema on %s %s is not an object" % (method.upper(), path))
-    required = schema.get("required")
-    required = sorted(r for r in required if isinstance(r, str)) if isinstance(required, list) else []
-    properties = schema.get("properties")
-    properties = properties if isinstance(properties, dict) else {}
-    fields = []
-    for name in required:
-        node = properties.get(name)
-        where = pointer + "/properties/" + _token(name)
-        if not isinstance(node, dict):
-            warnings.add("%s %s declares required member %s with no usable schema"
-                         % (method.upper(), path, name))
-            continue
-        fields.append({"name": name, "integer": _integer(node), "pointer": where,
-                       "minimum": _limit(node, "minimum", name, path, method, warnings),
-                       "maximum": _limit(node, "maximum", name, path, method, warnings)})
-        if not fields[-1]["integer"]:
-            warnings.add("%s %s required member %s is not an integer; bounds cases are omitted"
-                         % (method.upper(), path, name))
+    if _refuses_all(schema):
+        warnings.add("%s %s declares the empty command inventory, whose schema accepts nothing; "
+                     "every vector for it asserts a refusal" % (method.upper(), path))
+        return {"fields": [], "variants": [], "refuses_all": True, "closed": True,
+                "pointer": pointer}
+    variants = _command_variants(schema, pointer, path, method, warnings)
+    if variants:
+        return {"fields": [], "variants": variants, "refuses_all": False,
+                "closed": all(variant["closed"] for variant in variants), "pointer": pointer}
+    fields = _schema_fields(schema, pointer, path, method, warnings)
     if "additionalProperties" not in schema:
         warnings.add("%s %s leaves additionalProperties unset; %s"
                      % (method.upper(), path, OPEN_OBJECT_NOTE))
-    return {"fields": fields, "closed": schema.get("additionalProperties") is False,
-            "pointer": pointer}
+    return {"fields": fields, "variants": [], "refuses_all": False,
+            "closed": schema.get("additionalProperties") is False, "pointer": pointer}
 
 
 def _valid_body(fields):
@@ -206,8 +433,7 @@ def _valid_body(fields):
 
 
 def _with_member(fields, extra):
-    body = _valid_body(fields)
-    return "{" + (body[1:-1] + "," if len(body) > 2 else "") + extra + "}"
+    return _add_member(_valid_body(fields), extra)
 
 
 def _undeclared(fields):
@@ -218,8 +444,18 @@ def _undeclared(fields):
     return name
 
 
+def _tag_text(tag):
+    return json.dumps(tag, ensure_ascii=False, separators=(",", ":"))
+
+
+def _envelope(tag, members):
+    return '{"action":%s,"data":%s}' % (_tag_text(tag), members)
+
+
+
 class _Operation:
-    def __init__(self, doc, path, method, guarded, params, rendered, body, warnings):
+    def __init__(self, doc, path, method, operation, guarded, params, rendered, body, headers,
+                 warnings):
         self.doc = doc
         self.path = path
         self.method = method
@@ -228,13 +464,43 @@ class _Operation:
         self.rendered = rendered
         self.body = body
         self.fields = body["fields"] if body else []
+        self.variants = body["variants"] if body else []
+        self.refuses_all = bool(body and body["refuses_all"])
+        self.commands = bool(self.variants or self.refuses_all)
+        self.declared = headers
         self.closed = bool(body and body["closed"])
         self.pointer = body["pointer"] if body else _pointer(path, method)
-        self.valid_body = _valid_body(self.fields) if self.fields else None
+        self.responses = operation.get("responses") if isinstance(operation.get("responses"),
+                                                                 dict) else {}
+        self.valid_body = self._primary_body()
         self.warnings = warnings
+
+    def _primary_body(self):
+        """A body that clears every gate under test, so a vector isolates the one it names."""
+        if self.variants:
+            first = self.variants[0]
+            return _envelope(first["tag"], _valid_body(first["data"]["fields"]))
+        if self.refuses_all:
+            return EMPTY_INVENTORY_BODY
+        if self.fields:
+            return _valid_body(self.fields)
+        return None
 
     def json_headers(self, value="application/json"):
         return [{"name": "content-type", "value": value}]
+
+    def versioned_headers(self, drop=None, replace=None):
+        """The declared versioned headers, complete, minus or overriding one field."""
+        out = self.json_headers()
+        for entry in self.declared:
+            if entry["name"] == drop:
+                continue
+            out.append({"name": entry["name"],
+                        "value": (replace or {}).get(entry["name"], entry["sample"])})
+        return out
+
+    def advertises(self, code):
+        return code in self.responses
 
     def case(self, category, kind, summary, body, where, headers=None, status=422,
              expect_body=None, advisory=None, credentials=None):
@@ -245,12 +511,17 @@ class _Operation:
                 {"name": "cache-control", "match": "exact", "value": "no-store"},
                 {"name": "x-content-type-options", "match": "exact", "value": "nosniff"},
             ]
+            if status != 422 and expect_body is None:
+                advisory = advisory or BODY_UNDERIVABLE_NOTE
         else:
             expect_headers = []
         if status == 422:
             expect_body = {"error": "invalid"}
+        parts = [self.path, self.method, category, kind, credentials, body or ""]
+        if self.commands:
+            parts.extend([where, json.dumps(headers, sort_keys=True)])
         record = {
-            "id": _digest(self.path, self.method, category, kind, credentials, body or ""),
+            "id": _digest(*parts),
             "category": category,
             "kind": kind,
             "summary": summary,
@@ -273,6 +544,8 @@ class _Operation:
         return record
 
     def required_cases(self):
+        if self.variants:
+            return self.command_required_cases()
         out = []
         for target in self.fields:
             name = target["name"]
@@ -290,6 +563,23 @@ class _Operation:
                 "Required member %s is replaced by the undeclared member %s" % (name, unknown),
                 "{%s:0}" % _member(unknown), target["pointer"]))
         return out
+
+    def command_required_cases(self):
+        """Envelope-level omissions, taken on the primary branch every branch shares."""
+        variant = self.variants[0]
+        data = _valid_body(variant["data"]["fields"])
+        unknown = _undeclared([{"name": name} for name in COMMAND_MEMBERS])
+        return [
+            self.case("required", "command_action_omitted",
+                      "Envelope carries data but names no action",
+                      '{"data":%s}' % data, variant["required"]),
+            self.case("required", "command_data_omitted",
+                      "Envelope names action %s and carries no data" % variant["tag"],
+                      '{"action":%s}' % _tag_text(variant["tag"]), variant["required"]),
+            self.case("required", "command_no_branch_selected",
+                      "Body carries only the undeclared member %s, so it selects no branch"
+                      % unknown, "{%s:0}" % _member(unknown), variant["pointer"]),
+        ]
 
     def malformed_cases(self):
         out = []
@@ -322,29 +612,106 @@ class _Operation:
                 out.append(self.case("malformed", "member_escaped_alias",
                                      "Member %s is repeated through an escaped alias" % name,
                                      "{\"%s\":%d,%s:%d}" % (escaped, low + 1, key, low), where))
-        roots = [("root_array", "Body is a JSON array", "[]"),
-                 ("root_null", "Body is null", "null"),
-                 ("root_number", "Body is a bare number", "42"),
-                 ("root_string", "Body is a bare string", "\"x\""),
-                 ("root_boolean", "Body is a bare boolean", "true"),
-                 ("truncated_json", "Body is truncated JSON", "{\"a\":"),
-                 ("trailing_tokens", "Body has trailing tokens after one value", "{\"a\":1} true"),
-                 ("empty_body", "Body is empty", "")]
-        for kind, summary, body in roots:
-            out.append(self.case("malformed", kind, summary, body, self.pointer))
-        out.append(self.case("malformed", "media_type_text_plain",
-                             "Body is offered as text/plain", self.valid_body, self.pointer,
-                             headers=self.json_headers("text/plain; charset=utf-8")))
-        out.append(self.case("malformed", "media_type_lookalike",
-                             "Body is offered with a lookalike media type", self.valid_body,
-                             self.pointer, headers=self.json_headers("application/jsonp")))
-        out.append(self.case("malformed", "media_type_missing",
-                             "Body is offered with no content type", self.valid_body,
-                             self.pointer, headers=[]))
+        if self.commands:
+            out.extend(self.command_malformed_cases())
+            out.extend(self.variant_malformed_cases())
+        if self.body is not None:
+            for kind, summary, body in ROOT_BODIES:
+                out.append(self.case("malformed", kind, summary, body, self.pointer))
+            media = 415 if (self.commands and self.advertises("415")) else 422
+            out.append(self.case("malformed", "media_type_text_plain",
+                                 "Body is offered as text/plain", self.valid_body, self.pointer,
+                                 headers=self.json_headers("text/plain; charset=utf-8"),
+                                 status=media))
+            out.append(self.case("malformed", "media_type_lookalike",
+                                 "Body is offered with a lookalike media type", self.valid_body,
+                                 self.pointer, headers=self.json_headers("application/jsonp"),
+                                 status=media))
+            out.append(self.case("malformed", "media_type_missing",
+                                 "Body is offered with no content type", self.valid_body,
+                                 self.pointer, headers=[], status=media))
+        out.extend(self.header_cases())
+        return out
+
+    def command_malformed_cases(self):
+        """Each way the action member of an envelope stops naming a declared branch."""
+        out = []
+        if self.refuses_all:
+            out.append(self.case("malformed", "command_no_inventory",
+                                 "The inventory is empty, so a well formed envelope still names "
+                                 "no branch", EMPTY_INVENTORY_BODY, self.pointer))
+            return out
+        tags = [variant["tag"] for variant in self.variants]
+        unlisted = _unlisted(tags)
+        overlong = "a" * (ENVELOPE_ACTION_LIMIT + 1)
+        escaped = "".join("\\u%04x" % ord(ch) for ch in "action")
+        for variant in self.variants:
+            tag = variant["tag"]
+            data = _valid_body(variant["data"]["fields"])
+            where = variant["action"]
+            partner = next((t for t in tags if t != tag), tag)
+            out.append(self.case("malformed", "command_action_type",
+                                 "Member action is a number rather than the tag %s" % tag,
+                                 '{"action":1,"data":%s}' % data, where))
+            out.append(self.case("malformed", "command_action_spacing",
+                                 "Member action is %s wrapped in spacing the parser refuses" % tag,
+                                 '{"action":" %s ","data":%s}' % (tag, data), where))
+            out.append(self.case("malformed", "command_action_overlong",
+                                 "Member action is longer than the %d byte ceiling"
+                                 % ENVELOPE_ACTION_LIMIT,
+                                 '{"action":%s,"data":%s}' % (_tag_text(overlong), data), where))
+            out.append(self.case("malformed", "command_action_unknown",
+                                 "Member action is the well formed tag %s, which no branch "
+                                 "declares" % unlisted,
+                                 _envelope(unlisted, data), variant["pointer"]))
+            out.append(self.case("malformed", "command_action_duplicate",
+                                 "Member action is repeated" if partner == tag else
+                                 "Member action is repeated as %s and %s" % (tag, partner),
+                                 '{"action":%s,"action":%s,"data":%s}'
+                                 % (_tag_text(tag), _tag_text(partner), data), where))
+            out.append(self.case("malformed", "command_action_escaped_alias",
+                                 "Member action is repeated through an escaped alias",
+                                 '{"%s":%s,"action":%s,"data":%s}'
+                                 % (escaped, _tag_text(tag), _tag_text(partner), data), where))
+            out.append(self.case("malformed", "command_data_type",
+                                 "Member data is a JSON array instead of an object",
+                                 '{"action":%s,"data":[]}' % _tag_text(tag),
+                                 variant["pointer"] + "/properties/data"))
+        return out
+
+    def _data_text(self, variant, replace=None):
+        """A branch's data object with every other required member left valid."""
+        parts = []
+        for field in sorted(variant["data"]["fields"], key=lambda f: f["name"]):
+            value = (replace or {}).get(field["name"], _field_value(field))
+            parts.append("%s:%s" % (_member(field["name"]), value))
+        return "{" + ",".join(parts) + "}"
+
+    def variant_malformed_cases(self):
+        out = []
+        for variant in self.variants:
+            for field in variant["data"]["fields"]:
+                name = field["name"]
+                key = _member(name)
+                wrong = '"x"' if field["integer"] else "2"
+                note = "a JSON string" if field["integer"] else "a bare number"
+                out.append(self.case("malformed", "variant_member_type",
+                                     "Action %s carries member %s as %s" % (variant["tag"], name,
+                                                                            note),
+                                     _envelope(variant["tag"],
+                                               self._data_text(variant, {name: wrong})),
+                                     field["pointer"] + "/type"))
+                out.append(self.case("malformed", "variant_duplicate_key",
+                                     "Action %s repeats member %s inside its data"
+                                     % (variant["tag"], name),
+                                     _envelope(variant["tag"],
+                                               _add_member(self._data_text(variant),
+                                                           "%s:%s" % (key, _other_value(field)))),
+                                     variant["data"]["pointer"]))
         return out
 
     def bounds_cases(self):
-        out = []
+        out = self.variant_bounds_cases() if self.variants else []
         for field in self.fields:
             if not field["integer"]:
                 continue
@@ -373,7 +740,53 @@ class _Operation:
                                          field["pointer"] + "/maximum"))
         return out
 
+    def variant_bounds_cases(self):
+        """The same edges the plain path derives, carried inside a branch's data envelope."""
+        out = []
+        for variant in self.variants:
+            for field in variant["data"]["fields"]:
+                if not field["integer"]:
+                    continue
+                name = field["name"]
+                minimum, maximum = field["minimum"], field["maximum"]
+                if minimum is None and maximum is None:
+                    self.warnings.add("member %s declares no minimum or maximum; bounds cases are "
+                                      "not derivable" % field["pointer"])
+                    continue
+                if minimum is not None:
+                    below = minimum - 1 if minimum > 0 else -1
+                    note = "below the declared minimum" if minimum > 0 else "negative"
+                    out.append(self.case("bounds", "variant_below_minimum",
+                                         "Action %s carries member %s %s (%d)"
+                                         % (variant["tag"], name, note, below),
+                                         _envelope(variant["tag"],
+                                                   self._data_text(variant, {name: "%d" % below})),
+                                         field["pointer"] + "/minimum"))
+                if maximum is not None:
+                    above = maximum + 1 if maximum < U64_MAX else U64_MAX + 1
+                    note = ("above the declared maximum" if maximum < U64_MAX
+                            else "beyond the domain")
+                    out.append(self.case("bounds", "variant_above_maximum",
+                                         "Action %s carries member %s %s (%d)"
+                                         % (variant["tag"], name, note, above),
+                                         _envelope(variant["tag"],
+                                                   self._data_text(variant, {name: "%d" % above})),
+                                         field["pointer"] + "/maximum"))
+                    if minimum is not None and maximum > minimum:
+                        out.append(self.case("bounds", "variant_far_above_maximum",
+                                             "Action %s carries member %s far above the declared "
+                                             "maximum" % (variant["tag"], name),
+                                             _envelope(variant["tag"],
+                                                       self._data_text(variant,
+                                                                       {name: "%d" % U64_MAX})),
+                                             field["pointer"] + "/maximum"))
+        return out
+
     def extra_cases(self):
+        if self.variants:
+            return self.command_extra_cases()
+        if self.refuses_all:
+            return []
         name = _undeclared(self.fields)
         body = _with_member(self.fields, '%s:"x"' % _member(name))
         summary = "Undeclared member %s accompanies every required member" % name
@@ -383,6 +796,82 @@ class _Operation:
         return [self.case("extra", "undeclared_member_open", summary, body, where, status="2xx",
                           advisory=OPEN_VECTOR_NOTE)]
 
+    def command_extra_cases(self):
+        """Closed envelopes only: an accepted extra member would run the command."""
+        out = []
+        envelope_name = _undeclared([{"name": name} for name in COMMAND_MEMBERS])
+        for variant in self.variants:
+            data = self._data_text(variant)
+            tag = variant["tag"]
+            if variant["closed"]:
+                out.append(self.case("extra", "undeclared_member_envelope",
+                                     "Envelope for action %s carries the undeclared member %s "
+                                     "beside both declared members" % (tag, envelope_name),
+                                     _add_member(_envelope(tag, data),
+                                                 '%s:"x"' % _member(envelope_name)),
+                                     variant["pointer"] + "/additionalProperties"))
+            name = _undeclared(variant["data"]["fields"])
+            if variant["data"]["closed"]:
+                out.append(self.case("extra", "undeclared_member_variant",
+                                     "Data for action %s carries the undeclared member %s"
+                                     % (tag, name),
+                                     _envelope(tag, _add_member(data, '%s:"x"' % _member(name))),
+                                     variant["data"]["pointer"] + "/additionalProperties"))
+        return out
+
+    def header_cases(self):
+        """The versioned gates, each isolated on a request that clears every earlier check."""
+        out = []
+        if not self.declared:
+            return out
+        if self.valid_body is None:
+            self.warnings.add("%s %s declares versioned headers but no derivable request body; "
+                              "the revision vectors need one that reaches the header gate, so "
+                              "none are derived" % (self.method.upper(), self.path))
+            return out
+        optional = "%s without required:true; the document permits omitting it, so no omission " \
+                   "vector is derived"
+        for entry in self.declared:
+            name = entry["name"]
+            marker = "%s %s declares %s" % (self.method.upper(), self.path, entry["declared"])
+            missing = self.versioned_headers(drop=name)
+            if name == IF_MATCH:
+                if entry["required"]:
+                    out.append(self.case("malformed", "header_if_match_missing",
+                                         "No If-Match field arrives, so no revision was read",
+                                         self.valid_body, entry["pointer"], headers=missing,
+                                         status=428))
+                else:
+                    self.warnings.add(optional % marker)
+                for kind, value, note in IF_MATCH_FAULTS:
+                    replaced = self.versioned_headers(replace={IF_MATCH: value})
+                    out.append(self.case("malformed", kind, "If-Match carries %s" % note,
+                                         self.valid_body, entry["pointer"], status=400,
+                                         headers=replaced))
+                continue
+            if entry["required"]:
+                out.append(self.case("malformed", "header_idempotency_missing",
+                                     "No Idempotency-Key field arrives, so the write has no "
+                                     "identity to replay", self.valid_body, entry["pointer"],
+                                     headers=missing))
+            else:
+                self.warnings.add(optional % marker)
+            faults = list(IDEMPOTENCY_FAULTS)
+            faults.append(("header_idempotency_overlong",
+                           "k" * (entry["max_length"] + 1),
+                           "a key past the declared %d byte bound" % entry["max_length"]))
+            for kind, value, note in faults:
+                out.append(self.case("malformed", kind, "Idempotency-Key carries %s" % note,
+                                     self.valid_body, entry["pointer"],
+                                     headers=self.versioned_headers(
+                                         replace={IDEMPOTENCY_KEY: value})))
+        if self.fields or self.variants:
+            out.append(self.case("malformed", "envelope_precedes_revision",
+                                 "An envelope that validates as refused still never reaches the "
+                                 "revision precondition", "{}", self.pointer,
+                                 headers=self.versioned_headers(drop=IF_MATCH)))
+        return out
+
     def denial_cases(self):
         if not self.guarded:
             return []
@@ -391,7 +880,7 @@ class _Operation:
                          "Anonymous request is refused before any handler runs",
                          self.valid_body, where, headers=[], credentials="anonymous",
                          status=403, expect_body={"error": "denied"})]
-        if self.fields:
+        if self.fields or self.commands:
             out.append(self.case("denial", "anonymous_denial_precedes_validation",
                                  "Anonymous request with an invalid body still yields 403",
                                  "{}", where, headers=self.json_headers(),
@@ -413,22 +902,25 @@ def build_cases(doc, categories=None):
         guarded = _guarded(operation, path, method, warnings)
         params, rendered = _path_parameters(operation, path)
         body = _request_body(operation, path, method, warnings)
-        current = _Operation(doc, path, method, guarded, params, rendered, body, warnings)
+        declared = _header_parameters(operation, path, method, warnings)
+        current = _Operation(doc, path, method, operation, guarded, params, rendered, body,
+                             declared, warnings)
         responses = operation.get("responses")
-        if isinstance(responses, dict) and "413" in responses:
+        if isinstance(responses, dict) and "413" in responses and "x-bloodline-max-body" not in operation:
             advertises_413 = True
-        if guarded and current.fields:
+        if guarded and (current.fields or current.variants):
             any_credentialed = True
-        if not current.fields:
-            cases.extend(current.denial_cases() if "denial" in wanted else [])
-            continue
-        for category, builder in (("denial", current.denial_cases),
-                                  ("required", current.required_cases),
-                                  ("malformed", current.malformed_cases),
-                                  ("bounds", current.bounds_cases),
-                                  ("extra", current.extra_cases)):
-            if category in wanted:
-                cases.extend(builder())
+        if "denial" in wanted:
+            cases.extend(current.denial_cases())
+        if current.fields or current.variants or current.refuses_all:
+            for category, builder in (("required", current.required_cases),
+                                      ("malformed", current.malformed_cases),
+                                      ("bounds", current.bounds_cases),
+                                      ("extra", current.extra_cases)):
+                if category in wanted:
+                    cases.extend(builder())
+        elif "malformed" in wanted:
+            cases.extend(current.header_cases())
     if advertises_413:
         warnings.add("advertised 413 responses cannot be turned into vectors: the document "
                      "publishes no body-size limit")
@@ -436,6 +928,14 @@ def build_cases(doc, categories=None):
         warnings.add("validation cases on guarded operations carry credentials=credentialed; the "
                      "document marks guarding with x-bloodline-guarded and discloses no security "
                      "scheme, so access must be supplied out of band")
+    refused = dict((case["expect"]["status"], True) for case in cases)
+    if 415 in refused:
+        warnings.add("command routes refuse a wrong media type with 415 before the envelope is "
+                     "read; the vectors assert the status alone")
+    if 428 in refused or 400 in refused:
+        warnings.add("revision vectors carry an envelope that passes every earlier gate, so the "
+                     "428 and 400 refusals must come from the header gate itself; they attempt a "
+                     "write and expect to be refused")
     cases.sort(key=lambda c: (c["request"]["path_template"], c["request"]["method"],
                               CATEGORIES.index(c["category"]), c["request"]["credentials"],
                               _rank(c["category"], c["kind"]),
@@ -480,7 +980,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="contract_cases",
         description="Generate deterministic negative validation vectors from a Bloodline "
-                    "OpenAPI 3.1 JSON document. Offline only: no requests are sent.")
+                    "OpenAPI 3.1 JSON document: plain object bodies, action-tagged command "
+                    "envelopes (oneOf over const action plus data) and the If-Match / "
+                    "Idempotency-Key parameters a versioned command set declares. "
+                    "Offline only: no requests are sent.")
     parser.add_argument("document", nargs="?", default="-",
                         help="OpenAPI JSON path, or - for stdin")
     parser.add_argument("--out", help="write here instead of stdout")

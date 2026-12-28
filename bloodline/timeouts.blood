@@ -1,0 +1,100 @@
+namespace bloodline
+
+/// A route can narrow the application deadline. A zero duration is rejected
+/// at registration. Untimed sites cannot accidentally ignore this policy.
+pub fn Chain.timeout<C>(move chain: Chain<C>, ms: u64) -> Chain<C> {
+    chain.policy.timeout_ms = .Some(std.num.min(ms, chain.policy.timeout_ms ?? ms))
+    move chain
+}
+
+pub fn Chain.handle_until<C>(move chain: Chain<C>,
+    handler: fn(http.Request, C, Deadline) -> Result<http.Response, Fault>) -> Feature<C> {
+    finish(move chain, .Until(handler), .None)
+}
+
+pub fn Commands.timeout<C>(move set: Commands<C>, ms: u64) -> Commands<C> {
+    set.chain.policy.timeout_ms = .Some(std.num.min(ms, set.chain.policy.timeout_ms ?? ms))
+    move set
+}
+
+/// Sealing the site preserves the normal exposure audit. Only this wrapper
+/// owns the clock capability, so ordinary dispatch does not read a clock.
+pub struct TimedSite<C> {
+    priv site: ClockSite<C>,
+    priv limit_ms: u64,
+}
+
+priv enum ClockSite<C> { Locked(Locked<C>), Modules(Modules<C>) }
+
+pub fn Locked.timed<C>(move site: Locked<C>, limit_ms: u64) -> TimedSite<C> {
+    site.app.clocked = true
+    TimedSite<C> { site: .Locked(move site), limit_ms }
+}
+
+pub fn Modules.timed<C>(move site: Modules<C>, limit_ms: u64) -> TimedSite<C> {
+    site.app.clocked = true
+    TimedSite<C> { site: .Modules(move site), limit_ms }
+}
+
+pub fn TimedSite.register<C>(host: TimedSite<C>, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    if host.limit_ms == 0 {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: "/", reason: "default timeout must be positive" }
+    }
+    match host.site {
+        .Locked(site) => site.register(mut b)?,
+        .Modules(site) => site.register(mut b)?,
+    }
+}
+
+pub fn TimedSite.strict_register<C>(host: TimedSite<C>, mut b: http.RouterBuilder, policy: Strict) fails { http.RouteConflict } {
+    if host.limit_ms == 0 {
+        fail http.RouteConflict.InvalidPattern { index: 0, path: "/", reason: "default timeout must be positive" }
+    }
+    match host.site {
+        .Locked(site) => site.strict_register(mut b, policy)?,
+        .Modules(site) => site.strict_register(mut b, policy)?,
+    }
+}
+
+priv fn run_timed<C: std.Clone>(held: Mounted<C>, app: App, req: http.Request, limit_ms: u64)
+    -> http.Response needs { Backend, std.sys.Clock } {
+    if !held.matches(req) { return app.fallback(req) }
+    let entry = app.entries[req.route_id.to_u64()]
+    let budget = std.num.min(limit_ms, entry.timeout_ms ?? limit_ms)
+    let deadline = Deadline.after(now_ms(), budget)
+    let reply = run_until(held, app, req, deadline)
+    if deadline.expired(now_ms()) && reply.status < 400 { return protect(timed_out(), true) }
+    move reply
+}
+
+pub fn TimedSite.handle<C: std.Clone>(host: TimedSite<C>, req: http.Request)
+    -> http.Response needs { Backend, std.sys.Clock } {
+    match host.site {
+        .Locked(site) => {
+            if site.open.matches(req) { return run_timed(site.open, site.app, req, host.limit_ms) }
+            run_timed(site.typed, site.app, req, host.limit_ms)
+        },
+        .Modules(site) => {
+            let id = req.route_id.to_u64()
+            if req.match_status != 200 || id >= site.route_modules.len() { return site.handle(req) }
+            let held = site.modules.get_view(site.route_modules[id]) ?? return site.app.fallback(req)
+            run_timed(held, site.app, req, host.limit_ms)
+        },
+    }
+}
+
+pub layer TimedServe(move host: TimedSite<Public>): http.App needs { Backend, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { host.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { host.handle(req) }
+}
+
+/// Create a cancellation group for child tasks without restarting the route clock.
+pub fn Deadline.budget(limit: Deadline) -> Budget {
+    Budget { at_ns: std.u64.saturating_mul(limit.at_ms, 1_000_000),
+        token: std.sync.Shared.new_atomic<bool>(false) }
+}
+
+pub layer StrictTimedServe(move host: TimedSite<Public>, move policy: Strict): http.App needs { Backend, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { host.strict_register(mut b, policy)? }
+    fn handle(mut req: http.Request) -> http.Response { host.handle(req) }
+}

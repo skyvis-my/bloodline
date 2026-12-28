@@ -3,8 +3,8 @@
 
 Bloodline's ``App.openapi`` writes one operation object per registered route. Each operation
 carries ``x-bloodline-guarded``: ``true`` means an explicit route or inherited verifier is registered,
-``false`` means it is publicly reachable without authentication. The bool is the only access
-metadata the serializer emits, so a missing or non-boolean value is unverifiable.
+``false`` means it is publicly reachable without authentication. This gate requires a boolean marker.
+Owner, middleware and body-limit metadata describe the route independently.
 
 This tool treats that marker as the source of truth for exposure and compares it against a
 human-reviewed allowlist of the ``(METHOD, path-template)`` pairs that are *permitted to be

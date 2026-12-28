@@ -92,3 +92,60 @@ Custom instrumentation can use `begin_span` and `RequestSpan.finish`. For downst
 ## Reuse route metadata
 
 Resolve repeated names with `param_slots(pattern)` at registration. For fixed route layouts, `param_at(req, 0)` and `number_at(req, 0)` access the first capture. Use the final mounted pattern, including any captures introduced by a parent. Named lookup remains the safer choice for a handler reused under different prefixes.
+
+## Running a managed service
+
+Run `blood run sample.managed.main` from the checkout. The sample binds loopback port 18643. Try `curl -i http://127.0.0.1:18643/health/ready`, then stop the process with Ctrl-C. The integration test also sends SIGTERM and checks the exit code.
+
+```blood
+let site = bloodline.modules<bloodline.Public>()
+site.bind(bloodline.public_group("greeting", "").get("/").timeout(250).handle(sample.hello))
+site.declare(.Get, "/")
+let gate = bloodline.Drain.new(1500)
+defer gate.release()
+let pool = bloodline.Pressure.new(64, [16])
+defer pool.release()
+provide { bloodline.Unconfigured, bloodline.StrictTimedServe(site.timed(1000), bloodline.Strict.new()),
+    bloodline.Shed(pool), bloodline.Shutdown(gate) } {
+    bloodline.serve_managed(18643, gate, bloodline.StopRequest.new(), bloodline.DrainOptions { drain_ms: 1500 })?
+}
+```
+
+- **Startup policy.** The listener compiles the application before opening a socket. Strict registration checks the exact public allowlist and rejects protection by middleware alone, body limits over 64 KiB, writes without an input shape and publicly served OpenAPI. Review exceptions with `Strict.review(method, path)`, `allow_body(bytes)` and `allow_docs()`. Remove stale exceptions. The ordinary registration API remains available.
+- **Deadlines.** The smaller of the site default and every route timeout wins. The clock starts after routing, when handling begins. A zero limit or a timed route mounted on an ordinary site fails registration. A late success becomes HTTP 408. Use `handle_until` to receive a monotonic `Deadline` alongside the request and context. Pass `deadline.budget()` into cooperative work, clamp downstream timeouts with `timeout_ms`, share or narrow the budget and release every handle. Cancelling a handle signals its siblings. A synchronous function cannot be interrupted and a timeout cannot reverse a completed write.
+- **Concurrency.** `Pressure.new(64, [16])` allows 64 active handlers globally and 16 on route ID zero. Other IDs share the global limit. Index limits by registration order. `Shed` returns 503 with Retry-After when full. On a worker pool, share one handle across workers. A single synchronous reactor dispatches one handler at a time. For a worker scheduler, pass a queue size (capped at 4,096) and call `enter(route, true)`. Park a queued ticket externally, call `resume(ticket)` when capacity becomes available and cancel it on timeout or disconnect. Pair each running admission with `defer pool.leave(route)`. The layer never sleeps or queues a socket.
+- **Probes.** The opt-in layer serves GET and HEAD on unclaimed paths. Use `/health/startup` for initialization, `/health/live` for process liveness and `/health/ready` or `/health` for readiness. Existing registered routes take precedence. Probe handlers sit outside the route inventory. Do not expose them publicly by accident. Readiness tells a balancer when to send traffic. Begin a drain to refuse new work and count remaining handlers.
+- **Shutdown.** The HTTP reactor stops accepting connections on SIGINT or SIGTERM and enforces the configured drain period on connections. An application stop request is observed on the polling interval. The readiness gate can also be drained explicitly before stopping the listener to give a load balancer time to react. The reactor cannot preempt blocking application code.
+- **Dispatch.** Mounting resolves path slots against the final prefixed or aliased path and records which checks and response validators are present. Empty middleware lists can skip the scope walk. The route verifier still runs and response hooks keep their original order.
+
+## Reviewing a change
+
+From the framework checkout, save an OpenAPI baseline before editing a route. After editing, run the remaining commands in the same workspace.
+
+```sh
+mkdir -p bin
+./bloodline-cli openapi > bin/baseline.json
+./bloodline-cli routes --explain
+./bloodline-cli inspect GET /users/42 --json
+./bloodline-cli policy check
+./bloodline-cli openapi diff bin/baseline.json --json
+./bloodline-cli test --contracts > bin/cases.json
+./bloodline-cli bench --smoke --requests 100 --json
+./bloodline-cli size --json
+./bloodline-cli model --namespace sample.notes --name CreateNote --field text:text:1:80 > bin/notes.blood
+```
+
+Route inspection uses offline templates. It displays registration metadata, including the declared route timeout, before a site default clamps it. Use the policy check alongside the diff to catch changes in public access. Pass `--allowlist FILE` for a custom application. The contract command runs native tests filtered by `contract` and emits offline vectors. Applications still need fixtures that exercise their own identities and business outcomes. Smoke measures sequential requests against a locally built server. Reserve the full interleaved harness for load comparisons. Gate artifact bytes with `size --max-bytes N`.
+
+For a body-only model, review the generated handler before adding the file to your application. For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/typed_tests.blood` for a four-source request and its generated contract.
+
+## Opt-in HTTP modules
+
+Enable modules individually with `bloodline-cli addons enable NAME` in the target workspace. Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
+
+| Module | Where to use it | Boundary |
+| --- | --- | --- |
+| `observability` | Call `site.instruments(MetricsOptions {})` before moving the site. Share a handle for scraping, then wrap the app with `Instrumented`. | Route labels come from the registered table. Keep the same route order. Expose metrics on an explicitly protected endpoint and release retained handles. Logs and sampled spans still use `Observe`. |
+| `proxy` | Pass a trusted CIDR list and a hop bound to `Proxy.trust`. Pass the real peer and TLS state in `Transport` to `client`. | Blood HTTP requests lack the original socket address. Use a transport that supplies it. Never populate the peer from a header. |
+| `compression` | Call `encode_reply` for bounded in-process gzip, or `serve_artifact` for prebuilt identity, gzip and Brotli variants. | Use only for public content. Supply Brotli assets at build time. |
+| `cache` | Wrap a public app with `Cached` or call `Cacheable.answer` on a selected response. Use `last_modified` for known modification times. | Choose the final encoded representation before computing an ETag. Test GET, HEAD, conditional 304s and cache exclusions together. |

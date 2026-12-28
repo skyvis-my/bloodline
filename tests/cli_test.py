@@ -416,6 +416,21 @@ def test_no_verb_plans_git_or_publishing(home):
         assert forbidden.lower() not in source.lower(), forbidden
 
 
+def test_diagnostic_commands(home):
+    checkout, home, env = setup(home)
+    for name in ['policy', 'explain', 'openapi_diff', 'contract_cases', 'model', 'smoke', 'size']:
+        write(checkout / 'tools' / (name + '.py'), RECORDER, exe=True)
+    for args, tool in [(['routes', '--explain'], 'explain'), (['inspect','GET','/users/42'], 'explain'),
+                       (['policy','check'], 'policy'), (['openapi','diff','old.json'], 'openapi_diff'),
+                       (['test','--contracts'], 'contract_cases'), (['size','--json'], 'size'),
+                       (['model','--name','Thing'], 'model'), (['bench','--smoke'], 'smoke')]:
+        result = call(checkout / 'bloodline-cli', args + ['--dry-run'], checkout, env)
+        assert tool + '.py' in result.stdout, result
+    assert logged(home) == []
+    call(checkout / 'bloodline-cli', ['openapi', 'diff'], checkout, env, 2)
+    call(checkout / 'bloodline-cli', ['test','--contracts','extra'], checkout, env, 2)
+
+
 def run(names):
     failures = 0
     for name in names:

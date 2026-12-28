@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-NAMES = ("receipts", "sensitive", "webhooks", "weighted-quota")
+NAMES = ("cache", "compression", "observability", "proxy", "receipts", "sensitive", "webhooks", "weighted-quota")
 SOURCE = Path(__file__).resolve().parents[3]
 
 

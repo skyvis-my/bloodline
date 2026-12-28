@@ -1,0 +1,93 @@
+namespace bloodline
+
+priv fn deadline_text(req: http.Request, ctx: Public, limit: Deadline) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("${limit.at_ms}"))
+}
+
+test "timeouts require an explicit clocked site and cannot be silently ignored" {
+    let route = guard("", allow).get("/work").timeout(10).handle(timed_ok)
+    provide { Unconfigured, Serve(single(move route)) } {
+        assert refusal_reason()?.contains("timed site")
+    }
+    let invalid = guard("", allow).get("/work").timeout(0).handle(timed_ok)
+    provide { Unconfigured, AtMs(0), TimedServe(locked(move invalid).timed(100)) } {
+        assert refusal_reason()?.contains("positive timeout")
+    }
+}
+
+test "clocked sites clamp route overrides and preserve nested aliases" {
+    let child = guard("", allow).get("/work").timeout(8).timeout(12).handle_until(deadline_text)
+    let group = guard("/api", allow).mount("/v1", move child).alias("/api", "/alias")
+        .get("/default").handle_until(deadline_text)
+    provide { Unconfigured, AtMs(50), TimedServe(locked(move group).timed(20)) } {
+        assert http.call_req(http.TestReq.get("/alias/v1/work")).body_text()? == "58"
+        assert http.call_req(http.TestReq.get("/api/default")).body_text()? == "70"
+    }
+}
+
+test "late success is discarded but a guard refusal is preserved" {
+    let routes = guard("", allow).get("/work").timeout(2).handle(timed_ok)
+        .get("/denied").require(refuse).handle(timed_ok)
+    let site = modules<Public>()
+    site.bind(move routes)
+    provide { Unconfigured, Metronome(3000000), TimedServe(site.timed(2)) } {
+        assert http.call_req(http.TestReq.get("/work")).status == 408
+        assert http.call_req(http.TestReq.get("/denied")).status == 403
+    }
+}
+
+test "prebound path arguments use the final mounted position" {
+    let spec = Contract { arguments: [argument("id", .Path).integer(1, 9)] }
+    let child = public_group("nested", "").get("/{id}").contract(move spec).handle(timed_ok)
+    let parent = guard("/team/{team}", allow).mount("/item", move child)
+    provide { Unconfigured, Serve(single(move parent)) } {
+        assert http.call_req(http.TestReq.get("/team/a/item/7")).status == 200
+        assert http.call_req(http.TestReq.get("/team/1/item/a")).status == 422
+    }
+}
+
+test "a deadline propagates unchanged and siblings see cancellation" {
+    let budget = Deadline.after(5, 7).budget()
+    defer budget.release()
+    let peer = budget.share()
+    defer peer.release()
+    assert peer.deadline_ns() == 12_000_000
+    budget.cancel()
+    assert peer.cancelled()
+}
+
+test "startup probes preserve explicitly registered application endpoints" {
+    let gate = Drain.new(std.u64.MAX)
+    defer gate.release()
+    let routes = guard("", allow).get("/health").require(refuse).handle(timed_ok)
+    provide { Unconfigured, AtMs(0), Serve(single(move routes)), Shutdown(gate) } {
+        assert http.call_req(http.TestReq.get("/health/startup")).status == 503
+        gate.mark_live()
+        assert http.call_req(http.TestReq.get("/health/startup")).status == 200
+        assert http.call_req(http.TestReq.get("/health")).status == 403
+        gate.begin_drain(0)
+        assert gate.readiness(0).header("Retry-After") == .Some("18446744073709552")
+    }
+}
+
+@derive(std.Json)
+priv struct DispatchDraft { name: str }
+
+priv fn accept_draft(input: DispatchDraft) -> Result<(), Fault> { .Ok(()) }
+
+priv fn receive_draft(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let draft = json<DispatchDraft>(req, accept_draft)?
+    .Ok(http.Response.ok(draft.name))
+}
+
+test "JSON handlers require an unambiguous media type and object" {
+    let routes = public_group("form", "").post("/draft").handle(receive_draft)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let body = r#"{"name":"Ada"}"#
+        assert http.call_req(http.TestReq.post("/draft").body_json(body)).status == 200
+        assert http.call_req(http.TestReq.post("/draft").body_json(body)
+            .header("Content-Type", "application/json")).status == 422
+        assert http.call_req(http.TestReq.post("/draft")
+            .body_json(r#"{"name":"Ada","extra":1,"extra":2}"#)).status == 422
+    }
+}

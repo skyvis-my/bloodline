@@ -1,0 +1,473 @@
+namespace bloodline
+
+// 2023-11-14T22:13:20Z, the instant every conditional test reads as "now".
+priv const CACHE_NOW: u64 = 1_700_000_000
+// 2015-10-21T07:26:40Z, the stamp a route advertises for itself.
+priv const CACHE_STAMP: u64 = 1_445_412_400
+priv const CACHE_GIGANANO: u64 = 1_000_000_000
+priv const CACHE_DOC: str = "doc"
+priv const CACHE_POLICY: str = "public, max-age=300"
+
+/// Wall time frozen at `secs`, so an `If-Modified-Since` is neither in the future nor drifting.
+priv layer CacheWall(secs: u64): std.sys.Clock {
+    fn now() -> u64 { secs * CACHE_GIGANANO }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: secs.to_i64() * CACHE_GIGANANO.to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// A public representation whose bytes follow one request header, so one path can answer two ways
+/// without any state behind it. The application owns `Vary` for whatever it reads here.
+priv fn cache_doc(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let mode = req.header("X-Mode") ?? ""
+    if mode.is_empty() { return .Ok(http.Response.ok(CACHE_DOC.clone())) }
+    .Ok(http.Response.ok("${CACHE_DOC} ${mode}"))
+}
+
+priv fn cache_tagged(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("held")
+    etag(mut reply, 7)
+    .Ok(move reply)
+}
+
+priv fn cache_dated(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("dated")
+    last_modified(mut reply, CACHE_STAMP)
+    .Ok(move reply)
+}
+
+priv fn cache_own_policy(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("own policy")
+    header(mut reply, "Cache-Control", "private, max-age=5")
+    .Ok(move reply)
+}
+
+priv fn cache_unstored(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("not storeable")
+    header(mut reply, "Cache-Control", "no-store")
+    .Ok(move reply)
+}
+
+priv fn cache_issued(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("issued")
+    set_cookie(mut reply, "sid", "abc")?
+    .Ok(move reply)
+}
+
+priv fn cache_varies(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("everywhere")
+    header(mut reply, "Vary", "*")
+    .Ok(move reply)
+}
+
+/// Public routes only, so the framework stamps no `no-store` of its own.
+priv fn cache_site() -> Single {
+    let feature = public_group("cache", "").get("/doc").handle(cache_doc)
+    feature.add(.Head, "/doc", cache_doc)
+    feature.add(.Post, "/doc", cache_doc)
+    feature.add(.Get, "/tagged", cache_tagged)
+    feature.add(.Get, "/dated", cache_dated)
+    feature.add(.Get, "/own", cache_own_policy)
+    feature.add(.Get, "/unstored", cache_unstored)
+    feature.add(.Get, "/issued", cache_issued)
+    feature.add(.Get, "/varies", cache_varies)
+    single(move feature)
+}
+
+priv fn cache_room(req: http.Request) -> Result<Public, Fault> { .Ok(Public {}) }
+
+/// One guarded route, where the framework itself declares the reply uncacheable.
+priv fn cache_locked_site() -> Single { guarded_get("/locked", cache_room, cache_doc) }
+
+priv fn cache_secs(at: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: at.to_i64() * CACHE_GIGANANO.to_i64() }
+}
+
+test "a policy states only what was checked" {
+    let plain = Cacheable.public(60)?
+    assert plain.directive() == "public, max-age=60"
+    let rules = CacheRules.public(60)
+    rules.shared_max_age = 30
+    rules.must_revalidate = true
+    assert Cacheable.new(rules)?.directive() == "public, max-age=60, s-maxage=30, must-revalidate"
+    let inert = CacheRules { max_age: 0, shared_max_age: 0, must_revalidate: false, derive_tag: true }
+    assert Cacheable.new(inert)?.directive().is_empty()
+}
+
+test "an unusable policy is refused when it is wired" {
+    assert Cacheable.public(31_536_001) is .Err(.LongAge { limit: 31_536_000 })
+    let stretched = CacheRules.public(10)
+    stretched.shared_max_age = 31_536_001
+    assert Cacheable.new(stretched) is .Err(.LongAge { limit: 31_536_000 })
+    let silent = CacheRules { max_age: 0, shared_max_age: 0, must_revalidate: false, derive_tag: false }
+    assert Cacheable.new(silent) is .Err(.Empty)
+    assert Cacheable.public(31_536_000)?.directive() == "public, max-age=31536000"
+}
+
+test "only reads take part" {
+    assert conditional_method(.Get) && conditional_method(.Head)
+    assert !conditional_method(.Post) && !conditional_method(.Delete)
+    assert !conditional_method(.Options) && !conditional_method(.Trace)
+}
+
+test "an entity-tag list splits between members, not inside a quoted comma" {
+    let one = entity_tags("\"7\"").get()?
+    assert one.len() == 1 && one[0] == "\"7\""
+    let list = entity_tags("\"a\", \"a,b\", W/\"c\"").get()?
+    assert list.len() == 3
+    assert list[0] == "\"a\"" && list[1] == "\"a,b\"" && list[2] == "W/\"c\""
+    let padded = entity_tags("  \"a\"  ").get()?
+    assert padded.len() == 1 && padded[0] == "\"a\""
+    let alone = entity_tags("*").get()?
+    assert alone.len() == 1 && alone[0] == "*"
+    let spaced = entity_tags("  *  ").get()?
+    assert spaced.len() == 1 && spaced[0] == "*"
+}
+
+test "anything that is not an entity-tag list discards the precondition" {
+    for field in ["", " ", "7", "\"open", "W/\"x", "\"\"", "w/\"x\"", "\"a b\"", "\"a\" \"b\"",
+        "\"a\",", ",\"a\"", "\"a\",*", "* , \"a\"", "\"a\",*", "W \"x\"", "\"\u{1}\"",
+        "\"\u{7f}\""] {
+        std.test.assert_msg(entity_tags(field).is_none(), "field ${field} was read as a list")
+    }
+    let wide = "\""
+    for _ in 0..CACHE_MAX_LIST { wide.push("a") }
+    assert entity_tags("${wide}\"").is_none()
+}
+
+test "a list longer than the cap discards the precondition" {
+    let field = ""
+    for at in 0..CACHE_MAX_TAGS {
+        if at > 0 { field.push(",") }
+        field.push("\"t${at}\"")
+    }
+    assert entity_tags(field).get()?.len() == CACHE_MAX_TAGS
+    field.push(",\"one too many\"")
+    assert entity_tags(field).is_none()
+}
+
+test "weak comparison ignores the indicator and honors the wildcard" {
+    assert weak_match("\"7\"", "\"7\"")
+    assert weak_match("W/\"7\"", "\"7\"")
+    assert weak_match("\"7\"", "W/\"7\"")
+    assert weak_match("*", "\"7\"")
+    assert !weak_match("*", "")
+    assert !weak_match("\"7\"", "\"8\"")
+    assert !weak_match("\"7 \"", "\"7\"")
+    assert !weak_match("7", "\"7\"")
+    assert !weak_match("", "\"7\"")
+}
+
+test "an unmodified resource is one whose stamp the offer reaches" {
+    let marked = cache_secs(CACHE_STAMP)
+    let held = cache_secs(CACHE_NOW)
+    assert unmodified(marked, held, held)
+    assert unmodified(held, held, held)
+    assert !unmodified(cache_secs(CACHE_NOW + 1), held, held)
+    assert !unmodified(marked, cache_secs(CACHE_NOW + 1), held)
+}
+
+test "a stamp formats as the IMF-fixdate the parser reads back" {
+    let text = http_date(CACHE_STAMP).get()?
+    assert text == "Wed, 21 Oct 2015 07:26:40 GMT"
+    assert http.parse_date(text).get()?.ns == CACHE_STAMP.to_i64() * CACHE_GIGANANO.to_i64()
+    assert http_date(CACHE_MAX_EPOCH + 1).is_none()
+}
+
+test "a tag follows the type and the bytes, not the length alone" {
+    let plain = http.Response { status: 200, content_type: "text/plain", headers: "", body: .Text("same") }
+    let typed = http.Response { status: 200, content_type: "application/json", headers: "",
+        body: .Text("same") }
+    let other = http.Response { status: 200, content_type: "text/plain", headers: "", body: .Text("other") }
+    let held = representation_tag(plain).get()?
+    assert held == representation_tag(plain).get()?
+    assert held.starts_with("\"blake3-") && held.ends_with("\"")
+    assert held != representation_tag(typed).get()?
+    assert held != representation_tag(other).get()?
+    assert !representation_tag(http.Response.ok(CACHE_DOC.clone())).get()?.is_empty()
+    let declared = http.Response { status: 200, content_type: "text/plain", headers: "",
+        body: .SizedEmpty(4) }
+    assert representation_tag(declared).is_none()
+}
+
+test "a condensed reply keeps validators and policy and drops the representation" {
+    let prior = http.Response.ok("body")
+    header(mut prior, "Cache-Control", CACHE_POLICY)
+    header(mut prior, "ETag", "\"7\"")
+    header(mut prior, "Expires", "Wed, 21 Oct 2015 07:26:40 GMT")
+    add_header(mut prior, "Vary", "Cookie")
+    add_header(mut prior, "Vary", "Authorization")
+    add_header(mut prior, "X-Internal", "keep out")
+    let answer = not_modified(prior)
+    assert answer.status == 304
+    assert answer.body.is_empty() && answer.content_type.is_empty()
+    assert (answer.header("ETag") ?? "") == "\"7\""
+    assert (answer.header("Cache-Control") ?? "") == CACHE_POLICY
+    assert (answer.header("Expires") ?? "") == "Wed, 21 Oct 2015 07:26:40 GMT"
+    assert reply_values(answer.headers, "Vary").len() == 2
+    assert (answer.header("X-Internal") ?? "").is_empty()
+    assert (answer.header("Content-Type") ?? "").is_empty()
+}
+
+test "public reads earn a policy, a tag and a vary" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/doc"))
+        assert res.status == 200
+        assert res.body_text()? == CACHE_DOC
+        assert (res.header("Cache-Control") ?? "") == CACHE_POLICY
+        assert (res.header("ETag") ?? "").starts_with("\"blake3-")
+        assert res.headers_all("Vary").len() == 2
+        assert res.has_header("X-Content-Type-Options")
+    }
+}
+
+test "an offered tag answers 304 with no body" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let first = http.call_req(http.TestReq.get("/doc"))
+        let tag = ""
+        tag.push(first.header("ETag") ?? "")
+        let again = http.call_req(http.TestReq.get("/doc").header("If-None-Match", tag))
+        assert again.status == 304
+        assert again.body.is_empty()
+        assert (again.header("ETag") ?? "") == tag
+        assert (again.header("Cache-Control") ?? "") == CACHE_POLICY
+        assert again.header("Content-Type").is_none()
+        assert again.header("Content-Length").is_none()
+    }
+}
+
+test "a list, a weak offer and the wildcard all answer 304" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let held = http.call_req(http.TestReq.get("/tagged"))
+        assert (held.header("ETag") ?? "") == "\"7\""
+        for offer in ["\"7\"", "W/\"7\"", "\"nope\", \"7\"", " \"7\" ", "*"] {
+            let res = http.call_req(http.TestReq.get("/tagged").header("If-None-Match", offer))
+            std.test.assert_msg(res.status == 304, "offer ${offer} got ${res.status}")
+            assert res.body.is_empty()
+            assert (res.header("ETag") ?? "") == "\"7\""
+        }
+    }
+}
+
+test "an offer that does not match returns the whole reply" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        for offer in ["\"other\"", "W/\"other\"", "\"a\",\"b\"", "7", "\"open", "W/\"7", "*x"] {
+            let res = http.call_req(http.TestReq.get("/doc").header("If-None-Match", offer))
+            std.test.assert_msg(res.status == 200, "offer ${offer} got ${res.status}")
+            assert res.body_text()? == CACHE_DOC
+        }
+    }
+}
+
+test "a changed representation refuses the stale offer" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let first = http.call_req(http.TestReq.get("/doc"))
+        let held = ""
+        held.push(first.header("ETag") ?? "")
+        let shifted = http.call_req(http.TestReq.get("/doc").header("X-Mode", "2"))
+        assert (shifted.header("ETag") ?? "") != held
+        assert shifted.body_text()? == "${CACHE_DOC} 2"
+        let res = http.call_req(http.TestReq.get("/doc").header("X-Mode", "2")
+            .header("If-None-Match", held))
+        assert res.status == 200
+        assert res.body_text()? == "${CACHE_DOC} 2"
+    }
+}
+
+test "If-None-Match is read first and decides alone" {
+    let stamp = http_date(CACHE_STAMP).get()?
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let both = http.call_req(http.TestReq.get("/dated")
+            .header("If-None-Match", "\"stale\"").header("If-Modified-Since", stamp))
+        assert both.status == 200
+        assert both.body_text()? == "dated"
+        let alone = http.call_req(http.TestReq.get("/dated").header("If-Modified-Since", stamp))
+        assert alone.status == 304
+    }
+}
+
+test "Last-Modified answers 304 unless the offer is in the future" {
+    let stamp = http_date(CACHE_STAMP).get()?
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        for offer in [stamp.clone(), http_date(CACHE_NOW).get()?] {
+            let res = http.call_req(http.TestReq.get("/dated").header("If-Modified-Since", offer))
+            std.test.assert_msg(res.status == 304, "offer ${offer} got ${res.status}")
+            assert res.body.is_empty()
+        }
+        for offer in [http_date(CACHE_NOW + 60).get()?, "nonsense", "Wed, 21 Oct 2015 07:26:40"] {
+            let res = http.call_req(http.TestReq.get("/dated").header("If-Modified-Since", offer))
+            std.test.assert_msg(res.status == 200, "offer ${offer} got ${res.status}")
+            assert res.body_text()? == "dated"
+        }
+        let earlier = http.call_req(http.TestReq.get("/dated")
+            .header("If-Modified-Since", http_date(CACHE_STAMP - 1).get()?))
+        assert earlier.status == 200
+        assert (earlier.header("Last-Modified") ?? "") == stamp
+    }
+}
+
+test "two Last-Modified lines are a precondition nobody can judge" {
+    let stamp = http_date(CACHE_STAMP).get()?
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/dated")
+            .header("If-Modified-Since", stamp).header("If-Modified-Since", http_date(CACHE_NOW).get()?))
+        assert res.status == 200
+        assert res.body_text()? == "dated"
+    }
+}
+
+test "the tag the application stamped is the tag that is honored" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/tagged").header("If-None-Match", "W/\"7\""))
+        assert res.status == 304
+        assert res.headers_all("ETag").len() == 1
+        let whole = http.call_req(http.TestReq.get("/tagged"))
+        assert whole.header("Content-Type").is_some()
+        assert whole.body_text()? == "held"
+    }
+}
+
+test "a route with no derived tag is still answered by its own validators" {
+    let bare = Cacheable.new(CacheRules { max_age: 300, shared_max_age: 0, must_revalidate: false,
+        derive_tag: false })?
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Cached(bare),
+        Serve(cache_site()) } {
+        let res = http.call_req(http.TestReq.get("/doc").header("If-None-Match", "*"))
+        assert res.status == 200
+        assert res.header("ETag").is_none()
+        assert (res.header("Cache-Control") ?? "") == CACHE_POLICY
+        let tagged = http.call_req(http.TestReq.get("/tagged"))
+        assert (tagged.header("ETag") ?? "") == "\"7\""
+        assert http.call_req(http.TestReq.get("/tagged").header("If-None-Match", "\"7\"")).status == 304
+        let dated = http.call_req(http.TestReq.get("/dated").header("If-Modified-Since",
+            http_date(CACHE_STAMP).get()?))
+        assert dated.status == 304
+        assert dated.header("ETag").is_none()
+    }
+}
+
+test "HEAD and GET agree on the validator" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let read = http.call_req(http.TestReq.get("/doc"))
+        let head = http.call_req(http.TestReq.head("/doc"))
+        assert head.status == 200
+        assert (head.header("ETag") ?? "") == (read.header("ETag") ?? "")
+        assert (head.header("Cache-Control") ?? "") == (read.header("Cache-Control") ?? "")
+        let tag = ""
+        tag.push(read.header("ETag") ?? "")
+        assert http.call_req(http.TestReq.head("/doc").header("If-None-Match", tag)).status == 304
+    }
+}
+
+test "cookies and credentials keep a reply out of the shared answer" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let plain = http.call_req(http.TestReq.get("/doc"))
+        let tag = ""
+        tag.push(plain.header("ETag") ?? "")
+        assert !tag.is_empty()
+        for name in ["Cookie", "cookie", "Authorization", "Proxy-Authorization"] {
+            let res = http.call_req(http.TestReq.get("/doc")
+                .header(name, "sid=1").header("If-None-Match", tag))
+            std.test.assert_msg(res.status == 200, "${name} got ${res.status}")
+            std.test.assert_msg(res.header("Cache-Control").is_none(), "${name} was advertised")
+            std.test.assert_msg(res.header("ETag").is_none(), "${name} was tagged")
+        }
+    }
+}
+
+test "a reply that hands out a cookie stays untouched" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/issued"))
+        assert res.status == 200
+        assert res.has_header("Set-Cookie")
+        assert res.header("ETag").is_none()
+        assert res.header("Cache-Control").is_none()
+        assert res.header("Vary").is_none()
+    }
+}
+
+test "a policy the application chose is never rewritten" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let own = http.call_req(http.TestReq.get("/own"))
+        assert (own.header("Cache-Control") ?? "") == "private, max-age=5"
+        let held = ""
+        held.push(own.header("ETag") ?? "")
+        assert held.starts_with("\"blake3-")
+        assert http.call_req(http.TestReq.get("/own").header("If-None-Match", held)).status == 304
+        let unstored = http.call_req(http.TestReq.get("/unstored"))
+        assert (unstored.header("Cache-Control") ?? "") == "no-store"
+        assert unstored.header("ETag").is_none()
+        assert unstored.header("Vary").is_none()
+    }
+}
+
+test "no-store on either side ends the conversation" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let asked = http.call_req(http.TestReq.get("/doc").header("Cache-Control", "no-store"))
+        assert asked.status == 200
+        assert asked.header("ETag").is_none()
+        assert asked.header("Cache-Control").is_none()
+        assert asked.body_text()? == CACHE_DOC
+        let maxed = http.call_req(http.TestReq.get("/doc").header("Cache-Control", "max-age=0"))
+        assert (maxed.header("Cache-Control") ?? "") == CACHE_POLICY
+        assert !maxed.header("ETag").is_none()
+    }
+}
+
+test "a reply that varies on everything is not advertised" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/varies"))
+        assert res.status == 200
+        assert res.header("Cache-Control").is_none()
+        assert (res.header("Vary") ?? "") == "*"
+        assert res.header("ETag").is_none()
+    }
+}
+
+test "guarded replies, writes and errors pass through" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_locked_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/locked"))
+        assert res.status == 200
+        assert (res.header("Cache-Control") ?? "") == "no-store"
+        assert res.header("ETag").is_none()
+    }
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let write = http.call_req(http.TestReq.post("/doc").header("If-None-Match", "*"))
+        assert write.status == 200
+        assert write.header("Cache-Control").is_none()
+        assert write.header("ETag").is_none()
+        let missing = http.call_req(http.TestReq.get("/nothing").header("If-None-Match", "*"))
+        assert missing.status == 404
+        assert missing.header("ETag").is_none()
+        assert (missing.header("Cache-Control") ?? "") == "no-store"
+    }
+}
+
+test "two If-None-Match lines combine instead of one being chosen" {
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        let res = http.call_req(http.TestReq.get("/tagged")
+            .header("If-None-Match", "\"other\"").header("If-None-Match", "\"7\""))
+        assert res.status == 304
+        let broken = http.call_req(http.TestReq.get("/tagged")
+            .header("If-None-Match", "\"other\"").header("If-None-Match", "\"open"))
+        assert broken.status == 200
+        assert broken.body_text()? == "held"
+    }
+}
+
+test "conditional responses are opt in" {
+    provide { Unconfigured, Serve(cache_site()) } {
+        let res = http.call_req(http.TestReq.get("/doc"))
+        assert res.status == 200
+        assert res.header("ETag").is_none()
+        assert res.header("Cache-Control").is_none()
+        assert res.header("Vary").is_none()
+        let tag = representation_tag(http.Response.ok(CACHE_DOC.clone())).get()?
+        let offered = http.call_req(http.TestReq.get("/doc").header("If-None-Match", tag))
+        assert offered.status == 200
+        assert offered.body_text()? == CACHE_DOC
+    }
+    provide { Unconfigured, std.sys.Clock = CacheWall(CACHE_NOW), Serve(cache_site()), Cached(Cacheable.public(300)?) } {
+        assert !http.call_req(http.TestReq.get("/doc")).header("ETag").is_none()
+    }
+}

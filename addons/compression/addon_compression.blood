@@ -1,0 +1,571 @@
+namespace bloodline
+
+// Opt-in reply encoding. Nothing here runs unless a handler asks for it, and a reply only changes
+// when the request asked for a coding this add-on can supply.
+//
+// Two paths share one negotiation: [[encode_reply]] gzips a buffered reply in-process through
+// `std.compress.gzip`, and [[serve_artifact]] selects among variants the application encoded when it
+// built them. Brotli is served only the second way, since Blood ships no Brotli encoder and this
+// add-on adds no dependency.
+
+// A content coding a reply can carry.
+@derive(Copy, Eq, Show)
+pub enum Coding { Identity, Gzip, Br }
+
+/// The coding name, as written in `Accept-Encoding` and `Content-Encoding`.
+pub fn coding_name(coding: Coding) -> str {
+    match coding {
+        .Identity => "identity",
+        .Gzip => "gzip",
+        .Br => "br",
+    }
+}
+
+/// Budgets and thresholds for one encoding decision. A list that overruns a budget is read as though
+/// the client had named nothing, so an oversized header costs the work of encoding rather than
+/// selecting a coding the client never asked for.
+@derive(Copy)
+pub struct Encoding {
+    /// Shortest reply worth encoding. Below this the extra representation costs more than it saves.
+    pub min_bytes: u64 = 1024,
+    /// Largest buffered reply [[encode_reply]] hands to the compressor: compression is CPU paid per
+    /// request, so an unbounded body is a denial of service. [[serve_artifact]] ignores it, having
+    /// nothing left to compress.
+    pub max_bytes: u64 = 262_144,
+    /// deflate level, clamped to 9.
+    pub level: u8 = 6,
+    /// How much shorter than identity the encoded form has to be, in percent of the identity length.
+    pub savings_pct: u64 = 5,
+    /// Encode `Cache-Control: private` and `no-store` replies too. Off, because such a reply is usually
+    /// built from what this one caller may see, and its length is observable.
+    pub allow_private: bool = false,
+    /// Encode replies to requests that carry a credential. Off for the same reason: gzip leaks the
+    /// combined length of a secret and an attacker-influenced body (BREACH).
+    pub allow_credentials: bool = false,
+}
+
+/// One immutable, already-encoded form of a representation, built by the application.
+pub struct Variant {
+    pub coding: Coding,
+    pub bytes: Vec<u8>,
+    /// The strong validator for exactly `bytes`, without its quotes. Sent as `ETag: "tag"`, so a tag
+    /// holding a quote, a space or a control byte is refused instead of corrupting the field.
+    pub tag: str,
+}
+
+/// The variants one resource has. [[serve_artifact]] picks the smallest form the client will decode;
+/// when one coding is declared twice, the first declaration is the one offered.
+pub struct Artifact {
+    /// Media type to write over the reply, or empty to leave what the handler set.
+    pub media: str,
+    pub variants: Vec<Variant>,
+}
+
+/// The coding to use for this request, from `have` listed in the server's own preference order.
+pub fn negotiate(req: http.Request, have: [Coding]) -> Option<Coding> {
+    prefer(encodings(req), have)
+}
+
+/// The `Accept-Encoding` values a request carried, one per field line. Empty means the client named no
+/// coding, which this add-on reads as identity only: RFC 9110 §12.5.3 treats an absent field as any
+/// coding being acceptable, but a client that never said it can decode gzip should not be sent gzip.
+pub fn encodings(req: http.Request) -> Vec<str> {
+    let values: Vec<str> = []
+    if !request_fields(req, "Accept-Encoding", mut values) { values.clear() }
+    values
+}
+
+/// Whether the request carried a credential, as its own header or as a cookie. A cookie alone is
+/// enough: session-bearing replies are what these attacks target.
+pub fn credentialled(req: http.Request) -> bool {
+    credential_field(req, "Authorization") || credential_field(req, "Proxy-Authorization") ||
+        credential_field(req, "Cookie")
+}
+
+/// The coding to use from `have`, the server's preference order. The highest weight the client gave
+/// wins, and equal weights keep the earlier entry, so the order of `have` is how a server says it would
+/// rather gzip than brotli. `.None` means the client refused everything on offer.
+pub fn prefer(values: [str], have: [Coding]) -> Option<Coding> {
+    let chosen: Option<Coding> = .None
+    let best: u64 = 0
+    for want in have {
+        let weight = rank(values, want)
+        if weight > best {
+            best = weight
+            chosen = .Some(want)
+        }
+    }
+    chosen
+}
+
+/// How strongly the client asked for `coding`, in thousandths, where 0 is refused. The first mention
+/// counts, since §5.2 concatenates repeated list fields in arrival order. Identity keeps full weight
+/// unless the client names it: §8.4.1 holds identity acceptable until it is specifically excluded, so
+/// `*;q=0` never speaks for it, and the wildcard is consulted only for a coding left unnamed.
+priv fn rank(values: [str], coding: Coding) -> u64 {
+    let named: u64 = UNRANKED
+    let wild: u64 = UNRANKED
+    let wanted = coding_name(coding)
+    for line in values {
+        let entries: Vec<str> = []
+        if !split_list(line, ",", MAX_ENTRY, mut entries) { break }
+        for entry in entries {
+            let parts: Vec<str> = []
+            if !split_list(entry, ";", MAX_PARAM, mut parts) || parts.is_empty() { continue }
+            let weight = entry_weight(parts)
+            if parts[0] == "*" {
+                if wild == UNRANKED { wild = weight }
+            } else if parts[0].eq_ignore_ascii_case(wanted) {
+                if named == UNRANKED { named = weight }
+            }
+        }
+    }
+    if named != UNRANKED { return named }
+    if coding is .Identity { return if wild == 0 { 0 } else { FULL } }
+    if wild != UNRANKED { return wild }
+    0
+}
+
+/// The weight one entry carries: full when no `q` was named, otherwise the first `q`'s value. A
+/// parameter that cannot be read is 0, so a client with a broken weight is not handed an encoding it
+/// failed to ask for.
+priv fn entry_weight(parts: [str]) -> u64 {
+    let at: u64 = 1
+    while at < parts.len() {
+        let halves: Vec<str> = []
+        if split_list(parts[at], "=", MAX_HALF, mut halves) && !halves.is_empty() &&
+            halves[0].eq_ignore_ascii_case("q") {
+            let value: str = if halves.len() > 1 { halves[1] } else { "" }
+            return qvalue(enc_unquote(value))
+        }
+        at += 1
+    }
+    FULL
+}
+
+/// Parse an RFC 9110 qvalue to thousandths. Legal shapes are `0`, `1`, and a leading `0` or `1` with at
+/// most three fraction digits; `05`, `.5`, `1.0000`, `1.5`, `abc` and an empty value all read as 0.
+/// Three digits being the ceiling means the smallest weight that survives is `0.001`, which is already
+/// the RFC's floor for a nonzero weight.
+priv fn qvalue(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let first = text.byte(0)
+    if first != '0' && first != '1' { return 0 }
+    let milli: u64 = if first == '1' { FULL } else { 0 }
+    if text.len() == 1 { return milli }
+    if text.byte(1) != '.' { return 0 }
+    let at: u64 = 2
+    let place: u64 = 100
+    while at < text.len() {
+        let digit = text.byte(at)
+        if digit < '0' || digit > '9' || place == 0 { return 0 }
+        let value = (digit - '0').to_u64()
+        milli += value * place
+        place /= 10
+        at += 1
+    }
+    if milli > FULL { return 0 }
+    milli
+}
+
+/// Strip one surrounding pair of quotes, which some clients put around a weight they should not have.
+priv fn enc_unquote(text: str) -> str {
+    let stop = text.len()
+    if stop < 2 || text.byte(0) != '"' || text.byte(stop - 1) != '"' { return text.clone() }
+    text[1..stop - 1].clone()
+}
+
+/// gzip a buffered reply this request asked for. True only when the reply now carries
+/// `Content-Encoding: gzip`; every false path leaves the handler's reply exactly as written, headers
+/// included, so a route can call this unconditionally and keep its own answer intact.
+///
+/// The reply has to exist before this runs. A feature's `after` hook is already past that point but
+/// still ahead of the framework writing `Cache-Control: no-store` for a guarded route, so
+/// [[credentialled]] is the gate that catches a per-member reply a handler forgot to mark private.
+pub fn encode_reply(encoding: Encoding, req: http.Request, mut res: http.Response) -> bool {
+    if req.method() != http.Method.Get { return false }
+    if !encodable(res.status) { return false }
+    if res.header("Content-Encoding").is_some() || res.header("Content-Range").is_some() { return false }
+    if no_transform(res) || res.header("Set-Cookie").is_some() { return false }
+    if !encoding.allow_private && private_reply(res) { return false }
+    if !encoding.allow_credentials && credentialled(req) { return false }
+    if !compressible(res.content_type) { return false }
+    if !vary_encoding(mut res) { return false }
+    if negotiate(req, [Coding.Gzip, Coding.Identity]) != .Some(Coding.Gzip) { return false }
+    let made = encode_body(encoding, res.body.as_bytes()) ?? return false
+    set_line(mut res, "Content-Encoding", "gzip")
+    drop_tag(mut res)
+    res.body = http.Body.Bytes(move made)
+    true
+}
+
+/// Serve the variant of `art` this request negotiated, replacing the reply it carried. `.None` reports
+/// the reply was left untouched: the client refused every usable variant, or the reply forbids a
+/// transform.
+///
+/// Every byte shipped here was paid for when the artifact was built, so the cheapest form the client
+/// will decode wins over the client's own order, and `max_bytes` does not apply. A stored form larger
+/// than the identity bytes is refused outright, which is how a bad build shows up as an uncompressed
+/// reply instead of a slower one.
+pub fn serve_artifact(art: Artifact, req: http.Request, mut res: http.Response,
+    encoding: Encoding = Encoding {}) -> Option<Coding> {
+    if req.method() != http.Method.Get { return .None }
+    if !encodable(res.status) { return .None }
+    if res.header("Content-Encoding").is_some() || res.header("Content-Range").is_some() { return .None }
+    if no_transform(res) || res.header("Set-Cookie").is_some() { return .None }
+    if !encoding.allow_private && private_reply(res) { return .None }
+    if !encoding.allow_credentials && credentialled(req) { return .None }
+    let chosen = pick_variant(art, encodings(req), encoding) ?? return .None
+    let coding = art.variants[chosen].coding
+    let tag = art.variants[chosen].tag
+    if !tag_ok(tag) { return .None }
+    if !vary_encoding(mut res) { return .None }
+    set_media(mut res, art.media)
+    set_line(mut res, "ETag", "\"${tag}\"")
+    if !(coding is .Identity) { set_line(mut res, "Content-Encoding", coding_name(coding)) }
+    res.body = http.Body.Bytes(art.variants[chosen].bytes.clone())
+    .Some(coding)
+}
+
+/// The best variant to ship: highest client weight, then fewest bytes, then declaration order. Only
+/// variants [[usable]] found are considered, and a coding already declared earlier is left behind, so
+/// an accidental duplicate cannot win by being smaller.
+priv fn pick_variant(art: Artifact, values: [str], encoding: Encoding) -> Option<u64> {
+    let base = index_of(art, Coding.Identity)
+    let best: Option<u64> = .None
+    let best_weight: u64 = 0
+    let best_len: u64 = 0
+    let at: u64 = 0
+    while at < art.variants.len() {
+        let coding = art.variants[at].coding
+        let usable = usable(art, at, base, encoding)
+        if usable && index_of(art, coding) == .Some(at) {
+            let weight = rank(values, coding)
+            let length = art.variants[at].bytes.len()
+            if weight > best_weight || weight == best_weight && weight > 0 && length < best_len {
+                best = .Some(at)
+                best_weight = weight
+                best_len = length
+            }
+        }
+        at += 1
+    }
+    best
+}
+
+/// Whether a variant is fit to offer at all: bytes worth shipping, a form that matches its claimed
+/// coding, and a length that clears the threshold measured against the identity bytes when those exist.
+priv fn usable(art: Artifact, at: u64, base: Option<u64>, encoding: Encoding) -> bool {
+    let coding = art.variants[at].coding
+    let length = art.variants[at].bytes.len()
+    if length == 0 { return false }
+    if coding is .Gzip && !gzip_shaped(art.variants[at].bytes) { return false }
+    if !tag_ok(art.variants[at].tag) { return false }
+    let floor: u64 = match base {
+        .Some(plain) => art.variants[plain].bytes.len(),
+        .None => length,
+    }
+    if floor < encoding.min_bytes { return false }
+    if coding is .Identity { return true }
+    match base {
+        .Some(plain) => worth_it(length, art.variants[plain].bytes.len(), encoding.savings_pct),
+        .None => true,
+    }
+}
+
+priv fn index_of(art: Artifact, coding: Coding) -> Option<u64> {
+    let at: u64 = 0
+    while at < art.variants.len() {
+        if art.variants[at].coding == coding { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Whether a stored form really is gzip, judged by its two magic bytes: a build that wrote raw deflate
+/// or truncated output would otherwise reach a client that cannot decode it. Brotli has no magic worth
+/// reading, so a `br` variant is trusted as built.
+priv fn gzip_shaped(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 2 { return false }
+    bytes[0] == 31 && bytes[1] == 137
+}
+
+priv fn tag_ok(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > MAX_TAG { return false }
+    for at in 0..tag.len() {
+        let byte = tag.byte(at)
+        if byte <= 32 || byte == 34 || byte >= 127 { return false }
+    }
+    true
+}
+
+/// Whether `made` bytes beat `raw` bytes by the required margin. Equal lengths lose: an encoding that
+/// saves nothing is not worth a second copy in every cache between here and the client. A demand past
+/// 99 percent is clamped toward strictness, so a nonsense policy encodes nothing rather than shipping
+/// a larger body.
+priv fn worth_it(made: u64, raw: u64, savings_pct: u64) -> bool {
+    if raw == 0 { return false }
+    let need: u64 = 100 - if savings_pct > MAX_SAVINGS { MAX_SAVINGS } else { savings_pct }
+    made * 100 <= raw * need
+}
+
+/// Compress `raw` when it is worth it. Handing over a slice keeps the reply unmutated until the result
+/// is in hand, and both length checks run before the compressor does.
+priv fn encode_body(encoding: Encoding, raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return .None }
+    if raw.len() < encoding.min_bytes || raw.len() > encoding.max_bytes { return .None }
+    let made = std.compress.gzip.compress_level(raw, clamp_level(encoding.level))
+    if made.len() == 0 || !worth_it(made.len(), raw.len(), encoding.savings_pct) { return .None }
+    .Some(move made)
+}
+
+priv fn clamp_level(level: u8) -> u8 {
+    if level > 9 { return 9 }
+    level
+}
+
+/// A status whose reply carries the bytes that were measured. `204` and `304` have no body, `205` is
+/// written with `Content-Length: 0`, and `206` is a range the measured body never was, so encoding any
+/// of them would advertise a representation the wire never delivers.
+priv fn encodable(status: u16) -> bool {
+    status >= 200 && status < 300 && status != 204 && status != 205 && status != 206
+}
+
+/// Ensure the reply records that it varies on `Accept-Encoding`, keeping every `Vary` line it already
+/// carried. One more line is appended rather than rewriting the list, because RFC 9110 §5.3 combines
+/// repeated list fields and this add-on cannot know which fields an earlier layer meant to keep. False
+/// reports an existing list too long to read, so a caller must not vary blind.
+pub fn vary_encoding(mut res: http.Response) -> bool {
+    let lines: Vec<str> = []
+    if !response_fields(res.headers, "Vary", mut lines) { return false }
+    for value in lines {
+        if lists_token(value, "Accept-Encoding") { return true }
+    }
+    add_line(mut res, "Vary", "Accept-Encoding")
+    true
+}
+
+/// Whether a reply's `Cache-Control` already forbids rebuilding it for another coding.
+pub fn no_transform(res: http.Response) -> bool {
+    cache_lists(res, "no-transform")
+}
+
+/// Whether a reply is marked as one a shared cache must not keep: `no-store`, or `private`, which the
+/// framework writes itself for every guarded route.
+pub fn private_reply(res: http.Response) -> bool {
+    cache_lists(res, "no-store") || cache_lists(res, "private")
+}
+
+priv fn cache_lists(res: http.Response, directive: str) -> bool {
+    let lines: Vec<str> = []
+    if !response_fields(res.headers, "Cache-Control", mut lines) { return true }
+    for value in lines {
+        let parts: Vec<str> = []
+        if !split_list(value, ",", MAX_ENTRY, mut parts) { return true }
+        for part in parts {
+            if head_of(part, "=").eq_ignore_ascii_case(directive) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a comma list names `wanted`, or the `*` that stands for every field it could name.
+priv fn lists_token(list: str, wanted: str) -> bool {
+    let parts: Vec<str> = []
+    if !split_list(list, ",", MAX_ENTRY, mut parts) { return false }
+    for part in parts {
+        let name = head_of(part, ";")
+        if name == "*" || name.eq_ignore_ascii_case(wanted) { return true }
+    }
+    false
+}
+
+/// Every `name` value among a reply's own header lines, in the order they were written.
+priv fn response_fields(lines: str, name: str, mut out: Vec<str>) -> bool {
+    let stop = lines.len()
+    let at: u64 = 0
+    while at < stop {
+        let end = lines.find_from("\n", at) ?? stop
+        let colon = lines.find_from(":", at) ?? stop
+        if colon < end && lines[at..colon].trim().eq_ignore_ascii_case(name) {
+            if out.len() >= MAX_LINES { return false }
+            out.push(lines[colon + 1..end].trim())
+        }
+        at = end + 1
+    }
+    true
+}
+
+/// The `name` values among a request's header lines, in wire order, one per line. A repeated list field
+/// is kept apart rather than joined, because §5.2 reads repeated lines as concatenated in arrival order.
+priv fn request_fields(req: http.Request, name: str, mut out: Vec<str>) -> bool {
+    let rx: [u8] = req.rx.view_of()
+    let block = req.head.headers
+    let start: u64 = block.off.to_u64()
+    let stop: u64 = start + block.len.to_u64()
+    if stop > rx.len { return false }
+    let at: u64 = start
+    while at < stop {
+        let new_line = std.bytes.find_byte(rx, at, stop, LF)
+        let edge = if new_line < stop { new_line } else { stop }
+        let colon = std.bytes.find_byte(rx, at, edge, ENC_COLON)
+        if colon < edge && std.bytes.eq_ignore_ascii_case(rx, at, colon, name) {
+            let begin = space_after(rx, colon + 1, edge)
+            let finish = space_before(rx, begin, edge)
+            let text = try { http.text(rx, begin, finish)? } catch { std.Malformed { .. } => return false }
+            if out.len() >= MAX_LINES || finish - begin > MAX_VALUE { return false }
+            out.push(text)
+        }
+        at = edge + 1
+    }
+    true
+}
+
+priv fn credential_field(req: http.Request, name: str) -> bool {
+    let values: Vec<str> = []
+    if !request_fields(req, name, mut values) { return true }
+    for value in values {
+        if !value.is_empty() { return true }
+    }
+    false
+}
+
+/// Media types worth encoding besides anything under `text/` and any `+json` or `+xml` structured
+/// suffix. A list rather than a rule, because the types that compress badly are exactly the ones that
+/// look most like the types that compress well. An unknown type is refused.
+pub fn compressible(media: str) -> bool {
+    let stem = head_of(media, ";")
+    if starts_ci(stem, "text/") { return true }
+    if ends_ci(stem, "+json") || ends_ci(stem, "+xml") { return true }
+    for plain in PLAIN_TYPES {
+        if stem.eq_ignore_ascii_case(plain) { return true }
+    }
+    false
+}
+
+priv fn starts_ci(stem: str, prefix: str) -> bool {
+    if stem.len() < prefix.len() { return false }
+    std.bytes.eq_ignore_ascii_case(stem, 0, prefix.len(), prefix)
+}
+
+priv fn ends_ci(stem: str, suffix: str) -> bool {
+    let n = suffix.len()
+    if stem.len() < n { return false }
+    std.bytes.eq_ignore_ascii_case(stem, stem.len() - n, stem.len(), suffix)
+}
+
+/// Split on `sep` into trimmed, non-empty pieces, refusing to grow past `cap`. False reports a list this
+/// add-on will not negotiate against, rather than a half-read one.
+priv fn split_list(text: str, sep: str, cap: u64, mut out: Vec<str>) -> bool {
+    let stop = text.len()
+    let at: u64 = 0
+    while at <= stop {
+        let found = text.find_from(sep, at) ?? stop
+        let edge = if found < stop { found } else { stop }
+        let piece = text[at..edge].trim()
+        if !piece.is_empty() {
+            if out.len() >= cap { return false }
+            out.push(piece)
+        }
+        if edge >= stop { break }
+        at = edge + 1
+    }
+    true
+}
+
+/// Everything before the first `sep`, trimmed: a field name before `;`, a directive before `=`.
+priv fn head_of(text: str, sep: str) -> str {
+    let at = text.find(sep) ?? text.len()
+    text[0..at].trim()
+}
+
+/// Write one single-value field, replacing what the handler or an earlier layer put there.
+priv fn set_line(mut res: http.Response, name: str, value: str) {
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_header(name, value)
+}
+
+/// Append a field line without touching the lines around it.
+priv fn add_line(mut res: http.Response, name: str, value: str) {
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_added_header(name, value)
+}
+
+priv fn set_media(mut res: http.Response, media: str) {
+    if media.is_empty() { return }
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_content_type(media)
+}
+
+/// Drop the validator that covered the identity bytes. RFC 9110 §8.8.3 binds an `ETag` to one
+/// representation and `Content-Encoding` selects which one it is, so leaving an identity tag on a gzip
+/// body would let a client compare against a digest it never saw. A reply carrying no tag keeps none.
+priv fn drop_tag(mut res: http.Response) {
+    if res.header("ETag").is_none() { return }
+    let kept = std.bytes.Bytes.new()
+    let lines = res.headers
+    let stop = lines.len()
+    let at: u64 = 0
+    while at < stop {
+        let end = lines.find_from("\n", at) ?? stop
+        let colon = lines.find_from(":", at) ?? stop
+        let tagged = colon < end && lines[at..colon].trim().eq_ignore_ascii_case("ETag")
+        if !tagged { kept.push_str(lines[at..std.num.min(stop, end + 1)]) }
+        if end >= stop { break }
+        at = end + 1
+    }
+    let rebuilt = try { kept.to_str()? } catch { std.Malformed { .. } => return }
+    res.headers = move rebuilt
+}
+
+priv const LF: u8 = 10
+priv const ENC_COLON: u8 = 58
+priv const ENC_CR: u8 = 13
+priv const ENC_SPACE: u8 = 32
+priv const TAB: u8 = 9
+priv const UNRANKED: u64 = std.u64.MAX
+priv const FULL: u64 = 1000
+priv const MAX_LINES: u64 = 4
+priv const MAX_ENTRY: u64 = 16
+priv const MAX_PARAM: u64 = 8
+priv const MAX_HALF: u64 = 2
+priv const MAX_VALUE: u64 = 1024
+priv const MAX_TAG: u64 = 128
+priv const MAX_SAVINGS: u64 = 99
+
+priv fn space_after(rx: [u8], from: u64, stop: u64) -> u64 {
+    let at: u64 = from
+    while at < stop {
+        let byte = rx[at]
+        if byte != ENC_SPACE && byte != TAB && byte != ENC_CR { break }
+        at += 1
+    }
+    at
+}
+
+priv fn space_before(rx: [u8], from: u64, stop: u64) -> u64 {
+    let at: u64 = stop
+    while at > from {
+        let byte = rx[at - 1]
+        if byte != ENC_SPACE && byte != TAB && byte != ENC_CR { break }
+        at -= 1
+    }
+    at
+}
+
+priv const PLAIN_TYPES: [str; 14] = [
+    "application/json",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/manifest+json",
+    "application/problem+json",
+    "application/x-ndjson",
+    "application/wasm",
+    "application/sql",
+    "image/svg+xml",
+]

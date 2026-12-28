@@ -23,6 +23,8 @@ root_checks() {
     blood build sample.contract.main -o "$tmp/contract"
     "$tmp/contract" >"$tmp/sample.json"
     python3 -B tools/policy.py --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
+    blood build sample.managed.main --dev -o "$tmp/managed"
+    python3 -B tests/managed.py "$tmp/managed"
     blood build sample.business.main --dev -o "$tmp/business"
     python3 -B tests/business.py "$tmp/business"
     blood build sample.buffered.main --dev -o "$tmp/buffered"

@@ -1,0 +1,126 @@
+namespace bloodline
+
+/// A worker can park a ticket and resume it later. The synchronous layer
+/// never waits on an event loop and sheds excess work immediately.
+@derive(Copy, Eq, Show)
+pub enum AdmissionResult { Running, Queued(u64), Full }
+
+@derive(Copy)
+priv struct Waiting {
+    ticket: u64 = 0,
+    route: u64 = 0,
+}
+
+priv struct Capacity {
+    limit: u64,
+    per_route: Vec<u64>,
+    running: Vec<u64>,
+    total: u64 = 0,
+    next: u64 = 1,
+    pending: Vec<Waiting>,
+}
+
+pub struct Pressure {
+    priv state: std.sync.Shared<std.sync.Mutex<Capacity>>,
+}
+
+/// Limits are indexed by router id. An absent route has the global limit.
+/// A zero limit disables admission. Queue storage is bounded at construction.
+pub fn Pressure.new(limit: u64, move per_route: Vec<u64>, queue: u64 = 0) -> Pressure {
+    let pending: Vec<Waiting> = []
+    for _ in 0..std.num.min(queue, 4096) { pending.push(Waiting {}) }
+    let running = Vec.filled<u64>(per_route.len() + 1, 0)
+    Pressure { state: std.sync.Shared.new_mutex<Capacity>(Capacity {
+        limit, per_route: move per_route, running: move running, pending: move pending }) }
+}
+
+pub fn Pressure.share(pool: Pressure) -> Pressure { Pressure { state: pool.state.share() } }
+pub fn Pressure.release(move pool: Pressure) { std.sync.Shared.release_mutex(move pool.state) }
+pub fn Pressure.active(pool: Pressure) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.total }) }
+
+priv fn available(s: Capacity, route: u64) -> bool {
+    s.total < s.limit && (route >= s.per_route.len() || s.running[route] < s.per_route[route])
+}
+
+priv fn reserve(mut s: Capacity, route: u64) {
+    let index = std.num.min(route, s.per_route.len())
+    s.running[index] += 1
+    s.total += 1
+}
+
+/// Prefer the oldest ticket whose route currently has a free slot.
+priv fn oldest(s: Capacity) -> u64 {
+    let first: u64 = std.u64.MAX
+    for w in s.pending {
+        if w.ticket > 0 && w.ticket < first && available(s, w.route) { first = w.ticket }
+    }
+    first
+}
+
+priv fn take_capacity(mut s: Capacity, route: u64, enqueue: bool) -> AdmissionResult {
+    if available(s, route) && oldest(s) == std.u64.MAX {
+        reserve(mut s, route)
+        return .Running
+    }
+    if !enqueue || s.limit == 0 || s.next == std.u64.MAX ||
+        (route < s.per_route.len() && s.per_route[route] == 0) { return .Full }
+    for i in 0..s.pending.len() {
+        if s.pending[i].ticket == 0 {
+            let id = s.next
+            s.next += 1
+            s.pending[i] = Waiting { ticket: id, route }
+            return .Queued(id)
+        }
+    }
+    .Full
+}
+
+pub fn Pressure.enter(pool: Pressure, route: u64, enqueue: bool = false) -> AdmissionResult {
+    std.sync.Shared.with_mutex(pool.state, { mut s => take_capacity(mut s, route, enqueue) })
+}
+
+priv fn resume_ticket(mut s: Capacity, ticket: u64, cancel: bool) -> AdmissionResult {
+    if ticket == 0 { return .Full }
+    for i in 0..s.pending.len() {
+        if s.pending[i].ticket == ticket {
+            if !cancel && oldest(s) != ticket { return .Queued(ticket) }
+            let route = s.pending[i].route
+            s.pending[i].ticket = 0
+            if cancel { return .Full }
+            reserve(mut s, route)
+            return .Running
+        }
+    }
+    .Full
+}
+
+pub fn Pressure.resume(pool: Pressure, ticket: u64) -> AdmissionResult {
+    std.sync.Shared.with_mutex(pool.state, { mut s => resume_ticket(mut s, ticket, false) })
+}
+
+pub fn Pressure.cancel(pool: Pressure, ticket: u64) {
+    let _ = std.sync.Shared.with_mutex(pool.state, { mut s => resume_ticket(mut s, ticket, true) })
+}
+
+/// Pair each Running result with one leave for the same route in a defer.
+pub fn Pressure.leave(pool: Pressure, route: u64) {
+    std.sync.Shared.with_mutex(pool.state, { mut s =>
+        let index = std.num.min(route, s.per_route.len())
+        if s.running[index] > 0 {
+            s.running[index] -= 1
+            s.total -= 1
+        }
+    })
+}
+
+pub layer Shed(pool: Pressure): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = if req.match_status == 200 { req.route_id.to_u64() } else { std.u64.MAX }
+        if pool.enter(id) != .Running {
+            return protect(http.Response.text(503, "busy").with_header("Retry-After", "1"), true)
+        }
+        defer pool.leave(id)
+        http.App.handle(mut req)
+    }
+}

@@ -1,0 +1,433 @@
+namespace bloodline
+
+// Conditional responses for public reads. A reply gains a validator, and a later read that offers
+// that validator back is answered `304 Not Modified` with no body.
+//
+// Nothing here holds a representation. The handler runs on every request, so an answer always
+// describes the resource as of now and a cache is never handed a stale one; what a `304` saves is the
+// body's bytes on the wire, not the work behind it. Opt in by wrapping the application in [[Cached]];
+// with no `Cached` layer in `provide`, none of this runs.
+
+priv const CACHE_MAX_AGE: u64 = 31_536_000
+priv const CACHE_MAX_FIELDS: u64 = 8
+priv const CACHE_MAX_TAGS: u64 = 64
+priv const CACHE_MAX_LIST: u64 = 4_096
+priv const CACHE_TAG_HEX: u64 = 32
+priv const CACHE_NANOS: i64 = 1_000_000_000
+priv const CACHE_MAX_EPOCH: u64 = 7_258_118_400
+priv const CACHE_QUOTE: u8 = 34
+priv const CACHE_STAR: u8 = 42
+priv const CACHE_COMMA: u8 = 44
+priv const CACHE_SPACE: u8 = 32
+priv const CACHE_TAB: u8 = 9
+priv const CACHE_W: u8 = 87
+priv const CACHE_SLASH: u8 = 47
+priv const CACHE_LF: u8 = 10
+priv const CACHE_CR: u8 = 13
+priv const CACHE_DEL: u8 = 127
+priv const CACHE_WILDCARD: str = "*"
+priv const CACHE_STAMPED: str = "%a, %d %b %Y %T GMT"
+
+/// The freshness lifetime this add-on advertises, and what it adds on top. Every choice is checked by
+/// [[Cacheable.new]], the only way to obtain a [[Cacheable]].
+@derive(Copy)
+pub struct CacheRules {
+    /// Whole seconds a cache may reuse a reply (`max-age`). Zero advertises no lifetime, so the
+    /// add-on only answers conditionals.
+    pub max_age: u64,
+    /// Whole seconds a shared cache may reuse it (`s-maxage`), which overrides `max-age` for a cache
+    /// serving more than one user. Zero omits the directive.
+    pub shared_max_age: u64,
+    /// Whether a cache must revalidate before every reuse (`must-revalidate`).
+    pub must_revalidate: bool,
+    /// Whether a reply the application left untagged gains a tag derived from its bytes.
+    pub derive_tag: bool,
+}
+
+/// A lifetime of public freshness with a content tag: the one choice an author who trusts a route's
+/// public output has to make.
+pub fn CacheRules.public(max_age: u64 = 300) -> CacheRules {
+    CacheRules { max_age, shared_max_age: 0, must_revalidate: false, derive_tag: true }
+}
+
+/// A checked policy. The joined `Cache-Control` text is built once here, so a request never rebuilds
+/// it and nothing a client sent can reach it.
+pub struct Cacheable {
+    priv directive: str,
+    priv derive_tag: bool,
+}
+
+/// Why a policy was refused. Every arm is a wiring failure, never a reply, so a bad number cannot
+/// widen the freshness of a single response.
+@derive(Eq, Show, Copy)
+pub enum CacheFault {
+    /// The policy would do nothing: no lifetime and no derived tag.
+    Empty,
+    /// `max_age` or `s-maxage` is longer than a year.
+    LongAge { limit: u64 },
+}
+
+/// Freeze `rules`. Refuses a policy that promises nothing and a lifetime past one year.
+pub fn Cacheable.new(move rules: CacheRules) -> Result<Cacheable, CacheFault> {
+    if rules.max_age > CACHE_MAX_AGE || rules.shared_max_age > CACHE_MAX_AGE {
+        return .Err(.LongAge { limit: CACHE_MAX_AGE })
+    }
+    if rules.max_age == 0 && !rules.derive_tag { return .Err(.Empty) }
+    .Ok(Cacheable { directive: directive_text(rules), derive_tag: rules.derive_tag })
+}
+
+/// The policy for `max_age` seconds of public freshness with a derived tag and nothing else.
+pub fn Cacheable.public(max_age: u64 = 300) -> Result<Cacheable, CacheFault> {
+    Cacheable.new(CacheRules.public(max_age))
+}
+
+/// The `Cache-Control` value this policy stamps, or `""` when it advertises no lifetime.
+pub fn Cacheable.directive(c: Cacheable) -> str { c.directive.clone() }
+
+/// `public, max-age=…` with the optional `s-maxage` and `must-revalidate` after it. Both numbers come
+/// from a checked policy, so this text holds only directive names and digits.
+priv fn directive_text(rules: CacheRules) -> str {
+    if rules.max_age == 0 { return "" }
+    let text = "public, max-age="
+    text.push_u64(rules.max_age)
+    if rules.shared_max_age > 0 {
+        text.push(", s-maxage=")
+        text.push_u64(rules.shared_max_age)
+    }
+    if rules.must_revalidate { text.push(", must-revalidate") }
+    move text
+}
+
+/// Whether this add-on answers conditionals for `method`. Only `GET` and `HEAD` ask for a
+/// representation; a conditional `POST` states a write precondition, which [[if_match]] owns.
+pub fn conditional_method(method: http.Method) -> bool { method == .Get || method == .Head }
+
+/// Every value of the request field `name`, in wire order, OWS-trimmed, to [[CACHE_MAX_FIELDS]] lines.
+/// Repeated lines of a read precondition combine into one list (RFC 9110 §5.2) rather than letting
+/// whichever line won decide the answer; a write precondition refuses repeats instead.
+priv fn cache_values(rx: [u8], head: http.RequestHead, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let begin = head.headers.off.to_u64()
+    let stop = begin + head.headers.len.to_u64()
+    if stop > rx.len || stop < begin { return found }
+    loop (at: u64 = begin) {
+        if at >= stop || found.len() >= CACHE_MAX_FIELDS { break }
+        let edge = std.bytes.find_byte(rx, at, stop, CACHE_LF)
+        let last = if edge > at && rx[edge - 1] == CACHE_CR { edge - 1 } else { edge }
+        let line = http.text(rx, at, last) ?? return ["no-store"]
+        let colon = line.find(":") ?? line.len()
+        if colon > 0 && colon < line.len() && line[..colon].trim().eq_ignore_ascii_case(name) {
+            found.push(line[colon + 1..].trim().clone())
+        }
+        if edge >= stop { break }
+        continue(edge + 1)
+    }
+    move found
+}
+
+/// Whether `req` carries credentials or caller state: `Authorization`, `Proxy-Authorization` or a
+/// `Cookie`. A reply to such a request describes one caller, so it is never advertised as shared
+/// freshness and never answered with a `304` another caller could reuse.
+pub fn credential_free(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    for name in ["Authorization", "Proxy-Authorization", "Cookie"] {
+        if !cache_values(rx, req.head, name).is_empty() { return false }
+    }
+    true
+}
+
+/// Whether any line of a `Cache-Control` list says `no-store`, in any case.
+priv fn cache_refuses(values: [str]) -> bool {
+    for field in values {
+        for part in field.split(",") {
+            if part.trim().eq_ignore_ascii_case("no-store") { return true }
+        }
+    }
+    false
+}
+
+/// The values of one reply field, in wire order, capped. A reply block is `Name: value` lines, so
+/// repeated `Set-Cookie` and split policy lines are all visible here, and `Content-Type` is not.
+priv fn reply_values(block: str, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= block.len() || found.len() >= CACHE_MAX_FIELDS { break }
+        let edge = block.find_from("\n", at) ?? block.len()
+        let line = block[at..edge].trim()
+        let colon = line.find(":") ?? line.len()
+        if colon > 0 && colon < line.len() && line[..colon].trim().eq_ignore_ascii_case(name) {
+            found.push(line[colon + 1..].trim().clone())
+        }
+        if edge >= block.len() { break }
+        continue(edge + 1)
+    }
+    move found
+}
+
+/// The lone value of one reply field, or `.None` when it is absent or repeated. A `304` echoes the
+/// validator it asserts, so two lines claiming two tags refuse the conditional rather than choose.
+priv fn lone_reply_value(res: http.Response, name: str) -> Option<str> {
+    let found = reply_values(res.headers, name)
+    if found.len() != 1 { return .None }
+    .Some(found[0].clone())
+}
+
+/// Whether this reply may take part at all: a `GET` or `HEAD`, a credential-free request, a `200` (the
+/// only status whose representation this module can re-identify), no `Set-Cookie` on the reply, and no
+/// `no-store` from either side.
+pub fn Cacheable.admits(c: Cacheable, req: http.Request, res: http.Response) -> bool {
+    if !conditional_method(req.method()) || res.status != 200 { return false }
+    if !credential_free(req) || varies_on_everything(res.headers) { return false }
+    let rx = req.rx.view_of()
+    if cache_refuses(cache_values(rx, req.head, "Cache-Control")) { return false }
+    if !reply_values(res.headers, "Set-Cookie").is_empty() { return false }
+    !cache_refuses(reply_values(res.headers, "Cache-Control"))
+}
+
+/// Whether the freshness directive belongs on a reply this add-on already admits: the policy names a
+/// lifetime, the reply declares no `Cache-Control` of its own, and it does not vary on everything.
+priv fn stampable(c: Cacheable, res: http.Response) -> bool {
+    if c.directive.is_empty() { return false }
+    if !reply_values(res.headers, "Cache-Control").is_empty() { return false }
+    !varies_on_everything(res.headers)
+}
+
+/// Whether [[Cacheable.admits]] and a lifetime both hold, so the public policy goes on this reply.
+pub fn Cacheable.advertises(c: Cacheable, req: http.Request, res: http.Response) -> bool {
+    c.admits(req, res) && stampable(c, res)
+}
+
+/// Whether a reply block carries `Vary: *`, which no cache can match on.
+priv fn varies_on_everything(block: str) -> bool {
+    for field in reply_values(block, "Vary") {
+        for part in field.split(",") {
+            if part.trim() == CACHE_WILDCARD { return true }
+        }
+    }
+    false
+}
+
+/// Add `name` to the reply's `Vary` unless a line already names it. Only the application knows whether
+/// a body depends on the caller, and this module cannot tell, so the credential-bearing fields are
+/// always named: a cache must not reuse one caller's reply for another whose cookies differ.
+priv fn ensure_vary_on(mut res: http.Response, name: str) {
+    for field in reply_values(res.headers, "Vary") {
+        for part in field.split(",") {
+            if part.trim().eq_ignore_ascii_case(name) { return }
+        }
+    }
+    add_header(mut res, "Vary", name)
+}
+
+/// The tag for a reply's representation: BLAKE3 over the declared media type, a separator no header
+/// value can hold, and the buffered bytes. A representation is its type as much as its bytes, so two
+/// bodies that agree bytewise under different types must not share a tag, and a `HEAD` reply carrying
+/// only a declared length has no content to identify.
+pub fn representation_tag(res: http.Response) -> Option<str> {
+    if res.body is .SizedEmpty(_) { return .None }
+    let digest = std.hash.Blake3.new()
+    let typed: [u8] = res.content_type
+    digest.update(typed)
+    digest.update("\x00")
+    digest.update(res.body.as_bytes())
+    let hex = std.enc.hex_32(digest.finish())
+    .Some("\"blake3-${hex[..CACHE_TAG_HEX]}\"")
+}
+
+/// Decide one public read: stamp what this policy owes, then condense the reply to a `304` when the
+/// request's preconditions match its validators. A reply [[Cacheable.admits]] rejects passes through
+/// with nothing added and nothing removed, so every protection the application put on it survives.
+pub fn Cacheable.answer(c: Cacheable, req: http.Request, mut res: http.Response) needs { std.sys.Clock } {
+    if !c.admits(req, res) { return }
+    if stampable(c, res) {
+        header(mut res, "Cache-Control", c.directive)
+        ensure_vary_on(mut res, "Cookie")
+        ensure_vary_on(mut res, "Authorization")
+    }
+    if c.derive_tag && lone_reply_value(res, "ETag").is_none() {
+        if representation_tag(res) is .Some(tag) { header(mut res, "ETag", tag) }
+    }
+    if !validators_match(req, res, cache_now()) { return }
+    let prior = std.mem.replace(mut res, http.Response.empty(304))
+    res = not_modified(prior)
+}
+
+/// `at` advanced over optional whitespace.
+priv fn skips_blanks(field: str, at: u64) -> u64 {
+    loop (pos: u64 = at) {
+        if pos >= field.len() { break pos }
+        let byte = field.byte(pos)
+        if byte != CACHE_SPACE && byte != CACHE_TAB { break pos }
+        continue(pos + 1)
+    }
+}
+
+/// The entity-tag list one field-value offers: `*` alone, or members of the form `"opaque"` or
+/// `W/"opaque"`, split on the commas between members and not on a comma inside a tag. `.None` refuses
+/// the whole value — an unterminated quote, a bare word, an empty tag, a control byte or space inside
+/// a tag, a lowercase `w/`, a `*` sharing the value with anything else, or a list past the caps — so a
+/// malformed precondition can never be the reason a client is told its copy is current.
+pub fn entity_tags(field: str) -> Option<Vec<str>> {
+    if field.is_empty() || field.len() > CACHE_MAX_LIST { return .None }
+    let found: Vec<str> = []
+    loop (at: u64 = 0) {
+        let head = skips_blanks(field, at)
+        if head >= field.len() {
+            if found.is_empty() { return .None }
+            break .Some(found)
+        }
+        if field.byte(head) == CACHE_STAR {
+            if !found.is_empty() || skips_blanks(field, head + 1) != field.len() { return .None }
+            break .Some([CACHE_WILDCARD])
+        }
+        let .Some(tag) = quoted_tag(field, head) else { return .None }
+        if found.len() >= CACHE_MAX_TAGS { return .None }
+        found.push(tag.clone())
+        let next = skips_blanks(field, head + tag.len())
+        if next >= field.len() { break .Some(found) }
+        if field.byte(next) != CACHE_COMMA || skips_blanks(field, next + 1) >= field.len() { return .None }
+        continue(next + 1)
+    }
+}
+
+/// The entity tag starting at `at`, its `W/` indicator included when one is there, or `.None` unless
+/// the bytes spell one. Only the uppercase indicator RFC 9110 defines is read, so a lowercase `w/`
+/// discards the precondition instead of being guessed at.
+priv fn quoted_tag(field: str, at: u64) -> Option<str> {
+    if at >= field.len() { return .None }
+    let from = if field.len() - at >= 2 && field.byte(at) == CACHE_W && field.byte(at + 1) == CACHE_SLASH {
+        at + 2
+    } else { at }
+    if from >= field.len() || field.byte(from) != CACHE_QUOTE { return .None }
+    loop (pos: u64 = from + 1) {
+        if pos >= field.len() { return .None }
+        let byte = field.byte(pos)
+        if byte == CACHE_QUOTE {
+            if pos == from + 1 { return .None }
+            break .Some(field[at..pos + 1].clone())
+        }
+        if byte < CACHE_SPACE + 1 || byte == CACHE_DEL { return .None }
+        continue(pos + 1)
+    }
+}
+
+/// `tag` with its `W/` indicator removed, so a weak tag compares equal to the strong one it names.
+priv fn strip_indicator(tag: str) -> view str from { tag } {
+    if tag.len() >= 2 && tag.byte(0) == CACHE_W && tag.byte(1) == CACHE_SLASH { tag[2..] } else { tag[..] }
+}
+
+/// Whether `offered` names `held` under the weak comparison function (RFC 9110 §8.8.3): the `W/`
+/// indicator is ignored on both sides, the quoted tag is compared byte for byte, and `*` matches any
+/// tag a caller might be holding.
+pub fn weak_match(offered: str, held: str) -> bool {
+    if offered == CACHE_WILDCARD { return !held.is_empty() }
+    strip_indicator(offered) == strip_indicator(held)
+}
+
+/// The entity-tags `req` offers across every `If-None-Match` line, or `.None` when the field is absent
+/// or any line fails to parse. One malformed line discards the whole precondition rather than letting
+/// a well-formed sibling decide what a proxy meant, so the read is answered in full.
+pub fn if_none_match(req: http.Request) -> Option<Vec<str>> {
+    let lines = cache_values(req.rx.view_of(), req.head, "If-None-Match")
+    if lines.is_empty() { return .None }
+    let merged: Vec<str> = []
+    for field in lines {
+        let .Some(tags) = entity_tags(field) else { return .None }
+        for tag in tags {
+            if merged.len() >= CACHE_MAX_TAGS { return .None }
+            merged.push(tag.clone())
+        }
+    }
+    .Some(move merged)
+}
+
+/// The instant `req` claims to have read, from a lone `If-Modified-Since`, across the three HTTP-date
+/// forms. Repeated lines refuse each other, as [[unique_header]] has them do, so a proxy cannot pick
+/// which date the client meant.
+pub fn if_modified_since(req: http.Request) -> Option<std.time.Timestamp> {
+    let .Some(field) = unique_header(req, "If-Modified-Since") else { return .None }
+    http.parse_date(field)
+}
+
+/// The modification instant `res` advertises, or `.None` when it carries no parsable stamp.
+priv fn marked_at(res: http.Response) -> Option<std.time.Timestamp> {
+    let .Some(field) = lone_reply_value(res, "Last-Modified") else { return .None }
+    http.parse_date(field)
+}
+
+/// Whether the representation stamped `marked` has not changed since `since`, judged at `now`. A
+/// `since` past `now` is presumed invalid and never answers `304`; a stamp at or before it is
+/// unchanged, since both sides are whole-second values.
+pub fn unmodified(marked: std.time.Timestamp, since: std.time.Timestamp, now: std.time.Timestamp) -> bool {
+    if since.ns > now.ns { return false }
+    marked.ns <= since.ns
+}
+
+/// Whether `res`'s own validators say the caller in `req` already holds it. `If-None-Match` is read
+/// first and decides alone: an offer that does not match means a full reply even where
+/// `If-Modified-Since` would have answered `304`. A `304` is only ever owed for a reply carrying the
+/// validator it echoes, so an untagged reply is always served whole.
+pub fn validators_match(req: http.Request, res: http.Response, now: std.time.Timestamp) -> bool {
+    if if_none_match(req) is .Some(offered) {
+        let .Some(held) = lone_reply_value(res, "ETag") else { return false }
+        for name in offered {
+            if weak_match(name, held) { return true }
+        }
+        return false
+    }
+    let .Some(since) = if_modified_since(req) else { return false }
+    let .Some(marked) = marked_at(res) else { return false }
+    unmodified(marked, since, now)
+}
+
+/// `secs` since the epoch as an IMF-fixdate, the only form a `Last-Modified` may take. `.None` for a
+/// value outside the range a `std.time.Timestamp` spans, rather than a date past the calendar.
+pub fn http_date(secs: u64) -> Option<str> {
+    if secs > CACHE_MAX_EPOCH { return .None }
+    let when = std.time.Timestamp { ns: secs.to_i64() * CACHE_NANOS }
+    .Some(std.time.format_civil(std.time.utc(when), CACHE_STAMPED))
+}
+
+/// Stamp the modification time only the application knows, so a later [[if_modified_since]] can
+/// answer this route. A value no HTTP-date can hold leaves the reply unstamped.
+pub fn last_modified(mut res: http.Response, secs: u64) {
+    let .Some(stamp) = http_date(secs) else { return }
+    header(mut res, "Last-Modified", stamp)
+}
+
+/// The wall clock, clamped at the epoch so a clock reading before 1970 cannot make every
+/// `If-Modified-Since` look future.
+priv fn cache_now() -> std.time.Timestamp needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns < 0 { return std.time.Timestamp { ns: 0 } }
+    move stamp
+}
+
+/// The bodyless answer to a conditional read: the validators and policy that describe the
+/// representation, and nothing of the representation itself. `Content-Type`, `Content-Length` and any
+/// framing do not survive, because a `304` asserts currency rather than carrying a body.
+pub fn not_modified(res: http.Response) -> http.Response {
+    let answer = http.Response.empty(304)
+    for name in ["Cache-Control", "Content-Location", "ETag", "Expires", "Vary"] {
+        for value in reply_values(res.headers, name) {
+            add_header(mut answer, name, value)
+        }
+    }
+    move answer
+}
+
+/// Opt-in conditional responses around an inner [[http.App]]. Every reply is generated first, so the
+/// verifier, route checks, contracts and the protections [[protect]] adds all run exactly as they
+/// would without the layer, and only the last step — whether the caller already holds what was
+/// generated — is taken here.
+pub layer Cached(move policy: Cacheable): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = http.App.handle(mut req)
+        policy.answer(req, mut answer)
+        move answer
+    }
+}

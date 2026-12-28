@@ -1,0 +1,240 @@
+namespace bloodline
+
+/// Where one process sits in its own startup and shutdown sequence. The order runs forward only:
+/// `Startup` is wiring, `Live` can answer probes but is not yet advertised to peers, `Ready` is
+/// taking traffic, `Draining` refuses new work while admitted work finishes, and `Stopped` is
+/// terminal. Admission tracks drain progress alone, so a process that never marks itself `Live`
+/// still serves from `Startup`.
+@derive(Copy, Eq, Show)
+pub enum Phase { Startup, Live, Ready, Draining, Stopped }
+
+/// Decision for one arriving request: it either holds an in-flight slot or it holds nothing.
+@derive(Copy, Eq, Show)
+pub enum Admit { Accepted, Refused }
+
+/// One poll of the shutdown gate, read by whatever loop owns the listener.
+@derive(Copy, Eq, Show)
+pub enum Settle {
+    /// Not draining, so there is nothing to wait for.
+    NotDraining,
+    /// Draining with every admitted request finished; the listener may close.
+    Quiet,
+    /// Draining with admitted work outstanding and budget still left.
+    Waiting { inflight: u64, remaining_ms: u64 },
+    /// Draining with admitted work outstanding past the deadline.
+    Overdue { inflight: u64 },
+}
+
+/// Phase and in-flight count change together, so one lock guards both. Two separate atomics admit a
+/// request that begins after a drain check read an empty count, and the shutdown then reports quiet
+/// while a handler is still running.
+@derive(Copy)
+priv struct DrainState {
+    phase: Phase,
+    inflight: u64,
+    budget_ms: u64,
+    deadline: Deadline,
+}
+
+/// Shared lifecycle for one process. Every handle from [[Drain.share]] reaches the same state, so a
+/// signal handler, the accept loop and each worker task agree on the current phase. In-process only:
+/// a second listener drains on its own schedule.
+pub struct Drain {
+    priv core: std.sync.Shared<std.sync.Mutex<DrainState>>,
+}
+
+/// Open the gate in `Startup`, granting `budget_ms` for admitted work to finish once draining begins.
+/// `0` cuts off at once: the first [[Drain.settle]] after the drain starts reports
+/// [[Settle.Overdue]] with whatever is still running.
+pub fn Drain.new(budget_ms: u64) -> Drain {
+    Drain { core: std.sync.Shared.new_mutex<DrainState>(DrainState { phase: .Startup, inflight: 0,
+        budget_ms: budget_ms, deadline: Deadline { at_ms: 0 } }) }
+}
+
+/// Another handle on the same lifecycle. Give each owner that must outlive the borrow its own handle.
+pub fn Drain.share(gate: Drain) -> Drain { Drain { core: gate.core.share() } }
+
+/// Release one handle. Do it once per handle, after every task sharing it has finished.
+pub fn Drain.release(move gate: Drain) { std.sync.Shared.release_mutex(move gate.core) }
+
+/// The phase every handle agrees on right now.
+pub fn Drain.phase(gate: Drain) -> Phase { std.sync.Shared.with_mutex(gate.core, { mut s => s.phase }) }
+
+/// Requests admitted and not yet finished.
+pub fn Drain.inflight(gate: Drain) -> u64 { std.sync.Shared.with_mutex(gate.core, { mut s => s.inflight }) }
+
+/// Move `Startup` to `Live`. Any later phase reports itself unchanged, so a late or duplicated
+/// readiness signal cannot reopen a drain.
+pub fn Drain.mark_live(gate: Drain) -> Phase {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Startup { s.phase = .Live }
+        s.phase
+    })
+}
+
+/// Move `Startup` or `Live` to `Ready`, the only phase that admits traffic as healthy. Refused once
+/// draining has begun.
+pub fn Drain.mark_ready(gate: Drain) -> Phase {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Startup || s.phase is .Live { s.phase = .Ready }
+        s.phase
+    })
+}
+
+/// Begin draining at `now_ms`, arming a deadline `budget_ms` later. Idempotent: the call that first
+/// enters `Draining` fixes the deadline, and a later signal reports the same phase without extending
+/// it, so a repeated termination signal cannot postpone an end that never arrives. `Stopped` never
+/// reopens.
+pub fn Drain.begin_drain(gate: Drain, now_ms: u64) -> Phase {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Draining || s.phase is .Stopped {
+            s.phase
+        } else {
+            s.deadline = Deadline.after(now_ms, s.budget_ms)
+            s.phase = .Draining
+            .Draining
+        }
+    })
+}
+
+/// Move `Draining` to `Stopped`. Only a drain ends here, and nothing is admitted afterwards, so
+/// [[Drain.liveness]] starts reporting 503 and an orchestrator can reap the process.
+pub fn Drain.mark_stopped(gate: Drain) -> Phase {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Draining { s.phase = .Stopped }
+        s.phase
+    })
+}
+
+/// Claim one in-flight slot. Accepted in every pre-drain phase and refused once draining has begun,
+/// so a handler that starts here is always counted by [[Drain.settle]]. Pair each call with exactly
+/// one [[Drain.leave]].
+pub fn Drain.admit(gate: Drain) -> Admit {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Draining || s.phase is .Stopped { .Refused } else { s.inflight += 1; .Accepted }
+    })
+}
+
+/// Hand one slot back. True when this was the last admitted request of a drain, which is the moment
+/// the listener may close. An unmatched call is a caller bug: it never wraps the count and reports
+/// not-quiet instead of inventing a completion.
+pub fn Drain.leave(gate: Drain) -> bool {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.inflight == 0 {
+            false
+        } else {
+            s.inflight -= 1
+            s.phase is .Draining && s.inflight == 0
+        }
+    })
+}
+
+/// Ask whether a drain may finish at `now_ms`. Poll it from the loop that owns the listener: waiting
+/// is that loop's choice, so nothing here blocks a reactor thread or starts a timer. A request
+/// admitted before the drain is always counted, because [[Drain.admit]] and the phase change take the
+/// same lock. Nothing expires on its own, so after [[Settle.Overdue]] the owner still has to cut the
+/// remaining connections off and call [[Drain.mark_stopped]].
+pub fn Drain.settle(gate: Drain, now_ms: u64) -> Settle {
+    std.sync.Shared.with_mutex(gate.core, { mut s =>
+        if s.phase is .Draining {
+            if s.inflight == 0 {
+                .Quiet
+            } else if Deadline.expired(s.deadline, now_ms) {
+                .Overdue { inflight: s.inflight }
+            } else {
+                .Waiting { inflight: s.inflight, remaining_ms: Deadline.remaining(s.deadline, now_ms) }
+            }
+        } else {
+            .NotDraining
+        }
+    })
+}
+
+/// Path reporting the process is running, even while it drains.
+pub const HEALTH_LIVE: str = "/health/live"
+
+/// Path reporting this instance may receive new traffic.
+pub const HEALTH_READY: str = "/health/ready"
+
+/// Readiness under the path the rest of Bloodline already probes.
+pub const HEALTH_ROOT: str = "/health"
+
+pub const HEALTH_STARTUP: str = "/health/startup"
+
+@derive(Copy)
+priv enum ProbePath { Miss, Startup, Live, Ready }
+
+/// Probes are plain GET or HEAD reads of the four paths above, and nothing else. An unregistered
+/// method on a probe path stays the inner application's problem, so this layer never turns a 405 into
+/// a 200.
+priv fn probe_path(req: http.Request) -> ProbePath {
+    if req.match_status == 200 || req.match_status == 405 { return .Miss }
+    let method = req.method()
+    if method != .Get && method != .Head { return .Miss }
+    let path = req.path()
+    if std.bytes.eq(path, HEALTH_STARTUP) { return .Startup }
+    if std.bytes.eq(path, HEALTH_LIVE) { return .Live }
+    if std.bytes.eq(path, HEALTH_READY) || std.bytes.eq(path, HEALTH_ROOT) { return .Ready }
+    .Miss
+}
+
+priv fn drain_reply(status: u16, move label: str) -> http.Response {
+    http.Response.text(status, label).with_header("Cache-Control", "no-store")
+}
+
+priv fn drain_remaining(gate: Drain, now_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex(gate.core, { mut s => Deadline.remaining(s.deadline, now_ms) })
+}
+
+/// A live or ready instance has completed startup. A stopped instance cannot serve.
+pub fn Drain.startup(gate: Drain) -> http.Response {
+    match gate.phase() {
+        .Startup => drain_reply(503, "starting"),
+        .Stopped => drain_reply(503, "stopped"),
+        _ => drain_reply(200, "started"),
+    }
+}
+
+/// Liveness: 200 while the process can still make progress, including while it drains, so an
+/// orchestrator restarts a wedged instance instead of killing one that is finishing work.
+pub fn Drain.liveness(gate: Drain) -> http.Response {
+    if gate.phase() is .Stopped { return drain_reply(503, "stopped") }
+    drain_reply(200, "live")
+}
+
+/// Readiness: 200 only in `Ready`. While draining, the reply carries `Retry-After` for the budget
+/// still outstanding, so a peer backs off on its own rather than retrying into a closing listener.
+/// A zero or expired budget reports one second, the shortest honest wait.
+pub fn Drain.readiness(gate: Drain, now_ms: u64) -> http.Response {
+    let phase = gate.phase()
+    if phase is .Ready { return drain_reply(200, "ready") }
+    if phase is .Stopped { return drain_reply(503, "stopped") }
+    if phase is .Draining {
+        let left = drain_remaining(gate, now_ms)
+        let secs = if left == 0 { 1 } else { 1 + (left - 1) / 1000 }
+        return drain_reply(503, "draining").with_header("Retry-After", std.text.show(secs))
+    }
+    drain_reply(503, "starting")
+}
+
+/// Opt-in health routes and drain gating around an inner [[http.App]]. Provide this layer and the
+/// four unclaimed probe paths are answered; omit it and nothing changes. Every other request claims an
+/// in-flight slot for as long as the inner handler runs, and arrives as 503 once
+/// [[Drain.begin_drain]] has run, so the application never accepts work the shutdown must wait for.
+///
+/// Probes answer by path before the inner app and are never counted in-flight, because a readiness
+/// check that kept a drain open could never finish. `routes` forwards untouched, so the probe paths
+/// take no router id and cannot collide with a mounted feature.
+pub layer Shutdown(gate: Drain): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let target = probe_path(req)
+        if target is .Startup { return gate.startup() }
+        if target is .Live { return gate.liveness() }
+        if target is .Ready { return gate.readiness(now_ms()) }
+        if gate.admit() is .Refused { return gate.readiness(now_ms()) }
+        defer gate.leave()
+        http.App.handle(mut req)
+    }
+}

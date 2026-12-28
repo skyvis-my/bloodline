@@ -1,0 +1,349 @@
+namespace bloodline
+
+priv fn obs_room(req: http.Request) -> Result<Public, Fault> {
+    if req.header("x-token") == .Some("no") { return .Err(.Denied) }
+    .Ok(Public {})
+}
+
+priv fn obs_note(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("desk"))
+}
+
+priv fn obs_payload(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("0123456789"))
+}
+
+priv fn obs_refused(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Err(.Invalid)
+}
+
+priv fn obs_broken(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Err(.Internal)
+}
+
+priv fn obs_answer(req: http.Request, ctx: Public, status: u16, code: str) -> Result<http.Response, Fault> {
+    .Ok(problem(status, code, "Retry later.").json())
+}
+
+priv fn obs_limited(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    obs_answer(req, ctx, 429, "rate_limited")
+}
+
+priv fn obs_busy(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    obs_answer(req, ctx, 503, "unavailable")
+}
+
+priv fn obs_late(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    obs_answer(req, ctx, 408, "deadline")
+}
+
+priv fn obs_dead(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    obs_answer(req, ctx, 504, "gateway_timeout")
+}
+
+priv fn obs_unsigned(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    obs_answer(req, ctx, 401, "unauthenticated")
+}
+
+/// One route per outcome label, plus a denial the verifier decides, so every bucket is filled by a
+/// reply the framework itself produced.
+priv fn obs_outcomes() -> Locked<Public> {
+    let f = guard("/r", obs_room)
+    f = f.get("/ok").handle(obs_note)
+    f = f.get("/payload").handle(obs_payload)
+    f = f.get("/invalid").handle(obs_refused)
+    f = f.post("/invalid").handle(obs_refused)
+    f = f.get("/unsigned").handle(obs_unsigned)
+    f = f.get("/limited").handle(obs_limited)
+    f = f.get("/busy").handle(obs_busy)
+    f = f.get("/late").handle(obs_late)
+    f = f.get("/dead").handle(obs_dead)
+    f = f.get("/broken").handle(obs_broken)
+    locked(move f)
+}
+
+/// Health plus three inventory rows over two distinct paths: the pair on /desk/note is one label.
+priv fn obs_sealed() -> Locked<Public> {
+    let f = guard("/desk", obs_room)
+    f = f.get("/note").handle(obs_note)
+    f = f.post("/note").handle(obs_note)
+    f = f.get("/order/{id}").handle(obs_note)
+    locked(move f)
+}
+
+/// Two modules claiming one path by different methods, so one label serves both route ids.
+priv fn obs_modules(move first: Feature<Public>) -> Modules<Public> {
+    let second = guard("/one", obs_room).post("/shared").handle(obs_note)
+    modules_from([move first, second], true)
+}
+
+/// A site with a path no label can hold, and one no quote can survive.
+priv fn obs_unnamed(move want: str) -> Locked<Public> {
+    for _ in 0..20 { want.push("x") }
+    let f = guard("", obs_room)
+    f = f.get("/plain").handle(obs_note)
+    f = f.get("/with space").handle(obs_note)
+    f = f.get(want).handle(obs_note)
+    locked(move f)
+}
+
+/// Measure the handler boundary itself, from a handle a service owns rather than the outer layer.
+priv layer ObsProbe(move site: Instruments): http.App needs { http.App } {
+    defer Instruments.release(move site)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let at = Instruments.slot(site, req.route_id.to_u64())
+        let res = http.App.handle(mut req)
+        let _ = Instruments.record_slot(site, at, req, res, 5000000)
+        move res
+    }
+}
+
+priv fn obs_outcome_counts() needs { http.App } {
+    let c = Client.new()
+    let _ = c.get("/r/ok").send()
+    let _ = c.get("/r/payload").send()
+    let _ = c.get("/r/invalid").send()
+    let _ = c.get("/r/unsigned").send()
+    let _ = c.get("/r/limited").send()
+    let _ = c.get("/r/busy").send()
+    let _ = c.get("/r/late").send()
+    let _ = c.get("/r/dead").send()
+    let _ = c.get("/r/broken").send()
+    let _ = c.get("/r/ok").header("x-token", "no").send()
+    let _ = c.get("/nowhere").send()
+        let _ = c.delete("/r/ok").send()
+}
+
+priv fn obs_refusal(move verdict: Result<Instruments, InstrumentsError>) -> str {
+    match verdict {
+        .Ok(site) => {
+            Instruments.release(move site)
+            "ok"
+        },
+        .Err(.Empty { at }) => "empty ${at}",
+        .Err(.TooLong { at }) => "long ${at}",
+        .Err(.Invalid { at }) => "invalid ${at}",
+        .Err(.Capacity { at }) => "capacity ${at}",
+    }
+}
+
+test "a sealed site declares its labels from the mounted inventory" {
+    let site = obs_sealed()
+    let meters = site.instruments(MetricsOptions {})?
+    assert meters.routes() == 4
+    assert meters.slot(0) == 1
+    assert meters.slot(1) == 2
+    assert meters.slot(2) == 2
+    assert meters.slot(3) == 3
+    assert meters.slot(4) == 0
+    Instruments.release(move meters)
+}
+
+test "modules share one label per path and cover the document route" {
+    let open = guard("/one", obs_room).get("/shared").handle(obs_note)
+    let held = obs_modules(move open)
+    let meters = held.instruments(MetricsOptions {})?
+    assert meters.routes() == 3
+    assert meters.slot(0) == 1
+    assert meters.slot(1) == 1
+    assert meters.slot(2) == 2
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, ObsModules(move held), Instrumented(meters.share()) } {
+        assert http.call_req(http.TestReq.get("/one/shared")).status == 200
+        assert http.call_req(http.TestReq.post("/one/shared")).status == 200
+        let doc = http.call_req(http.TestReq.get("/openapi.json"))
+        assert doc.status == 200
+        assert (doc.body_text() ?? "").contains("/one/shared")
+    }
+    assert meters.replies("/one/shared") == 2
+    assert meters.reply_bytes("/one/shared") == 8
+    assert meters.replies("/openapi.json") == 1
+    assert meters.reply_bytes("/openapi.json") > 8
+    assert meters.rejected("/openapi.json", .Denied) == 0
+    let meter = meters.meter()
+    assert meter.counter(.Get, "/one/shared", 200) == 1
+    assert meter.counter(.Post, "/one/shared", 200) == 1
+    assert meter.elapsed_ns(.Get, "/one/shared") == 0
+    Metrics.release(move meter)
+    Instruments.release(move meters)
+}
+
+test "no site needs a hand-written label list to be counted" {
+    let meters = obs_outcomes().instruments(MetricsOptions {})?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_outcomes()), Instrumented(meters.share()) } { obs_outcome_counts() }
+    assert meters.replies("/r/ok") == 2
+    assert meters.replies("/r/payload") == 1
+    assert meters.replies("") == 2
+    assert meters.reply_bytes("/r/payload") == 10
+    assert meters.reply_bytes("/r/ok") == 4 + error(.Denied).body.len()
+    assert meters.reply_bytes("") == error(.Missing).body.len() + error(.Method).body.len()
+    Instruments.release(move meters)
+}
+
+test "every reply status maps onto one of six outcome labels" {
+    let meters = obs_outcomes().instruments(MetricsOptions { prefix: "obs" })?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_outcomes()), Instrumented(meters.share()) } { obs_outcome_counts() }
+    assert meters.rejected("/r/unsigned", .Denied) == 1
+    assert meters.rejected("/r/ok", .Denied) == 1
+    assert meters.rejected("/r/invalid", .Invalid) == 1
+    assert meters.rejected("/r/ok", .Overload) == 0
+    assert meters.rejected("/r/limited", .Overload) == 1
+    assert meters.rejected("/r/busy", .Overload) == 1
+    assert meters.rejected("/r/late", .Timeout) == 1
+    assert meters.rejected("/r/dead", .Timeout) == 1
+    assert meters.rejected("/r/broken", .Internal) == 1
+    assert meters.rejected("", .Missing) == 2
+    assert meters.dropped("skew") == 0
+    let body = meters.expose()
+    assert body.contains("obs_http_rejections_total{route=\"/r/limited\",reason=\"overload\"} 1")
+    assert body.contains("obs_instruments_dropped_total{reason=\"skew\"} 0")
+    Instruments.release(move meters)
+}
+
+test "a request target never becomes a route label" {
+    let meters = obs_sealed().instruments(MetricsOptions {})?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_sealed()), Instrumented(meters.share()) } {
+        assert http.call_req(http.TestReq.get("/desk/order/42?token=secret&q=1")).status == 200
+        assert http.call_req(http.TestReq.get("/desk/order/7")).status == 200
+        assert http.call_req(http.TestReq.get("/desk/nope?q=1")).status == 404
+    }
+    assert meters.replies("/desk/order/{id}") == 2
+    assert meters.replies("") == 1
+    assert meters.dropped("skew") == 0
+    let meter = meters.meter()
+    assert meter.dropped("unregistered") == 0
+    Metrics.release(move meter)
+    let body = meters.expose()
+    assert body.contains("route=\"/desk/order/{id}\"")
+    assert !body.contains("/desk/order/42")
+    assert !body.contains("/desk/order/7")
+    assert !body.contains("/desk/nope")
+    assert !body.contains("token")
+    assert !body.contains("secret")
+    assert body.contains("bloodline_http_active 0")
+    Instruments.release(move meters)
+}
+
+test "a route id that disagrees with the cache is counted, not relabeled" {
+    let meters = obs_outcomes().instruments(MetricsOptions {})?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_sealed()), Instrumented(meters.share()) } {
+        assert http.call_req(http.TestReq.get("/desk/note")).status == 200
+        assert http.call_req(http.TestReq.get("/health")).status == 200
+    }
+    assert meters.replies("/desk/note") == 0
+    assert meters.replies("") == 1
+    assert meters.replies("/health") == 1
+    assert meters.dropped("skew") == 1
+    let body = meters.expose()
+    assert body.contains("bloodline_instruments_dropped_total{reason=\"skew\"} 1")
+    assert body.contains("bloodline_http_replies_total{route=\"\"} 1")
+    Instruments.release(move meters)
+}
+
+test "an inventory row the label budget cannot hold refuses the whole build" {
+    let tight = obs_sealed().instruments(MetricsOptions { max_routes: 2 })
+    assert obs_refusal(move tight) == "capacity 3"
+    let narrow = obs_sealed().instruments(MetricsOptions { max_pattern: 7 })
+    assert obs_refusal(move narrow) == "long 1"
+    let wild = obs_unnamed("").instruments(MetricsOptions {})
+    assert obs_refusal(move wild) == "invalid 2"
+}
+
+test "the exposition body never passes the byte budget" {
+    let meters = obs_outcomes().instruments(MetricsOptions { max_output: 2048 })?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_outcomes()), Instrumented(meters.share()) } { obs_outcome_counts() }
+    let body = meters.expose()
+    assert body.len() <= 2048
+    assert meters.dropped("exposition") == 1
+    assert body.contains("# TYPE bloodline_instruments_dropped_total counter")
+    Instruments.release(move meters)
+}
+
+test "a scrape with no room left says so on the next one" {
+    let site = guard("/c", obs_room)
+    loop (n: u64 = 0) {
+        if n >= 40 { break }
+        site = site.get("/route${n}/leaf").handle(obs_note)
+        continue (n + 1)
+    }
+    let sealed = locked(move site)
+    let meters = sealed.instruments(MetricsOptions { max_output: 2048, max_routes: 64 })?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(move sealed), Instrumented(meters.share()) } {
+        for n in 0..40 {
+            assert http.call_req(http.TestReq.get("/c/route${n}/leaf")).status == 200
+        }
+    }
+    assert meters.expose().len() <= 2048
+    assert meters.dropped("exposition") == 1
+    assert meters.expose().len() <= 2048
+    assert meters.dropped("exposition") == 2
+    Instruments.release(move meters)
+}
+
+test "handles share one frozen table" {
+    let meters = obs_sealed().instruments(MetricsOptions {})?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let left = fork {
+                let h = meters.share()
+                for _ in 0..300 {
+                    h.begin()
+                    assert h.slot(1) == 2
+                    h.end()
+                }
+                Instruments.release(move h)
+                300u64
+            }
+            let right = fork {
+                let h = meters.share()
+                for _ in 0..300 {
+                    h.begin()
+                    assert h.routes() == 4
+                    h.end()
+                }
+                Instruments.release(move h)
+                300u64
+            }
+            assert std.tasks.Task.join_ok(move left) + std.tasks.Task.join_ok(move right) == 600
+        }
+    }
+    assert meters.active() == 0
+    assert meters.slot(3) == 3
+    Instruments.release(move meters)
+}
+
+test "reset clears the ledger and keeps the labels" {
+    let meters = obs_outcomes().instruments(MetricsOptions {})?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_outcomes()), Instrumented(meters.share()) } { obs_outcome_counts() }
+    assert meters.replies("/r/ok") == 2
+    meters.reset()
+    assert meters.replies("/r/ok") == 0
+    assert meters.reply_bytes("/r/payload") == 0
+    assert meters.rejected("/r/late", .Timeout) == 0
+    assert meters.dropped("skew") == 0
+    assert meters.routes() == 11
+    let body = meters.expose()
+    assert !body.contains("bloodline_http_replies_total{route=\"/r/ok\"}")
+    Instruments.release(move meters)
+}
+
+test "metrics alone emit no trace fields or query values" {
+    let meters = obs_sealed().instruments(MetricsOptions {})?
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(obs_sealed()), Instrumented(meters.share()) } {
+        let res = http.call_req(http.TestReq.get("/desk/order/9?token=secret"))
+        assert res.status == 200
+        assert res.header("X-Request-Id").is_none()
+    }
+    assert meters.replies("/desk/order/{id}") == 1
+    assert meters.reply_bytes("/desk/order/{id}") == 4
+    let body = meters.expose()
+    assert !body.contains("traceId")
+    assert !body.contains("span")
+    assert !body.contains("secret")
+    Instruments.release(move meters)
+}
+
+priv layer ObsModules(move site: Modules<Public>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}

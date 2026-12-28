@@ -110,7 +110,7 @@ Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON 
 
 ## Optional add-ons
 
-The core and generated starter exclude all four add-ons by default. Select only what the application uses. From the framework checkout, create a workspace with two modules or enable them later from an existing workspace.
+The core and generated starter exclude all eight add-ons by default. Select only what the application uses. From the framework checkout, create a workspace with two modules or enable them later from an existing workspace.
 
 ```sh
 cli="$PWD/bloodline-cli"
@@ -126,6 +126,10 @@ blood check
 
 | Add-on | APIs | Requires |
 |---|---|---|
+| `proxy` | `Proxy.trust`, `Transport`, `Proxy.client` | Core and an application-supplied socket peer |
+| `cache` | `Cacheable.public`, `Cached`, `last_modified` | Core |
+| `compression` | `negotiate`, `encode_reply`, `serve_artifact` | Core |
+| `observability` | `Modules.instruments`, `Instrumented`, `Instruments.expose` | Core |
 | `sensitive` | `Sensitive<T>`, `sensitive` | Core |
 | `weighted-quota` | `Ledger.charge`, `Throttle.charge` | Core |
 | `receipts` | `Receipts`, `AuditSink`, `audited_once`, `audited_service` | Core |

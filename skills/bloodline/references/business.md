@@ -32,7 +32,7 @@ OpenAPI routes too, since manual edits can make a manifest stale.
 
 ## Operations and recovery
 
-Run `bloodline-cli addons list` first. These APIs are optional. Enable only the required modules with `bloodline-cli addons enable NAME` or `new DEST --with NAME`. The choices are `sensitive`, `weighted-quota`, `receipts` and `webhooks`. Webhooks require explicit selection of receipts. Commit the vendored source and test pair. No runtime flags are needed.
+Run `bloodline-cli addons list` first. These APIs are optional. Enable only the required modules with `bloodline-cli addons enable NAME` or `new DEST --with NAME`. The choices are `cache`, `compression`, `proxy`, `observability`, `sensitive`, `weighted-quota`, `receipts` and `webhooks`. Webhooks require explicit selection of receipts. Commit the vendored source and test pair. No runtime flags are needed.
 
 - Use `audited_service` for capability-dependent work or `audited_once` for typed callbacks. Supply `Receipts` and `AuditSink`. Return `.Uncertain` after an ambiguous timeout. Never release a claim without confirming no effect occurred.
 - For incoming events, supply a provider-specific `DeliveryVerifier` and call `receive_once`. Keep test verifiers out of deployed handlers.

@@ -1,0 +1,283 @@
+namespace bloodline
+
+priv const BUDGET_MS: u64 = 5_000
+priv const WORKERS: u64 = 100
+priv const DRAIN_ROUNDS: u64 = 32
+priv const DRAIN_START_NS: u64 = 120_000_000_000
+
+// One worker's verdict tally. Returned from the task, so the counts come from the tasks that observed
+// them rather than from state the gate does not keep.
+@derive(Copy)
+priv struct DrainTally { pub accepted: u64, pub refused: u64, pub quiet: u64 }
+
+// Business route state. A layer holds the gate because a stored handler cannot capture it.
+priv struct Work { pub gate: Drain }
+
+// Serves the counted route and reports how many requests the gate holds in flight at that instant,
+// which is exactly what a drain has to wait for.
+priv layer Held(site: Work): Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        if key != "orders" { return .Err(.Missing) }
+        .Ok(http.Response.text(200, "inflight ${site.gate.inflight()}"))
+    }
+}
+
+priv fn orders_key(req: http.Request, ctx: Public) -> Result<str, Fault> { .Ok("orders") }
+priv fn refused_key(req: http.Request, ctx: Public) -> Result<str, Fault> { .Err(.Internal) }
+
+// Both handles outlive every request the test dispatches, and a body read that fails leaves the test
+// early, so the release runs on every exit path rather than at the end of the block.
+priv fn close_gates(move seat: Work, move gate: Drain) {
+    Drain.release(move seat.gate)
+    Drain.release(move gate)
+}
+
+priv fn business() -> Feature<Public> {
+    let f = public_group("orders", "")
+    f.service_route(.Get, "/orders", orders_key)
+    f.service_route(.Get, "/slow", refused_key)
+    move f
+}
+
+test "the lifecycle runs forward and a late signal never reopens it" {
+    let gate = Drain.new(BUDGET_MS)
+    assert gate.phase() == .Startup
+    assert gate.mark_live() == .Live
+    assert gate.mark_live() == .Live
+    assert gate.mark_ready() == .Ready
+    assert gate.mark_stopped() == .Ready
+    assert gate.begin_drain(0) == .Draining
+    assert gate.begin_drain(1_000) == .Draining
+    assert gate.mark_live() == .Draining
+    assert gate.mark_ready() == .Draining
+    assert gate.mark_stopped() == .Stopped
+    assert gate.begin_drain(2_000) == .Stopped
+    assert gate.mark_ready() == .Stopped
+    Drain.release(move gate)
+}
+
+test "admission accepts pre-drain work and refuses it once draining" {
+    let gate = Drain.new(BUDGET_MS)
+    assert gate.mark_ready() == .Ready
+    assert gate.admit() == .Accepted
+    assert gate.admit() == .Accepted
+    assert gate.admit() == .Accepted
+    assert gate.inflight() == 3
+    assert gate.begin_drain(0) == .Draining
+    assert gate.admit() == .Refused
+    assert gate.inflight() == 3
+    assert gate.leave() == false
+    assert gate.leave() == false
+    assert gate.leave() == true
+    assert gate.inflight() == 0
+    assert gate.admit() == .Refused
+    Drain.release(move gate)
+}
+
+test "an unmatched release never wraps the count" {
+    let gate = Drain.new(BUDGET_MS)
+    assert gate.leave() == false
+    assert gate.inflight() == 0
+    gate.begin_drain(0)
+    assert gate.leave() == false
+    assert gate.inflight() == 0
+    assert gate.settle(0) == .Quiet
+    Drain.release(move gate)
+}
+
+test "the deadline is bounded and a second signal cannot extend it" {
+    let gate = Drain.new(BUDGET_MS)
+    gate.mark_ready()
+    assert gate.settle(0) == .NotDraining
+    gate.admit()
+    assert gate.begin_drain(1_000) == .Draining
+    assert gate.settle(2_000) == .Waiting { inflight: 1, remaining_ms: 4_000 }
+    assert gate.begin_drain(3_000) == .Draining
+    assert gate.settle(3_000) == .Waiting { inflight: 1, remaining_ms: 3_000 }
+    assert gate.settle(5_999) == .Waiting { inflight: 1, remaining_ms: 1 }
+    assert gate.settle(6_000) == .Overdue { inflight: 1 }
+    assert gate.settle(std.u64.MAX) == .Overdue { inflight: 1 }
+    assert gate.leave() == true
+    assert gate.settle(9_000) == .Quiet
+    Drain.release(move gate)
+}
+
+test "a zero budget cuts off at once with the running request counted" {
+    let gate = Drain.new(0)
+    gate.mark_ready()
+    gate.admit()
+    assert gate.begin_drain(10) == .Draining
+    assert gate.settle(10) == .Overdue { inflight: 1 }
+    assert gate.settle(11) == .Overdue { inflight: 1 }
+    assert gate.mark_stopped() == .Stopped
+    assert gate.inflight() == 1
+    Drain.release(move gate)
+}
+
+test "a drain begun on one handle refuses work seen through another" {
+    let gate = Drain.new(BUDGET_MS)
+    gate.mark_ready()
+    let peer = Drain.share(gate)
+    assert peer.admit() == .Accepted
+    assert peer.begin_drain(0) == .Draining
+    assert gate.phase() == .Draining
+    assert gate.admit() == .Refused
+    assert peer.leave() == true
+    Drain.release(move peer)
+    Drain.release(move gate)
+}
+
+test "health routes answer while claiming no in-flight work" {
+    let gate = Drain.new(BUDGET_MS)
+    gate.mark_ready()
+    let seat = Work { gate: Drain.share(gate) }
+    defer close_gates(move seat, move gate)
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Held(seat), Serve(single(business())), Shutdown(seat.gate) } {
+        let live = http.call_req(http.TestReq.get("/health/live"))
+        assert live.status == 200
+        assert live.body_text()? == "live"
+        assert live.header("Cache-Control") == .Some("no-store")
+        let head = http.call_req(http.TestReq.head("/health/ready"))
+        assert head.status == 200
+        let root = http.call_req(http.TestReq.get("/health"))
+        assert root.status == 200
+        assert root.body_text()? == "ready"
+        assert seat.gate.inflight() == 0
+        assert seat.gate.phase() == .Ready
+    }
+}
+
+test "readiness follows the phase and liveness survives the drain" {
+    let gate = Drain.new(BUDGET_MS)
+    let seat = Work { gate: Drain.share(gate) }
+    defer close_gates(move seat, move gate)
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Held(seat), Serve(single(business())), Shutdown(seat.gate) } {
+        let cold = http.call_req(http.TestReq.get("/health/live"))
+        assert cold.status == 200
+        assert cold.body_text()? == "live"
+        let startup = http.call_req(http.TestReq.get("/health/ready"))
+        assert startup.status == 503
+        assert startup.body_text()? == "starting"
+        gate.mark_live()
+        assert http.call_req(http.TestReq.get("/health/ready")).status == 503
+        gate.mark_ready()
+        assert http.call_req(http.TestReq.get("/health/ready")).status == 200
+        gate.begin_drain(0)
+        let live = http.call_req(http.TestReq.get("/health/live"))
+        assert live.status == 200
+        let draining = http.call_req(http.TestReq.get("/health/ready"))
+        assert draining.status == 503
+        assert draining.body_text()? == "draining"
+        assert draining.header("Retry-After") == .Some("5")
+        assert seat.gate.inflight() == 0
+        gate.mark_stopped()
+        assert http.call_req(http.TestReq.get("/health/live")).status == 503
+        assert http.call_req(http.TestReq.get("/health")).body_text()? == "stopped"
+    }
+}
+
+test "a draining instance refuses new work and serves it until then" {
+    let gate = Drain.new(BUDGET_MS)
+    gate.mark_ready()
+    let seat = Work { gate: Drain.share(gate) }
+    defer close_gates(move seat, move gate)
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Held(seat), Serve(single(business())), Shutdown(seat.gate) } {
+        let open = http.call_req(http.TestReq.get("/orders"))
+        assert open.status == 200
+        assert open.body_text()? == "inflight 1"
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert seat.gate.inflight() == 0
+        gate.begin_drain(0)
+        let refused = http.call_req(http.TestReq.get("/orders"))
+        assert refused.status == 503
+        assert refused.body_text()? == "draining"
+        assert refused.header("Retry-After") == .Some("5")
+        assert refused.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(http.TestReq.post("/orders")).status == 503
+        assert http.call_req(http.TestReq.get("/missing")).status == 503
+        assert http.call_req(http.TestReq.get("/health/live")).status == 200
+        assert seat.gate.inflight() == 0
+    }
+}
+
+test "a probe keeps its method rules and a faulting handler still releases" {
+    let gate = Drain.new(BUDGET_MS)
+    gate.mark_ready()
+    let seat = Work { gate: Drain.share(gate) }
+    defer close_gates(move seat, move gate)
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Held(seat), Serve(single(business())), Shutdown(seat.gate) } {
+        assert http.call_req(http.TestReq.post("/health/live")).status == 404
+        assert http.call_req(http.TestReq.put("/health/ready")).status == 404
+        assert seat.gate.inflight() == 0
+        let failed = http.call_req(http.TestReq.get("/slow"))
+        assert failed.status == 500
+        assert seat.gate.inflight() == 0
+        gate.admit()
+        gate.begin_drain(0)
+        assert http.call_req(http.TestReq.get("/health/ready")).header("Retry-After") == .Some("5")
+        assert gate.leave() == true
+    }
+}
+
+// The property the concurrent rounds rest on: phase and count change under one lock, so a task is
+// refused only once a drain has actually begun, and a task that was accepted always sees itself
+// counted. Every task calls [[Drain.begin_drain]] at the same round and all of them see `Draining`, so
+// the drain lands while other tasks are mid-round rather than after them. Exactly one task may report
+// the quiet moment, because only the release that takes the count to zero can see it.
+test "100 tasks on shared handles account every request exactly once while the drain begins" {
+    let gate = Drain.new(60_000)
+    gate.mark_ready()
+    let start = std.sync.WaitFlag.new()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let handles = Vec.new_linear<std.tasks.Task<DrainTally, std.tasks.NoError>>()
+            for _ in 0..WORKERS {
+                handles.push_linear(fork {
+                    let held = Drain.share(gate)
+                    let tally = DrainTally { accepted: 0, refused: 0, quiet: 0 }
+                    assert start.wait_timeout(DRAIN_START_NS)
+                    loop (r: u64 = 0) {
+                        if r >= DRAIN_ROUNDS { break }
+                        if r == 8 { assert held.begin_drain(r) == .Draining }
+                        match held.admit() {
+                            .Accepted => {
+                                assert held.phase() == .Ready || held.phase() == .Draining
+                                assert held.inflight() >= 1
+                                tally.accepted += 1
+                                if held.leave() { tally.quiet += 1 }
+                            },
+                            .Refused => {
+                                assert held.phase() == .Draining || held.phase() == .Stopped
+                                tally.refused += 1
+                            },
+                        }
+                        continue (r + 1)
+                    }
+                    Drain.release(move held)
+                    move tally
+                })
+            }
+            start.notify_all()
+            let tallies: Vec<DrainTally> = []
+            handles.drain_with { move h => tallies.push(std.tasks.Task.join_ok(move h)) }
+            assert tallies.len() == WORKERS
+            let accepted: u64 = 0
+            let refused: u64 = 0
+            let quiet: u64 = 0
+            for tally in tallies {
+                accepted += tally.accepted
+                refused += tally.refused
+                quiet += tally.quiet
+            }
+            assert accepted + refused == WORKERS * DRAIN_ROUNDS
+            assert accepted > 0
+            assert refused > 0
+            assert quiet <= 1
+        }
+    }
+    assert gate.inflight() == 0
+    assert gate.settle(std.u64.MAX) == .Quiet
+    assert gate.mark_stopped() == .Stopped
+    std.sync.WaitFlag.close(move start)
+    Drain.release(move gate)
+}

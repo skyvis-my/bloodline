@@ -183,6 +183,31 @@ class DocumentTests(unittest.TestCase):
             build(BLOODLINE_DOC, ["bounds", "nonsense"])
 
 
+def variant(name):
+    field = {"type": "integer", "minimum": 1, "maximum": 9}
+    data = {"type": "object", "additionalProperties": False, "required": ["units"], "properties": {"units": field}}
+    return {"type": "object", "additionalProperties": False, "required": ["action", "data"],
+            "properties": {"action": {"type":"string","const":name}, "data":data}}
+
+def example():
+    op = {"x-bloodline-guarded": True, "parameters":[{"name":n,"required":True,"in":"header","schema":{"type":"string"}} for n in ["If-Match","Idempotency-Key"]],
+          "requestBody":{"required":True,"content":{"application/json":{"schema":{"oneOf":[variant("start"),variant("stop")]}}}},
+          "responses":{str(i):{"description":"Response"} for i in [200,403,409,412,413,422,428]}}
+    return {"openapi":"3.1.0","paths":{"/operations":{"post":op}}}
+
+class CommandCases(unittest.TestCase):
+    def test_command_headers_and_variant_bounds(self):
+        rows = cc.build_cases(example())["cases"]
+        by_kind = {row["kind"]: row for row in rows}
+        missing = by_kind["header_if_match_missing"]
+        self.assertEqual(missing["expect"]["status"], 428)
+        self.assertNotIn("if-match", [h["name"].lower() for h in missing["request"]["headers"]])
+        self.assertIn("header_idempotency_missing", by_kind)
+        self.assertEqual({json.loads(row["request"]["body"])["action"] for row in rows
+                          if row["kind"] == "variant_above_maximum"}, {"start", "stop"})
+        self.assertEqual(len(set(row["id"] for row in rows)), len(rows))
+
+
 class DerivedCaseTests(unittest.TestCase):
     def setUp(self):
         self.payload = build(BLOODLINE_DOC)
