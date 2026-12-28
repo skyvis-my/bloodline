@@ -2,6 +2,8 @@
 
 Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination or durable audit store. The optional [process-local quota](sample/quota.blood) requires an application-verified subject. The optional [session guard](FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
 
+See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
+
 ## Decide who can call the feature
 
 Use `guarded<C>` with a guard returning a verified, feature-specific context. Establish identity and check authorization for the requested resource inside your application. Use `guarded_get` for a single yes/no policy without member data. A missing guard argument is a compile error. Use `public_group` only for deliberately public endpoints. Review `blood run sample.inventory.main` whenever you add a route.

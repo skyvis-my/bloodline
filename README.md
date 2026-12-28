@@ -99,6 +99,8 @@ Proxy trust, conditional caching, compression, route metrics, sensitive values, 
 | [Browser sessions](FILES.md#cookies-sessions-and-csrf) | Opt in to signed, host-only cookies and enforce origin and CSRF checks on unsafe requests. |
 | [Logs and traces](SECURITY.md#access-logs-and-traces) | Correlate structured access logs with request IDs and enable sampled OpenTelemetry spans. |
 
+See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
+
 **Security defaults.** Each feature starts with a 64 KiB body limit. Bloodline adds `nosniff` to application responses and `no-store` to protected responses and errors. Your application supplies identity and authorization. See [security boundaries](SECURITY.md) for transport limits and operational requirements.
 
 ## Performance
