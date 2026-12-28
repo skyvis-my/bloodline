@@ -121,19 +121,19 @@ The ratio divides Bloodline’s throughput by each framework’s throughput. The
 
 ### Bloodline vs .NET 11 Minimal API
 
-On the public JSON route, **Native AOT had the highest median throughput and lowest p99 latency**. Bloodline used the least server CPU and memory and served the first response fastest.
+Bloodline led the short JSON test on throughput. .NET JIT had the lowest p99 latency. The HTTP benchmark used Bloodline revision 842b244.
 
 | GET /users/42 | Bloodline | .NET JIT | .NET Native AOT |
 |---|---:|---:|---:|
-| Requests/s | 132,878 | 140,125 | 150,211 |
-| p99 latency (ms) | 7.860 | 1.860 | 0.611 |
-| CPU seconds per million requests | 5.63 | 50.50 | 48.18 |
-| First response (ms) | 4.8 | 134.6 | 29.5 |
-| RSS after load (MiB) | 2.38 | 95.91 | 24.77 |
+| Requests/s | 163,048 | 66,801 | 66,805 |
+| p99 latency (ms) | 11.660 | 9.210 | 14.770 |
+| CPU seconds per million requests | 5.73 | 58.82 | 49.70 |
+| First response (ms) | 8.3 | 115.4 | 46.7 |
+| RSS after load (MiB) | 2.39 | 95.83 | 25.59 |
 
-These are three-run medians with 32 keep-alive connections on a shared Apple M4 Pro. Host load varied. Bloodline ranged from 89,212 to 197,318 requests/s. In a separate 60-second JSON run, Bloodline led at 183,101 requests/s. Compare results within each test.
+Three-run medians on a shared Apple M4 Pro. Other builds and tests ran concurrently. Bloodline ranged from 63,552 to 167,788 requests/s. In one separate 60-second JSON run, Bloodline served 240,903 requests/s, 1.57× Native AOT and 1.67× JIT.
 
-The [full report](bench/net11-matrix/RESULTS.md) covers 87 measurements, including guarded routes, SQLite transactions, large responses and socket errors during connection bursts. [Interactive comparison](https://skyvis-my.github.io/bloodline/net11-chart.html) · [Method and raw data](bench/net11-matrix/README.md)
+The [full report](bench/net11-matrix/native/RESULTS.md) covers 87 measurements, including guarded routes, SQLite transactions, large responses and socket errors during connection bursts. [Interactive comparison](https://skyvis-my.github.io/bloodline/net11-chart.html) · [Method and raw data](bench/net11-matrix/README.md)
 
 ## Developer guide
 
