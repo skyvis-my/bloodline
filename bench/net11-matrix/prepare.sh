@@ -1,6 +1,13 @@
+#!/bin/sh
 set -eu
-mkdir -p "$B/src"
-git -C ../.. archive 842b244d92d763271e2c8b209a661bb34dd1515a | tar -xf - -C "$B/src"
+cd "$(dirname "$0")"
+: "${B:?Set B to the absolute path of a fresh build directory}"
+: "${D:?Set D to the .NET 11 executable}"
+mkdir "$B/src"
+archive="$B/source.tar"
+git -C ../.. archive -o "$archive" 842b244d92d763271e2c8b209a661bb34dd1515a bloodline sample plain workspace.blood package.lock
+tar -xf "$archive" -C "$B/src"
+rm "$archive"
 (
     cd "$B/src"
     blood pkg fetch
@@ -10,5 +17,5 @@ git -C ../.. archive 842b244d92d763271e2c8b209a661bb34dd1515a | tar -xf - -C "$B
 )
 sh extras.sh
 (cd "$B/src" && blood check && blood lint)
-python3 builds.py
+blood run --release build.blood -- builds
 sh more.sh

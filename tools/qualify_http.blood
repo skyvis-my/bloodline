@@ -1,0 +1,797 @@
+// Exercise the real catalog, gateway, and allocation fixture over loopback.
+priv struct CheckFailed {
+    message: str,
+}
+
+priv fn require(ok: bool, message: str) fails { CheckFailed } {
+    if !ok {
+        fail CheckFailed { message: message.clone() }
+    }
+}
+
+priv fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn parse_port(text: str) -> u16 fails { std.Malformed, std.Overflow, CheckFailed } {
+    let port = std.num.parse_u64(text)?
+    require(port > 0 && port <= 65535, "invalid port")?
+    port.to_u16()
+}
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+priv fn reserve() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn free_ports(count: u64) -> Vec<u16> needs { std.sys.Net } fails { std.sys.IoError } {
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer sockets.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let ports: Vec<u16> = []
+    for _ in 0..count {
+        let fd = reserve()?
+        let port = std.sys.Net.local_port(fd) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Net.close_quiet(move fd)
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        sockets.push_linear(move fd)
+        ports.push(port)
+    }
+    ports
+}
+
+priv fn read_socket(fd: std.os.Fd, cap: u64, first_read: bool) -> str
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, CheckFailed } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < cap {
+        let received = std.sys.Net.recv_upto(fd, mut bytes, cap - bytes.len()) catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .WouldBlock {
+                    fail std.sys.IoError { kind, path }
+                }
+                if std.sys.Clock.now() >= deadline {
+                    fail std.sys.IoError { kind: .TimedOut, path: "HTTP response" }
+                }
+                sleep_ms(2)
+                continue
+            }
+        }
+        if received == 0 || first_read {
+            return bytes.to_str()?
+        }
+    }
+    fail CheckFailed { message: "HTTP response exceeded the test read limit" }
+}
+
+priv struct Reply {
+    status: u64,
+    body: str,
+    headers: Map<str, str>,
+}
+
+priv fn request(port: u16, wire: str) -> Reply
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let fd = connect(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, wire)?
+    let raw = read_socket(fd, 1024 * 1024, false)?
+    if raw.is_empty() {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "HTTP response" }
+    }
+    let split = raw.find("\r\n\r\n")?
+    let lines = raw[0..split].clone().split("\r\n")
+    let status_line = lines[0].split(" ")
+    require(status_line.len() >= 2 && status_line[0].starts_with("HTTP/"), "invalid HTTP status line")?
+    let status = std.num.parse_u64(status_line[1])?
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":")?
+        let header = std.text.ascii_lower_str(lines[i][0..colon].clone())
+        let value = lines[i][colon + 1..lines[i].len()].trim()
+        headers.insert(move header, move value)
+    }
+    let body = raw[split + 4..raw.len()].clone()
+    if headers.lookup("content-length") is .Some(length) {
+        require(body.len() == std.num.parse_u64(length)?, "incomplete HTTP response")?
+    }
+    Reply { status, body: move body, headers: move headers }
+}
+
+priv fn call(port: u16, path: str, key: str = "", body: Option<str> = .None) -> Reply
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let method = if body.is_some() { "POST" } else { "GET" }
+    let wire = "$method $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n"
+    if !key.is_empty() {
+        wire.push("X-Api-Key: $key\r\n")
+    }
+    if body is .Some(data) {
+        wire.push("Content-Length: ${data.len()}\r\n\r\n$data")
+    } else {
+        wire.push("\r\n")
+    }
+    request(port, wire)?
+}
+
+priv fn expect_status(reply: Reply, expected: u64) fails { CheckFailed } {
+    require(reply.status == expected, "expected HTTP $expected, received ${reply.status}\n${reply.body}")?
+}
+
+priv fn wait_status(port: u16, path: str, expected: u64, seconds: u64)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        let reply = call(port, path) catch {
+            std.sys.IoError { .. } => {
+                sleep_ms(50)
+                continue
+            }
+            _ => ?
+        }
+        if reply.status == expected {
+            return
+        }
+        sleep_ms(50)
+    }
+    fail CheckFailed { message: "port $port did not return HTTP $expected at $path" }
+}
+
+priv fn launch(binary: str, args: Vec<str>, env: Option<Vec<str>> = .None, cwd: str = "") -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    cmd.args = args.clone()
+    cmd.env = env.clone()
+    cmd.cwd = cwd.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+priv fn terminate(child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? ()
+}
+
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let task = move child
+    if (task.try_wait() ?? .None).is_none() {
+        terminate(task)
+        if (task.wait_within(6_000_000_000) ?? .None).is_none() {
+            task.abort()
+            return
+        }
+    }
+    let _ = task.close_exit() ?? .Unknown
+}
+
+priv fn fixture_env(extra: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if !key.starts_with("BLOODLINE_") {
+            env.push("$key=$value")
+        }
+    }
+    for entry in extra {
+        env.push(entry.clone())
+    }
+    .Some(move env)
+}
+
+priv fn run_command(program: str, args: Vec<str>, cwd: str = "", timeout: u64 = 30) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, CheckFailed } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout * 1_000_000_000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            fail CheckFailed { message: "$program failed\n${output.stdout}${output.stderr}" }
+        }
+        _ => ?
+    }
+    result.stdout.clone()
+}
+
+priv fn key_file(path: str) -> str needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    let hex = "0123456789abcdef"
+    let key = ""
+    for b in std.sys.Random.bytes(32)? {
+        let high = (b / 16).to_u64()
+        let low = (b % 16).to_u64()
+        key.push(hex[high..high + 1])
+        key.push(hex[low..low + 1])
+    }
+    std.sys.write_text(path, key)?
+    key
+}
+
+priv fn check_edge(catalog: str, edge: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed, std.os.Errno } {
+    let ports = free_ports(3)?
+    let port = ports[0]
+    let first = ports[1]
+    let second = ports[2]
+    let temp = std.r#test.TempDir.with_prefix("bloodline-edge")?
+    defer temp.close_quiet()
+    let file = std.path.join(temp.path(), "key")
+    let key = key_file(file)?
+    let worker_a = launch(catalog, ["$first"])?
+    defer stop(move worker_a)
+    let worker_b = launch(catalog, ["$second"])?
+    defer stop(move worker_b)
+    let gateway = launch(edge, [], fixture_env([
+        "BLOODLINE_PORT=$port", "BLOODLINE_WORKERS=$first,$second",
+        "BLOODLINE_TENANT=test", "BLOODLINE_KEY_FILE=$file",
+    ]))?
+    defer stop(move gateway)
+    wait_status(first, "/health/ready", 200, 8)?
+    wait_status(second, "/health/ready", 200, 8)?
+    wait_status(port, "/health/ready", 200, 8)?
+    expect_status(call(port, "/items/42")?, 401)?
+    let found = call(port, "/items/42", key)?
+    expect_status(found, 200)?
+    require(found.body == "{\"id\":42,\"name\":\"Ada\"}", "wrong catalog response")?
+    expect_status(call(port, "/items", key, .Some("{\"name\":\"Ada\"}"))?, 201)?
+    expect_status(call(port, "/items", key, .Some("{\"name\":\"\"}"))?, 422)?
+    terminate(worker_a)
+    sleep_ms(1300)
+    for _ in 0..4 {
+        expect_status(call(port, "/items/42", key)?, 200)?
+    }
+    terminate(worker_b)
+    wait_status(port, "/health/ready", 503, 8)?
+    expect_status(call(port, "/health/live")?, 200)?
+    expect_status(call(port, "/items/42", key)?, 503)?
+    let recovered = launch(catalog, ["$first"])?
+    defer stop(move recovered)
+    wait_status(port, "/health/ready", 200, 8)?
+    expect_status(call(port, "/items/42", key)?, 200)?
+    require(call(port, "/metrics")?.body.contains("bloodline_edge_denied_total 1\n"), "denial counter mismatch")?
+    terminate(gateway)
+    require(gateway.wait_within(6_000_000_000)? == .Some(.Code { code: 0 }), "gateway SIGTERM exit was not zero")?
+    std.sys.Stdio.write_out("Two workers, denial, binding, failover, outage, recovery and SIGTERM passed\n")?
+}
+
+priv fn sign_role(folder: str, role: str, usage: str)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, CheckFailed } {
+    let _ = run_command("openssl", [
+        "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=$role",
+        "-keyout", "$role.key", "-out", "$role.csr",
+    ], folder)?
+    std.sys.write_text(std.path.join(folder, "ext"), "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=$usage\n")?
+    let _ = run_command("openssl", [
+        "x509", "-req", "-in", "$role.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+        "-CAcreateserial", "-out", "$role.crt", "-days", "1", "-extfile", "ext",
+    ], folder)?
+}
+
+priv fn launch_gateway(edge: str, port: u16, worker: u16, address: str, folder: str) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    launch(edge, [], fixture_env([
+        "BLOODLINE_TENANT=test", "BLOODLINE_QUOTA_CA=$folder/ca.crt", "BLOODLINE_QUOTA_URL=https://$address",
+        "BLOODLINE_PORT=$port", "BLOODLINE_WORKERS=$worker", "BLOODLINE_KEY_FILE=$folder/api",
+        "BLOODLINE_QUOTA_KEY=$folder/gateway.key", "BLOODLINE_QUOTA_CERT=$folder/gateway.crt",
+    ]))?
+}
+
+priv fn check_quotas(catalog: str, edge: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed, std.os.Errno } {
+    let temp = std.r#test.TempDir.with_prefix("bloodline-quota")?
+    defer temp.close_quiet()
+    let folder = temp.path()
+    let _ = run_command("openssl", [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Test CA",
+        "-keyout", "ca.key", "-out", "ca.crt", "-days", "1", "-addext", "basicConstraints=critical,CA:TRUE",
+    ], folder)?
+    sign_role(folder, "quota", "serverAuth")?
+    sign_role(folder, "gateway", "clientAuth")?
+    let key = key_file(std.path.join(folder, "api"))?
+    let ports = free_ports(4)?
+    let worker = ports[0]
+    let quota = ports[1]
+    let a = ports[2]
+    let b = ports[3]
+    let address = "127.0.0.1:$quota"
+    let worker_process = launch(catalog, ["$worker"], fixture_env([]))?
+    defer stop(move worker_process)
+    let authority = launch(edge, [], fixture_env([
+        "BLOODLINE_TENANT=test", "BLOODLINE_QUOTA_CA=$folder/ca.crt", "BLOODLINE_QUOTA_LISTEN=$address",
+        "BLOODLINE_PER_SECOND=1", "BLOODLINE_QUOTA_KEY=$folder/quota.key", "BLOODLINE_QUOTA_CERT=$folder/quota.crt",
+    ]))?
+    defer stop(move authority)
+    let first = launch_gateway(edge, a, worker, address, folder)?
+    defer stop(move first)
+    let second = launch_gateway(edge, b, worker, address, folder)?
+    defer stop(move second)
+    wait_status(a, "/health/ready", 200, 10)?
+    wait_status(b, "/health/ready", 200, 10)?
+    expect_status(call(a, "/items/42", key)?, 200)?
+    expect_status(call(b, "/items/42", key)?, 429)?
+    sleep_ms(1050)
+    expect_status(call(b, "/items/42", key)?, 200)?
+    terminate(authority)
+    require(authority.wait_within(5_000_000_000)?.is_some(), "quota authority did not stop")?
+    expect_status(call(a, "/items/42", key)?, 503)?
+    std.sys.Stdio.write_out("Shared mTLS quota, reset and authority loss passed\n")?
+}
+
+priv fn disconnected(kind: std.sys.IoKind) -> bool {
+    kind == .UnexpectedEof || kind == .BrokenPipe || kind == std.sys.io_of(std.os.ECONNRESET, "").kind
+}
+
+priv fn pending_requests(port: u16, limit: u64)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    // Leave one slot for readiness while the other connections hold incomplete heads.
+    let held = Vec.new_linear<std.os.Fd>()
+    defer held.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let partial = "GET /items HTTP/1.1\r\nHost: localhost\r\nX-Pending: ${std.text.repeat("a", 15000)}"
+    for _ in 0..limit - 1 {
+        let fd = connect(port)?
+        std.sys.Net.send(fd, partial) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Net.close_quiet(move fd)
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        held.push_linear(move fd)
+    }
+    expect_status(call(port, "/health/ready")?, 200)?
+    for fd in held {
+        let response = read_socket(fd, 256, true) catch {
+            std.sys.IoError { kind, path } => {
+                if disconnected(kind) {
+                    continue
+                }
+                fail std.sys.IoError { kind, path }
+            }
+            _ => ?
+        }
+        require(response.is_empty() || response.starts_with("HTTP/1.1 408"), "partial head was not reclaimed: $response")?
+    }
+}
+
+priv fn saturated(port: u16, limit: u64)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let held = Vec.new_linear<std.os.Fd>()
+    defer held.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in 0..limit {
+        let fd = connect(port)?
+        held.push_linear(move fd)
+    }
+    let reply = call(port, "/health/ready") catch {
+        std.sys.IoError { kind, path } => {
+            if disconnected(kind) {
+                return
+            }
+            fail std.sys.IoError { kind, path }
+        }
+        _ => ?
+    }
+    expect_status(reply, 503)?
+}
+
+priv fn check_limits(port: u16, limit: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    require(limit > 0, "positive connection limit required")?
+    wait_status(port, "/items/42", 200, 5)?
+    require(call(port, "/items/42")?.body == "{\"id\":42,\"name\":\"Ada\"}", "wrong initial catalog response")?
+    expect_status(request(port, "GET /items/42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 1025\r\n\r\n")?, 413)?
+    let prefix = "GET /items HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+    let long = std.text.repeat("a", 16400)
+    expect_status(request(port, "${prefix}X-Long: $long\r\n\r\n")?, 431)?
+    let many = prefix.clone()
+    for i in 0..65 {
+        many.push("X-$i: a\r\n")
+    }
+    many.push("\r\n")
+    expect_status(request(port, many)?, 431)?
+    let chunk_a = std.text.repeat("x", 512)
+    let chunk_b = std.text.repeat("x", 513)
+    expect_status(request(port, "${prefix}Transfer-Encoding: chunked\r\n\r\n200\r\n$chunk_a\r\n201\r\n$chunk_b\r\n0\r\n\r\n")?, 413)?
+    expect_status(call(port, "/items", "", .Some("{\"name\":\"a\",\"name\":\"b\"}"))?, 422)?
+    pending_requests(port, limit)?
+    saturated(port, limit)?
+    let created = call(port, "/items", "", .Some("{\"name\":\"Lin\"}"))?
+    expect_status(created, 201)?
+    require(created.body == "{\"id\":42,\"name\":\"Lin\"}", "wrong catalog response after saturation")?
+    std.sys.Stdio.write_out("Passed request limits, recovery and saturation at $limit connections\n")?
+}
+
+// Compare reviewed schema objects by member name, independent of key order.
+priv fn same_json(left: std.json.Value, right: std.json.Value) -> bool {
+    if left.kind() != right.kind() || left.len() != right.len() {
+        return false
+    }
+    match left {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if right.get_view(keys[i]) is .Some(value) {
+                    if !same_json(values[i], value) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !(right.at_view(i) is .Some(value) && same_json(items[i], value)) {
+                    return false
+                }
+            }
+            true
+        }
+        .Number { .. } => {
+            if left.as_u64().is_some() && right.as_u64().is_some() {
+                return left.as_u64() == right.as_u64()
+            }
+            if left.as_i64().is_some() && right.as_i64().is_some() {
+                return left.as_i64() == right.as_i64()
+            }
+            left.as_f64() == right.as_f64()
+        }
+        _ => left == right,
+    }
+}
+
+priv fn operations(document: std.json.Value) -> Map<str, std.json.Value> fails { NotFound, CheckFailed } {
+    let result: Map<str, std.json.Value> = Map.new()
+    let paths = document.get("paths")?
+    let .Object { keys, values } = paths else {
+        fail CheckFailed { message: "catalog paths must be an object" }
+    }
+    for i in 0..keys.len() {
+        let .Object { keys: methods, values: descriptions } = values[i] else {
+            fail CheckFailed { message: "catalog methods must be an object" }
+        }
+        for j in 0..methods.len() {
+            result.insert("${methods[j]} ${keys[i]}", descriptions[j].clone())
+        }
+    }
+    result
+}
+
+priv fn check_contract(candidate: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, CheckFailed } {
+    let baseline = operations(std.json.Value.parse(std.sys.Fs.read_text("site/catalog.json")?)?)?
+    let actual = operations(std.json.Value.parse(std.sys.Fs.read_text(candidate)?)?)?
+    let fields = ["x-bloodline-guarded", "x-bloodline-max-body", "parameters", "requestBody", "responses"]
+    let changed = false
+    for key in baseline.keys_view() {
+        let old = baseline.get(key)?
+        if actual.get_view(key) is .Some(new) {
+            for field in fields {
+                if !same_json(old.get(field) ?? std.json.Value.Null, new.get(field) ?? std.json.Value.Null) {
+                    std.sys.Stdio.eprintln("Review changed operation $key")
+                    changed = true
+                    break
+                }
+            }
+        } else {
+            std.sys.Stdio.eprintln("Review removed operation $key")
+            changed = true
+        }
+    }
+    for key in actual.keys_view() {
+        if !baseline.contains(key) {
+            std.sys.Stdio.eprintln("Review added operation $key")
+            changed = true
+        }
+    }
+    require(!changed, "Regenerate site/catalog.json only after reviewing the wire contract")?
+    std.sys.Stdio.write_out("Catalog contract matches ${actual.len()} reviewed operations\n")?
+}
+
+@derive(Copy, std.Json)
+priv struct Sample {
+    elapsed: f64,
+    rate: f64,
+    p99_ms: f64,
+    rss_kib: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct Allocations {
+    allocations: u64,
+    bytes: u64,
+}
+
+priv struct Budget {
+    seconds: u64 = 15,
+    interval: u64 = 5,
+    tolerance: f64 = 0.20,
+    min_rps: f64 = 1000.0,
+    max_p99_ms: f64 = 500.0,
+    max_rss_mib: f64 = 32.0,
+    baseline: Option<str> = .None,
+}
+
+priv fn budget(args: Vec<str>) -> Budget fails { std.Malformed, std.Overflow, CheckFailed } {
+    let options = Budget {}
+    let n: u64 = 3
+    while n < args.len() {
+        require(n + 1 < args.len(), "missing value for ${args[n]}")?
+        let value = args[n + 1]
+        match args[n] {
+            "--seconds" => { options.seconds = std.num.parse_u64(value)? }
+            "--interval" => { options.interval = std.num.parse_u64(value)? }
+            "--tolerance" => { options.tolerance = std.num.parse_f64(value)? }
+            "--min-rps" => { options.min_rps = std.num.parse_f64(value)? }
+            "--max-p99-ms" => { options.max_p99_ms = std.num.parse_f64(value)? }
+            "--max-rss-mib" => { options.max_rss_mib = std.num.parse_f64(value)? }
+            "--baseline" => { options.baseline = .Some(value.clone()) }
+            _ => { fail CheckFailed { message: "unknown option ${args[n]}" } }
+        }
+        n += 2
+    }
+    require(options.seconds > 0 && options.interval > 0, "positive duration required")?
+    require(options.seconds <= std.u64.MAX / 1_000_000_000 && options.interval <= std.u64.MAX / 1_000_000_000 - 15, "duration too large")?
+    require(options.tolerance >= 0.0 && options.tolerance < 1.0, "tolerance must be in [0, 1)")?
+    require(std.f64.is_finite(options.min_rps) && options.min_rps >= 0.0, "invalid throughput budget")?
+    require(std.f64.is_finite(options.max_p99_ms) && options.max_p99_ms >= 0.0, "invalid latency budget")?
+    require(std.f64.is_finite(options.max_rss_mib) && options.max_rss_mib >= 0.0, "invalid memory budget")?
+    options
+}
+
+priv fn assert_unused(port: u16) needs { std.sys.Net } fails { CheckFailed } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => { fail CheckFailed { message: "port $port in use" } }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn allocations(binary: str) -> Allocations
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed, std.json.Bad } {
+    let port: u16 = 18672
+    assert_unused(port)?
+    let worker = launch(binary, [])?
+    defer stop(move worker)
+    wait_status(port, "/users/42", 200, 10)?
+    let name = std.text.repeat("a", 1000)
+    let draft = "{\"name\":\"$name\",\"age\":23}"
+    let expected = std.json.Value.parse(draft)?
+    let result = Allocations { allocations: 0, bytes: 0 }
+    for _ in 0..4 {
+        let reply = call(port, "/users", "", .Some(draft.clone()))?
+        expect_status(reply, 201)?
+        require(same_json(std.json.Value.parse(reply.body)?, expected), "allocation fixture echo mismatch")?
+        let count = std.num.parse_u64(reply.headers.get("x-allocs")?)?
+        let size = std.num.parse_u64(reply.headers.get("x-bytes")?)?
+        require(count > 0 && count <= 2 && size > 0 && size <= 2200, "allocation budget exceeded ($count allocations, $size bytes)")?
+        result.allocations = count
+        result.bytes = size
+    }
+    result
+}
+
+priv fn response_metrics(text: str) -> (f64, f64)
+    fails { std.Malformed, NotFound, CheckFailed } {
+    require(!text.contains("Socket errors") && !text.contains("Non-2xx"), text)?
+    let latency: Option<f64> = .None
+    let rate: Option<f64> = .None
+    for line in text.lines() {
+        let row = line.trim()
+        if row.starts_with("99%") {
+            let value = row[3..row.len()].trim()
+            if value.ends_with("us") {
+                latency = .Some(std.num.parse_f64(value[0..value.len() - 2])? * 0.001)
+            } else if value.ends_with("ms") {
+                latency = .Some(std.num.parse_f64(value[0..value.len() - 2])?)
+            } else if value.ends_with("s") {
+                latency = .Some(std.num.parse_f64(value[0..value.len() - 1])? * 1000.0)
+            }
+        } else if row.starts_with("Requests/sec:") {
+            rate = .Some(std.num.parse_f64(row[13..row.len()].trim())?)
+        }
+    }
+    let .Some(p99) = latency else { fail NotFound {} }
+    let .Some(rps) = rate else { fail NotFound {} }
+    (rps, p99)
+}
+
+priv fn median(xs: Vec<f64>) -> f64 {
+    let sorted = xs.clone()
+    sorted.sort_by { x, y =>
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let middle = sorted.len() / 2
+    if sorted.len() % 2 == 0 {
+        return (sorted[middle - 1] + sorted[middle]) / 2.0
+    }
+    sorted[middle]
+}
+
+priv fn baseline_records(options: Budget) -> Vec<Sample>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, CheckFailed } {
+    let result: Vec<Sample> = []
+    if options.baseline is .Some(path) {
+        let header = true
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            if header {
+                header = false
+                continue
+            }
+            let row = std.json.decode<Sample>(line)?
+            require(row.rate > 0.0 && row.p99_ms > 0.0 && row.rss_kib > 0, "invalid baseline")?
+            result.push(move row)
+        }
+        require(result.len() >= 3, "need at least three baseline intervals")?
+        let drift = result[0].elapsed - options.interval.to_f64()
+        require(drift > -1.0 && drift < 1.0, "mismatched intervals")?
+    }
+    result
+}
+
+priv fn compare(label: str, before: f64, after: f64, tolerance: f64, higher_is_better: bool = false)
+    needs { std.sys.Stdio } fails { std.sys.IoError, CheckFailed } {
+    let difference = if higher_is_better { before - after } else { after - before }
+    let regression = difference / before
+    std.sys.Stdio.write_out("$label $before -> $after\n")?
+    require(regression <= tolerance, "$label regression ${regression * 100.0}%")?
+}
+
+priv fn exercise(catalog: str, alloc: str, output: str, options: Budget)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed, std.json.Bad } {
+    let baseline = baseline_records(options)?
+    let log = std.sys.Fs.open(output, .CreateNew)?
+    defer { std.sys.Fs.close(move log) ?? () }
+    let fixture = allocations(alloc)?
+    std.sys.Fs.write_all(log, "${std.json.encode(fixture)}\n")?
+    let port = free_ports(1)?[0]
+    let worker = launch(catalog, ["$port"])?
+    defer stop(move worker)
+    wait_status(port, "/items/42", 200, 10)?
+    let start = std.sys.Clock.now()
+    let duration = options.seconds * 1_000_000_000
+    let rates: Vec<f64> = []
+    let tails: Vec<f64> = []
+    let memory: Vec<f64> = []
+    let elapsed: f64 = 0.0
+    while true {
+        let spent = std.sys.Clock.now() - start
+        if spent >= duration {
+            break
+        }
+        let remaining = std.f64.ceil((duration - spent).to_f64() / 1_000_000_000.0).to_u64()
+        let seconds = std.num.min(options.interval, remaining)
+        let raw = run_command("wrk", ["-t2", "-c32", "-d${seconds}s", "--latency", "http://127.0.0.1:$port/items/42"], "", seconds + 15)?
+        let (rate, p99_ms) = response_metrics(raw)?
+        let probe = call(port, "/items/42")?
+        expect_status(probe, 200)?
+        require(same_json(std.json.Value.parse(probe.body)?, std.json.Value.parse("{\"id\":42,\"name\":\"Ada\"}")?), "catalog probe failed")?
+        let rss = run_command("ps", ["-o", "rss=", "-p", "${worker.pid()}"])?
+        let rss_kib = std.num.parse_u64(rss.trim())?
+        elapsed = (std.sys.Clock.now() - start).to_f64() / 1_000_000_000.0
+        let row = Sample { elapsed, rate, p99_ms, rss_kib }
+        std.sys.Fs.write_all(log, "${std.json.encode(row)}\n")?
+        rates.push(rate)
+        tails.push(p99_ms)
+        memory.push(rss_kib.to_f64())
+    }
+    require(!rates.is_empty(), "no load intervals completed")?
+    require(median(rates) >= options.min_rps, "throughput below budget")?
+    for i in 0..rates.len() {
+        require(tails[i] <= options.max_p99_ms, "p99 above budget")?
+        require(memory[i] <= options.max_rss_mib * 1024.0, "RSS above budget")?
+    }
+    if !baseline.is_empty() {
+        require(baseline.len() == rates.len(), "mismatched run lengths")?
+        compare("rate", median(baseline.map { row => row.rate }), median(rates), options.tolerance, true)?
+        compare("p99_ms", median(baseline.map { row => row.p99_ms }), median(tails), options.tolerance)?
+        compare("rss_kib", median(baseline.map { row => row.rss_kib.to_f64() }), median(memory), options.tolerance)?
+    }
+    std.sys.Stdio.write_out("Passed ${rates.len()} intervals over ${elapsed}s\n")?
+}
+
+priv fn wait_item(port: u16, name: str, mut process: std.sys.IoChild)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let until = std.sys.Clock.now() + 45_000_000_000
+    let expected = "{\"id\":42,\"name\":\"$name\"}"
+    while std.sys.Clock.now() < until {
+        require(process.try_wait()?.is_none(), "reload process exited before returning $name")?
+        let reply = call(port, "/items/42") catch {
+            std.sys.IoError { .. } => {
+                sleep_ms(100)
+                continue
+            }
+            _ => ?
+        }
+        if reply.status == 200 && reply.body == expected {
+            return
+        }
+        sleep_ms(100)
+    }
+    fail CheckFailed { message: "reload process ${process.pid()} never returned $name" }
+}
+
+priv fn check_reload(watcher: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed } {
+    let temp = std.r#test.TempDir.with_prefix("bloodline-reload-test")?
+    defer temp.close_quiet()
+    let root = temp.path()
+    let _ = run_command("cp", ["-R", "bloodline", "sample", "plain", "workspace.blood", "package.lock", root.clone()])?
+    let _ = run_command("blood", ["pkg", "fetch"], root, 60)?
+    let port = free_ports(1)?[0]
+    let process = launch("blood", ["run", watcher.clone(), "--", "--port", "$port"], .None, root)?
+    defer stop(move process)
+    wait_item(port, "Ada", mut process)?
+    let path = std.path.join(root, "sample/catalog.blood")
+    let original = std.sys.Fs.read_text(path)?
+    std.sys.write_text(path, "$original\nnot valid Blood\n")?
+    sleep_ms(2000)
+    wait_item(port, "Ada", mut process)?
+    let edited = original.replace("\"Ada\"", "\"Eve\"")
+    require(edited != original, "missing catalog sentinel for the reload check")?
+    std.sys.write_text(path, edited)?
+    wait_item(port, "Eve", mut process)?
+    terminate(process)
+    require(process.wait_within(20_000_000_000)? == .Some(.Code { code: 0 }), "reload supervisor did not shut down cleanly")?
+    assert_unused(port)?
+    std.sys.Stdio.write_out("Working response retained across failed build and replaced after edit\n")?
+}
+
+priv fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, CheckFailed, std.os.Errno, std.json.Bad } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.write_out(
+            "Usage: qualify_http CATALOG ALLOCATIONS OUTPUT [--seconds N] [--interval N]\n       [--baseline FILE] [--tolerance FRACTION] [--min-rps N] [--max-p99-ms N] [--max-rss-mib N]\n       qualify_http limits [PORT [LIMIT]] | edge CATALOG EDGE | quotas CATALOG EDGE\n       qualify_http contract OPENAPI | reload WATCHER\n"
+        )?
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    if args.len() >= 1 && args[0] == "limits" {
+        require(args.len() <= 3, "expected limits [PORT [LIMIT]]")?
+        check_limits(parse_port(args.get_cloned(1) ?? "18670")?, std.num.parse_u64(args.get_cloned(2) ?? "512")?)?
+    } else if args.len() == 3 && args[0] == "edge" {
+        check_edge(args[1], args[2])?
+    } else if args.len() == 3 && args[0] == "quotas" {
+        check_quotas(args[1], args[2])?
+    } else if args.len() == 2 && args[0] == "reload" {
+        check_reload(args[1])?
+    } else if args.len() == 2 && args[0] == "contract" {
+        check_contract(args[1])?
+    } else if args.len() >= 3 {
+        exercise(args[0], args[1], args[2], budget(args)?)?
+    } else {
+        std.sys.Stdio.eprintln("Expected CATALOG ALLOCATIONS OUTPUT. See --help.")
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound, std.os.Errno, std.json.Bad } {
+    provide { std.sys.Host } {
+        dispatch(std.os.args()) catch {
+            CheckFailed { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+            _ => ?
+        }
+    }
+}

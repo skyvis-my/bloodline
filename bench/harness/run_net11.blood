@@ -1,0 +1,91 @@
+namespace bench_harness.run
+
+priv fn readiness(out: str, server: Server, c: Case, started: u64, budget: u64, poll_ms: i64, mut child: std.sys.IoChild) -> f64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    while child.try_wait()?.is_none() && std.sys.Clock.now() - started <= budget {
+        if request(out, server, c)?.is_some() {
+            return (std.sys.Clock.now() - started).to_f64() / 1000000.0
+        }
+        std.sys.Clock.sleep(std.time.millis(poll_ms))
+    }
+    fail .Invalid { message: "${server.name} failed startup (see ${server.name}.log when enabled)" }
+}
+
+@derive(std.Json)
+priv struct NetRun {
+    loadavg: Vec<f64>,
+    name: str,
+    path: str,
+    r#round: u64,
+    ready_ms: f64,
+    rss_kib: u64,
+    warm: str,
+    raw: str,
+}
+
+priv fn net_requests(route: u64) -> Vec<Case> {
+    if route == 0 { return [Case { path: "/", expected: "Hello, World!", net: true }] }
+    if route == 1 {
+        return [
+            Case { path: "/users/42", expected: "{\"id\":42,\"name\":\"Ada\"}", net: true },
+            Case { path: "/users/43", status: 404, expected: "{\"error\":\"missing\"}", net: true },
+        ]
+    }
+    let member: Map<str, str> = Map.new()
+    member.insert("x-demo-role", "member")
+    let guest: Map<str, str> = Map.new()
+    guest.insert("x-demo-role", "guest")
+    [
+        Case { path: "/orders/42", headers: member.clone(), expected: "{\"id\":42}", net: true },
+        Case { path: "/orders/42", status: 403, expected: "{\"error\":\"denied\"}", net: true },
+        Case { path: "/orders/43", headers: member.clone(), status: 404, expected: "{\"error\":\"missing\"}", net: true },
+        Case { path: "/orders/43", headers: guest.clone(), status: 403, expected: "{\"error\":\"denied\"}", net: true },
+    ]
+}
+
+priv fn net_round(out: str, name: str, route: u64, trial: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let orders = route == 2
+    let port: u16 = if orders { 18485 } else { 18090 }
+    if occupation(port) { fail .Invalid { message: "Port $port is busy" } }
+    let server = if name == "bloodline" {
+        let program = if orders { "bin/net11-orders" } else { "bin/net11-bloodline" }
+        Server { name: name.clone(), port, program }
+    } else {
+        let program = std.sys.Env.var("DOTNET") ?? "dotnet"
+        let mode = if orders { "orders" } else { "public" }
+        Server { name: name.clone(), port, program, args: ["bench/net11/bin/Release/net11.0/Minimal.dll", mode] }
+    }
+    let cases = net_requests(route)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .File { path: std.path.join(out, "$name.log"), append: true }
+    options.stderr = .MergeStdout
+    let loadavg = load_average()?
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(process(server.program, server.args), options)?
+    let pid = child.pid()
+    defer { stop_server(move child) }
+    let ready_ms = readiness(out, server, cases[0], started, 15000000000, 2, mut child)?
+    for c in cases { checked(out, server, c)? }
+    if trial == 0 {
+        log("$name ${cases[0].path} passed ${cases.len()}")?
+        return
+    }
+    let job = Job { server: 0, route, connections: 32 }
+    let warm = measure(server, cases[0], pid, job, trial, 3, 2)?
+    let time = measure(server, cases[0], pid, job, trial, 5, 2)?
+    let rss = std.sys.Process.run_status(process("ps", ["-o", "rss=", "-p", "$pid"], 2000000000))?
+    for c in cases { checked(out, server, c)? }
+    append(out, "runs.jsonl", std.json.encode(NetRun {
+        loadavg, name: name.clone(), path: cases[0].path.clone(), r#round: trial, ready_ms,
+        rss_kib: std.num.parse_u64(rss.stdout.trim())?, warm: warm.raw, raw: time.raw,
+    }))?
+}
+
+priv fn net11(out: str, check: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let rounds: u64 = if check { 1 } else { 5 }
+    for trial in 0..rounds {
+        let names: Vec<str> = if trial % 2 == 0 { ["dotnet", "bloodline"] } else { ["bloodline", "dotnet"] }
+        for route in 0..3 {
+            for name in names { net_round(out, name, route, trial)? }
+        }
+    }
+}

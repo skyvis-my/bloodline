@@ -1,0 +1,152 @@
+priv const SCRIPT: str = "tools/policy.blood"
+
+priv fn invoke(arguments: Vec<str>, input: str, expected: u8) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let command = std.sys.command("blood")
+    command.timeout_ns = 60_000_000_000
+    std.sys.arg(mut command, "run")
+    std.sys.arg(mut command, std.path.join(root, SCRIPT))
+    std.sys.arg(mut command, "--")
+    for argument in arguments { std.sys.arg(mut command, argument) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let written: Option<()> = try child.write_all(input)
+    if written.is_none() {
+        std.sys.IoChild.abort(move child)
+        assert false
+        return std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    }
+    let output = std.sys.IoChild.close(move child)?
+    if output.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("Expected exit $expected for ${std.text.join(arguments, " ")}\n${output.stderr}\n${output.stdout}")
+        assert false
+    }
+    output
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn item(value: std.json.Value, index: u64) -> std.json.Value { value.at(index) ?? .Null }
+priv fn text(value: std.json.Value, key: str) -> str { field(value, key).as_str() ?? "" }
+priv fn count(value: std.json.Value, key: str) -> u64 { field(value, key).as_u64() ?? std.u64.MAX }
+
+priv const CLEAN: str = r#"
+{"openapi":"3.1.0","paths":{"/orders/{id}":{"post":{"x-bloodline-guarded":true}},"/health":{"get":{"x-bloodline-guarded":false},"summary":"read","description":"d","servers":[],"parameters":[],"x-custom":{}}}}
+"#
+
+priv fn diagnostics(allow: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    std.sys.write_text(allow, "# reviewed\n\n  get /health  \nGET /missing\nPOST /guarded\nGET /ambiguous\nGET /health\nFETCH /health\nGET health\nOnlyOne\nGET /x extra\n")?
+    let input = r#"
+{"openapi":"3.1.0","paths":{
+  "/health":{"get":{"x-bloodline-guarded":false},"delete":{"x-bloodline-guarded":false}},
+  "/admin":{"get":{"x-bloodline-guarded":false}},
+  "/guarded":{"post":{"x-bloodline-guarded":true}},
+  "/ambiguous":{"get":{},"post":{"x-bloodline-guarded":"false"},"put":{"x-bloodline-guarded":1},"patch":{"x-bloodline-guarded":0},"delete":{"x-bloodline-guarded":null},"head":{"x-bloodline-guarded":[true]},"options":"nope"},
+  "/shape":"oops",
+  "/unknown":{"foo":{}},
+  "no-slash":{"get":{}}
+}}
+"#
+    let out = invoke(["--allowlist", allow.clone(), "--openapi", "-", "--indent", "0"], input, 1)?
+    assert out.stdout.trim().lines().len() == 1
+    let result = std.json.Value.parse(out.stdout)?
+    assert text(result, "schema") == "bloodline-policy/1"
+    assert field(result, "ok").as_bool() == .Some(false)
+    assert text(field(result, "sources"), "openapi") == "<stdin>"
+    let counts = field(result, "counts")
+    assert count(counts, "public") == 3
+    assert count(counts, "guarded") == 1
+    assert count(counts, "ambiguous_metadata") == 7
+    assert count(counts, "allowlist_entries") == 4
+    assert count(counts, "operations") == 4
+    assert count(counts, "paths") == 5
+    let by_code = field(counts, "by_code")
+    assert count(by_code, "access_metadata") == 7
+    assert count(by_code, "openapi_structure") == 3
+    assert count(by_code, "allowlist_invalid") == 5
+    assert count(by_code, "public_unlisted") == 1
+    assert count(by_code, "method_drift") == 1
+    assert count(by_code, "stale_exception") == 2
+    let findings = field(result, "findings")
+    assert findings.len() == count(counts, "total_findings")
+    for i in 0..findings.len() {
+        let finding = item(findings, i)
+        let code = text(finding, "code")
+        if i > 0 {
+            let previous = item(findings, i - 1)
+            let prior = text(previous, "code")
+            assert prior <= code
+            if prior == code { assert text(previous, "path") <= text(finding, "path") }
+        }
+        if code == "stale_exception" && text(finding, "path") == "/guarded" {
+            assert field(finding, "guarded").as_bool() == .Some(true)
+            assert text(finding, "detail").contains("guarded")
+        }
+    }
+    let rows = field(result, "operations")
+    let statuses: Map<str, str> = Map.new()
+    for i in 0..rows.len() {
+        let row = item(rows, i)
+        let path = text(row, "path")
+        if i > 0 { assert text(item(rows, i - 1), "path") <= path }
+        statuses.insert("$path ${text(row, "method")}", text(row, "status"))
+        if path == "/ambiguous" && text(row, "method") == "GET" {
+            assert field(row, "reviewed").as_bool() == .Some(true)
+        }
+    }
+    assert statuses.lookup("/health GET") == .Some("reviewed-public")
+    assert statuses.lookup("/health DELETE") == .Some("method-drift")
+    assert statuses.lookup("/guarded POST") == .Some("guarded-stale")
+    assert statuses.lookup("/admin GET") == .Some("public-unlisted")
+    assert statuses.lookup("/ambiguous GET") == .Some("ambiguous")
+    assert statuses.lookup("/missing GET") == .Some("stale-exception")
+    for detail in ["duplicate of line 3", "unknown method 'FETCH'", "path must start with '/'", "found 1 field(s)", "found 3 field(s)"] {
+        assert out.stdout.contains(detail)
+    }
+}
+
+priv fn usage_and_structure(allow: str, api: str, absent: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.write_text(allow, "")?
+    for input in [r"[]", r"{}", r#"{"paths":[]}"#, "{not json"] {
+        let status: u8 = if input == "{not json" { 2 } else { 1 }
+        let out = invoke(["--allowlist", allow.clone()], input, status)?
+        let report = std.json.Value.parse(out.stdout)?
+        if status == 2 {
+            assert text(field(report, "error"), "kind") == "usage"
+        } else {
+            assert text(item(field(report, "findings"), 0), "code") == "openapi_structure"
+        }
+    }
+    let out = invoke(["--allowlist", absent.clone(), "--openapi", api.clone()], "", 2)?
+    assert out.stdout.contains("cannot read allowlist")
+    let out = invoke(["--allowlist", allow.clone(), "--openapi", absent.clone()], "", 2)?
+    assert out.stdout.contains("cannot read openapi")
+    let _ = invoke(["--openapi", "-"], "", 2)?
+    let empty = invoke(["--allowlist", allow.clone()], r#"{"paths":{}}"#, 0)?
+    assert count(field(std.json.Value.parse(empty.stdout)?, "counts"), "operations") == 0
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-policy-")?
+        defer temp.close_quiet()
+        let allow = temp.join("allow.txt")?
+        let api = temp.join("api.json")?
+        let absent = temp.join("absent.txt")?
+        std.sys.write_text(api, CLEAN)?
+        std.sys.write_text(allow, "get /health\n")?
+        let good = invoke(["--openapi", api.clone(), "--allowlist", allow.clone()], "", 0)?
+        let parsed = std.json.Value.parse(good.stdout)?
+        assert field(parsed, "ok").as_bool() == .Some(true)
+        assert count(field(parsed, "counts"), "public") == 1
+        assert count(field(parsed, "counts"), "guarded") == 1
+        assert field(parsed, "findings").len() == 0
+        let report = invoke(["--openapi", api.clone(), "--allowlist", allow.clone(), "--format", "text"], "", 0)?
+        assert report.stdout.contains("bloodline-policy: PASS\n")
+        assert report.stdout.contains("reviewed entries\nno findings")
+        diagnostics(allow)?
+        usage_and_structure(allow, api, absent)?
+        std.sys.Stdio.write_out("bloodline policy tests passed\n")?
+    }
+}

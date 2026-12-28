@@ -1,0 +1,108 @@
+// CLI integration coverage using a fake compiler and an isolated workspace.
+priv const COMPILER: str = """
+#!/bin/sh
+if [ "$1" = --version ]; then
+    echo "blood 0.0.24 (store vintage #fake)"
+    exit 0
+fi
+[ "$1" = build ] && [ "$3" = --release ] && [ "$4" = -o ] || exit 64
+case "$2" in
+    broken) echo "error: no such entry" >&2; exit 10 ;;
+    silent) exit 0 ;;
+esac
+head -c 4096 /dev/zero > "$5"
+"""
+priv struct TestFailure { message: str }
+
+priv fn require(value: bool, message: str) fails { TestFailure } {
+    if !value { fail TestFailure { message: message.clone() } }
+}
+
+priv fn call(script: str, cwd: str, args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["blood", "run", script.clone(), "--"]
+    for arg in args { argv.push(arg.clone()) }
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    std.sys.in_dir(mut command, cwd)
+    std.sys.run_bytes(command, 1_048_576)?
+}
+
+priv fn check(root: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError, std.json.Bad } {
+    let ws = "$root/ws"
+    std.sys.Fs.make_dir_all("$ws/api/bin")?
+    std.sys.Fs.make_dir_all("$ws/bloodline")?
+    std.sys.write_text("$ws/workspace.blood", "Workspace { toolchain: \"0.0.25\", members: [\"bloodline\", \"api\"] }")?
+    std.sys.write_text("$ws/api/package.blood", "Package { name: \"api\", entry: \"api.server\" }")?
+    for file in ["addon_sensitive.blood", "addon_sensitive_tests.blood", "addon_receipts.blood", "addon_unknown.blood"] {
+        std.sys.write_text("$ws/bloodline/$file", "")?
+    }
+    let compiler = "$root/blood"
+    std.sys.write_text(compiler, COMPILER)?
+    let chmod: Vec<str> = ["chmod", "+x", compiler.clone()]
+    let mode = std.sys.run_bytes(std.sys.argv_command(chmod), 4096)?
+    require(mode.status == (.Code { code: 0 }), "make test compiler executable")?
+
+    let got = call(script, "$ws/api", ["--blood", compiler.clone(), "--json", "--indent", "0"])?
+    require(got.status == (.Code { code: 0 }), std.text.from_utf8(got.stderr) ?? "first measurement failed")?
+    let report = std.json.Cursor.new(got.stdout)
+    require(report.field("schema")?.as_str()? == "bloodline-size/1", "schema")?
+    require(report.field("workspace")?.as_str()? == "..", "workspace relative to invocation")?
+    require(report.field("entry")?.as_str()? == "api.server", "entry from app manifest")?
+    require(report.field("release")?.as_bool()?, "release mode")?
+    let binary = report.field("binary")?
+    require(binary.field("bytes")?.as_u64()? == 4096, "binary size")?
+    require(binary.field("sha256")?.as_str()? == "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7", "binary SHA-256")?
+    require(!(std.sys.Fs.exists(binary.field("path")?.as_str()?)?), "temporary binary removed")?
+    let chain = report.field("toolchain")?
+    require(chain.field("active")?.as_str()? == "0.0.24" && !(chain.field("matches")?.as_bool()?), "toolchain mismatch")?
+    let addons = report.field("addons")?
+    require(addons.field("installed")?.index(0)?.as_str()? == "sensitive", "complete add-on")?
+    require(addons.field("incomplete")?.index(0)?.as_str()? == "receipts", "partial add-on")?
+    require(addons.field("unattributed")?.index(0)?.as_str()? == "addon_unknown.blood", "stray add-on")?
+    require(report.field("threshold")?.field("status")?.as_str()? == "unset", "unset threshold")?
+
+    let over = call(script, ws, ["--blood", compiler.clone(), "--json", "--max-bytes", "1024", "--binary", "api/bin/server"])?
+    require(over.status == (.Code { code: 1 }), "over budget returns 1")?
+    let doc = std.json.Cursor.new(over.stdout)
+    require(doc.field("threshold")?.field("over_bytes")?.as_u64()? == 3072, "overage")?
+    require(doc.field("binary")?.field("path")?.as_str()? == "api/bin/server", "named output relative to workspace")?
+    require(std.sys.Fs.exists("$ws/api/bin/server")?, "named output kept")?
+
+    let text = call(script, ws, ["--blood", compiler.clone(), "--max-bytes", "4096"])?
+    let summary = std.text.from_utf8(text.stdout) ?? ""
+    require(text.status == (.Code { code: 0 }) && summary.contains("PASS") && summary.contains("4.00 KiB") && summary.contains("partial add-ons"), "passing text summary")?
+
+    let cases = [
+        (["--entry", "broken"], "no such entry"),
+        (["--entry", "silent"], "wrote no artifact"),
+        (["--binary", "missing/server"], "cannot write the artifact"),
+        (["--max-bytes", "-1"], "negative"),
+        (["--blood", "$root/absent"], "could not run"),
+        (["--workspace", root.clone()], "workspace.blood"),
+    ]
+    for pair in cases {
+        let (specific, expected) = pair
+        let args: Vec<str> = ["--blood", compiler.clone(), "--json"]
+        for arg in specific { args.push(arg.clone()) }
+        let failed = call(script, ws, args)?
+        require(failed.status == (.Code { code: 2 }), expected)?
+        let failure = std.json.Cursor.new(failed.stdout)
+        require(!(failure.field("ok")?.as_bool()?) && failure.field("error")?.as_str()?.contains(expected), expected)?
+        require(failed.stderr.is_empty(), "JSON error stays on stdout")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let checkout = std.sys.Env.var("BLOODLINE_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+        let scratch = std.r#test.TempDir.with_prefix("bloodline-size-test-") catch { std.sys.IoError { .. } => return 1 }
+        defer { std.r#test.TempDir.close_quiet(move scratch) }
+        check(scratch.path(), "$checkout/tools/size.blood") catch {
+            TestFailure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid size report"); return 1 },
+        }
+        std.sys.Stdio.eprintln("size checks passed")
+        0
+    }
+}

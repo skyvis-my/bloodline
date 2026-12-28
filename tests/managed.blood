@@ -1,0 +1,93 @@
+priv fn connect(port: u16, wait_ms: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    loop {
+        let result = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))
+        match move result { .Ok(fd) => return move fd, .Err(_) => {} }
+        if std.sys.Clock.now() >= deadline { fail std.sys.io_of(std.os.ETIMEDOUT, "managed listener") }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+    }
+}
+
+priv fn request(path: str, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let fd = connect(18643, 10000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, wire)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let response = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 3000000000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || response.len() > 16384 {
+            fail std.sys.io_of(std.os.ETIMEDOUT, path)
+        }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { continue }
+        if std.sys.Net.recv_upto(fd, mut response, 4096)? == 0 { break }
+    }
+    let raw = response.to_str()?
+    let body_start = (raw.find("\r\n\r\n") ?? raw.len()) + 4
+    if !raw.starts_with("HTTP/1.1 200 ") || body_start > raw.len() || raw[body_start..] != expected {
+        fail std.sys.io_of(std.os.EINVAL, path)
+    }
+}
+
+priv fn verify(binary: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    match move (try connect(18643, 0)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.io_of(std.os.EADDRINUSE, "managed port 18643")
+        },
+        .Err(_) => {},
+    }
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 20000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    request("/health/startup", "started")?
+    request("/health/live", "live")?
+    request("/health/ready", "ready")?
+    request("/", "hello")?
+    std.sys.Process.kill(child.pid().to_u64(), 15)?
+    let outcome = child.wait_within(4000000000)?
+    if outcome != .Some(std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.io_of(std.os.EINVAL, "managed exit after SIGTERM")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: managed.blood <managed binary>")
+            return 1
+        }
+        verify(args[0]) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("managed listener failed at $path (${std.text.show(kind)})")
+                return 1
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("could not send SIGTERM to managed listener")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("managed listener returned invalid UTF-8")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out("managed listener probes and SIGTERM passed\n") ?? ()
+        0
+    }
+}

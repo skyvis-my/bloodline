@@ -4,21 +4,23 @@ Use the [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editio
 
 ## Local verification on 28 December 2026
 
-Blood 0.0.25 on macOS arm64, tested at [`317b5bb`](https://github.com/skyvis-my/bloodline/commit/317b5bb). The workspace runs the shared library tests once. The generated starter runs its API tests and the add-on workspace runs the tests declared by its installed modules. Each workspace still has separate compilation and release checks.
+Blood 0.0.25 on macOS arm64, using the native tooling migration. The workspace runs the shared library tests once. The generated starter runs its API tests and the add-on workspace runs the tests declared by its installed modules. Each workspace still has separate compilation and release checks.
 
 | Check | Result |
 |---|---|
-| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 480/480 workspace tests and 3/3 starter tests passed. All five invalid programs were rejected as expected. |
-| Optional modules | 53/53 add-on tests passed. Core and unused-add-on release binaries were byte-identical at 1,199,891 bytes each on this host. |
+| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 481/481 workspace tests and 3/3 starter tests passed. All five invalid programs were rejected as expected. |
+| Optional modules | 53/53 add-on tests passed. Core and unused-add-on release binaries were byte-identical at 1,216,499 bytes each on this host. |
 | [Generated contract cases](peers/generated.jsonl) | 27/27 passed, including authorization before validation |
 | [HTTP comparison](#ten-peer-frameworks) | 297/297 shared checks and 4/4 Bloodline-specific checks passed. The other 40 observations are informational. |
-| Advisory review | Three review tests passed and the live feed matched all seven reviewed records. |
-| `sh tests/tools.sh` | CLI, generator, slice and schema checks passed, including 14 loopback OTLP cases. |
-| `python3 site/check.py` | 459 local links and resources checked. |
+| Advisory review | The native review self-check passed and the live feed matched all seven reviewed records. |
+| `sh tests/tools.sh` | CLI, generator, slice and schema checks passed, including live OTLP forwarding, retries and shutdown flushing. |
+| `blood run site/check.blood` | 459 local links and resources checked. |
 
 ### Catalog qualification
 
-The latest [shared-host run](catalog-shared.jsonl) passed all three five-second intervals, including response, allocation, memory and latency checks. With 32 connections and two wrk threads, the median was 32,184 requests/s, the highest interval p99 was 147.33 ms and the highest sampled RSS was 1,904 KiB. Other builds and tests ran concurrently. The [host snapshot](peers/env.jsonl) recorded a one-minute load average of 35.38 on 14 logical CPUs. These runs cannot isolate the effect of the listener changes. See [container capacity tests](../OPERATIONS.md) for separate saturation and recovery results.
+The native qualification suite passed locally with Go 1.27.5. In an isolated Linux arm64 VM the container recovered after saturation at both 512 connections under 32 MiB and 1,024 connections under 64 MiB. The pressure check reduced admission from eight to four to zero, kept the existing connection usable and recovered when pressure cleared.
+
+The earlier [shared-host run](catalog-shared.jsonl) passed all three five-second intervals, including response, allocation, memory and latency checks. With 32 connections and two wrk threads, the median was 32,184 requests/s, the highest interval p99 was 147.33 ms and the highest sampled RSS was 1,904 KiB. Other builds and tests ran concurrently. The [host snapshot](peers/legacy/env.jsonl) recorded a one-minute load average of 35.38 on 14 logical CPUs. These runs cannot isolate the effect of the listener changes. See [container capacity tests](../OPERATIONS.md) for separate saturation and recovery results.
 
 The sample release linked only to libSystem on this host. With an empty executable search path it served `GET /users/42` with 200 and `GET /orders/42` without credentials with 403.
 
@@ -38,33 +40,32 @@ After the [test port change](https://github.com/skyvis-my/bloodline/commit/f5d66
 | API6 Sensitive flows | [Quota](../bloodline/protection_tests.blood) and [replay](../bloodline/replay_tests.blood) primitives | Define business limits and coordinate across instances with durable state |
 | API7 Server-side request forgery | [Trace propagation](../bloodline/propagation_tests.blood) restricts trace headers only | Restrict outbound destinations, DNS, redirects and network access separately |
 | API8 Configuration | [Strict registration](../bloodline/strict_tests.blood) checks public declarations, body caps, documentation and writes | Select strict registration and enforce edge protections on transport failures |
-| API9 Inventory | [Schema metadata](../bloodline/schema_metadata_tests.blood) and [policy tests](../tests/policy_test.py) | Compare deployed routes, independently exposed probes and retired versions against reviewed inventory |
+| API9 Inventory | [Schema metadata](../bloodline/schema_metadata_tests.blood) and [policy tests](../tests/policy_test.blood) | Compare deployed routes, independently exposed probes and retired versions against reviewed inventory |
 | API10 Upstream data | Typed contracts can validate declared data | Validate upstream responses, bound time and size, authenticate providers and handle outages |
 
-For the web Top 10, these also address parts of A01, A02, A06, A07 and A10. The dependency review below contributes to A03 and A08. A04 still requires reviewed cryptography and transport configuration. For A05, typed inputs still require parameterized queries and context-specific output encoding. A09 requires enabled logging, a monitored sink, retention and alerting. See [operational defaults](../SECURITY.md) and [OTLP tests](../tests/otlp_test.py).
+For the web Top 10, these also address parts of A01, A02, A06, A07 and A10. The dependency review below contributes to A03 and A08. A04 still requires reviewed cryptography and transport configuration. For A05, typed inputs still require parameterized queries and context-specific output encoding. A09 requires enabled logging, a monitored sink, retention and alerting. See [operational defaults](../SECURITY.md) and [OTLP tests](../tests/otlp_test.blood).
 
 ## Ten peer frameworks
 
-The [testing references](../bench/dx/features/CONTRACTS.md) explain the scenarios adapted from Hono, Elysia, Express, Fastify, Koa, Django, FastAPI, Flask, Litestar and Starlette. This is the existing comparison group, not a popularity or security ranking. The fixtures use synthetic identities on loopback. They test response behavior and cannot establish the quality of real authentication.
+The [current comparison](../bench/dx/features/CONTRACTS.md) runs the same HTTP scenarios against Bloodline and ten JavaScript peers. The [original testing references](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/CONTRACTS.md) document the earlier cohort that informed the cases. The fixtures use synthetic identities on loopback. They test response behavior and cannot establish the quality of real authentication.
 
-On 28 December 2026, all eleven applications passed 27 shared cases. Bloodline also passed all four policy-specific assertions, including rejecting JSON with missing or incorrect media type. The ten peers' four additional outcomes are observations. The [341 response records](peers/contracts.jsonl) record status, JSON agreement, content type, Allow and protective headers. The [environment](peers/env.jsonl) records tool versions. Use the [fixture setup](../bench/dx/features/README.md) before rerunning.
+On 28 December 2026, all eleven applications passed 27 shared cases. Bloodline also passed all four policy-specific assertions, including rejecting JSON with missing or incorrect media type. The ten peers' four additional outcomes are observations. The [341 response records](peers/contracts.jsonl) record status, JSON agreement, content type, Allow and protective headers. The [environment](peers/environment.txt) records tool versions. Use the [fixture setup](../bench/dx/features/README.md) before rerunning.
 
 ```sh
 blood pkg fetch
 blood test
 blood check
 blood lint
-python3 -B tests/blood_review_test.py
-python3 -B tools/blood_review.py --live
-python3 -B bench/dx/features/contract_report.py security/peers
+blood run tools/blood_review.blood -- --live
+blood run bench/dx/features/contracts.blood -- --report security/peers
+npm ci --ignore-scripts --prefix bench/dx
 out=$(mktemp -d)
-bench/dx/.venv/bin/python -B bench/dx/features/run.py "$out/run" --contracts
-python3 -B bench/dx/features/contract_report.py "$out/run"
+sh bench/dx/features/run.sh "$out/run"
 ```
 
 ## Dependency maintenance
 
-[Dependabot configuration](../.github/dependabot.yml) requests weekly version updates for GitHub Actions, the Go edge module, the Docker base image and npm, pip and Bun fixtures. Review update PRs against their upstream release notes and rerun affected tests. This file does not enable repository security alerts or automatically merge fixes. See [GitHub’s options reference](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference).
+[Dependabot configuration](../.github/dependabot.yml) requests weekly version updates for GitHub Actions, the Go edge module, the Docker base image and npm and Bun fixtures. Review update PRs against their upstream release notes and rerun affected tests. This file does not enable repository security alerts or automatically merge fixes. See [GitHub’s options reference](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference).
 
 For each advisory affecting a deployed component, record the affected and fixed versions, the deployed inventory and the owner. Upgrade or document mitigation, rerun the relevant contract and release tests and confirm the deployed version before closing the item. Track operating system packages and the actual built image separately.
 

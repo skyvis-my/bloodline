@@ -1,0 +1,139 @@
+// Create a standalone workspace from the starter assets and a matching checkout.
+priv const ADDONS: [str; 8] = ["cache", "compression", "observability", "proxy", "receipts", "sensitive", "webhooks", "weighted-quota"]
+
+priv struct Invalid { message: str }
+
+priv struct Options {
+    source: str,
+    destination: str,
+    addons: Vec<str>,
+}
+
+priv fn options(args: Vec<str>) -> Options needs { std.sys.Env } fails { Invalid } {
+    let source = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let destination = ""
+    let addons: Vec<str> = []
+    let index: u64 = 0
+    let operands_only = false
+    while index < args.len() {
+        let arg = args[index]
+        if !operands_only && arg == "--" {
+            operands_only = true
+        } else if !operands_only && (arg == "--source" || arg == "--with") {
+            index += 1
+            if index == args.len() || args[index].starts_with("--") {
+                fail Invalid { message: "Expected a value for $arg." }
+            }
+            if arg == "--source" { source = args[index].clone() }
+            else { addons.push(args[index].clone()) }
+        } else if !operands_only && arg.starts_with("--source=") {
+            source = arg[9..arg.len()].clone()
+        } else if !operands_only && arg.starts_with("--with=") {
+            addons.push(arg[7..arg.len()].clone())
+        } else if (!operands_only && arg.starts_with("-")) || !destination.is_empty() {
+            fail Invalid { message: "Unexpected argument $arg." }
+        } else {
+            destination = arg.clone()
+        }
+        index += 1
+    }
+    if destination.is_empty() { fail Invalid { message: "A destination is required." } }
+    for name in addons {
+        let known = false
+        for candidate in ADDONS {
+            if candidate == name { known = true }
+        }
+        if !known { fail Invalid { message: "Unknown add-on $name." } }
+    }
+    if addons.contains("webhooks") && !addons.contains("receipts") {
+        fail Invalid { message: "webhooks requires receipts. Enable both explicitly or disable webhooks first." }
+    }
+    Options { source: move source, destination: move destination, addons: move addons }
+}
+
+priv fn copy_tree(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(source)? {
+        let from = std.path.join(source, entry.name)
+        let to = std.path.join(destination, entry.name)
+        if entry.kind == .Dir {
+            std.sys.Fs.create_dir(to)?
+            copy_tree(from, to)?
+        } else {
+            let _ = std.sys.Fs.copy_file(from, to)?
+        }
+    }
+}
+
+priv fn addon_files(source: str, names: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let files: Vec<(str, str)> = []
+    for name in ADDONS {
+        if names.contains(name) {
+            let stem = "addon_${name.replace("-", "_")}"
+            for filename in ["$stem.blood", "${stem}_tests.blood"] {
+                let path = "$source/addons/$name/$filename"
+                if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.kind != .File {
+                    fail Invalid { message: "Missing add-on source $path" }
+                }
+                files.push((filename.clone(), path.clone()))
+            }
+        }
+    }
+    files
+}
+
+priv fn create(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let opts = options(args)?
+    let source = std.sys.Fs.resolve(opts.source)?
+    let library = "$source/bloodline"
+    let skill_root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let starter = "$skill_root/skills/bloodline/assets/starter"
+    let selected = addon_files(source, opts.addons)?
+    for needed in ["$library/package.blood", "$library/main.blood", "$library/input.blood", "$library/observe.blood", "$source/LICENSE", "$source/package.lock"] {
+        let resolved = std.sys.Fs.resolve(needed)?
+        if !std.sys.Fs.exists(resolved)? || std.sys.Fs.stat(resolved)?.kind != .File {
+            fail Invalid { message: "Missing $needed. Use --source with a matching checkout." }
+        }
+    }
+    let dest = opts.destination
+    let parent = std.path.parent(dest) ?? ""
+    if parent.is_empty() { parent = "." }
+    if std.sys.Fs.exists(dest)? || !std.sys.Fs.exists(parent)? || std.sys.Fs.stat(std.sys.Fs.resolve(parent)?)?.kind != .Dir {
+        fail Invalid { message: "Choose an unused directory name inside an existing parent." }
+    }
+    std.sys.Fs.create_dir(dest)?
+    errdefer { std.sys.Fs.remove_tree(dest) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("new: Could not clean up $path") } }
+    copy_tree(starter, dest)?
+    let target = "$dest/bloodline"
+    std.sys.Fs.create_dir(target)?
+    for entry in std.sys.Fs.list(library)? {
+        if entry.name.ends_with(".blood") && !entry.name.starts_with("addon_") {
+            let from = std.sys.Fs.resolve("$library/${entry.name}")?
+            let _ = std.sys.Fs.copy_file(from, "$target/${entry.name}")?
+        }
+    }
+    for pair in selected {
+        let (filename, path) = pair
+        let _ = std.sys.Fs.copy_file(path, "$target/$filename")?
+    }
+    let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve("$source/LICENSE")?, "$target/LICENSE")?
+    let _ = std.sys.Fs.copy_file(std.sys.Fs.resolve("$source/package.lock")?, "$dest/package.lock")?
+    "Created ${std.sys.Fs.resolve(dest)?} with a local snapshot of $library\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        for arg in args {
+            if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.write_out("Usage: bloodline-cli new DESTINATION [--source CHECKOUT] [--with ADDON]...\n") catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            }
+        }
+        let message = create(args) catch {
+            Invalid { message } => { std.sys.Stdio.eprintln("new: $message"); return 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("new: Could not access $path"); return 2 },
+        }
+        std.sys.Stdio.write_out(message) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

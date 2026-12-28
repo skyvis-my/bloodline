@@ -1,0 +1,421 @@
+namespace bench_harness.report
+
+pub enum Failure {
+    Invalid { message: str },
+}
+
+@derive(std.Json)
+priv struct Load {
+    name: str,
+    route: u64,
+    trial: u64,
+    seconds: u64,
+    cmd: Vec<str>,
+    rss_kib: Vec<u64>,
+    cpu_pct: Vec<f64> = [],
+    connections: u64 = 64,
+    raw: str,
+}
+
+@derive(std.Json)
+priv struct Startup {
+    name: str,
+    ms: f64,
+}
+
+@derive(std.Json)
+priv struct Allocation {
+    path: str,
+    allocations: u64,
+    bytes: u64,
+}
+
+@derive(std.Json)
+priv struct NetRun {
+    name: str,
+    path: str,
+    r#round: u64,
+    ready_ms: f64,
+    rss_kib: u64,
+    warm: str,
+    raw: str,
+}
+
+@derive(Copy)
+priv struct Sample {
+    rate: f64,
+    requests: u64,
+    p50: f64,
+    p90: f64,
+    p99: f64,
+}
+
+priv struct Group {
+    rates: Vec<f64> = [],
+    p50: Vec<f64> = [],
+    p90: Vec<f64> = [],
+    p99: Vec<f64> = [],
+    cpu: Vec<f64> = [],
+    rss: Vec<f64> = [],
+    requests: u64 = 0,
+}
+
+priv struct Grid {
+    names: Vec<str>,
+    labels: Vec<str>,
+    cases: u64,
+}
+
+priv fn output(line: str = "") needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+}
+
+priv fn need(ok: bool, message: str) fails { Failure } {
+    if !ok { fail .Invalid { message: message.clone() } }
+}
+
+priv fn read(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?.trim().lines()
+}
+
+priv fn rows<T: std.Json>(root: str, file: str) -> Vec<T> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let result: Vec<T> = []
+    for line in read(std.path.join(root, file))? {
+        result.push(std.json.decode<T>(line)?)
+    }
+    result
+}
+
+priv fn fixed(value: f64, digits: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, digits)
+}
+
+priv fn thousands(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn integer(value: f64) -> str {
+    thousands(fixed(value, 0))
+}
+
+priv fn median(items: Vec<f64>) -> f64 fails { Failure } {
+    need(!items.is_empty(), "Missing measurement samples")?
+    let values = items.clone()
+    values.sort()
+    let middle = values.len() / 2
+    if values.len() % 2 == 0 { return (values[middle - 1] + values[middle]) / 2.0 }
+    values[middle]
+}
+
+priv fn range(items: Vec<f64>, digits: u64 = 0) -> str {
+    let values = items.clone()
+    values.sort()
+    if digits == 0 { return "${integer(values[0])}–${integer(values[values.len() - 1])}" }
+    "${fixed(values[0], digits)}–${fixed(values[values.len() - 1], digits)}"
+}
+
+priv fn after(raw: str, token: str) -> str fails { NotFound } {
+    let start = raw.find(token)? + token.len()
+    let lines = raw[start..raw.len()].trim().lines()
+    lines[0].trim()
+}
+
+priv fn micros(raw: str, label: str) -> f64 fails { NotFound, std.Malformed, Failure } {
+    let measurement = after(raw, label)?
+    for unit in ["us", "ms", "s"] {
+        if measurement.ends_with(unit) {
+            let magnitude = std.num.parse_f64(measurement[0..measurement.len() - unit.len()])?
+            let factor = if unit == "us" { 1.0 } else if unit == "ms" { 1000.0 } else { 1000000.0 }
+            return magnitude * factor
+        }
+    }
+    fail .Invalid { message: "Invalid latency $measurement" }
+}
+
+priv fn sample(raw: str) -> Sample fails { Failure, std.Malformed, std.Overflow, NotFound } {
+    need(!raw.contains("Socket errors") && !raw.contains("Non-2xx"), "wrk reported socket or HTTP errors")?
+    let n = raw.find(" requests in")?
+    let prefix = raw[0..n].clone().trim().lines()
+    Sample {
+        rate: std.num.parse_f64(after(raw, "Requests/sec:")?)?,
+        requests: std.num.parse_u64(prefix[prefix.len() - 1].trim())?,
+        p50: micros(raw, " 50%")?,
+        p90: micros(raw, " 90%")?,
+        p99: micros(raw, " 99%")?,
+    }
+}
+
+priv fn validate_parity(root: str, grid: Grid, payload: bool, legacy: bool) needs { std.sys.Fs } fails { Failure, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let lines = read(std.path.join(root, "parity.jsonl"))?
+    need(lines.len() == grid.names.len() * grid.cases, "Unexpected number of parity rows in $root")?
+    let reference: Map<str, Vec<str>> = Map.new()
+    for name in grid.names {
+        let matches: Vec<str> = []
+        for line in lines {
+            let source = std.bytes.of_str(line)
+            let row = std.json.Cursor.new(source)
+            let peer = row.index(0)?.as_str()?
+            if peer != name && !(legacy && name == "bloodline" && peer == "rill") { continue }
+            if payload {
+                need(row.index(2)?.as_u64()? == 200 && row.index(4)?.as_str()? == "text/plain", "Payload parity failure")?
+                matches.push(row.index(1)?.as_str()?)
+            } else {
+                let expected = row.index(1)?
+                let actual = row.index(2)?
+                need(expected.index(3)?.as_u64()? == actual.index(0)?.as_u64()? && expected.index(4)?.as_str()? == actual.index(1)?.as_str()?, "Parity failure for $name in $root")?
+                let path = expected.index(0)?.as_str()?
+                let body = std.json.encode(expected.index(1)?.decode<Option<str>>()?)
+                let role = std.json.encode(expected.index(2)?.opt_str("x-demo-role")?)
+                matches.push("$path $body $role")
+            }
+        }
+        need(matches.len() == grid.cases, "Missing parity cases for $name in $root")?
+        reference.insert(name.clone(), move matches)
+    }
+    let baseline = reference.get_view(grid.names[0])
+    if baseline is .Some(first) {
+        for name in grid.names {
+            if reference.get_view(name) is .Some(peer) {
+                need(peer == first, "Mismatched parity inputs for $name in $root")?
+            }
+        }
+    }
+}
+
+priv fn group(data: Vec<Load>, name: str, route: u64, connections: u64, seconds: u64, extended: bool) -> Group fails { Failure, NotFound, std.Malformed, std.Overflow } {
+    let out = Group {}
+    let seen: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for row in data {
+        if row.name != name || row.route != route || row.connections != connections { continue }
+        need(row.trial < 3 && (row.seconds == 1 || row.seconds == seconds), "Invalid sample for $name route $route")?
+        need(row.cmd.contains("-t${std.num.min(4, connections)}"), "Unexpected thread count for $name route $route")?
+        let phase: u64 = if row.seconds == 1 { 0 } else { 1 }
+        seen[row.trial * 2 + phase] += 1
+        let result = sample(row.raw)?
+        if extended { need(!row.rss_kib.is_empty() && !row.cpu_pct.is_empty(), "Missing utilization samples for $name")? }
+        if phase == 0 { continue }
+        need(!row.rss_kib.is_empty(), "Missing RSS samples for $name")?
+        let rss = row.rss_kib.clone()
+        rss.sort()
+        out.rss.push(rss[rss.len() - 1].to_f64() / 1024.0)
+        out.requests += result.requests
+        out.rates.push(result.rate)
+        out.p50.push(result.p50)
+        out.p90.push(result.p90)
+        out.p99.push(result.p99)
+        if extended { out.cpu.push(median(row.cpu_pct)?) }
+    }
+    let expected: Vec<u64> = [1, 1, 1, 1, 1, 1]
+    need(seen == expected, "Incomplete or duplicated trial grid for $name route $route at c=$connections")?
+    out
+}
+
+priv fn columns(g: Group, extended: bool) -> str fails { Failure } {
+    let p50 = median(g.p50)?
+    let p90 = median(g.p90)?
+    let p99 = median(g.p99)?
+    let latency = if extended {
+        "${integer(p50)} | ${integer(p90)} | ${integer(p99)}"
+    } else {
+        "${fixed(p50, 0)} | ${fixed(p90, 0)} | ${fixed(p99, 0)}"
+    }
+    "${integer(median(g.rates)?)} | ${range(g.rates)} | $latency | ${fixed(median(g.rss)?, 2)} |"
+}
+
+priv fn application(root: str, grid: Grid, http: bool, counts: bool) -> Vec<f64> needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    validate_parity(root, grid, false, !http)?
+    let data = rows<Load>(root, "wrk.jsonl")?
+    let starts = rows<Startup>(root, "startup.jsonl")?
+    let names = grid.names
+    let labels = grid.labels
+    need(data.len() == names.len() * labels.len() * 6, "Unexpected number of timed runs in $root")?
+    need(starts.len() == names.len() * (1 + 3 * labels.len()), "Unexpected number of startups in $root")?
+    for row in mut data {
+        if row.name == "rill" { row.name = "bloodline" }
+    }
+    let times: Map<str, Vec<f64>> = Map.new()
+    for name in names {
+        let entries: Vec<f64> = []
+        for row in starts {
+            if row.name == name || (!http && name == "bloodline" && row.name == "rill") { entries.push(row.ms) }
+        }
+        need(entries.len() == 1 + 3 * labels.len(), "Missing startups for $name in $root")?
+        times.insert(name.clone(), move entries)
+    }
+    if http {
+        output("| Route | Server | req/s | Range | p50 µs | p90 µs | p99 µs | RSS MiB | First ms |")?
+        output("|---|---|---:|---:|---:|---:|---:|---:|---:|")?
+    } else {
+        output("| Route | Server | Median req/s | Min–max | p50 µs | p90 µs | p99 µs | RSS MiB |")?
+        output("|---|---|---:|---:|---:|---:|---:|---:|")?
+    }
+    let total: u64 = 0
+    let comparisons: Vec<str> = []
+    let before_ratios: Vec<f64> = []
+    for route in 0..labels.len() {
+        let label = labels[route]
+        let rates: Vec<f64> = []
+        for name in names {
+            let g = group(data, name, route, 64, 3, false)?
+            total += g.requests
+            rates.push(median(g.rates)?)
+            let values = columns(g, false)?
+            let ready = if http { " ${fixed(median(times.get(name)?)?, 2)} |" } else { "" }
+            output("| $label | $name | $values$ready")?
+        }
+        if http {
+            if counts {
+                for i in 0..names.len() / 2 {
+                    let base = i * 2
+                    comparisons.push("${names[base + 1]} / ${names[base]} ${fixed(rates[base + 1] / rates[base], 3)}×")
+                }
+            } else {
+                before_ratios.push(rates[0] / rates[1])
+                let ratios: Vec<str> = []
+                for i in 1..names.len() {
+                    ratios.push("${fixed(rates[0] / rates[i], 3)}× vs ${names[i]}")
+                }
+                let line = std.text.join(ratios, ", ")
+                comparisons.push("$label, ${names[0]} $line")
+            }
+        }
+    }
+    output()?
+    if http {
+        output("${thousands("$total")} measured requests, zero reported socket or HTTP errors.")?
+        output()?
+        for line in comparisons { output("- $line")? }
+        output()?
+    } else {
+        output("${thousands("$total")} measured requests.")?
+        output()?
+        for name in names {
+            let starts = times.get(name)?
+            output("$name readiness median ${fixed(median(starts)?, 2)} ms, range ${range(starts, 2)} ms.")?
+        }
+    }
+    before_ratios
+}
+
+priv fn main_grid() -> Grid {
+    Grid { names: ["bloodline", "before", "plain", "elysia"], labels: ["Hello", "ID", "Create", "Order"], cases: 14 }
+}
+
+priv fn count_grid() -> Grid {
+    Grid {
+        names: ["before-10", "after-10", "before-100", "after-100", "before-1000", "after-1000", "before-10000", "after-10000"],
+        labels: ["/hot"],
+        cases: 1,
+    }
+}
+
+priv fn http(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    output("# HTTP benchmark results\n\n[Method and reproduction](README.md) · Medians of three trials. Higher req/s is better.\n")?
+    output("## Application\n")?
+    let core = application(std.path.join(root, "core"), main_grid(), true, false)?
+    output("## Static routes\n")?
+    let _ = application(std.path.join(root, "counts"), count_grid(), true, true)?
+    output("## Instrumentation\n")?
+    let _ = application(std.path.join(root, "telemetry"), Grid { names: ["bare", "metrics", "tracing"], labels: ["Hello"], cases: 1 }, true, false)?
+    if std.sys.Fs.exists(std.path.join(root, "initial"))? {
+        output("## Earlier run during development\n")?
+        output("Shared machine load changed between and within rounds. These results show how much the comparison moved.\n")?
+        let earlier = application(std.path.join(root, "initial/core"), main_grid(), true, false)?
+        let _ = application(std.path.join(root, "initial/counts"), count_grid(), true, true)?
+        output("### Sensitivity of the comparison\n")?
+        output("| Bloodline / before | Earlier | Repeat |")?
+        output("|---|---:|---:|")?
+        let labels: Vec<str> = ["Hello", "ID", "Create", "Order"]
+        for i in 0..labels.len() {
+            output("| ${labels[i]} | ${fixed(earlier[i], 3)}× | ${fixed(core[i], 3)}× |")?
+        }
+    }
+}
+
+priv fn experiments(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    let data = rows<Load>(root, "wrk.jsonl")?
+    let payload = std.sys.Fs.exists(std.path.join(root, "allocations.jsonl"))?
+    let count: u64 = if payload { 24 } else { 72 }
+    need(data.len() == count, "Unexpected number of timed runs in $root")?
+    let labels = "Median req/s | Min–max | p50 µs | p90 µs | p99 µs | RSS MiB | CPU % |"
+    let total: u64 = 0
+    if payload {
+        validate_parity(root, Grid { names: ["bloodline"], labels: [], cases: 5 }, true, false)?
+        output("| Path | Allocs | Bytes | $labels")?
+        output("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")?
+        let allocations = rows<Allocation>(root, "allocations.jsonl")?
+        let paths: Vec<str> = ["/clone/1024", "/write/1024", "/clone/65536", "/write/65536"]
+        for i in 0..paths.len() {
+            let path = paths[i]
+            let n: Vec<f64> = []
+            let bytes: Vec<f64> = []
+            let skipped = false
+            for alloc in allocations {
+                if alloc.path != path { continue }
+                if !skipped {
+                    skipped = true
+                    continue
+                }
+                n.push(alloc.allocations.to_f64())
+                bytes.push(alloc.bytes.to_f64())
+            }
+            need(n.len() == 10, "Unexpected allocation sample count for $path")?
+            let g = group(data, "bloodline", i + 1, 64, 5, true)?
+            total += g.requests
+            output("| $path | ${fixed(median(n)?, 0)} | ${integer(median(bytes)?)} | ${columns(g, true)?} ${fixed(median(g.cpu)?, 1)} |")?
+        }
+    } else {
+        let names: Vec<str> = ["bloodline", "plain", "elysia"]
+        validate_parity(root, Grid { names: names.clone(), labels: [], cases: 15 }, false, false)?
+        output("| Connections | Server | $labels")?
+        output("|---:|---|---:|---:|---:|---:|---:|---:|---:|")?
+        for c in [1u64, 16, 64, 256] {
+            for name in names {
+                let g = group(data, name, 14, c, 5, true)?
+                total += g.requests
+                output("| $c | $name | ${columns(g, true)?} ${fixed(median(g.cpu)?, 1)} |")?
+            }
+        }
+    }
+    output("\n${thousands("$total")} measured requests.")?
+}
+
+priv fn net(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    let data = rows<NetRun>(root, "runs.jsonl")?
+    need(data.len() == 24, "Expected 24 .NET trial rows")?
+    let total: u64 = 0
+    output("| GET | Server | Median req/s | Range | p99 ms | Ready ms | RSS MiB |")?
+    output("|---|---|---:|---:|---:|---:|---:|")?
+    for path in ["/", "/users/42", "/orders/42"] {
+        for name in ["bloodline", "dotnet"] {
+            let seen: Vec<u64> = [0, 0, 0, 0]
+            let rates: Vec<f64> = []
+            let tails: Vec<f64> = []
+            let starts: Vec<f64> = []
+            let memory: Vec<f64> = []
+            for row in data {
+                if row.name != name || row.path != path { continue }
+                let trial = row.r#round
+                need(trial >= 1 && trial <= 4, "Invalid trial for $name $path")?
+                seen[trial - 1] += 1
+                let _ = sample(row.warm)?
+                let g = sample(row.raw)?
+                total += g.requests
+                rates.push(g.rate)
+                tails.push(g.p99 / 1000.0)
+                starts.push(row.ready_ms)
+                memory.push(row.rss_kib.to_f64() / 1024.0)
+            }
+            let expected: Vec<u64> = [1, 1, 1, 1]
+            need(seen == expected, "Incomplete trial grid for $name $path")?
+            let label = if name == "bloodline" { "Bloodline" } else { ".NET 11" }
+            output("| `$path` | $label | ${integer(median(rates)?)} | ${range(rates)} | ${fixed(median(tails)?, 3)} | ${fixed(median(starts)?, 1)} | ${fixed(median(memory)?, 1)} |")?
+        }
+    }
+    output("\n${thousands("$total")} measured requests. No socket errors or non-2xx/3xx responses reported by wrk.")?
+}

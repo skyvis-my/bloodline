@@ -1,6 +1,6 @@
 # Opt-in OTLP forwarding
 
-`tools/otlp_forward.py` is the separate local reader that [SECURITY.md](../SECURITY.md#access-logs-and-traces)
+`tools/otlp_forward.blood` is the separate local reader that [SECURITY.md](../SECURITY.md#access-logs-and-traces)
 refers to. It turns the newline OTLP/JSON that a Blood app already writes to stdout into
 `POST /v1/traces` calls against a loopback OpenTelemetry Collector. Nothing in the framework sends
 network traffic: the app keeps writing to stdout, and you decide whether to pipe it anywhere.
@@ -8,18 +8,18 @@ network traffic: the app keeps writing to stdout, and you decide whether to pipe
 ```
 bloodline.Observe(Telemetry { otlp_stdout: true })  ->  stdout (1 ExportTraceServiceRequest / line)
                                                             |
-                                            python3 tools/otlp_forward.py
+                                            blood run tools/otlp_forward.blood
                                                             |
                                             http://127.0.0.1:4318/v1/traces  (OTLP/JSON)
 ```
 
-Stdlib Python 3.9+, no packages, no collector installation needed to run the tests.
+The forwarder uses Blood 0.0.25 and system `curl` for the HTTP transport. The tests start their own loopback Collector.
 
 ## Quick start
 
 ```sh
 blood build sample.traced.main -o bin/traced
-./bin/traced 2> access.jsonl | python3 tools/otlp_forward.py --endpoint http://127.0.0.1:4318
+./bin/traced 2> access.jsonl | blood run tools/otlp_forward.blood -- --endpoint http://127.0.0.1:4318
 ```
 
 [`sample/traced.blood`](../sample/traced.blood) uses `service: "dx"`, `span_percent: 100` and
@@ -68,7 +68,7 @@ Every input is capped; there is no unbounded queue anywhere in the process.
 | `--timeout` | `3.0` | seconds per attempt |
 | `--retries` | `1` | extra attempts, `--backoff` `0.2` doubling |
 | `--max-failures` / `--cooldown` | `3` / `5.0` | consecutive failed batches before shedding for N seconds |
-| `--grace` | `2.0` | seconds for the final flush after EOF or `SIGTERM` |
+| `--grace` | `2.0` | seconds for the final flush after EOF or for all remaining work after `SIGTERM` |
 | `--stats` | `0` | periodic stats line every N seconds, `0` disables |
 | `--error-events` | `20` | individual failure lines before suppression |
 
@@ -92,8 +92,8 @@ Single-line JSON on the forwarder's stderr. Fields are counts, limits and status
 | `cooldown` / `recovered` | the shedding window opened, or a send succeeded after one |
 | `stats` | final totals, plus periodically with `--stats`: `lines`, `spans_read`, `sent_spans`, `requests`, `send_ms`, `timeouts`, every `dropped_*`, `dropped_spans`, `forwarded_spans`, `unusable_lines` |
 
-Accounting holds for every run: `forwarded_spans + dropped_spans + unusable_spans` equals the number
-of spans the app wrote. Exit status is `0` with nothing lost, `1` for a configuration refusal, and `2`
+For spans in successfully parsed lines, `forwarded_spans + dropped_spans + unusable_spans` equals
+the number of spans received. Exit status is `0` with nothing lost, `1` for a configuration refusal, and `2`
 when spans or lines were dropped, rejected, or the stream was cut short. `SIGTERM` and `Ctrl-C` take
 the same bounded shutdown path as EOF, then exit `2`.
 
@@ -101,8 +101,8 @@ the same bounded shutdown path as EOF, then exit `2`.
 
 - Span content, attribute values, route templates and IDs never reach the forwarder's stderr, even
   when a batch fails. `invalid` and `oversize` report counts, never the rejected bytes.
-- Collector response bodies are read and discarded. A body that echoes your payload back — tested
-  with a fake collector that does exactly that — is not logged; only the status number is.
+- The transport discards collector response bodies. Diagnostics record the status number for an
+  HTTP failure, even if the Collector echoes the payload.
 - Endpoints are masked to scheme, host, port and path. `--endpoint http://user:pass@host/v1/traces?token=x`
   is reported as `http://host/v1/traces`.
 - A non-loopback endpoint is refused with exit `1` and the reader disables redirects and environment proxies. Only
@@ -114,19 +114,19 @@ the same bounded shutdown path as EOF, then exit `2`.
 ## Tests
 
 ```sh
-python3 -B tests/otlp_test.py
+blood build sample.traced.main -o bin/traced
+blood run tests/otlp_test.blood
 ```
 
-Fourteen cases run against a stdlib fake collector bound to an ephemeral `127.0.0.1` port, so they are
-safe to run concurrently in a shared checkout and need no collector. They cover batch-size and
+The native harness uses a fake Collector bound to an ephemeral `127.0.0.1` port. It covers batch-size and
 byte bounds, EOF flush latency, resource/scope coalescing, invalid and oversized framing, malformed
 span IDs, timeout bounding, retry, cooldown with recovery, closed-port shedding, bounded queue overflow
 with full accounting, the loopback guard with credential masking, silent collector error bodies,
-`--quiet`, empty streams, OTel endpoint resolution and precedence, and a live `bin/traced` run when the
-binary exists and port 18485 is free (it reports `skipped` otherwise).
+`--quiet`, empty streams, OTel endpoint resolution and precedence, redirect refusal, bounded signal
+shutdown, and a live `bin/traced` run. The suite requires the binary and a free loopback port 18485.
 
 ## Not included
 
-Metrics and logs signals, protobuf, compression, TLS configuration, on-disk buffering, cross-process
-restart recovery, context propagation into downstream calls, and any non-loopback destination without
-an explicit flag. Traces stop at whatever your collector does with them.
+Metrics and logs signals, protobuf, compression, on-disk buffering, cross-process
+restart recovery, and context propagation into downstream calls. HTTPS uses the system transport's
+certificate verification. The forwarder accepts loopback destinations only.

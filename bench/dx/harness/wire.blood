@@ -1,0 +1,138 @@
+namespace dxbench
+
+pub struct Reply {
+    status: u64,
+    headers: Map<str, str>,
+    body: str,
+}
+
+pub fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 2130706433 }, port: port },
+        .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+}
+
+pub fn port_free(port: u16) needs { std.sys.Net } fails { BenchError } {
+    let attempt = try dial(port)
+    if move attempt is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail BenchError { message: "port $port is busy" }
+    }
+}
+
+pub fn receive(fd: std.os.Fd, timeout_ns: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BenchError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let data = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while data.len() < 131072 {
+        let now = std.sys.Clock.now()
+        require(now < deadline, "HTTP response timed out")?
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        if count > 0 {
+            if std.sys.Net.recv_upto(fd, mut data, 8192)? == 0 {
+                return parse_reply(data.to_str() ?? fail BenchError { message: "HTTP response is not UTF-8" })?
+            }
+        }
+    }
+    fail BenchError { message: "HTTP response exceeded 128 KiB" }
+}
+
+priv fn parse_reply(text: str) -> Reply fails { BenchError } {
+    let end = text.find("\r\n\r\n") ?? fail BenchError { message: "incomplete HTTP response" }
+    let lines = text[0..end].clone().split("\r\n")
+    let status_line = lines[0].split(" ")
+    require(status_line.len() >= 2 && status_line[0].starts_with("HTTP/1."), "invalid HTTP status line")?
+    let status = std.num.parse_u64(status_line[1]) ?? fail BenchError { message: "invalid HTTP status" }
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? fail BenchError { message: "invalid HTTP header $line" }
+        headers.insert(std.text.ascii_lower_str(line[0..colon].clone()), line[(colon + 1)..line.len()].trim().clone())
+    }
+    let tail = text[(end + 4)..text.len()]
+    let body = if (headers.get("transfer-encoding") ?? "") == "chunked" {
+        decode_chunks(tail)?
+    } else {
+        if headers.get_view("content-length") is .Some(length) {
+            let size = std.num.parse_u64(length) ?? fail BenchError { message: "invalid HTTP Content-Length" }
+            require(tail.len() == size, "HTTP response length mismatch")?
+        }
+        tail.clone()
+    }
+    Reply { status: status, headers: move headers, body: move body }
+}
+
+priv fn decode_chunks(text: str) -> str fails { BenchError } {
+    let result = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\r\n", at) ?? fail BenchError { message: "invalid HTTP chunk" }
+        let size: u64 = 0
+        require(end > at && end - at <= 8, "invalid HTTP chunk size")?
+        for i in at..end {
+            let byte = std.text.ascii_lower(text.byte(i))
+            let digit = if byte >= 48 && byte <= 57 { byte - 48 }
+                else if byte >= 97 && byte <= 102 { byte - 87 }
+                else { fail BenchError { message: "invalid HTTP chunk size" } }
+            size = size * 16 + digit.to_u64()
+        }
+        if size == 0 {
+            require(text[(end + 2)..text.len()] == "\r\n", "unexpected HTTP chunk trailer")?
+            return move result
+        }
+        let start = end + 2
+        at = start + size
+        require(at + 2 <= text.len() && text[at..(at + 2)] == "\r\n", "incomplete HTTP chunk")?
+        result.push(text[start..at])
+        at += 2
+    }
+    fail BenchError { message: "missing final HTTP chunk" }
+}
+
+@derive(Copy)
+
+pub enum WireMethod { Get, Post }
+
+pub fn request(port: u16, method: WireMethod, path: str, headers: str = "", body: str = "") -> Reply
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BenchError } {
+    let fd = dial(port)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let (verb, length): (str, str) = match method {
+        .Get => ("GET", ""),
+        .Post => ("POST", "Content-Length: ${body.len()}\r\n"),
+    }
+    let data = "$verb $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n$headers$length\r\n$body"
+    std.sys.Net.send(fd, std.bytes.of_str(data))?
+    receive(fd, 3000000000)?
+}
+
+pub fn wait_http(mut proc: std.sys.IoChild, name: str, port: u16, path: str, headers: str, delay: u64) -> Reply
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BenchError } {
+    let deadline = std.sys.Clock.now() + 15000000000
+    while std.sys.Clock.now() < deadline && proc.try_wait()?.is_none() {
+        let response = request(port, .Get, path, headers) catch {
+            std.sys.IoError { .. } => {
+                sleep_ms(delay)
+                continue
+            }
+            _ => ?
+        }
+        return move response
+    }
+    fail BenchError { message: "$name failed to start on port $port" }
+}
+
+pub fn order_reply(reply: Reply, expected: u64, id: u64 = 42) fails { BenchError } {
+    let body = if expected == 200 { "{\"id\":$id}" }
+        else if expected == 403 { "{\"error\":\"denied\"}" } else { "{\"error\":\"missing\"}" }
+    let actual = std.json.Value.parse(reply.body) ?? fail BenchError { message: "expected JSON reply: ${reply.body}" }
+    let want = std.json.Value.parse(body) ?? fail BenchError { message: "invalid expected JSON" }
+    let content_type = reply.headers.get("content-type") ?? ""
+    require(reply.status == expected && actual == want &&
+        (reply.headers.get("cache-control") ?? "") == "no-store" &&
+        (reply.headers.get("x-content-type-options") ?? "") == "nosniff" &&
+        content_type.split(";")[0] == "application/json",
+        "expected HTTP $expected $body, got ${reply.status} ${reply.body}")?
+}

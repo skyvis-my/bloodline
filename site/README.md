@@ -1,13 +1,16 @@
 # Bloodline website
 
-GitHub Pages publishes the committed `docs/` directory from main. Edit the landing page in `site/home.html`, the quickstart in `site/start.md` and the other guides in the Markdown sources listed in `site/build.py`. Styles, JavaScript, the logo and licensed fonts live directly in `docs/`. The build generates HTML, wave art and a local search index. The comparison chart uses the five-round TSV and the headline metrics summarize the same run.
+GitHub Pages publishes the committed `docs/` directory from main. Edit the landing page in `site/home.html`, the quickstart in `site/start.md` and the guides listed in `site/build.blood`. Styles, JavaScript, the logo and licensed fonts live in `docs/`. The build generates HTML, wave art and a local search index. The comparison chart and headline metrics use the five-round TSV.
+
+Run these commands from the repository root with Blood 0.0.25 and Pandoc 3 on PATH.
 
 ```sh
-uv run --no-project --with markdown==3.9 python site/build.py
-python3 site/check.py
+blood run site/build.blood
+blood run site/check.blood
+blood run site/build.blood -- readme
 blood-browser screenshot --viewport 390x844 "file://$PWD/docs/index.html" -o bin/mobile.png
 ```
 
-Review generated changes and commit both source and output. No runtime package installation, database or external font provider is needed.
+The `readme` command updates the README SVGs from the same benchmark data. Review the generated changes and commit the sources and output together. The published site serves self-contained static files.
 
-The .NET 11 section uses the JSON table in the root README. The full report and standalone chart come from `bench/net11-matrix`. Regenerate them there with `python3 report.py results > RESULTS.md` and `python3 chart.py results > chart.html` before rebuilding the site. Keep this comparison separate from the five-round TSV.
+The .NET 11 section uses the JSON table in the root README. Follow the benchmark instructions in [the full report](../bench/net11-matrix/RESULTS.md) to refresh that report and the standalone chart before rebuilding the site. Keep those measurements separate from the five-round TSV.

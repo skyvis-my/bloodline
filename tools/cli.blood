@@ -1,0 +1,1065 @@
+namespace bloodline_cli
+
+priv enum CliError {
+    Usage { message: str },
+    Blocked { message: str, remedy: str },
+}
+
+priv struct Workspace {
+    root: str,
+    app: str,
+    repository: bool,
+    members: Vec<str>,
+    toolchain: str,
+    port: u16,
+}
+
+priv struct Arguments {
+    verb: str,
+    words: Vec<str>,
+    forward: Vec<str>,
+    dry: bool,
+    help: bool,
+    full: bool,
+    explain: bool,
+    contracts: bool,
+    build: bool,
+    summary: bool,
+    smoke: bool,
+    out: str,
+    allowlist: str,
+    source: str,
+    addons: Vec<str>,
+}
+
+priv struct Context {
+    checkout: str,
+    here: str,
+    compiler: str,
+}
+
+priv const HELP: str = """
+Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
+
+  new DESTINATION               Create a standalone workspace
+  dev [ARGS]                    Run the development loop
+  add KIND NAMES                Scaffold a feature, route, slice, or command
+  doctor [--full]               Check the compiler, workspace, entry points, and ports
+  routes [SLICE] [--explain]    Print registered routes
+  inspect [SLICE | METHOD PATH] Inspect a slice or resolve an HTTP route
+  openapi [diff BASELINE]       Print OpenAPI or compare a baseline
+  policy check [--allowlist FILE]
+                                Check the current route allowlist
+  test [FILTER | SLICE]         Run workspace tests
+  bench [--build] [--summary] [--out DIR] [--smoke]
+                                Run a repository benchmark or local smoke test
+  addons list|enable|disable [ADDON ...]
+                                Manage optional Bloodline modules
+  size [ARGS]                   Measure the release binary
+  model [ARGS]                  Generate typed Blood source
+
+Use --dry-run to print the plan. Place forwarded arguments after --.
+Exit status 2 means invalid usage, 3 means a missing prerequisite.
+"""
+
+priv fn output(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn includes(parts: [str], value: str) -> bool {
+    for part in parts {
+        if part == value { return true }
+    }
+    false
+}
+
+priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
+    let config = Arguments {
+        verb: "", words: [], forward: [], dry: false, help: false, full: false,
+        explain: false, contracts: false, build: false, summary: false, smoke: false,
+        out: "", allowlist: "", source: "", addons: [],
+    }
+    let index: u64 = 0
+    while index < args.len() {
+        let part = args[index]
+        index += 1
+        if part == "--" {
+            for rest in index..args.len() {
+                config.forward.push(args[rest].clone())
+            }
+            break
+        }
+        if part == "--dry-run" {
+            config.dry = true
+            continue
+        }
+        if config.verb.is_empty() {
+            if part == "-h" || part == "--help" {
+                config.help = true
+                break
+            }
+            if !includes(["new", "addons", "dev", "add", "doctor", "routes", "openapi", "inspect",
+                 "policy", "size", "model", "test", "bench"], part) {
+                fail .Usage { message: "Unknown command $part. Run bloodline-cli --help." }
+            }
+            config.verb = part.clone()
+            continue
+        }
+        let verb = config.verb
+        if verb == "size" || verb == "model" {
+            config.forward.push(part.clone())
+            continue
+        }
+        if part == "--help" || part == "-h" {
+            config.help = true
+            continue
+        }
+        if (verb == "doctor" && part == "--full") ||
+            (verb == "routes" && part == "--explain") ||
+            (verb == "test" && part == "--contracts") ||
+            (verb == "bench" && includes(["--build", "--summary", "--smoke"], part)) {
+            match part {
+                "--full" => { config.full = true },
+                "--explain" => { config.explain = true },
+                "--contracts" => { config.contracts = true },
+                "--build" => { config.build = true },
+                "--summary" => { config.summary = true },
+                _ => { config.smoke = true },
+            }
+            continue
+        }
+        let option = (part.split("="))[0]
+        if (verb == "bench" && option == "--out") ||
+            (verb == "policy" && option == "--allowlist") ||
+            (verb == "new" && includes(["--source", "--with"], option)) {
+            let value = if part.len() > option.len() {
+                part[option.len() + 1..part.len()].clone()
+            } else {
+                if index >= args.len() || args[index].starts_with("-") {
+                    fail .Usage { message: "$option requires a value." }
+                }
+                index += 1
+                args[index - 1].clone()
+            }
+            match option {
+                "--out" => { config.out = value },
+                "--allowlist" => { config.allowlist = value },
+                "--source" => { config.source = value },
+                _ => { config.addons.push(move value) },
+            }
+            continue
+        }
+        let capacity: u64 = match verb {
+            "new" | "policy" | "routes" => 1,
+            "openapi" | "inspect" => 2,
+            "add" | "addons" | "test" => std.u64.MAX,
+            _ => 0,
+        }
+        if !part.starts_with("-") && config.words.len() < capacity {
+            config.words.push(part.clone())
+            if verb == "add" && config.words.len() == 1 &&
+                !includes(["feature", "route", "slice", "command"], part) {
+                fail .Usage { message: "add expects feature, route, slice, or command." }
+            }
+            if verb == "openapi" && config.words.len() == 1 && part != "diff" {
+                fail .Usage { message: "openapi expects diff or no arguments." }
+            }
+        } else {
+            config.forward.push(part.clone())
+            // Keep the detached workspace argument with its flag.
+            if part == "--root" && index < args.len() &&
+                !args[index].starts_with("-") && (verb == "add" || verb == "inspect" || verb == "routes") {
+                config.forward.push(args[index].clone())
+                index += 1
+            }
+        }
+    }
+    if config.verb.is_empty() && !config.help {
+        fail .Usage { message: "A command is required. Run bloodline-cli --help." }
+    }
+    if !config.help {
+        if config.verb == "new" && config.words.is_empty() {
+            fail .Usage { message: "new requires a destination directory." }
+        }
+        if config.verb == "add" && config.words.is_empty() {
+            fail .Usage { message: "add expects feature, route, slice, or command." }
+        }
+        if config.verb == "policy" && config.words.get_cloned(0) != .Some("check") {
+            fail .Usage { message: "policy expects check." }
+        }
+        if config.verb == "addons" && !includes(["list", "enable", "disable"], config.words.get_cloned(0) ?? "") {
+            fail .Usage { message: "addons expects list, enable, or disable." }
+        }
+        if config.verb == "doctor" && !config.forward.is_empty() {
+            fail .Usage { message: "doctor takes no extra arguments, only --full and --dry-run" }
+        }
+    }
+    config
+}
+
+priv fn quoted_fields(text: str) -> Vec<str> {
+    let parts = text.split("\"")
+    let result: Vec<str> = []
+    let index: u64 = 1
+    while index + 1 < parts.len() {
+        result.push(parts[index].clone())
+        index += 2
+    }
+    result
+}
+
+priv fn port_of(text: str) -> u16 {
+    let markers = ["serve(", "serve_auto("]
+    for marker in markers {
+        let start = text.find(marker) catch { std.NotFound { .. } => continue }
+        let tail = text[start + marker.len()..text.len()].trim()
+        let end: u64 = 0
+        while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' {
+            end += 1
+        }
+        let port = std.num.parse_u64(tail[0..end]) ?? 0
+        if port > 0 && port <= 65535 {
+            return port.to_u16()
+        }
+    }
+    0
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File
+}
+
+priv fn discover(start: str) -> Workspace needs { std.sys.Fs } fails { CliError } {
+    let root = start.clone()
+    while !is_file(std.path.join(root, "workspace.blood")) {
+        root = std.path.parent(root) ?? ""
+        if root.is_empty() {
+            fail .Blocked {
+                message: "No workspace.blood above $start.",
+                remedy: "Run bloodline-cli from a Bloodline checkout or a workspace created with bloodline-cli new.",
+            }
+        }
+    }
+    let manifest = std.path.join(root, "workspace.blood")
+    let text = std.sys.Fs.read_text(manifest) catch {
+        std.sys.IoError { .. } => fail .Blocked { message: "Cannot read $manifest.", remedy: "" },
+        std.Malformed { .. } => fail .Blocked { message: "$manifest is not UTF-8.", remedy: "" },
+    }
+    let members: Vec<str> = []
+    if (try text.find("members:")) is .Ok(start) {
+        if (try text.find_from("[", start + 8)) is .Ok(open) {
+            if (try text.find_from("]", open + 1)) is .Ok(end) {
+                members = quoted_fields(text[open + 1..end].clone())
+            }
+        }
+    }
+    let toolchain = if (try text.find("toolchain:")) is .Ok(start) {
+        quoted_fields(text[start..text.len()].clone()).get_cloned(0) ?? ""
+    } else {
+        ""
+    }
+    let repository = members.contains("sample") || is_file(std.path.join(root, "sample/package.blood"))
+    let app = if repository { "sample" } else { "" }
+    if !repository {
+        for member in members {
+            if includes(["bloodline", "plain", "bench"], member) ||
+                !is_file(std.path.join(root, "$member/package.blood")) {
+                continue
+            }
+            if app.is_empty() {
+                app = member.clone()
+            }
+            if is_file(std.path.join(root, "$member/main.blood")) {
+                app = member.clone()
+                break
+            }
+        }
+        if app.is_empty() {
+            fail .Blocked {
+                message: "$manifest declares no Bloodline application member.",
+                remedy: "Expected sample in a checkout, or the application package in a generated workspace.",
+            }
+        }
+    }
+    let main = std.sys.Fs.read_text(std.path.join(root, "$app/main.blood")) ?? ""
+    Workspace { root, app, repository, members, toolchain, port: port_of(main) }
+}
+
+priv fn quote(part: str) -> str {
+    if !part.is_empty() {
+        let safe = true
+        for index in 0..part.len() {
+            let ch = part.byte(index)
+            if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || (ch < 128 && "_@%+=:,./-".contains(part[index..index + 1]))) {
+                safe = false
+                break
+            }
+        }
+        if safe {
+            return part.clone()
+        }
+    }
+    "'${part.replace("'", "'\"'\"'")}'"
+}
+
+priv fn trace(argv: Vec<str>, cwd: str, dry: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let parts: Vec<str> = []
+    for part in argv {
+        parts.push(quote(part))
+    }
+    let message = "+ ${std.text.join(parts, " ")}    # in $cwd"
+    if dry {
+        output("$message\n")?
+    } else {
+        std.sys.Stdio.eprintln(message)
+    }
+}
+
+priv fn command(argv: Vec<str>, cwd: str) -> std.sys.Command requires argv.len() > 0 {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd.cwd = cwd.clone()
+    cmd
+}
+
+priv fn status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+priv fn execute(argv: Vec<str>, cwd: str, dry: bool) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    trace(argv, cwd, dry)?
+    if dry {
+        return 0
+    }
+    if argv.is_empty() {
+        return 1
+    }
+    let cmd = command(argv, cwd)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail .Blocked { message: "${argv[0]} did not start.", remedy: "Run the command printed above for the full report." },
+    }
+    status(result.status)
+}
+
+priv fn append(mut target: Vec<str>, parts: Vec<str>) {
+    for part in parts {
+        target.push(part.clone())
+    }
+}
+
+priv fn helper(ctx: Context, relative: str, verb: str, skill: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { CliError } {
+    let path = std.path.join(ctx.checkout, relative)
+    if !is_file(path) {
+        if skill {
+            fail .Blocked {
+                message: "$relative is not present yet.",
+                remedy: "It backs bloodline-cli $verb. Update the checkout or restore $relative.",
+            }
+        }
+        fail .Blocked { message: "Missing $path.", remedy: "Use a complete Bloodline checkout." }
+    }
+    [ctx.compiler.clone(), "run", path, "--"]
+}
+
+priv fn skill(ctx: Context, name: str, verb: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    helper(ctx, "skills/bloodline/scripts/$name.blood", verb, true)?
+}
+
+priv fn tool(ctx: Context, name: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    helper(ctx, "tools/$name.blood", name, false)?
+}
+
+priv fn short_path(path: str, cwd: str) -> str {
+    if path == cwd {
+        return "."
+    }
+    let prefix = "$cwd/"
+    if path.starts_with(prefix) {
+        return path[prefix.len()..path.len()].clone()
+    }
+    path.clone()
+}
+
+priv fn entry(ws: Workspace, verb: str, here: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let name = if verb == "routes" { "inventory" } else { "contract" }
+    let path = std.path.join(ws.root, "${ws.app}/$name.blood")
+    if !is_file(path) {
+        fail .Blocked {
+            message: "${short_path(path, here)} is missing, so bloodline-cli $verb has no entry point.",
+            remedy: "Regenerate the workspace with bloodline-cli new or add ${ws.app}/$name.blood.",
+        }
+    }
+    "${ws.app}.$name.main"
+}
+
+priv fn valid_slice(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() < 2 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for index in 0..part.len() {
+            let ch = part.byte(index)
+            let alphanumeric = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+            if !alphanumeric && (index == 0 || !(ch == '.' || ch == '_' || ch == '-')) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn need_slice(path: str, verb: str) fails { CliError } {
+    if !valid_slice(path) {
+        fail .Usage { message: "bloodline-cli $verb takes a slice path such as finance/invoices, got $path." }
+    }
+}
+
+priv fn root_flag(mut argv: Vec<str>, ws: Workspace, forward: Vec<str>) {
+    if !forward.contains("--root") {
+        argv.push("--root")
+        argv.push(ws.root.clone())
+    }
+}
+
+priv fn inspector(ctx: Context, ws: Workspace, verb: str, forward: Vec<str>, path: str) -> Vec<str>
+    needs { std.sys.Fs } fails { CliError } {
+    let argv = skill(ctx, "inspect_slices", verb)?
+    root_flag(mut argv, ws, forward)
+    append(mut argv, forward)
+    if !path.is_empty() {
+        argv.push(path.clone())
+    }
+    argv
+}
+
+priv fn json_filter(cursor: std.json.Cursor) -> str fails { std.json.Bad } {
+    match cursor.kind()? {
+        .Str => cursor.as_str()?.trim(),
+        .Array => {
+            let rows = cursor
+            while rows.next_elem()? is .Some(value) {
+                let found = json_filter(value)?
+                if !found.is_empty() {
+                    return found
+                }
+            }
+            ""
+        },
+        .Object => {
+            for key in ["filter", "test_filter", "test", "name", "filters", "tests"] {
+                if cursor.get_field(key)? is .Some(value) {
+                    let found = json_filter(value)?
+                    if !found.is_empty() {
+                        return found
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn test_filter(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("[") || trimmed.starts_with("{") || trimmed.starts_with("\"") {
+        if (try json_filter(std.json.Cursor.new(trimmed))) is .Ok(found) {
+            return found
+        }
+    }
+    for line in trimmed.lines() {
+        if !line.trim().is_empty() {
+            return line.trim()
+        }
+    }
+    ""
+}
+
+priv fn last_line(text: str, fallback: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { fallback.clone() } else { lines[lines.len() - 1].clone() }
+}
+
+priv fn slice_filter(ctx: Context, ws: Workspace, path: str, dry: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let argv = inspector(ctx, ws, "test", [], path)?
+    argv.push("--filter")
+    trace(argv, ws.root, dry)?
+    if argv.is_empty() { return "" }
+    let result = std.sys.Process.run_status(command(argv, ws.root)) catch {
+        std.sys.IoError { .. } => fail .Blocked { message: "inspect_slices.blood did not run.", remedy: "Run the command printed above for the full report." },
+    }
+    let code = status(result.status)
+    if code != 0 {
+        let text = if result.stderr.trim().is_empty() { result.stdout.clone() } else { result.stderr.clone() }
+        let detail = last_line(text, "exit $code")
+        fail .Blocked {
+            message: "inspect_slices.blood failed for `bloodline-cli test`: $detail",
+            remedy: "Run the command printed above for the full report.",
+        }
+    }
+    let found = test_filter(result.stdout)
+    if found.is_empty() {
+        fail .Blocked {
+            message: "inspect_slices.blood gave no test substring for $path.",
+            remedy: "Give the slice a test, or use bloodline-cli test SUBSTRING.",
+        }
+    }
+    found
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        {
+            let context = Context {
+                checkout: std.sys.Env.var("BLOODLINE_ROOT") ?? ".",
+                here: std.sys.Fs.resolve(".") ?? ".",
+                compiler: std.sys.which("blood", .AllowScripts) ?? "",
+            }
+            run(parse(std.os.args())?, context)?
+        } catch {
+            CliError.Usage { message } => {
+                std.sys.Stdio.eprintln("bloodline-cli: $message")
+                2
+            },
+            CliError.Blocked { message, remedy } => {
+                std.sys.Stdio.eprintln("bloodline-cli: $message")
+                if !remedy.is_empty() {
+                    std.sys.Stdio.eprintln("  -> $remedy")
+                }
+                3
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bloodline-cli: ${std.text.show(kind)}: $path")
+                1
+            },
+        }
+
+    }
+}
+
+priv fn stream_contract(argv: Vec<str>, cwd: str, bytes: Vec<u8>) -> u8
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if argv.is_empty() { return 1 }
+    let cmd = command(argv, cwd)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let child = std.sys.spawn_stdin(cmd)?
+    child.write_all(bytes) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.PipeChild.abort(move child)
+            fail std.sys.io(kind, path)
+        },
+    }
+    status(std.sys.PipeChild.close_exit(move child)?)
+}
+
+priv fn diagnostics(args: Arguments, ctx: Context, ws: Workspace) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let command_args: Vec<str> = []
+    match args.verb {
+        "routes" if args.explain => {
+            if !args.words.is_empty() {
+                fail .Usage { message: "Use routes --explain without a slice name." }
+            }
+            command_args = tool(ctx, "explain")?
+            command_args.push("-")
+        },
+        "inspect" if args.words.len() == 2 => {
+            command_args = tool(ctx, "explain")?
+            command_args.push("-")
+            command_args.push(std.text.ascii_upper_str(args.words[0]))
+            command_args.push(args.words[1].clone())
+        },
+        "policy" => {
+            if args.forward.contains("--openapi") {
+                fail .Usage { message: "policy check uses the workspace OpenAPI entry point" }
+            }
+            let name = if ws.repository { "public-allowlist.txt" } else { "starter-public.txt" }
+            command_args = tool(ctx, "policy")?
+            command_args.push("--allowlist")
+            command_args.push(if args.allowlist.is_empty() { std.path.join(ctx.checkout, "tests/$name") } else { args.allowlist.clone() })
+        },
+        "openapi" if !args.words.is_empty() => {
+            let baseline = args.words.get_cloned(1) ?? ""
+            if baseline.is_empty() || baseline == "-" {
+                fail .Usage { message: "openapi diff requires a baseline JSON file" }
+            }
+            command_args = tool(ctx, "openapi_diff")?
+            command_args.push(move baseline)
+            command_args.push("-")
+        },
+        "test" if args.contracts => {
+            if !args.words.is_empty() {
+                fail .Usage { message: "test --contracts takes no test filter" }
+            }
+            command_args = tool(ctx, "contract_cases")?
+            command_args.push("-")
+            let native: Vec<str> = [ctx.compiler.clone(), "test", "-k", "contract"]
+            trace(native, ws.root, args.dry)?
+            if !args.dry {
+                let result = std.sys.Process.run_status(command(native, ws.root))?
+                std.sys.Stdio.write_err_bytes(result.stdout)?
+                std.sys.Stdio.write_err_bytes(result.stderr)?
+                let code = status(result.status)
+                if code != 0 {
+                    return .Some(code)
+                }
+            }
+        },
+        _ => { return .None },
+    }
+    let exporter: Vec<str> = [ctx.compiler.clone(), "run", entry(ws, "openapi", ctx.here)?]
+    append(mut command_args, args.forward)
+    trace(exporter, ws.root, args.dry)?
+    trace(command_args, ctx.here, args.dry)?
+    if args.dry {
+        return .Some(0)
+    }
+    let export = command(exporter, ws.root)
+    export.stderr = .Inherit
+    let result = std.sys.run_bytes(export, std.u64.MAX)?
+    let code = status(result.status)
+    if code != 0 {
+        return .Some(code)
+    }
+    .Some(stream_contract(command_args, ctx.here, result.stdout)?)
+}
+
+priv fn busy(port: u16) -> bool needs { std.sys.Net } {
+    let deadline = std.os.Timespec { sec: 0, nsec: 250000000 }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(deadline)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let _ = try std.sys.Net.close(move fd)
+    true
+}
+
+priv fn new_workspace(args: Arguments, ctx: Context) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let argv = skill(ctx, "new", "new")?
+    argv.push(args.words[0].clone())
+    for addon in args.addons {
+        argv.push("--with")
+        argv.push(addon.clone())
+    }
+    if !args.source.is_empty() {
+        argv.push("--source")
+        argv.push(args.source.clone())
+    }
+    append(mut argv, args.forward)
+    execute(argv, ctx.here, args.dry)?
+}
+
+priv fn add_command(args: Arguments, ctx: Context, ws: Workspace) -> Vec<str>
+    needs { std.sys.Fs } fails { CliError } {
+    let kind = args.words[0]
+    let count: u64 = if kind == "slice" || kind == "feature" { 2 } else { 3 }
+    if args.words.len() != count {
+        let example = match kind {
+            "feature" => "feature projects",
+            "route" => "route projects create",
+            "slice" => "slice finance/invoices",
+            _ => "command finance/invoices approve",
+        }
+        fail .Usage { message: "Use bloodline-cli add $example." }
+    }
+    let uses_slice = kind == "slice" || kind == "command"
+    if uses_slice {
+        need_slice(args.words[1], "add $kind")?
+    }
+    let argv = skill(ctx, if uses_slice { "slice" } else { "add" }, "add")?
+    if uses_slice {
+        root_flag(mut argv, ws, args.forward)
+    }
+    append(mut argv, args.forward)
+    append(mut argv, args.words)
+    argv
+}
+
+priv fn test_command(args: Arguments, ctx: Context, ws: Workspace) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let argv: Vec<str> = [ctx.compiler.clone(), "test"]
+    let slice: bool = false
+    for word in args.words {
+        if word.contains("/") {
+            slice = true
+            break
+        }
+    }
+    if slice {
+        if args.words.len() != 1 {
+            fail .Usage { message: "test takes one slice path, or substrings: bloodline-cli test finance/invoices" }
+        }
+        let path = args.words[0]
+        need_slice(path, "test")?
+        let found = slice_filter(ctx, ws, path, args.dry)?
+        argv.push("-k")
+        argv.push(move found)
+    } else {
+        for word in args.words {
+            argv.push("-k")
+            argv.push(word.clone())
+        }
+    }
+    append(mut argv, args.forward)
+    argv
+}
+
+priv fn bench_blockers(args: Arguments, ws: Workspace) -> Vec<str>
+    needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
+    let payload = args.forward.contains("--payload")
+    let scale = args.forward.contains("--scale")
+    let missing: Vec<str> = []
+    if !args.build {
+        let fixtures = if payload {
+            ["bin/allocations", "bin/payload"]
+        } else if scale {
+            ["bin/bloodline-scale", "bin/plain-scale"]
+        } else {
+            ["bin/bloodline", "bin/plain"]
+        }
+        for fixture in fixtures {
+            if !is_file(std.path.join(ws.root, fixture)) {
+                missing.push("$fixture is not built")
+            }
+        }
+        if !is_file(std.path.join(ws.root, "bench/elysia/node_modules/elysia/package.json")) {
+            missing.push("the Elysia peer lane has no installed packages")
+        }
+    }
+    if std.sys.which("bun", .AllowScripts).is_none() {
+        missing.push("bun is not on PATH")
+    }
+    if !args.forward.contains("--check") && std.sys.which("wrk", .AllowScripts).is_none() {
+        missing.push("wrk is not on PATH")
+    }
+    let ports: Vec<u16> = if payload { [18481] } else { [18481, 18482, 18483] }
+    for port in ports {
+        if busy(port) {
+            missing.push("loopback port $port is busy")
+        }
+    }
+    missing
+}
+
+priv fn bench(args: Arguments, ctx: Context, ws: Workspace) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CliError, std.sys.IoError } {
+    if args.smoke {
+        if !args.out.is_empty() || args.build || args.summary {
+            fail .Usage { message: "bench --smoke runs separately from the load suite" }
+        }
+        let argv = tool(ctx, "smoke")?
+        append(mut argv, ["--entry", "${ws.app}.main", "--port", "${ws.port}", "--path", if ws.repository { "/" } else { "/health" }])
+        append(mut argv, args.forward)
+        return execute(argv, ws.root, args.dry)?
+    }
+    if !ws.repository {
+        fail .Blocked {
+            message: "${short_path(ws.root, ctx.here)} is a generated workspace. It has no bench harness.",
+            remedy: "Run bloodline-cli bench inside the Bloodline checkout. Use blood bench for in-workspace microbenchmarks.",
+        }
+    }
+    let now = std.sys.Clock.wall()
+    let local = std.time.at_offset(now, std.sys.Clock.zone_offset(now) ?? 0)
+    let stamp = std.time.format_civil(local, "%Y%m%d-%H%M%S")
+    let out = if args.out.is_empty() { "bench/local/$stamp" } else { args.out.clone() }
+    let target = if out.starts_with("/") { out } else { std.path.join(ws.root, out) }
+    if std.sys.Fs.exists(target) ?? false {
+        fail .Blocked {
+            message: "${short_path(target, ctx.here)} already exists.",
+            remedy: "The harness keeps one directory per run. Choose a new one with --out.",
+        }
+    }
+    if args.forward.contains("--payload") && args.forward.contains("--scale") {
+        fail .Usage { message: "bench runs one experiment at a time. Choose --scale or --payload." }
+    }
+    if args.summary && args.forward.contains("--check") {
+        fail .Usage { message: "--summary needs a load run. --check records no timings." }
+    }
+    if !args.dry {
+        let blocked = bench_blockers(args, ws)
+        if !blocked.is_empty() {
+            fail .Blocked {
+                message: "bench is not ready: ${std.text.join(blocked, "; ")}.",
+                remedy: "Run bloodline-cli bench --build to compile the fixtures and install the pinned peers. Free the loopback ports and install missing tools. Use --check to skip wrk.",
+            }
+        }
+    }
+    let shell = std.sys.which("sh", .AllowScripts) ?? "/bin/sh"
+    if args.build {
+        let code = execute([shell.clone(), std.path.join(ws.root, "bench/build.sh")], ws.root, args.dry)?
+        if code != 0 { return code }
+    }
+    let shown = short_path(target, ws.root)
+    let argv: Vec<str> = [shell.clone(), std.path.join(ws.root, "bench/run.sh")]
+    argv.push(shown.clone())
+    append(mut argv, args.forward)
+    let code = execute(argv, ws.root, args.dry)?
+    if code != 0 || !args.summary {
+        return code
+    }
+    let summary: Vec<str> = [shell, std.path.join(ws.root, "bench/report.sh")]
+    let group = if args.forward.contains("--scale") || args.forward.contains("--payload") { "experiments" }
+        else if args.forward.contains("--net11") { "net11" }
+        else if args.forward.contains("--comparison") { "comparison" }
+        else if args.forward.contains("--http-suite") || args.forward.contains("--route-counts") || args.forward.contains("--telemetry") { "http" }
+        else { "core" }
+    summary.push(group)
+    summary.push(move shown)
+    execute(summary, ws.root, args.dry)?
+}
+
+priv struct DoctorRow {
+    state: str,
+    label: str,
+    detail: str,
+    remedy: str,
+}
+
+priv fn add_row(mut rows: Vec<DoctorRow>, state: str, label: str, detail: str, remedy: str) {
+    rows.push(DoctorRow { state: state.clone(), label: label.clone(), detail: detail.clone(), remedy: remedy.clone() })
+}
+
+priv fn probe(argv: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } {
+    let failed = std.sys.Output { status: .Code { code: 127 }, stdout: "", stderr: "could not start" }
+    if argv.is_empty() { return failed }
+    std.sys.Process.run_status(command(argv, cwd)) ?? failed
+}
+
+priv fn digits(text: str) -> bool {
+    for index in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(index)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn semver(text: str) -> str {
+    for word in text.split(" ") {
+        let parts = word.trim().split(".")
+        if parts.len() == 3 && digits(parts[0]) && digits(parts[1]) && digits(parts[2]) {
+            return word.trim()
+        }
+    }
+    ""
+}
+
+priv fn doctor(args: Arguments, ctx: Context, ws: Workspace) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let rows: Vec<DoctorRow> = []
+    let installed = !ctx.compiler.is_empty()
+    if !installed {
+        add_row(mut rows, "FAIL", "blood", "not on PATH", "Install Blood 0.0.25, then rerun this check.")
+    } else {
+        let check = probe([ctx.compiler.clone(), "--version"], ws.root)
+        let text = "${check.stdout}${check.stderr}".trim()
+        let version = if status(check.status) == 0 { semver(text) } else { "" }
+        let detail = text.lines().get_cloned(0) ?? "${ctx.compiler} gave no version"
+        add_row(mut rows, if version.is_empty() { "FAIL" } else { "PASS" }, "blood", detail, "Run blood --version to inspect the install.")
+        if !ws.toolchain.is_empty() {
+            if version == ws.toolchain {
+                add_row(mut rows, "PASS", "toolchain", "active compiler matches the pinned ${ws.toolchain}", "")
+            } else if version.is_empty() {
+                add_row(mut rows, "WARN", "toolchain", "this workspace pins ${ws.toolchain}", "")
+            } else {
+                add_row(mut rows, "WARN", "toolchain", "the workspace pins ${ws.toolchain}, $version is active",
+                        "Run blood toolchain install ${ws.toolchain} and let the workspace select it.")
+            }
+        }
+    }
+    let kind = if ws.repository { "repository" } else { "starter" }
+    let members = if ws.members.is_empty() { "none" } else { std.text.join(ws.members, ", ") }
+    let shown = short_path(ws.root, ctx.here)
+    add_row(mut rows, "PASS", "workspace", "$shown · $kind · ${ws.app} · members $members", "")
+    let missing: Vec<str> = []
+    for member in ws.members {
+        if !is_file(std.path.join(ws.root, "$member/package.blood")) {
+            missing.push(member.clone())
+        }
+    }
+    add_row(mut rows, if missing.is_empty() { "PASS" } else { "FAIL" }, "members",
+            if missing.is_empty() { "every member has package.blood" } else { "no package.blood for ${std.text.join(missing, ", ")}" },
+            "Restore the listed directories, or fix the members list in workspace.blood.")
+
+    let lock = std.sys.Fs.read_text(std.path.join(ws.root, "package.lock")) ?? ""
+    let names: Vec<str> = []
+    for line in lock.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("name:") {
+            if quoted_fields(trimmed).get_cloned(0) is .Some(name) {
+                names.push(move name)
+            }
+        }
+    }
+    if names.is_empty() {
+        add_row(mut rows, "FAIL", "dependencies", "package.lock is missing or empty", "Restore package.lock, then run blood pkg fetch.")
+    } else {
+        let unresolved: Vec<str> = []
+        for name in names {
+            if !installed || status(probe([ctx.compiler.clone(), "pkg", "info", name.clone()], ws.root).status) != 0 {
+                unresolved.push(name.clone())
+            }
+        }
+        add_row(mut rows, if unresolved.is_empty() { "PASS" } else { "WARN" }, "dependencies",
+                if unresolved.is_empty() { "${names.len()} locked packages resolve" } else { "not locked: ${std.text.join(unresolved, ", ")}" },
+                "Run blood pkg fetch.")
+    }
+    for verb in ["routes", "openapi"] {
+        let name = if verb == "routes" { "inventory" } else { "contract" }
+        let path = "${ws.app}/$name.blood"
+        let present = is_file(std.path.join(ws.root, path))
+        add_row(mut rows, if present { "PASS" } else { "WARN" }, verb,
+                if present { "$path found" } else { "$path is missing" },
+                "bloodline-cli $verb needs a main that prints the document. Regenerate with bloodline-cli new.")
+    }
+    for name in ["new", "dev", "add", "slice", "inspect_slices", "addons"] {
+        let file = "$name.blood"
+        let path = "skills/bloodline/scripts/$file"
+        let present = is_file(std.path.join(ctx.checkout, path))
+        add_row(mut rows, if present { "PASS" } else { "WARN" }, file,
+                if present { path.clone() } else { "not present yet" }, "Update the checkout to restore $path.")
+    }
+    if ws.repository {
+        let absent: Vec<str> = []
+        for path in ["bench/build.sh", "bench/run.sh", "bench/report.sh", "tests/verify.sh"] {
+            if !is_file(std.path.join(ws.root, path)) {
+                absent.push(path.clone())
+            }
+        }
+        add_row(mut rows, if absent.is_empty() { "PASS" } else { "FAIL" }, "harness",
+                if absent.is_empty() { "bench and verification scripts are present" } else { "missing ${std.text.join(absent, ", ")}" },
+                "Restore the listed files from the checkout.")
+    } else {
+        let vendored = is_file(std.path.join(ws.root, "bloodline/main.blood"))
+        add_row(mut rows, if vendored { "PASS" } else { "FAIL" }, "snapshot",
+                if vendored { "bloodline/ is vendored" } else { "bloodline/ was not vendored into this workspace" },
+                "Regenerate with bloodline-cli new, or copy a matching Bloodline library in.")
+    }
+    let port = ws.port
+    if port == 0 {
+        add_row(mut rows, "WARN", "loopback", "no serve() port found in ${ws.app}/main.blood", "")
+    } else if busy(port) {
+        add_row(mut rows, "WARN", "loopback", "port $port already has a listener", "Stop the running server before dev or a benchmark.")
+    } else {
+        add_row(mut rows, "PASS", "loopback", "port $port is free", "")
+    }
+    if args.full {
+        for check in ["check", "lint"] {
+            let compiler = if installed { ctx.compiler.clone() } else { "blood" }
+            let argv: Vec<str> = [compiler, check.clone()]
+            if args.dry {
+                trace(argv, ws.root, true)?
+                continue
+            }
+            let result = probe(argv, ws.root)
+            let success = status(result.status) == 0
+            let text = "${result.stdout}${result.stderr}"
+            add_row(mut rows, if success { "PASS" } else { "FAIL" }, "blood $check",
+                    if success { "clean" } else { last_line(text, "failed") }, "Run blood $check for the full report.")
+        }
+    }
+    let passes: u64 = 0
+    let warnings: u64 = 0
+    let failures: u64 = 0
+    let width: u64 = 0
+    for row in rows {
+        width = std.num.max(width, row.label.len())
+    }
+    for row in rows {
+        let line = "${row.state}"
+        for _ in row.state.len()..6 { line.push(" ") }
+        line.push(row.label)
+        for _ in row.label.len()..width { line.push(" ") }
+        line.push("  ${row.detail}\n")
+        if row.state == "PASS" {
+            passes += 1
+        } else {
+            if row.state == "WARN" { warnings += 1 } else { failures += 1 }
+            if !row.remedy.is_empty() { line.push("      -> ${row.remedy}\n") }
+        }
+        output(line)?
+    }
+    output("doctor: $passes pass, $warnings warn, $failures fail\n")?
+    if failures > 0 { 1 } else { 0 }
+}
+
+priv fn run(args: Arguments, ctx: Context) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CliError, std.sys.IoError } {
+    if args.help {
+        output("${HELP}\n")?
+        return 0
+    }
+    if args.verb != "doctor" && ctx.compiler.is_empty() {
+        fail .Blocked { message: "`blood` is not on PATH.", remedy: "Install Blood 0.0.25." }
+    }
+    if args.verb == "new" {
+        return new_workspace(args, ctx)?
+    }
+    let ws = discover(ctx.here)?
+    if args.verb == "doctor" {
+        return doctor(args, ctx, ws)?
+    }
+    if diagnostics(args, ctx, ws)? is .Some(code) {
+        return code
+    }
+    if args.verb == "bench" {
+        return bench(args, ctx, ws)?
+    }
+    let argv: Vec<str> = []
+    match args.verb {
+        "routes" | "openapi" if args.words.is_empty() => {
+            for part in args.forward {
+                if !part.starts_with("-") {
+                    fail .Usage { message: "${args.verb} takes no arguments. Use flags such as --dev or --release." }
+                }
+            }
+            argv = [ctx.compiler.clone(), "run"]
+            append(mut argv, args.forward)
+            argv.push(entry(ws, args.verb, ctx.here)?)
+        },
+        "inspect" | "routes" => {
+            let path = args.words.get_cloned(0) ?? ""
+            if !path.is_empty() {
+                need_slice(path, args.verb)?
+            }
+            argv = inspector(ctx, ws, args.verb, args.forward, path)?
+            if args.verb == "routes" { argv.push("--routes") }
+        },
+        "test" => { argv = test_command(args, ctx, ws)? },
+        "add" => { argv = add_command(args, ctx, ws)? },
+        "dev" => {
+            argv = skill(ctx, "dev", "dev")?
+            append(mut argv, args.forward)
+        },
+        "addons" => {
+            if !args.forward.is_empty() {
+                fail .Usage { message: "Unexpected add-on arguments" }
+            }
+            argv = skill(ctx, "addons", "addons")?
+            append(mut argv, args.words)
+        },
+        "model" | "size" => {
+            argv = tool(ctx, args.verb)?
+            append(mut argv, args.forward)
+        },
+        _ => { fail .Usage { message: "Unknown command ${args.verb}." } },
+    }
+    execute(argv, ws.root, args.dry)?
+}

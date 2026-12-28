@@ -1,0 +1,284 @@
+namespace bench_harness.report
+
+@derive(std.Json)
+priv struct MatrixWarm {
+    errors: bool,
+    raw: str,
+}
+
+@derive(std.Json)
+priv struct MatrixRow {
+    engine: str,
+    mode: str,
+    path: str,
+    c: u64,
+    seconds: u64,
+    r#round: u64,
+    rate: f64,
+    requests: u64,
+    p99_ms: f64,
+    cpu_s_per_million: f64,
+    ready_ms: f64,
+    samples: Vec<Vec<f64>>,
+    errors: bool,
+    raw: str,
+    warm: MatrixWarm,
+}
+
+@derive(std.Json)
+priv struct MatrixBuild {
+    name: str,
+    phase: str,
+    lines: u64,
+    source_bytes: u64,
+    bytes: u64,
+    seconds: f64,
+}
+
+@derive(std.Json)
+priv struct MatrixScaffold {
+    name: str,
+    r#round: u64,
+    files: u64,
+    seconds: f64,
+}
+
+priv struct Cell {
+    label: str,
+    mode: str,
+    path: str,
+    c: u64 = 32,
+    seconds: u64 = 4,
+    rounds: u64 = 1,
+}
+
+priv fn matrix_rows(root: str) -> Vec<MatrixRow> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let result: Vec<MatrixRow> = []
+    for folder in ["extra", "public"] {
+        let dir = std.path.join(root, folder)
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            let source = std.sys.Fs.read_text(std.path.join(dir, name))?
+            result.push(std.json.decode<MatrixRow>(source)?)
+        }
+    }
+    result
+}
+
+priv fn cells() -> Vec<Cell> {
+    let result: Vec<Cell> = [Cell { label: "Plaintext", mode: "public", path: "/", rounds: 3 }]
+    for c in [1u64, 8, 32, 128, 512, 1024] {
+        let rounds: u64 = if c == 32 { 3 } else { 1 }
+        result.push(Cell { label: "JSON c=$c", mode: "public", path: "/users/42", c, rounds })
+    }
+    for n in [10u64, 100, 1000] {
+        result.push(Cell { label: "$n routes", mode: "$n", path: "/catalog/${n - 1}" })
+    }
+    for size in [1024u64, 65536, 1048576] {
+        result.push(Cell { label: "${size / 1024} KiB", mode: "0", path: "/payload/$size", c: 8 })
+    }
+    result.push(Cell { label: "Replay", mode: "business", path: "/api/deals/7" })
+    result.push(Cell { label: "SQLite", mode: "database", path: "/increment", c: 8 })
+    for mode in ["dx", "logged", "traced"] {
+        result.push(Cell { label: mode.clone(), mode: mode.clone(), path: "/orders/42", rounds: 3 })
+    }
+    result.push(Cell { label: "60 s JSON", mode: "public", path: "/users/42", seconds: 60 })
+    result
+}
+
+priv fn matrix_cell(data: Vec<MatrixRow>, cell: Cell, engine: str) -> u64 needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let ready: Vec<f64> = []
+    let rates: Vec<f64> = []
+    let tails: Vec<f64> = []
+    let cpu: Vec<f64> = []
+    let rss: Vec<f64> = []
+    let seen = Vec.filled(cell.rounds, 0u64)
+    let flagged = false
+    for r in data {
+        if r.engine != engine || r.mode != cell.mode || r.path != cell.path || r.c != cell.c || r.seconds != cell.seconds { continue }
+        need(r.r#round < cell.rounds && !r.samples.is_empty(), "Invalid ${cell.label} trial for $engine")?
+        seen[r.r#round] += 1
+        ready.push(r.ready_ms)
+        rates.push(r.rate)
+        tails.push(r.p99_ms)
+        cpu.push(r.cpu_s_per_million)
+        rss.push(r.samples[r.samples.len() - 1][0] / 1024.0)
+        flagged = flagged || r.errors || r.warm.errors
+    }
+    need(seen == Vec.filled(cell.rounds, 1u64), "Missing or duplicated ${cell.label} trial for $engine")?
+    let interval = if cell.rounds > 1 { range(rates) } else { "—" }
+    let flag = if flagged { " ⚠" } else { "" }
+    output("| ${cell.label} | $engine$flag | ${integer(median(rates)?)} | $interval | ${fixed(median(tails)?, 3)} | ${fixed(median(cpu)?, 2)} | ${fixed(median(ready)?, 1)} | ${fixed(median(rss)?, 2)} |")?
+    cell.rounds
+}
+
+priv fn matrix(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let data = matrix_rows(root)?
+    let builds = rows<MatrixBuild>(root, "builds.jsonl")?
+    let scaffold = rows<MatrixScaffold>(root, "scaffold.jsonl")?
+    let engines: Vec<str> = ["blood", "jit", "aot"]
+    let total: u64 = 0
+    for row in data { total += row.requests }
+    let count = data.len()
+    let n = thousands("$total")
+    output("# Bloodline vs .NET 11 Minimal API\n")?
+    output("The suite recorded $count measurements and $n responses. Compare the short JSON trials with the 60-second run separately. Host load can vary between trials.\n")?
+    output("The [connection checks](#connection-bursts-and-staged-connections) distinguish socket errors during sudden bursts from responses on gradually established connections.\n")?
+    output("[Method and reproduction](README.md) · [Interactive comparison](chart.html)\n")?
+    output("blood is Bloodline 842b244, jit is framework-dependent .NET 11, and aot is .NET 11 Native AOT. JIT publish bytes exclude the shared runtime. Source counts cover one application file each.\n")?
+    output("## Two-route application\n")?
+    output("| Release | Source lines | Bytes of source | Publish bytes | Clean s | Edit s |")?
+    output("|---|---:|---:|---:|---:|---:|")?
+    need(builds.len() == 9, "Expected all nine build phases")?
+    for engine in engines {
+        let clean: Option<u64> = .None
+        let edit: Option<u64> = .None
+        let restored = false
+        for index in 0..builds.len() {
+            let row = builds[index]
+            if row.name != engine { continue }
+            if row.phase == "clean" {
+                need(clean.is_none(), "Duplicated $engine clean build")?
+                clean = .Some(index)
+            } else if row.phase == "edit" {
+                need(edit.is_none(), "Duplicated $engine edit build")?
+                edit = .Some(index)
+            } else if row.phase == "restore-source" {
+                need(!restored, "Duplicated $engine restore build")?
+                restored = true
+            }
+        }
+        need(restored, "Missing $engine restore build")?
+        let .Some(clean_index) = clean else { fail .Invalid { message: "Missing $engine clean build" } }
+        let .Some(edit_index) = edit else { fail .Invalid { message: "Missing $engine edit build" } }
+        let r = builds[clean_index]
+        let bytes = thousands("${r.bytes}")
+        output("| $engine | ${r.lines} | ${r.source_bytes} | $bytes | ${fixed(r.seconds, 3)} | ${fixed(builds[edit_index].seconds, 3)} |")?
+    }
+    output()?
+    for name in ["blood", "dotnet"] {
+        let samples: Vec<f64> = []
+        let files: u64 = 0
+        for row in scaffold {
+            if row.name == name && row.r#round > 0 {
+                samples.push(row.seconds)
+                files = row.files
+            }
+        }
+        need(samples.len() == 3, "Incomplete $name scaffold trials")?
+        output("Project generation for $name took ${fixed(median(samples)?, 3)} s (median of three warmed launches, $files files).\n")?
+    }
+    output("## HTTP measurements\n")?
+    output("CPU s/M measures server CPU seconds per million responses. Ready includes the first probe. RSS is sampled after load. The dx rows use a guarded order lookup, logged adds JSON access logs, and traced adds a span per request. Payloads and SQLite use eight connections. Other tests default to 32 unless labeled.\n")?
+    output("Entries with a wrk error in warmup or measurement are flagged. Public 32-connection and telemetry rows use three runs. Other rows use one.\n")?
+    output("| Workload | Engine | Req/s | Min–max | p99 ms | CPU s/M | Ready ms | End RSS MiB |")?
+    output("|---|---|---:|---:|---:|---:|---:|---:|")?
+    let seen: u64 = 0
+    for cell in cells() {
+        for engine in engines { seen += matrix_cell(data, cell, engine)? }
+    }
+    need(seen == count, "Unexpected matrix cells")?
+    output("\n$count measurements, $n measured responses.\n")?
+    output("## Fresh approvals and sustained memory\n")?
+    for engine in engines {
+        let path = std.path.join(root, "extra/workflow-$engine-0.txt")
+        let samples = std.json.decode<Vec<f64>>(std.sys.Fs.read_text(path)?)?
+        need(samples.len() == 300, "Incomplete $engine workflow samples")?
+        samples.sort()
+        output("Fresh approvals on $engine, 300 sequential operations including a new connection per request, took ${fixed(median(samples)?, 3)} ms at p50 and ${fixed(samples[296], 3)} ms at p99.\n")?
+        for r in data {
+            if r.engine != engine || r.seconds != 60 { continue }
+            let size: Vec<f64> = []
+            for pair in r.samples { size.push(pair[0] / 1024.0) }
+            let sorted = size.clone()
+            sorted.sort()
+            output("RSS on $engine started at ${fixed(size[0], 2)} MiB, peaked at ${fixed(sorted[sorted.len() - 1], 2)} MiB and ended at ${fixed(size[size.len() - 1], 2)} MiB.\n")?
+        }
+    }
+    output("## Connection bursts and staged connections\n")?
+    for r in data {
+        for phase in ["warmup", "timed"] {
+            let warm = phase == "warmup"
+            let errors = if warm { r.warm.errors } else { r.errors }
+            if !errors { continue }
+            let raw = if warm { r.warm.raw.lines() } else { r.raw.lines() }
+            let lines: Vec<str> = []
+            for line in raw {
+                if line.contains("Socket errors") || line.contains("Non-2xx") { lines.push(line.trim()) }
+            }
+            output("- ${r.engine}, ${r.path}, c=${r.c}, $phase — ${std.text.join(lines, ", ")}")?
+        }
+    }
+    output()?
+    for engine in engines {
+        let bytes = std.sys.Fs.read(std.path.join(root, "extra/ramp-$engine.txt"))?
+        let cursor = std.json.Cursor.new(bytes)
+        need(cursor.field("responses")?.as_u64()? == 11264 && cursor.field("connections")?.as_u64()? == 1024, "Incomplete $engine connection ramp")?
+        output("- $engine validated 11,264 responses across 1,024 connections opened in batches of 32.")?
+    }
+    output("\n## Database checks\n")?
+    output("Expected counts include warmup, timed responses and probes. Each of the two wrk shutdowns can leave eight additional commits in flight. All three final counts were within that allowance.\n")?
+    for engine in engines {
+        let detail = std.sys.Fs.read_text(std.path.join(root, "extra/commits-$engine-0.txt"))?.trim()
+        output("- $engine — $detail")?
+    }
+}
+
+priv struct ChartCell {
+    index: u64,
+    label: str,
+}
+
+priv fn chart(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let data = matrix_rows(root)?
+    let specs: Vec<ChartCell> = [
+        ChartCell { index: 0, label: "Plaintext" },
+        ChartCell { index: 3, label: "JSON" },
+        ChartCell { index: 18, label: "JSON · 60 s" },
+        ChartCell { index: 9, label: "1,000 routes" },
+        ChartCell { index: 12, label: "1 MiB JSON" },
+        ChartCell { index: 13, label: "Approval replay" },
+        ChartCell { index: 14, label: "SQLite write" },
+        ChartCell { index: 15, label: "Guarded" },
+        ChartCell { index: 16, label: "Guarded + log" },
+        ChartCell { index: 17, label: "Guarded + trace" },
+    ]
+    let keys = cells()
+    let output_rows: Vec<str> = []
+    for spec in specs {
+        let cell = keys[spec.index]
+        let values: Vec<Vec<f64>> = []
+        for engine in ["blood", "jit", "aot"] {
+            let rate: Vec<f64> = []
+            let tail: Vec<f64> = []
+            let cpu: Vec<f64> = []
+            let memory: Vec<f64> = []
+            let errors = false
+            for r in data {
+                if r.engine != engine || r.mode != cell.mode || r.path != cell.path || r.c != cell.c || r.seconds != cell.seconds { continue }
+                rate.push(r.rate)
+                tail.push(r.p99_ms)
+                cpu.push(r.cpu_s_per_million)
+                memory.push(r.samples[r.samples.len() - 1][0] / 1024.0)
+                errors = errors || r.errors || r.warm.errors
+            }
+            if errors || rate.len() != cell.rounds { break }
+            values.push([median(rate)?, median(tail)?, median(cpu)?, median(memory)?])
+        }
+        if values.len() == 3 {
+            let label = std.json.encode(spec.label)
+            let numbers = std.json.encode(values)
+            output_rows.push("[$label,$numbers,${cell.rounds}]")
+        }
+    }
+    let template = std.sys.Fs.read_text("bench/net11-matrix/chart.html")?
+    let start = template.find("const rows=")? + 11
+    let end = template.find_from(";\n", start)?
+    let encoded = std.text.join(output_rows, ",")
+    let content = "${template[0..start]}[$encoded]${template[end..template.len()]}"
+    std.sys.Stdio.write_out(std.bytes.of_str(content))?
+}

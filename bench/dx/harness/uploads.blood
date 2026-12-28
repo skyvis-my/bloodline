@@ -1,0 +1,260 @@
+namespace dxbench
+
+@derive(std.Json)
+pub struct UploadStart { name: str, trial: i64, ready_ms: f64 }
+@derive(std.Json)
+pub struct UploadLoad { name: str, trial: i64, size: u64, ms: f64, mib_s: f64, rss_start: u64, rss_peak: u64, samples: u64 }
+@derive(std.Json)
+pub struct CookieLoad { name: str, trial: i64, warm: bool, raw: str, rps: f64 }
+@derive(std.Json)
+pub struct DepthStart { name: str, round: u64, ms: f64 }
+@derive(std.Json)
+pub struct DepthCheck { name: str, round: u64, depth: u64, path: str, granted: u64, body: str, denied: u64, denied_body: str, ms: f64 }
+@derive(std.Json)
+pub struct DepthOrder { name: str, round: u64, trial: u64, depths: Vec<u64> }
+@derive(std.Json)
+pub struct DepthLoad {
+    name: str, round: u64, depth: u64, trial: u64, warm: bool, path: str, cmd: Vec<str>, wall_ms: f64,
+    exit: u64, raw: str, requests: u64, successes: u64, non_2xx: u64, rps: f64, p99_us: f64,
+}
+
+pub fn upload_sizes() -> Vec<u64> { [1024, 102400, 1048576, 10485760, 104857600] }
+pub fn nesting_depths() -> Vec<u64> { [1, 3, 5, 10] }
+pub fn multipart_head(port: u16, len: u64, auth: bool) -> str {
+    let role = if auth { "X-Demo-Role: member\r\n" } else { "" }
+    "POST /upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n${role}Content-Type: multipart/form-data; boundary=bloodline-fixture-28\r\nContent-Length: $len\r\n\r\n"
+}
+pub fn multipart_prefix() -> str {
+    "--bloodline-fixture-28\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bench.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+}
+pub fn multipart_suffix() -> str { "\r\n--bloodline-fixture-28--\r\n" }
+
+pub fn multipart_block() -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.with_capacity(65536)
+    for i in 0..65536 { result.push_byte((i % 256).to_u8()) }
+    move result
+}
+
+pub fn multipart_begin(fd: std.os.Fd, port: u16, size: u64, auth: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let prefix = multipart_prefix()
+    let length = prefix.len() + size + multipart_suffix().len()
+    let head = multipart_head(port, length, auth)
+    std.sys.Net.send(fd, std.bytes.of_str("$head$prefix"))?
+}
+
+pub fn multipart_send(fd: std.os.Fd, block: std.bytes.Bytes, size: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let left = size
+    while left > 0 {
+        let send = std.num.min(left, block.len())
+        std.sys.Net.send(fd, block.view_of()[0..send])?
+        left -= send
+    }
+}
+
+pub fn multipart_end(fd: std.os.Fd) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, BenchError } {
+    std.sys.Net.send(fd, std.bytes.of_str(multipart_suffix()))?
+    receive(fd, 60000000000)?
+}
+
+priv fn upload_request(port: u16, size: u64, block: std.bytes.Bytes, store: str)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BenchError } {
+    let reply = with_timeout(std.time.Duration { ns: 60000000000 }) {
+        let fd = dial(port)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        multipart_begin(fd, port, size, !store.is_empty())?
+        multipart_send(fd, block, size)?
+        multipart_end(fd)?
+    } catch {
+        std.tasks.Timeout { .. } => fail BenchError { message: "upload timed out" }
+        _ => ?
+    }
+    require(reply.status == 200, "upload on port $port returned ${reply.status} ${reply.body}")?
+    if !store.is_empty() {
+        let key = reply.body
+        require(key.len() == 32 && (std.enc.hex_decode_vec(key) ?? []).len() == 16, "invalid stored object name")?
+        let path = "$store/objects/$key"
+        let stat = std.sys.Fs.stat(path)?
+        require(stat.len == size && stat.mode % 64 == 0, "stored file size or permissions mismatch")?
+        std.sys.Fs.remove(path)?
+    } else { require(reply.body == "$size", "upload on port $port expected $size, got ${reply.body}")? }
+}
+
+pub fn sample_rss(pid: u32, stop: std.sync.WaitFlag, interval: u64) -> Vec<u64> needs { std.sys.Process } {
+    let values: Vec<u64> = []
+    let lead = rss_kib(pid)
+    if lead > 0 { values.push(lead * 1024) }
+    while !stop.wait_timeout(interval * 1000000) {
+        let value = rss_kib(pid)
+        if value == 0 { break }
+        values.push(value * 1024)
+    }
+    let tail = rss_kib(pid)
+    if tail > 0 { values.push(tail * 1024) }
+    move values
+}
+
+pub fn max_u64(values: Vec<u64>) -> u64 {
+    let peak: u64 = 0
+    for value in values { if value > peak { peak = value } }
+    peak
+}
+
+priv fn upload_trial(out: str, cwd: str, app: Fixture, trial: i64, block: std.bytes.Bytes)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero } {
+    let name = app.name
+    let port = app.port
+    port_free(port)?
+    let store = if name == "store" { command(["mktemp", "-d"])?.trim() } else { "" }
+    defer { if !store.is_empty() { std.sys.Fs.remove_tree(store) ?? () } }
+    let start = std.sys.Clock.now()
+    let proc = spawn(app.argv, if store.is_empty() { cwd.clone() } else { store.clone() },
+        .File { path: "$out/$name.log", append: true })?
+    defer { std.sys.IoChild.abort(move proc) }
+    let pid = proc.pid()
+    let ready = wait_http(mut proc, name, port, "/health", "", 5)?
+    let ready_ms = ms(start)
+    require(ready.status == 200 && ready.body == "ready", "health failed for $name")?
+    let cookies = name != "stream" && name != "store"
+    let cookie = "Cookie: test=1; theme=dark"
+    if cookies {
+        let denied = request(port, .Get, "/cookie")?
+        let ok = request(port, .Get, "/cookie", "$cookie\r\n")?
+        let attrs = std.text.ascii_lower_str(ok.headers.get("set-cookie") ?? "").split(";")
+        let normalized: Vec<str> = []
+        for attr in attrs { normalized.push(attr.trim()) }
+        require(denied.status == 403 && ok.status == 200 && ok.body == "dark" &&
+            normalized.contains("theme=dark") && normalized.contains("secure") && normalized.contains("httponly") &&
+            normalized.contains("samesite=lax") && normalized.contains("path=/"), "cookie contract failed for $name")?
+    }
+    upload_request(port, 1024, block, store)?
+    record(out, "startup", UploadStart { name: name.clone(), trial: trial, ready_ms: ready_ms })?
+    for size in upload_sizes() {
+        let stop = std.sync.WaitFlag.new()
+        defer { std.sync.WaitFlag.close(move stop) }
+        let (elapsed, rss) = scope {
+            let sampler = fork { sample_rss(pid, stop, 50) }
+            let began = std.sys.Clock.now()
+            upload_request(port, size, block, store) catch {
+                BenchError { message } => {
+                    stop.notify_all()
+                    let _ = std.tasks.Task.join_ok(move sampler)
+                    fail BenchError { message: move message }
+                }
+                std.sys.IoError { .. } => {
+                    stop.notify_all()
+                    let _ = std.tasks.Task.join_ok(move sampler)
+                    fail BenchError { message: "upload I/O failed for $name ($size bytes)" }
+                }
+            }
+            let elapsed = ms(began)
+            stop.notify_all()
+            let rss = std.tasks.Task.join_ok(move sampler)
+            (elapsed, move rss)
+        }
+        require(!rss.is_empty(), "no RSS samples for $name")?
+        record(out, "uploads", UploadLoad { name: name.clone(), trial: trial, size: size, ms: elapsed,
+            mib_s: size.to_f64() / 1048576.0 / (elapsed / 1000.0),
+            rss_start: rss[0], rss_peak: max_u64(rss), samples: rss.len() })?
+    }
+    if cookies && trial >= 0 {
+        for i in 0..2 {
+            let raw = command(["wrk", "-t2", "-c16", "-d1s", "--latency", "-H", cookie.clone(), "http://127.0.0.1:$port/cookie"])?
+            let _ = check_wrk(raw, false)?
+            record(out, "cookies", CookieLoad { name: name.clone(), trial: trial, warm: i == 0,
+                rps: get_number(raw, "Requests/sec:")?, raw: move raw })?
+        }
+    }
+    say("$name $trial passed")
+}
+
+pub fn uploads(root: str, out: str, flags: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero } {
+    let cwd = "$root/bench/dx/uploads"
+    let apps: Vec<Fixture> = [
+        Fixture { name: "bloodline", port: 18490, argv: ["$root/bin/files"] },
+        Fixture { name: "blust", port: 18491, argv: ["$root/bin/blust-files"] },
+        Fixture { name: "stream", port: 18492, argv: ["$root/bin/stream-files"] },
+        Fixture { name: "store", port: 18494, argv: ["$root/bin/store-files"] },
+    ]
+    let names: Vec<str> = ["elysia", "express", "fastify", "hono", "koa"]
+    for i in 0..names.len() {
+        let name = names[i]
+        let runtime = if name == "elysia" { "bun" } else { "node" }
+        apps.push(Fixture { name: name.clone(), port: (18501 + i).to_u16(), argv: [runtime, "$name.mjs"] })
+    }
+    let peers: Vec<str> = ["polka", "tinyhttp", "itty", "h3", "hapi"]
+    for i in 0..peers.len() {
+        let port = 18506 + i
+        apps.push(Fixture { name: peers[i].clone(), port: port.to_u16(), argv: ["node", "../features/peers.mjs", peers[i].clone(), "$port"] })
+    }
+    let order: Vec<u64> = []
+    let only = flags.contains("--only")
+    for i in 0..apps.len() {
+        if !only || flags.contains(apps[i].name) { order.push(i) }
+    }
+    require(!order.is_empty(), "no upload fixtures selected")?
+    let checking = flags.contains("--check")
+    let rng = std.rand.seeded(20261228)
+    let block = multipart_block()
+    let rounds: u64 = if checking { 1 } else { 3 }
+    for i in 0..rounds {
+        shuffle(mut order, mut rng)
+        for index in order { upload_trial(out, cwd, apps[index], if checking { -1 } else { i.to_i64() }, block)? }
+    }
+}
+
+priv fn depth_path(depth: u64) -> str { "${std.text.repeat("/a", depth)}/42" }
+
+pub fn nesting(root: str, out: str, flags: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero } {
+    let apps: Vec<Fixture> = [
+        Fixture { name: "bloodline", argv: [flags.get_cloned(0) ?? "$root/bin/nested"], port: 18493 },
+        Fixture { name: "blust", argv: [flags.get_cloned(1) ?? "$root/bin/blust-nested"], port: 18493 },
+    ]
+    let rng = std.rand.seeded(20261228)
+    let depths = nesting_depths()
+    let role = "x-demo-role: member"
+    let port: u16 = 18493
+    for trial in 0..3 {
+        shuffle(mut depths, mut rng)
+        for index in 0..2 {
+            let app = apps[(index + trial) % 2]
+            let name = app.name
+            port_free(port)?
+            let start = std.sys.Clock.now()
+            let proc = spawn(app.argv, "", .File { path: "$out/$name.log", append: true })?
+            defer { std.sys.IoChild.abort(move proc) }
+            let ready = wait_http(mut proc, name, port, depth_path(1), "$role\r\n", 5)?
+            require(ready.status == 200 && ready.body == "ok", "nested startup failed for $name")?
+            record(out, "startup", DepthStart { name: name.clone(), round: trial, ms: ms(start) })?
+            for depth in nesting_depths() {
+                let path = depth_path(depth)
+                let began = std.sys.Clock.now()
+                let allow = request(port, .Get, path, "$role\r\n")?
+                let deny = request(port, .Get, path)?
+                require(allow.status == 200 && allow.body == "ok" && deny.status == 403, "nested parity failed for $name $path")?
+                record(out, "checks", DepthCheck { name: name.clone(), round: trial, path: move path, depth: depth,
+                    granted: allow.status, body: move allow.body, denied: deny.status, denied_body: move deny.body, ms: ms(began) })?
+            }
+            record(out, "order", DepthOrder { name: name.clone(), round: trial, trial: trial, depths: depths.clone() })?
+            for depth in depths {
+                let path = depth_path(depth)
+                for i in 0..2 {
+                    let argv: Vec<str> = ["wrk", "-t2", "-c16", "-d1s", "--latency", "-H", role.clone(), "http://127.0.0.1:$port$path"]
+                    let began = std.sys.Clock.now()
+                    let raw = command(argv)?
+                    let elapsed = ms(began)
+                    let count = check_wrk(raw, false)?
+                    record(out, "wrk", DepthLoad { name: name.clone(), round: trial, trial: trial, depth: depth,
+                        path: path.clone(), warm: i == 0, cmd: move argv, wall_ms: elapsed, exit: 0,
+                        requests: count, successes: count, non_2xx: 0,
+                        rps: get_number(raw, "Requests/sec:")?, p99_us: latency(raw, 99)?, raw: move raw })?
+                }
+                say("$name $trial $depth")
+            }
+        }
+    }
+}

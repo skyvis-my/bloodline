@@ -1,0 +1,144 @@
+namespace integration.wire
+
+pub struct Failure {
+    pub message: str,
+}
+
+pub struct Reply {
+    pub status: u64,
+    pub headers: Vec<str>,
+    pub body: str,
+}
+
+pub fn require(ok: bool, label: str) fails { Failure } {
+    if !ok { fail Failure { message: label.clone() } }
+}
+
+pub fn Reply.header(reply: Reply, name: str) -> str {
+    for line in reply.headers {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].clone()) == name {
+            return line[colon + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn status(reply: Reply, wanted: u64, label: str) fails { Failure } {
+    require(reply.status == wanted, "$label expected HTTP $wanted, got ${reply.status} ${reply.body}")?
+}
+
+pub fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail std.sys.io(.Invalid, "loopback address")
+    std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 500000000 }))?
+}
+
+pub fn head(port: u16, method: str, path: str, headers: str, length: u64) -> Vec<u8> {
+    let text = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: $length\r\n$headers\r\n"
+    std.bytes.of_str(text)
+}
+
+priv fn parse(response: str) -> Reply fails { Failure } {
+    let split = response.find("\r\n\r\n") ?? fail Failure { message: "missing response header terminator" }
+    let lines = response[0..split].clone().split("\r\n")
+    let status_line = lines[0].split(" ")
+    require(status_line.len() >= 2 && status_line[0].starts_with("HTTP/1."), "invalid response status line")?
+    let code = std.num.parse_u64(status_line[1]) ?? fail Failure { message: "invalid response status code" }
+    let body = response[split + 4..response.len()].clone()
+    let headers = lines.slice(1, lines.len())
+    let reply = Reply { status: code, body: move body, headers: move headers }
+    let declared = reply.header("content-length")
+    if !declared.is_empty() {
+        let size = std.num.parse_u64(declared) ?? fail Failure { message: "invalid response content length" }
+        require(reply.body.len() == size, "response length ${reply.body.len()} differs from Content-Length $size")?
+    }
+    move reply
+}
+
+pub fn read(fd: std.os.Fd, timeout: u64, allow_drop: bool = false) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let remaining = deadline - std.num.min(deadline, std.sys.Clock.now())
+        require(remaining > 0, "timed out reading response")?
+        if std.sys.Poll.wait(mut p, mut events, .Some(remaining))? == 0 { continue }
+        let size = std.sys.Net.recv_upto(fd, mut bytes, 8192) catch {
+            err => {
+                if allow_drop && bytes.is_empty() { break }
+                fail err
+            }
+        }
+        if size == 0 { break }
+        require(bytes.len() <= 1024 * 1024, "oversized fixture response")?
+    }
+    if allow_drop && bytes.is_empty() {
+        return Reply { status: 0, headers: [], body: "" }
+    }
+    let text = bytes.to_str() ?? fail Failure { message: "non-UTF-8 fixture response" }
+    parse(text)?
+}
+
+pub fn request(port: u16, method: str, path: str, headers: str = "", body: [u8] = [], timeout: u64 = 15000000000) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let fd = dial(port)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, head(port, method, path, headers, body.len()))?
+    std.sys.Net.send(fd, body)?
+    read(fd, timeout)?
+}
+
+priv fn busy(port: u16) -> bool needs { std.sys.Net } {
+    let fd = dial(port) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+pub fn launch(binary: str, port: u16, log: str, cwd: str = "") -> std.sys.IoChild
+    needs { std.sys.Net, std.sys.Process } fails { std.sys.IoError, Failure } {
+    if busy(port) {
+        fail Failure { message: "port $port busy, refusing to test an unknown listener" }
+
+    }
+    let cmd = std.sys.command(binary)
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone() },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+}
+
+pub fn live(mut child: std.sys.IoChild) fails { std.sys.IoError, Failure } {
+    require(child.try_wait()?.is_none(), "server exited during the test")?
+}
+
+pub fn ready(mut child: std.sys.IoChild, port: u16, seconds: u64, body: str = "ready")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let deadline = std.sys.Clock.now() + seconds * 1000000000
+    while std.sys.Clock.now() < deadline {
+        live(mut child)?
+        let reply: Option<Reply> = try request(port, "GET", "/health", "", [], 500000000)
+        if reply is .Some(res) {
+            if res.status == 200 && (body.is_empty() || res.body == body) { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail Failure { message: "server never became ready on /health at port $port" }
+}
+
+pub fn report(label: str, message: str, log: str = "")
+    needs { std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.eprintln("$label: $message")
+    if !log.is_empty() {
+        let output = std.sys.Fs.read_text(log) ?? ""
+        let tail = output.floor_char_boundary(output.len() - std.num.min(output.len(), 4000))
+        std.sys.Stdio.eprintln(output[tail..output.len()])
+    }
+}

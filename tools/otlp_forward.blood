@@ -1,0 +1,686 @@
+// Read the application's bounded OTLP/JSON lines and send batches to a local Collector.
+
+priv struct Options {
+    endpoint: str = "",
+    timeout: u64 = 3000000000,
+    retries: u64 = 1,
+    backoff: u64 = 200000000,
+    batch_size: u64 = 256,
+    batch_bytes: u64 = 262144,
+    flush: u64 = 500000000,
+    queue: u64 = 2048,
+    line_limit: u64 = 262144,
+    max_failures: u64 = 3,
+    cooldown: u64 = 5000000000,
+    grace: u64 = 2000000000,
+    stats: u64 = 0,
+    error_events: u64 = 20,
+    quiet: bool = false,
+}
+
+priv struct ConfigError { message: str }
+
+priv fn integer(flag: str, value: str, minimum: u64) -> u64 fails { ConfigError } {
+    let n = std.num.parse_u64(value) ?? fail ConfigError { message: "invalid value for $flag" }
+    if n < minimum { fail ConfigError { message: "$flag must be at least $minimum" } }
+    n
+}
+
+priv fn duration(flag: str, value: str, minimum: f64) -> u64 fails { ConfigError } {
+    let n = std.num.parse_f64(value) ?? fail ConfigError { message: "invalid value for $flag" }
+    if !(n >= minimum && n < 18446744073.0) {
+        fail ConfigError { message: "invalid duration for $flag" }
+    }
+    (n * 1000000000.0).to_u64()
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { ConfigError } {
+    let opts = Options {}
+    let index: u64 = 0
+    while index < args.len() {
+        let argument = args[index].clone()
+        index += 1
+        let equals = argument.find("=") ?? argument.len()
+        let flag = argument[..equals].clone()
+        if argument == "--quiet" {
+            opts.quiet = true
+            continue
+        }
+        let value = if equals < argument.len() {
+            argument[equals + 1..].clone()
+        } else {
+            if index == args.len() { fail ConfigError { message: "missing option value" } }
+            index += 1
+            args[index - 1].clone()
+        }
+        match flag {
+            "--endpoint" => { opts.endpoint = value.trim() },
+            "--timeout" => { opts.timeout = duration(flag, value, 0.001)? },
+            "--retries" => { opts.retries = integer(flag, value, 0)? },
+            "--backoff" => { opts.backoff = duration(flag, value, 0.0)? },
+            "--batch-size" => { opts.batch_size = integer(flag, value, 1)? },
+            "--batch-bytes" => { opts.batch_bytes = integer(flag, value, 1024)? },
+            "--flush" => { opts.flush = duration(flag, value, 0.001)? },
+            "--queue" => { opts.queue = integer(flag, value, 1)? },
+            "--line-limit" => { opts.line_limit = integer(flag, value, 65536)? },
+            "--max-failures" => { opts.max_failures = integer(flag, value, 1)? },
+            "--cooldown" => { opts.cooldown = duration(flag, value, 0.0)? },
+            "--grace" => { opts.grace = duration(flag, value, 0.001)? },
+            "--stats" => { opts.stats = duration(flag, value, 0.0)? },
+            "--error-events" => { opts.error_events = integer(flag, value, 0)? },
+            _ => fail ConfigError { message: "unknown option" },
+        }
+    }
+    move opts
+}
+
+priv struct Endpoint {
+    url: str,
+    resolve: str,
+}
+
+priv fn endpoint(opts: Options) -> Endpoint needs { std.sys.Env } fails { ConfigError } {
+    let traces = (std.sys.Env.var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") ?? "").trim()
+    let base = (std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") ?? "").trim()
+    let exact = opts.endpoint.is_empty() && !traces.is_empty()
+    let given = if !opts.endpoint.is_empty() { opts.endpoint.clone() } else if exact { move traces }
+        else if !base.is_empty() { move base } else { "http://127.0.0.1:4318" }
+    let query = given.find("?") ?? given.len()
+    let fragment = given.find("#") ?? given.len()
+    let url = given[..std.num.min(query, fragment)].clone()
+    let separator = url.find("://") ?? 0
+    let scheme = std.text.ascii_lower_str(url[..separator].clone())
+    let refusal = ConfigError { message: "refusing to forward spans: endpoint is not loopback or contains credentials" }
+    if scheme != "http" && scheme != "https" { fail move refusal }
+    let tail = url[separator + 3..].clone()
+    let slash = tail.find("/") ?? tail.len()
+    let authority = tail[..slash].clone()
+    let path = tail[slash..].clone()
+    for b in std.bytes.of_str(url) {
+        if b <= 32 || b == 127 || b == 92 { fail move refusal }
+    }
+    // User info is forbidden. Report only the host and port when there is one.
+    if (try authority.find("@")) is .Ok(at) {
+        let host_part = authority[at + 1..].clone()
+        let safe_addr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(host_part)
+        if safe_addr.is_some() {
+            fail ConfigError { message: "refusing to forward spans to $host_part: endpoint is not loopback or contains credentials" }
+        }
+        fail move refusal
+    }
+    let host_end = if authority.starts_with("[") {
+        (authority.find("]") ?? fail refusal.clone()) + 1
+    } else { authority.find(":") ?? authority.len() }
+    let host = std.text.ascii_lower_str(authority[..host_end].clone())
+    let suffix = authority[host_end..].clone()
+    let port: u64 = if suffix.is_empty() {
+        if scheme == "http" { 80 } else { 443 }
+    } else {
+        if !suffix.starts_with(":") { fail move refusal }
+        std.num.parse_u64(suffix[1..]) ?? fail refusal.clone()
+    }
+    if port == 0 || port > 65535 { fail move refusal }
+    let resolve = if host == "localhost" || host == "ip6-localhost" || host == "ip6-loopback" {
+        "$host:$port:127.0.0.1,[::1]"
+    } else {
+        let addr = std.sys.SocketAddr.parse("$host:$port") ?? fail refusal.clone()
+        match addr {
+            .V4 { ip, .. } => { if ip.addr >> 24 != 127 { fail move refusal } },
+            .V6 { ip, .. } => { if ip != std.sys.Ipv6Addr.LOCALHOST { fail move refusal } },
+        }
+        ""
+    }
+    let target = if !exact && (path.is_empty() || path == "/") { "/v1/traces" } else { move path }
+    Endpoint { url: "$scheme://$host$suffix$target", resolve: move resolve }
+}
+
+priv struct Report {
+    counts: Map<str, u64>,
+    shown: Map<str, u64>,
+    next_line: u64 = 0,
+}
+
+priv fn add(mut report: Report, name: str, count: u64 = 1) {
+    if count > 0 {
+        let sum = (report.counts.lookup(name) ?? 0) + count
+        report.counts.insert(name.clone(), sum)
+    }
+}
+
+priv fn event(opts: Options, name: str, fields: str) needs { std.sys.Stdio } {
+    if !opts.quiet {
+        let line = "{\"event\":\"otlp_forward.$name\"$fields}\n"
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line) ?? ()
+    }
+}
+
+priv fn number_fields(counts: Map<str, u64>) -> str {
+    let fields = ""
+    for name in counts.keys_view() {
+        let value = counts.lookup(name) ?? 0
+        fields.push(",\"$name\":$value")
+    }
+    move fields
+}
+
+priv fn losses(mut report: Report, now: u64, force: bool = false) -> str {
+    if now < report.next_line && !force { return "" }
+    let delta: Map<str, u64> = Map.new()
+    let keys = ["invalid_lines", "oversize_lines", "dropped_queue", "dropped_cooldown", "dropped_export", "dropped_shutdown"]
+    let labels = ["invalid", "oversize", "queue_full", "cooldown", "export_failed", "shutdown"]
+    for i in 0..keys.len() {
+        let old = report.shown.lookup(keys[i]) ?? 0
+        let count = report.counts.lookup(keys[i]) ?? 0
+        if count > old {
+            report.shown.insert(keys[i].clone(), count)
+            delta.insert(labels[i].clone(), count - old)
+        }
+    }
+    if delta.len() > 0 {
+        report.next_line = now + 1000000000
+    }
+    number_fields(delta)
+}
+
+priv struct Group {
+    prefix: str,
+    spans: Vec<str>,
+}
+
+priv fn canonical(node: std.json.DocNode) -> str {
+    if node.is_object() {
+        let fields: Vec<str> = []
+        let items = node.fields()
+        while std.json.DocFields.next(mut items, node) is .Some(field) {
+            let name = std.json.encode(field.key_str())
+            let value = canonical(field.value)
+            fields.push("$name:$value")
+        }
+        fields.sort()
+        let content = std.text.join(fields, ",")
+        return "{$content}"
+    }
+    if node.is_array() {
+        let elements: Vec<str> = []
+        let items = node.elems()
+        while std.json.DocElems.next(mut items, node) is .Some(element) { elements.push(canonical(element)) }
+        let content = std.text.join(elements, ",")
+        return "[$content]"
+    }
+    node.encode()
+}
+
+priv fn resource_prefix(resource: std.json.DocNode) -> str {
+    let fields: Vec<str> = []
+    let resource_data = "{}"
+    let items = resource.fields()
+    while std.json.DocFields.next(mut items, resource) is .Some(field) {
+        if field.key_eq("resource") {
+            if !field.value.is_null() { resource_data = canonical(field.value) }
+        } else if !field.key_eq("scopeSpans") {
+            let key = std.json.encode(field.key_str())
+            let value = canonical(field.value)
+            fields.push("$key:$value")
+        }
+    }
+    fields.sort()
+    let prefix = "{\"resource\":$resource_data"
+    for field in fields { prefix.push(",$field") }
+    move prefix
+}
+
+priv fn scope_prefix(scope: std.json.DocNode, scoped: std.json.DocNode) -> str {
+    let prefix = ""
+    prefix.push(",\"scopeSpans\":[{")
+    if scoped.get("schemaUrl") is .Some(schema) {
+        prefix.push("\"schemaUrl\":${canonical(schema)},")
+    }
+    let metadata = if scope.is_null() { "{}" } else { canonical(scope) }
+    prefix.push("\"scope\":$metadata,\"spans\":[")
+    move prefix
+}
+
+priv fn id_valid(value: Option<std.json.DocNode>) -> bool {
+    let id = (value ?? return false).as_str_bytes() ?? return false
+    if id.len() < 16 || id.len() > 88 { return false }
+    for c in id {
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '+' || c == '/' || c == '=') { return false }
+    }
+    true
+}
+
+priv struct Resource {
+    prefix: str,
+    scopes: Vec<Group>,
+}
+
+priv struct Parsed {
+    resources: Vec<Resource>,
+    count: u64 = 0,
+    rejected: u64 = 0,
+}
+
+priv fn unpack(bytes: [u8]) -> Option<Parsed> {
+    let doc = std.json.Doc.parse_bytes(bytes) ?? return .None
+    let entries = doc.root().get("resourceSpans") ?? return .None
+    if !entries.is_array() || entries.len() == 0 { return .None }
+    let result = Parsed { resources: [] }
+    // An empty document object supplies the protocol's default scope.
+    let empty = std.json.Doc.parse("{}") ?? return .None
+    let resources = entries.elems()
+    while std.json.DocElems.next(mut resources, entries) is .Some(entry) {
+        let scopes = entry.get("scopeSpans") ?? continue
+        if !scopes.is_array() { continue }
+        let resource = Resource { prefix: resource_prefix(entry), scopes: [] }
+        let scopes_it = scopes.elems()
+        while std.json.DocElems.next(mut scopes_it, scopes) is .Some(scoped) {
+            let spans = scoped.get("spans") ?? continue
+            if !spans.is_array() { continue }
+            let scope = scoped.get("scope") ?? empty.root()
+            let group = Group { prefix: scope_prefix(scope, scoped), spans: [] }
+            let spans_it = spans.elems()
+            while std.json.DocElems.next(mut spans_it, spans) is .Some(span) {
+                if id_valid(span.get("traceId")) && id_valid(span.get("spanId")) {
+                    group.spans.push(span.encode())
+                    result.count += 1
+                } else {
+                    result.rejected += 1
+                }
+            }
+            if !group.spans.is_empty() { resource.scopes.push(move group) }
+        }
+        if !resource.scopes.is_empty() { result.resources.push(move resource) }
+    }
+    .Some(move result)
+}
+
+priv struct Reader {
+    tail: std.bytes.Bytes,
+    skipping: bool = false,
+}
+
+priv fn line(bytes: [u8], pending: std.sync.Channel<Parsed>, shared: std.sync.Shared<std.sync.Mutex<Report>>) {
+    let record = unpack(bytes)
+    shared.with_mutex { mut report =>
+        add(mut report, "lines")
+        match move record {
+            .None => add(mut report, "invalid_lines"),
+            .Some(parsed) => {
+                add(mut report, "spans_rejected", parsed.rejected)
+                let length = parsed.count
+                if length > 0 && pending.try_send(move parsed).is_err() {
+                    add(mut report, "dropped_queue", length)
+                }
+            },
+        }
+    }
+}
+
+priv fn oversize(shared: std.sync.Shared<std.sync.Mutex<Report>>) {
+    shared.with_mutex { mut report =>
+        add(mut report, "lines")
+        add(mut report, "oversize_lines")
+    }
+}
+
+priv fn chunk(mut reader: Reader, bytes: [u8], limit: u64, pending: std.sync.Channel<Parsed>,
+    shared: std.sync.Shared<std.sync.Mutex<Report>>) {
+    let start: u64 = 0
+    for end in 0..bytes.len() {
+        if bytes[end] != '\n' { continue }
+        if reader.skipping || reader.tail.len() + end - start > limit {
+            oversize(shared)
+        } else {
+            reader.tail.push_bytes(bytes[start..end])
+            line(reader.tail, pending, shared)
+        }
+        reader.tail.clear()
+        reader.skipping = false
+        start = end + 1
+    }
+    if reader.tail.len() + bytes.len() - start > limit {
+        reader.tail.clear()
+        reader.skipping = true
+    }
+    if !reader.skipping { reader.tail.push_bytes(bytes[start..]) }
+}
+
+priv fn feed(opts: Options, pending: std.sync.Channel<Parsed>, shared: std.sync.Shared<std.sync.Mutex<Report>>,
+    watch: std.sys.SignalWatcher, stopped_at: std.sync.Atomic<u64>) needs { std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let registered = (try std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+    let events: Vec<std.sys.PollEvent> = []
+    let reader = Reader { tail: std.bytes.Bytes.new() }
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        if (std.sys.Signals.try_recv(watch) ?? .None).is_some() {
+            stopped_at.store(std.sys.Clock.now(), .Release)
+            return
+        }
+        if registered && std.sys.Poll.wait(mut poll, mut events, .Some(25000000))? == 0 { continue }
+        let count = std.sys.Stdio.read_in_max(mut bytes, 65536) ?? std.u64.MAX
+        if count == std.u64.MAX {
+            shared.with_mutex { mut report => add(mut report, "read_errors") }
+            return
+        }
+        if count == 0 {
+            if (std.sys.Signals.try_recv(watch) ?? .None).is_some() {
+                stopped_at.store(std.sys.Clock.now(), .Release)
+            }
+            if reader.skipping { oversize(shared) }
+            if reader.tail.len() > 0 { line(reader.tail, pending, shared) }
+            return
+        }
+        chunk(mut reader, bytes, opts.line_limit, pending, shared)
+        bytes.clear()
+    }
+}
+
+priv struct Batch {
+    groups: Vec<Group> = [],
+    opened: u64 = 0,
+    count: u64 = 0,
+    // Empty envelope plus all separators, wrappers and encoded spans.
+    size: u64 = 20,
+}
+
+priv fn batch_group(batch: Batch, prefix: str) -> u64 {
+    for i in 0..batch.groups.len() {
+        if batch.groups[i].prefix == prefix { return i }
+    }
+    batch.groups.len()
+}
+
+priv fn added_size(batch: Batch, prefix: str, span: str, at: u64) -> u64 {
+    if at < batch.groups.len() { return span.len() + 1 }
+    prefix.len() + span.len() + 4 + (if at == 0 { 0 } else { 1 })
+}
+
+priv fn payload(batch: Batch) -> str {
+    let body = "{\"resourceSpans\":["
+    for i in 0..batch.groups.len() {
+        if i > 0 { body.push(",") }
+        let group = batch.groups[i]
+        body.push(group.prefix)
+        body.push(std.text.join(group.spans, ","))
+        body.push("]}]}")
+    }
+    body.push("]}")
+    move body
+}
+
+priv struct Attempt {
+    kind: str,
+    detail: str,
+    retryable: bool,
+}
+
+priv fn transport(target: Endpoint, data: str, timeout: u64, stopped_at: std.sync.Atomic<u64>,
+    grace: u64) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // -q must be first to disable ~/.curlrc, including any proxy or redirect settings.
+    let fraction = "${1000000000 + timeout % 1000000000}"
+    let seconds = "${timeout / 1000000000}.${fraction[1..]}"
+    let args: Vec<str> = ["curl", "-q", "--silent", "--noproxy", "*", "--globoff", "--path-as-is",
+        "--proto", "=http,https", "--max-time", seconds,
+        "--output", "/dev/null", "--write-out", "%{http_code}", "--data-binary", "@-",
+        "--header", "Content-Type: application/json; charset=utf-8", "--header", "Accept: application/json",
+        "--user-agent", "bloodline-otlp-forward/1"]
+    if !target.resolve.is_empty() { args.push("--resolve"); args.push(target.resolve.clone()) }
+    args.push("--")
+    args.push(target.url.clone())
+    let cmd = std.sys.argv_command(args)
+    cmd.timeout_ns = timeout
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false,
+    })?
+    // A closed stdin often means curl already failed. Its status is the diagnostic.
+    child.write_all(data) ?? ()
+    child.close_stdin()
+    let finished = false
+    loop {
+        let stopped = stopped_at.load(.Acquire)
+        let now = std.sys.Clock.now()
+        if stopped > 0 && now >= deadline(stopped, grace) { break }
+        let wait = if stopped == 0 { 25000000 } else { std.num.min(25000000, deadline(stopped, grace) - now) }
+        let status = try child.wait_within(wait)
+        if status.is_err() || (status.ok() ?? .None).is_some() {
+            finished = true
+            break
+        }
+    }
+    if !finished {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    .Some(std.sys.IoChild.close(move child)?)
+}
+
+priv fn attempt(target: Endpoint, data: str, timeout: u64, stopped_at: std.sync.Atomic<u64>, grace: u64)
+    -> Attempt needs { std.sys.Process, std.sys.Clock } {
+    let response = transport(target, data, timeout, stopped_at, grace) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { return Attempt { kind: "timeout", detail: "", retryable: true } }
+            return Attempt { kind: "error", detail: "transport", retryable: false }
+        },
+    }
+    let reply = response ?? return Attempt { kind: "deadline", detail: "", retryable: false }
+    if reply.timed_out || reply.status == (.Code { code: 28 }) {
+        return Attempt { kind: "timeout", detail: "", retryable: true }
+    }
+    let status = std.num.parse_u64(reply.stdout) ?? 0
+    if status >= 200 && status <= 299 && reply.status == (.Code { code: 0 }) {
+        return Attempt { kind: "ok", detail: "", retryable: false }
+    }
+    if status >= 300 && status <= 599 {
+        return Attempt { kind: "status$status", detail: "$status", retryable: status == 408 || status == 429 || status >= 500 }
+    }
+    if reply.status == (.Code { code: 7 }) {
+        return Attempt { kind: "unreachable", detail: "ConnectionRefusedError", retryable: true }
+    }
+    Attempt { kind: "error", detail: "transport", retryable: false }
+}
+
+@derive(Copy)
+priv struct Sender {
+    failures: u64 = 0,
+    cooldown_until: u64 = 0,
+    details: u64 = 0,
+    last_stats: u64 = 0,
+}
+
+priv fn deadline(start: u64, duration: u64) -> u64 { std.u64.saturating_add(start, duration) }
+
+priv fn post(opts: Options, target: Endpoint, batch: Batch, mut sender: Sender, shared: std.sync.Shared<std.sync.Mutex<Report>>,
+    stopped_at: std.sync.Atomic<u64>, final: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if batch.count == 0 { return }
+    let now = std.sys.Clock.now()
+    shared.with_mutex { mut report => add(mut report, "batches") }
+    if now < sender.cooldown_until {
+        shared.with_mutex { mut report => add(mut report, "dropped_cooldown", batch.count) }
+        return
+    }
+
+    let encoded = payload(batch)
+    let endpoint_json = std.json.encode(target.url)
+    let limit = if final { deadline(now, opts.grace) } else { std.u64.MAX }
+    let pause = opts.backoff
+    let n: u64 = 0
+    let reason = "deadline"
+    loop {
+        let started = std.sys.Clock.now()
+        let stopped = stopped_at.load(.Acquire)
+        let cutoff = if stopped > 0 { std.num.min(limit, deadline(stopped, opts.grace)) } else { limit }
+        if started >= cutoff { break }
+        let result = attempt(target, encoded, std.num.min(opts.timeout, cutoff - started), stopped_at, opts.grace)
+        if result.kind == "ok" {
+            if sender.cooldown_until > 0 {
+                sender.cooldown_until = 0
+                event(opts, "recovered", ",\"endpoint\":$endpoint_json")
+            }
+            sender.failures = 0
+            let sent_ms = (std.sys.Clock.now() - started) / 1000000
+            shared.with_mutex { mut report =>
+                add(mut report, "requests")
+                add(mut report, "sent_spans", batch.count)
+                add(mut report, "send_ms", sent_ms)
+            }
+            return
+        }
+        if result.kind == "timeout" { shared.with_mutex { mut report => add(mut report, "timeouts") } }
+        reason = result.kind.clone()
+        if sender.details < opts.error_events {
+            sender.details += 1
+            let detail_json = std.json.encode(result.detail)
+            event(opts, "failed", ",\"kind\":\"${result.kind}\",\"attempt\":$n,\"spans\":${batch.count},\"detail\":$detail_json,\"endpoint\":$endpoint_json")
+            if sender.details == opts.error_events {
+                event(opts, "failed", ",\"kind\":\"suppressing\",\"endpoint\":$endpoint_json")
+            }
+        }
+        if !result.retryable || n == opts.retries { break }
+        let wait_until = std.num.min(cutoff, deadline(std.sys.Clock.now(), pause))
+        loop {
+            let time = std.sys.Clock.now()
+            if time >= wait_until || stopped_at.load(.Acquire) != stopped { break }
+            let step = std.num.min(wait_until - time, 25000000)
+            std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+        }
+        pause = deadline(pause, pause)
+        n += 1
+    }
+    let dropped = if reason == "deadline" { "dropped_shutdown" } else { "dropped_export" }
+    shared.with_mutex { mut report => add(mut report, dropped, batch.count) }
+    sender.failures += 1
+    if sender.failures >= opts.max_failures {
+        sender.failures = 0
+        sender.cooldown_until = deadline(std.sys.Clock.now(), opts.cooldown)
+        shared.with_mutex { mut report => add(mut report, "cooldown_events") }
+        event(opts, "cooldown", ",\"seconds\":${opts.cooldown.to_f64() / 1000000000.0},\"spans\":${batch.count},\"kind\":\"$reason\",\"endpoint\":$endpoint_json")
+    }
+}
+
+priv fn merge_group(opts: Options, target: Endpoint, prefix: str, spans: Vec<str>, mut batch: Batch, mut sender: Sender,
+    shared: std.sync.Shared<std.sync.Mutex<Report>>, stopped_at: std.sync.Atomic<u64>)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    for span in spans {
+        let at = batch_group(batch, prefix)
+        if batch.count > 0 && batch.size + added_size(batch, prefix, span, at) > opts.batch_bytes {
+            post(opts, target, batch, mut sender, shared, stopped_at, false)
+            batch = Batch {}
+            at = 0
+        }
+        let extra = added_size(batch, prefix, span, at)
+        if batch.size + extra > opts.batch_bytes {
+            shared.with_mutex { mut report => add(mut report, "dropped_export") }
+            continue
+        }
+        if batch.count == 0 { batch.opened = std.sys.Clock.now() }
+        if at == batch.groups.len() { batch.groups.push(Group { prefix: prefix.clone(), spans: [] }) }
+        batch.groups[at].spans.push(span.clone())
+        batch.size += extra
+        batch.count += 1
+        if batch.count >= opts.batch_size {
+            post(opts, target, batch, mut sender, shared, stopped_at, false)
+            batch = Batch {}
+        }
+    }
+}
+
+priv fn collect(opts: Options, target: Endpoint, pending: std.sync.Channel<Parsed>,
+    shared: std.sync.Shared<std.sync.Mutex<Report>>, stopped_at: std.sync.Atomic<u64>)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let sent = Sender { last_stats: std.sys.Clock.now() }
+    let batch = Batch {}
+    loop {
+        let now = std.sys.Clock.now()
+        let due = deadline(batch.opened, opts.flush)
+        let wait = if batch.count == 0 { 25000000 } else { std.num.min(std.u64.saturating_sub(due, now), 25000000) }
+        match move pending.recv_timeout(wait) {
+            .Ok(parsed) => {
+                shared.with_mutex { mut report => add(mut report, "spans_read", parsed.count) }
+                for resource in parsed.resources {
+                    for group in resource.scopes {
+                        let prefix = "${resource.prefix}${group.prefix}"
+                        merge_group(opts, target, prefix, group.spans, mut batch, mut sent, shared, stopped_at)
+                    }
+                }
+            },
+            .Err(.Closed) => break,
+            .Err(_) => {},
+        }
+        let current = std.sys.Clock.now()
+        if batch.count > 0 && current >= deadline(batch.opened, opts.flush) {
+            post(opts, target, batch, mut sent, shared, stopped_at, false)
+            batch = Batch {}
+        }
+        let periodic = opts.stats > 0 && current - sent.last_stats >= opts.stats
+        let drop = shared.with_mutex { mut report => losses(mut report, current) }
+        if !drop.is_empty() { event(opts, "drop", drop) }
+        if periodic {
+            let stats = shared.with_mutex { report => number_fields(report.counts) }
+            event(opts, "stats", stats)
+            sent.last_stats = current
+        }
+    }
+    post(opts, target, batch, mut sent, shared, stopped_at, true)
+}
+
+priv fn forward(opts: Options, target: Endpoint) -> u8
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let watch = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer { std.sys.Signals.close(move watch) ?? () }
+    let shared = std.sync.Shared.new_mutex(Report { counts: Map.new(), shown: Map.new() })
+    defer std.sync.Shared.release_mutex(move shared)
+    let pending = std.sync.Channel.new<Parsed>(opts.queue)
+    defer std.sync.Channel.release(move pending)
+    let stopped_at = std.sync.Atomic.new<u64>(0)
+    let endpoint_json = std.json.encode(target.url)
+    event(opts, "start", ",\"endpoint\":$endpoint_json,\"batch_spans\":${opts.batch_size},\"batch_bytes\":${opts.batch_bytes},\"flush_ms\":${opts.flush / 1000000},\"timeout_ms\":${opts.timeout / 1000000},\"retries\":${opts.retries},\"queue\":${opts.queue},\"grace_ms\":${opts.grace / 1000000}")
+    scope {
+        let sender = fork {
+            let report = shared.share()
+            defer std.sync.Shared.release_mutex(move report)
+            collect(opts, target, pending, report, stopped_at)
+        }
+        let read = try feed(opts, pending, shared, watch, stopped_at)
+        pending.close()
+        std.tasks.Task.join_ok(move sender)
+        read?
+    }
+    shared.with_mutex { mut report =>
+        let drop = losses(mut report, std.sys.Clock.now(), true)
+        if !drop.is_empty() { event(opts, "drop", drop) }
+        let counts = report.counts
+        let dropped = (counts.lookup("dropped_queue") ?? 0) + (counts.lookup("dropped_export") ?? 0)
+            + (counts.lookup("dropped_cooldown") ?? 0) + (counts.lookup("dropped_shutdown") ?? 0)
+        let unusable = (counts.lookup("invalid_lines") ?? 0) + (counts.lookup("oversize_lines") ?? 0)
+        let rejected = counts.lookup("spans_rejected") ?? 0
+        let forwarded = counts.lookup("sent_spans") ?? 0
+        let statistics = number_fields(counts)
+        event(opts, "stats", "$statistics,\"dropped_spans\":$dropped,\"forwarded_spans\":$forwarded,\"unusable_lines\":$unusable,\"unusable_spans\":$rejected")
+        if dropped > 0 || unusable > 0 || rejected > 0 || (counts.lookup("read_errors") ?? 0) > 0
+            || stopped_at.load(.Acquire) > 0 { 2 } else { 0 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out("Forward OTLP/JSON lines from stdin to a loopback Collector.\n") ?? ()
+            std.sys.Stdio.write_out("Options: --endpoint, --timeout, --retries, --backoff, --batch-size, --batch-bytes, --flush, --queue, --line-limit, --max-failures, --cooldown, --grace, --stats, --error-events, --quiet\n") ?? ()
+            return 0
+        }
+        let opts = parse(args) catch {
+            ConfigError { message } => { std.sys.Stdio.eprintln("ERROR: $message"); return 1 },
+        }
+        let target = endpoint(opts) catch {
+            ConfigError { message } => { std.sys.Stdio.eprintln("ERROR: $message"); return 1 },
+        }
+        forward(opts, target) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("ERROR: could not initialize the forwarder"); 1 },
+        }
+    }
+}

@@ -1,18 +1,17 @@
 # Route middleware experiment
 
-Run from the repository root with Blood 0.0.25, Clang, Node, Bun, npm, Python 3 and wrk. Use previously unused output directories. The sample roles and permission strings are synthetic loopback fixtures.
+Run from the repository root with Blood 0.0.25, Clang, Node, Bun, npm and wrk. Use previously unused output directories. The sample roles and permission strings are synthetic loopback fixtures.
 
 ```sh
 (cd bench/dx && npm ci --ignore-scripts)
 sh bench/dx/chains/build.sh
-cd bench/dx/chains
-python3 run.py smoke --check
-python3 run.py measured
-python3 run.py changed --edits
-python3 report.py measured changed
+sh bench/dx/bench.sh chains smoke --check
+sh bench/dx/bench.sh chains measured
+sh bench/dx/bench.sh chains changed --edits
+sh bench/dx/bench.sh report chains measured changed
 ```
 
-The committed series uses [results](results), [edits](edits) and a separate [probe calibration](checked). The report below runs with `python3 report.py results edits`. Sample binaries bind 127.0.0.1 port 18489. Do not run these commands concurrently.
+The committed series uses [results](results), [edits](edits) and a separate [probe calibration](checked). The report below runs with `sh bench/dx/bench.sh report chains bench/dx/chains/results bench/dx/chains/edits`. Sample binaries bind 127.0.0.1 port 18489. Do not run these commands concurrently.
 
 ## Contract
 

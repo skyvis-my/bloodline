@@ -3,9 +3,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p bin
-for suite in policy contract_cases cli dev add slice inspect_slices openapi_diff explain size smoke model; do
-    python3 -B "tests/${suite}_test.py"
+export BLOODLINE_ROOT="$PWD"
+for suite in policy contract_cases cli add slice inspect_slices openapi_diff size model explain dev smoke; do
+    blood run "tests/${suite}_test.blood"
 done
 sh tests/slice_cli.sh
 blood build sample.traced.main -o bin/traced
-python3 -B tests/otlp_test.py
+blood run tests/otlp_test.blood

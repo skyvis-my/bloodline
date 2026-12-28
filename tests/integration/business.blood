@@ -1,0 +1,258 @@
+namespace integration.business
+
+priv const PORT: u16 = 18520
+priv const RACE: u64 = 100
+
+priv struct Approval {
+    path: str = "/api/deals/7",
+    body: str = "{\"action\":\"approve\",\"data\":{\"note\":\"ok\"}}",
+    role: str = "member",
+    stamp: str = "\"1\"",
+    key: str = "k",
+    media: str = "application/json",
+}
+
+priv fn envelope(note: str) -> str {
+    "{\"action\":\"approve\",\"data\":{\"note\":\"$note\"}}"
+}
+
+priv fn append_header(mut headers: str, name: str, value: str) {
+    if !value.is_empty() { headers.push("$name: $value\r\n") }
+}
+
+priv fn call(args: Approval) -> integration.wire.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let headers: str = ""
+    append_header(mut headers, "Content-Type", args.media)
+    append_header(mut headers, "X-Demo-Role", args.role)
+    append_header(mut headers, "If-Match", args.stamp)
+    append_header(mut headers, "Idempotency-Key", args.key)
+    integration.wire.request(PORT, "POST", args.path, headers, std.bytes.of_str(args.body), 25000000000)?
+}
+
+priv fn basics() -> integration.wire.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    integration.wire.status(integration.wire.request(PORT, "GET", "/health")?, 200, "health")?
+    integration.wire.status(call(Approval { role: "" })?, 403, "missing role")?
+    integration.wire.status(call(Approval { role: "admin" })?, 403, "non-member role")?
+    integration.wire.status(call(Approval { role: "Member" })?, 403, "wrong-case role")?
+    integration.wire.status(call(Approval { path: "/api/deals/8" })?, 403, "deal 8 as member")?
+    integration.wire.status(call(Approval { path: "/v1/deals/8" })?, 403, "deal 8 on alias")?
+    integration.wire.status(call(Approval { stamp: "" })?, 428, "missing If-Match")?
+    integration.wire.status(call(Approval { key: "" })?, 422, "missing Idempotency-Key")?
+    for stamp in ["1", "\"x\"", "\"0\""] {
+        let reply = call(Approval { stamp: stamp.clone() })?
+        integration.wire.require(reply.status == 400 || reply.status == 412 || reply.status == 422,
+            "bad If-Match $stamp returned HTTP ${reply.status}")?
+    }
+    for media in ["text/plain", "application/x-www-form-urlencoded", ""] {
+        integration.wire.status(call(Approval { media: media.clone() })?, 415, "non-JSON media '$media'")?
+    }
+    let cases = [
+        ("broken JSON", "{\"action\":"),
+        ("JSON array", "[{\"action\":\"approve\"}]"),
+        ("JSON scalar", "7"),
+        ("empty object", "{}"),
+        ("missing data", "{\"action\":\"approve\"}"),
+        ("unknown action", "{\"action\":\"explode\",\"data\":{\"note\":\"ok\"}}"),
+        ("duplicate action", "{\"action\":\"approve\",\"action\":\"reject\",\"data\":{\"note\":\"ok\"}}"),
+        ("duplicate note", "{\"action\":\"approve\",\"data\":{\"note\":\"ok\",\"note\":\"x\"}}"),
+        ("non-string note", "{\"action\":\"approve\",\"data\":{\"note\":7}}"),
+    ]
+    for i in 0..cases.len() {
+        let (label, body) = cases[i]
+        integration.wire.status(call(Approval { body: body.clone(), key: "k-bad-$i" })?, 422, label)?
+    }
+    call(Approval { key: "k-seed" })?
+}
+
+priv fn revision(reply: integration.wire.Reply, wanted: u64, label: str)
+    fails { integration.wire.Failure } {
+    integration.wire.require(reply.header("content-type").contains("json"), "$label missing JSON media")?
+    let bytes = std.bytes.of_str(reply.body)
+    let fields = std.json.Cursor.new(bytes)
+    let first = fields.next_field() ?? .None
+    let .Some(field) = first else {
+        fail integration.wire.Failure { message: "$label returned invalid revision JSON ${reply.body}" }
+    }
+    let revision = field.value.as_u64() ?? 0
+    integration.wire.require(std.bytes.eq(field.key_raw, std.bytes.of_str("revision")) && revision == wanted
+        && (fields.next_field() ?? .Some(field)).is_none(), "$label expected revision $wanted, got ${reply.body}")?
+}
+
+priv fn tag(reply: integration.wire.Reply, wanted: u64, label: str) fails { integration.wire.Failure } {
+    integration.wire.require(reply.header("etag") == "\"$wanted\"", "$label returned incorrect ETag ${reply.header("etag")}")?
+}
+
+priv fn replay(first: integration.wire.Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    integration.wire.status(first, 200, "first approve")?
+    revision(first, 2, "first approve")?
+    tag(first, 2, "first approve")?
+    integration.wire.status(call(Approval { key: "k-seed", role: "" })?, 403, "anonymous replay")?
+    integration.wire.status(call(Approval { key: "k-seed", path: "/api/deals/8" })?, 403, "foreign resource replay")?
+    integration.wire.status(call(Approval { key: "k-seed", stamp: "\"2\"" })?, 409, "same key under another revision")?
+    let again = call(Approval { key: "k-seed", path: "/v1/deals/7" })?
+    integration.wire.status(again, 200, "exact replay")?
+    integration.wire.require(again.body == first.body && again.header("etag") == first.header("etag"),
+        "exact replay changed the response or ETag")?
+    integration.wire.require(again.header("idempotent-replayed") == "true", "exact replay missing Idempotent-Replayed")?
+    integration.wire.status(call(Approval { key: "k-seed", body: envelope("changed") })?, 409, "same key, changed note")?
+    let stale = call(Approval { key: "k-stale" })?
+    integration.wire.status(stale, 412, "fresh key on stale revision")?
+    let code = std.json.Cursor.new(std.bytes.of_str(stale.body)).str_or("code", "") ?? ""
+    integration.wire.require(code == "stale_revision" && stale.header("x-error-code") == "stale_revision",
+        "stale revision missing stable problem code")?
+    integration.wire.require(stale.header("cache-control") == "no-store", "private failure must be uncacheable")?
+    let alias = call(Approval { path: "/v1/deals/7", key: "k-alias", stamp: "\"2\"", body: envelope("alias") })?
+    integration.wire.status(alias, 200, "alias route")?
+    revision(alias, 3, "alias route")?
+}
+
+priv fn worker(at: u64, index: u64, duplicate: bool) -> Result<integration.wire.Reply, integration.wire.Failure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let key = if duplicate { "k-race-dup" } else { "k-race-$index" }
+    let note = if duplicate { "race" } else { "writer $index" }
+    let args = Approval { key: move key, stamp: "\"$at\"", body: envelope(note) }
+    try {
+        .Ok(call(args)?)
+    } catch {
+        integration.wire.Failure { message } => .Err(integration.wire.Failure { message: message.clone() })
+        std.sys.IoError { kind, path } => .Err(integration.wire.Failure { message: "${kind.message()} $path" })
+    }
+}
+
+priv fn fan_out(at: u64, duplicate: bool) -> Vec<integration.wire.Reply>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { integration.wire.Failure } {
+    let start = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move start) }
+    let replies: Vec<integration.wire.Reply> = []
+    let fault: Option<integration.wire.Failure> = .None
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<Result<integration.wire.Reply, integration.wire.Failure>, std.tasks.NoError>>()
+        for i in 0..RACE {
+            handles.push_linear(fork {
+                if start.wait_timeout(25000000000) {
+                    worker(at, i, duplicate)
+                } else {
+                    Result<integration.wire.Reply, integration.wire.Failure>.Err(integration.wire.Failure { message: "concurrent request barrier timed out" })
+                }
+            })
+        }
+        start.notify_all()
+        handles.drain_with { move handle =>
+            let result = std.tasks.Task.join_ok(move handle)
+            match move result {
+                .Ok(reply) => { replies.push(move reply) }
+                .Err(err) => { fault = .Some(move err) }
+            }
+        }
+    }
+    if fault is .Some(err) { fail err }
+    move replies
+}
+
+priv fn duplicates(at: u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let replies = fan_out(at, true)?
+    let won: u64 = 0
+    let fresh: u64 = 0
+    for reply in replies {
+        integration.wire.require(reply.status == 200 || reply.status == 409,
+            "duplicate submission returned HTTP ${reply.status} ${reply.body}")?
+        if reply.status == 200 {
+            won += 1
+            revision(reply, at + 1, "duplicate winner")?
+            tag(reply, at + 1, "duplicate winner")?
+            if reply.header("idempotent-replayed") != "true" { fresh += 1 }
+        }
+    }
+    integration.wire.require(won > 0 && fresh == 1, "$won duplicate submissions succeeded, $fresh advanced the revision")?
+    let reference: Option<str> = .None
+    for reply in replies {
+        if reply.status == 200 {
+            if reference is .Some(body) {
+                integration.wire.require(reply.body == body, "duplicate submissions returned differing bodies")?
+            } else {
+                reference = .Some(reply.body.clone())
+            }
+        }
+    }
+    integration.wire.status(call(Approval { key: "k-after-dup", stamp: "\"$at\"" })?, 412, "duplicate round advanced once")?
+}
+
+priv fn unique_updates(at: u64) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { integration.wire.Failure } {
+    let replies = fan_out(at, false)?
+    let won: u64 = 0
+    for reply in replies {
+        integration.wire.require(reply.status == 200 || reply.status == 412,
+            "unique submission returned HTTP ${reply.status} ${reply.body}")?
+        if reply.status == 200 {
+            revision(reply, at + 1, "unique winner")?
+            tag(reply, at + 1, "unique winner")?
+            won += 1
+        }
+    }
+    integration.wire.require(won == 1, "$won unique updates succeeded, expected 1")?
+}
+
+priv fn scan(log: str) needs { std.sys.Fs } fails { integration.wire.Failure } {
+    let text = std.sys.Fs.read_text(log) ?? fail integration.wire.Failure { message: "could not read server log" }
+    let lower = std.text.ascii_lower_str(text)
+    for line in lower.lines() {
+        integration.wire.require(!line.contains("panicked") && !line.contains("panic[") && !line.starts_with("panic:")
+            && !line.contains("stack trace") && !line.contains("traceback (most recent call last)")
+            && !line.contains("sigsegv") && !line.contains("sigabrt"), "server log contains a fault marker")?
+    }
+}
+
+priv fn run(binary: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let work = std.r#test.TempDir.with_prefix("bloodline-business")?
+        defer { std.r#test.TempDir.close_quiet(move work) }
+        let log = work.join("server.log")?
+        let child = integration.wire.launch(binary, PORT, log)?
+        defer { std.sys.IoChild.abort(move child) }
+        try {
+            integration.wire.ready(mut child, PORT, 20, "")?
+            replay(basics()?)?
+            duplicates(3)?
+            unique_updates(4)?
+            integration.wire.status(integration.wire.request(PORT, "GET", "/health")?, 200, "health after load")?
+            integration.wire.live(mut child)?
+            scan(log)?
+        } catch {
+            integration.wire.Failure { message } => {
+                integration.wire.report("business", message, log)
+                return 1
+            }
+            std.sys.IoError { kind, path } => {
+                integration.wire.report("business", "${kind.message()} $path", log)
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("business passed health, authz, preconditions, replay and two $RACE-client races (final revision 5)\n"))?
+        0
+    } catch {
+        integration.wire.Failure { message } => {
+            integration.wire.report("business", message)
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            integration.wire.report("business", "${kind.message()} $path")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: blood run integration.business.main -- BINARY")
+            return 2
+        }
+        run(args[0])
+    }
+}

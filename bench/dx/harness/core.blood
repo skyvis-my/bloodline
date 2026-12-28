@@ -1,0 +1,114 @@
+namespace dxbench
+
+pub struct Fixture {
+    name: str,
+    argv: Vec<str>,
+    source: str = "",
+    port: u16,
+}
+@derive(std.Json)
+pub struct CoreStart { name: str, trial: i64, ms: f64, checks: u64, lines: u64, size: u64 }
+@derive(std.Json)
+pub struct CoreLoad { name: str, trial: i64, seconds: u64, cmd: Vec<str>, rss: Vec<u64>, raw: str }
+
+pub fn setters_source(path: str) needs { std.sys.Fs } fails { BenchError, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let marker = "    if response.headers.is_empty() {"
+    let start = text.find(marker) ?? fail BenchError { message: "missing empty-header fast path" }
+    let branches = text.find_from("    } else {", start) ?? fail BenchError { message: "missing header setters" }
+    let end = text.find_from("    move response", branches) ?? fail BenchError { message: "missing response return" }
+    require(text.split(marker).len() == 2 && text[branches..end].clone().split("header(mut response").len() == 3,
+        "unexpected empty-header fast path")?
+    let source = text[0..start].clone()
+    source.push("    header(mut response, \"X-Content-Type-Options\", \"nosniff\")\n")
+    source.push("    if private_reply { header(mut response, \"Cache-Control\", \"no-store\") }\n")
+    source.push(text[end..text.len()])
+    std.sys.write_text(path, source)?
+}
+
+pub fn core(root: str, out: str, flags: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.Malformed } {
+    let port: u16 = 18485
+    let dx = "$root/bench/dx"
+    let apps: Vec<Fixture> = []
+    if flags.contains("--quick") {
+        apps.push(Fixture { name: "quick", argv: ["$root/bin/quick"], source: "$root/sample/quick.blood", port: port })
+    } else if flags.contains("--micro") {
+        let names: Vec<str> = ["dx", "setters", "logged", "sampled", "traced", "queued"]
+        for name in names {
+            apps.push(Fixture { name: name.clone(), argv: ["$root/bin/$name"], source: "$root/sample/dx.blood", port: port })
+        }
+    } else {
+        apps.push(Fixture { name: "bloodline", argv: ["$root/bin/dx"], source: "$root/sample/dx.blood", port: port })
+        let names: Vec<str> = ["express", "koa", "fastify", "hono", "elysia"]
+        for name in names {
+            let runtime = if name == "elysia" { "bun" } else { "node" }
+            apps.push(Fixture { name: name.clone(), argv: [runtime, "$name.mjs"], source: "$dx/$name.mjs", port: port })
+        }
+        let peers: Vec<str> = ["polka", "tinyhttp", "itty", "h3", "hapi"]
+        for name in peers {
+            apps.push(Fixture { name: name.clone(), argv: ["node", "features/peers.mjs", name.clone(), "$port"],
+                source: "$dx/features/peers.mjs", port: port })
+        }
+    }
+    let rng = std.rand.seeded(20261228)
+    let order: Vec<u64> = []
+    for i in 0..apps.len() { order.push(i) }
+    let trials: u64 = if flags.contains("--check") { 1 } else { 4 }
+    for round in 0..trials {
+        if round > 0 { shuffle(mut order, mut rng) }
+        for i in order { core_trial(dx, out, apps[i], round.to_i64() - 1)? }
+    }
+}
+
+priv fn core_trial(cwd: str, out: str, app: Fixture, trial: i64)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.Malformed } {
+    let port = app.port
+    port_free(port)?
+    let name = app.name
+    let log: std.sys.Stream = if name == "logged" || name == "sampled" || name == "traced" || name == "queued" {
+        .Null
+    } else { .File { path: "$out/$name.log", append: true } }
+    let start = std.sys.Clock.now()
+    let proc = spawn(app.argv, cwd, log)?
+    defer { std.sys.IoChild.abort(move proc) }
+    let member = "x-demo-role: member\r\n"
+    order_reply(wait_http(mut proc, name, port, "/orders/42", member, 2)?, 200)?
+    let ready = ms(start)
+    order_reply(request(port, .Get, "/orders/42", member)?, 200)?
+    order_reply(request(port, .Get, "/orders/42")?, 403)?
+    order_reply(request(port, .Get, "/orders/43", member)?, 404)?
+    order_reply(request(port, .Get, "/orders/43", "x-demo-role: guest\r\n")?, 403)?
+    let source = std.sys.Fs.read_text(app.source)?
+    let lines: u64 = 0
+    for line in source.lines() { if !line.trim().is_empty() { lines += 1 } }
+    record(out, "startup", CoreStart { name: name.clone(), trial: trial, ms: ready, checks: 4, lines: lines, size: source.len() })?
+    if trial >= 0 {
+        let windows: Vec<u64> = [1, 3]
+        for seconds in windows {
+            let argv: Vec<str> = ["wrk", "-t2", "-c32", "-d${seconds}s", "--latency", "-H", "x-demo-role: member",
+                "http://127.0.0.1:$port/orders/42"]
+            let load = spawn(argv, "", .Capture)?
+            let samples: Vec<u64> = []
+            let deadline = std.sys.Clock.now() + 12000000000
+            while (load.try_wait() ?? .Some(.Unknown)).is_none() && std.sys.Clock.now() < deadline {
+                sleep_ms(250)
+                let rss = rss_kib(proc.pid())
+                if rss > 0 { samples.push(rss) }
+            }
+            if std.sys.Clock.now() >= deadline {
+                std.sys.IoChild.abort(move load)
+                fail BenchError { message: "wrk timed out" }
+            }
+            let result = std.sys.IoChild.close(move load)?
+            let raw = result.stdout
+            require(result.status == .Code { code: 0 }, raw)?
+            let _ = check_wrk(raw, false)?
+            record(out, "wrk", CoreLoad { name: name.clone(), trial: trial, seconds: seconds, cmd: move argv, rss: move samples, raw: raw.clone() })?
+            if seconds == 3 { say("$trial $name ${get_number(raw, "Requests/sec:")?}") }
+        }
+        order_reply(request(port, .Get, "/orders/42", member)?, 200)?
+    } else { say("$name passed") }
+}

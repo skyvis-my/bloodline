@@ -1,29 +1,8 @@
 # Testing API behavior across eleven applications
 
-We used the same ten peers as the [development benchmark](../../../FEATURES.md). This is a selected cohort across three languages. It does not establish a popularity ranking. Each reference informed one [native Bloodline test](../../../bloodline/contract_tests.blood) or [sample test](../../../sample/tests.blood). The scenarios are our own. The peers run through a common HTTP client, independent of their test libraries.
+Bloodline runs alongside Elysia, Express, Fastify, Hono, Koa, Polka, tinyhttp, itty-router, H3 and hapi. [Pinned versions](../package.json) and [runtime versions](../../../security/peers/environment.txt) identify the cohort. The five [additional adapters](peers.mjs) share validation, response construction and multipart handling. Their routers dispatch the requests. Results describe the fixtures and their configuration, not framework security rankings.
 
-| Testing reference | Behavior pinned in Bloodline |
-|---|---|
-| [Hono request tests](https://hono.dev/docs/guides/testing) | Denial keeps a single effective set of protective headers after conflicting hooks |
-| [Elysia handler tests](https://elysiajs.com/patterns/unit-test) | Equal lower and upper bounds accept exactly one integer and reject incorrect shapes |
-| [Express with Supertest](https://github.com/forwardemail/supertest) | A method mismatch advertises allowed methods while a missing path omits Allow |
-| [Fastify injection](https://fastify.dev/docs/latest/Guides/Testing/) | Repeated query keys cannot replace valid or invalid path captures |
-| [Koa middleware](https://koajs.com/) | Ordered response hooks remain specific to the selected method on a shared path |
-| [Django test client](https://docs.djangoproject.com/en/5.2/topics/testing/tools/) | Member, anonymous and member requests receive independent identities |
-| [FastAPI dependency overrides](https://fastapi.tiangolo.com/advanced/testing-dependencies/) | A nested failing backend restores the outer provider on exit |
-| [Flask client requests](https://flask.palletsprojects.com/en/stable/testing/) | JSON accepts charset parameters and mixed case, rejects missing or incorrect media types |
-| [Litestar test client](https://docs.litestar.dev/latest/usage/testing.html) | OpenAPI describes the bounded field, required path capture and distinct public and protected methods |
-| [Starlette error responses](https://www.starlette.io/testclient/) | An application mapper returns a generic 503 with final header protection on backend failure |
-
-## Choosing shared cases
-
-Each case should catch a distinct mistake. The [scenario list](contracts.py) keeps state transitions on one client, including a successful read after a missing record and a write after a role change. The [baseline](run.py) already exercises both quantity bounds, boolean rejection and output projection. The shared suite tests extra fields before the declared field and nested metadata, where input order or structure could change the outcome. The timed baseline and unchanged restart control remain separate measurements.
-
-## Loopback results
-
-All eleven fixtures passed all 27 shared requests. These include role changes, query isolation, guard precedence over malformed JSON, recovery after denial, JSON shape and charset checks. Each requires a matching status, typed JSON value, JSON content type and one copy each of no-store and nosniff. The client reuses connections where supported. A server may close a connection between requests.
-
-Four additional requests compare policies on the same applications. All four must match for Bloodline. Peer responses are observations because the original fixtures did not promise identical policies for these cases. The table shows status only. [The raw records](../../../security/peers/contracts.jsonl) also show JSON agreement, media type, Allow and protective headers. The 341 requests exclude the existing 19-case baseline and restart checks. This experiment leaves their timing boundaries unchanged.
+Each fixture passes a health probe and [17 baseline requests](baseline.jsonl). A separate [31-request sequence](scenarios.jsonl) requires 27 common outcomes including guard precedence, identity transitions, path and query isolation, JSON shape and response filtering. Each checks status, JSON value, media type, no-store and nosniff. Bloodline also enforces four routing and media policies. The other 40 policy observations are informational.
 
 | Fixture | text/plain | No Content-Type | DELETE on GET path | Unknown path |
 |---|---:|---:|---:|---:|
@@ -33,21 +12,16 @@ Four additional requests compare policies on the same applications. All four mus
 | fastify | 422 | 415 | 404 | 404 |
 | hono | 201 | 201 | 404 | 404 |
 | koa | 201 | 201 | 404 | 404 |
-| django | 201 | 201 | 405 | 404 |
-| fastapi | 422 | 422 | 405 | 404 |
-| flask | 422 | 422 | 405 | 404 |
-| litestar | 201 | 201 | 405 | 404 |
-| starlette | 201 | 201 | 405 | 404 |
+| polka | 201 | 201 | 404 | 404 |
+| tinyhttp | 201 | 201 | 404 | 404 |
+| itty | 201 | 201 | 404 | 404 |
+| h3 | 201 | 201 | 404 | 404 |
+| hapi | 201 | 201 | 404 | 404 |
 
-Five fixtures returned 201 for a valid JSON object sent with either text/plain or no media type. A 415 also rejects an unsupported type. A 404 for an unregistered method can reflect a routing choice. These are observations of the [fixture code](.), not security ratings of the underlying frameworks. The DELETE request targets an in-memory lookup route on loopback with no delete handler or persistent data.
+The [report](contracts.blood) checks completeness, duplicates and consistency with the scenarios. Bloodline also replays 27 OpenAPI-derived cases from the native contract generator. The original [response records](../../../security/peers/legacy/contracts.jsonl) predate the cohort change.
 
-## Reproduce
+[Run the comparison](README.md) · [Current observations](../../../security/peers/contracts.jsonl) · [Generated outcomes](../../../security/peers/generated.jsonl)
 
-In the repository root run `blood test` or the complete gate `sh tests/verify.sh`. The gate runs all 31 live cases on Bloodline without requiring peer dependencies. It also validates the saved matrix using [four report tests](../../../tests/peer_report_test.py). The ten peer servers run only during an explicit full matrix run. For the full matrix follow the [dependency setup](README.md) and run from this directory with an unused output path.
+## Choosing shared cases
 
-```sh
-../.venv/bin/python -O run.py new-contracts --contracts
-../.venv/bin/python -O contract_report.py new-contracts
-```
-
-[Runner](contracts.py) · [Recorded environment](../../../security/peers/env.jsonl) · [Historical 17-case run](contracts-run/contracts.jsonl)
+Keep each case tied to a distinct mistake. The baseline covers both quantity bounds, boolean rejection and output projection. The shared sequence adds extra fields before the declared field and nested metadata, a successful read after a missing record and a write after a role change. The [original testing references](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/CONTRACTS.md) identify the earlier frameworks that informed these checks.

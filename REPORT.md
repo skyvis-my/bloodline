@@ -35,20 +35,20 @@ elysia readiness median 31.63 ms, range 30.69–33.03 ms.
 
 ## Reproduce
 
-Use the versions in [the environment record](bench/results/env.jsonl), including Python 3, wrk with Lua support, and a Unix ps reporting RSS in KiB. From the checkout root, with ports 18481–18483 free, run
+Use the versions in [the environment record](bench/results/env.jsonl), including curl, wrk with Lua support, and a Unix ps reporting RSS in KiB. From the checkout root, with ports 18481–18483 free, run
 
 ```sh
 sh bench/build.sh
-python3 bench/run.py bench/new-run
-python3 bench/summarize.py bench/new-run
-python3 bench/summarize.py bench/results
+sh bench/run.sh bench/new-run
+sh bench/report.sh core bench/new-run
+sh bench/report.sh core bench/results
 ```
 
 The runner requires a new output directory. Append `--check` to the runner command for parity only. The build uses release mode for both native binaries and the frozen Bun lockfile for the isolated TypeScript server. Elysia runs from source on Bun with its defaults. No separate AOT build. The registry's next tag pointed to beta.32 and rc pointed to **2.0.0-rc.13** at setup. This run uses the latter prerelease. The earlier project's results are excluded.
 
 [Live parity](bench/results/parity.jsonl) covers 14 cases per implementation. Each checks status, exact body, media type excluding charset, and presence or absence of no-store. The four successful cases double as workloads. The other ten cover invalid input, missing routes, order lookup misses, and guard rejection including a malformed ID. The order route reads a demo role, supplies actor Ada, parses an ID, checks for order 42, serializes a total and sets cache policy. It has no external identity service or database. Blood sets the header after mapping, Elysia sets it while deriving context. These checks establish equivalent outcomes for the corpus only. JavaScript Number and Blood u64 have different ranges. Parser coercion, extra fields, 405 semantics and other HTTP edge cases may differ.
 
-[Driver](bench/run.py) runs one server at a time. Each of three rounds visits hello, ID, create and order in that order, rotating the first server by round and route. Every server occupies every position once per route. Each cell starts a new process, polls GET / until it reads the expected response, warms the target for one second and measures it for three seconds with a separate wrk invocation. A final request checks the target again. All traffic uses IPv4 loopback, HTTP/1.1 keep-alive, four wrk threads and 64 connections. POST uses [the same Lua body](bench/post.lua) on all servers. The driver stops on reported socket errors or unexpected HTTP status counts. wrk does not verify individual bodies during load.
+[Driver](bench/harness/run_http.blood) runs one server at a time. Each of three rounds visits hello, ID, create and order in that order, rotating the first server by round and route. Every server occupies every position once per route. Each cell starts a new process, polls GET / until it reads the expected response, warms the target for one second and measures it for three seconds with a separate wrk invocation. A final request checks the target again. All traffic uses IPv4 loopback, HTTP/1.1 keep-alive, four wrk threads and 64 connections. POST uses [the same Lua body](bench/post.lua) on all servers. The driver stops on reported socket errors or unexpected HTTP status counts. wrk does not verify individual bodies during load.
 
 [Raw output](bench/results/wrk.jsonl) includes exact commands, warmups, RSS samples and wrk text. Each table entry uses the median of three trial statistics, including the per-run latency percentiles. RSS is the median of per-trial maximum server RSS sampled about every 250 ms. It excludes the client and can miss transient peaks. [Readiness](bench/results/startup.jsonl) includes process launch through the first successful HTTP response, one parity launch and 12 load launches per server. Polling sleeps 1 ms between refusals. Filesystem caches were warm and the measurement includes Python client overhead.
 

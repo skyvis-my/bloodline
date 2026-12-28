@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 # A concurrent checkout verification must never share a scratch directory.
 mkdir -p bin
 root=$PWD
+export BLOODLINE_ROOT="$root"
 tmp="$PWD/bin/.verify"
 if ! mkdir "$tmp" 2>/dev/null; then tmp=$(mktemp -d); fi
 trap 'rm -rf "$tmp"' EXIT
@@ -22,20 +23,20 @@ root_checks() {
     diff -u tests/routes.txt "$tmp/actual"
     blood build sample.contract.main -o "$tmp/contract"
     "$tmp/contract" >"$tmp/sample.json"
-    python3 -B tools/policy.py --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
+    blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
     blood build sample.managed.main --dev -o "$tmp/managed"
-    python3 -B tests/managed.py "$tmp/managed"
+    blood run tests/managed.blood -- "$tmp/managed"
     blood build sample.business.main --dev -o "$tmp/business"
-    python3 -B tests/business.py "$tmp/business"
+    (cd tests/integration && blood run integration.business.main -- "$tmp/business")
     blood build sample.buffered.main --dev -o "$tmp/buffered"
-    python3 tests/buffered.py "$tmp/buffered"
+    blood run tests/buffered.blood -- "$tmp/buffered"
     blood build sample.files.main --dev -o "$tmp/files"
     blood build sample.stream_files.main --dev -o "$tmp/stream-files"
     blood build sample.store_files.main --dev -o "$tmp/store-files"
-    python3 -B tests/files.py "$tmp/files" "$tmp/stream-files"
-    python3 -B tests/store.py "$tmp/store-files"
+    (cd tests/integration && blood run integration.files.main -- "$tmp/files" "$tmp/stream-files")
+    (cd tests/integration && blood run integration.store.main -- "$tmp/store-files")
     blood build sample.concurrent.main --dev -o "$tmp/concurrent"
-    python3 -B tests/parallel_uploads.py "$tmp/concurrent"
+    (cd tests/integration && blood run integration.parallel_uploads.main -- "$tmp/concurrent")
 }
 
 negative() {
@@ -62,7 +63,7 @@ negative() {
 }
 
 starter() {
-    python3 skills/bloodline/scripts/new.py "$tmp/starter"
+    blood run skills/bloodline/scripts/new.blood -- "$tmp/starter"
     cd "$tmp/starter"
     blood pkg fetch
     # root_checks runs the shared library suite. Exercise only the generated API here.
@@ -71,15 +72,29 @@ starter() {
     blood lint
     blood build api.contract.main -o "$tmp/starter-contract"
     "$tmp/starter-contract" >"$tmp/starter.json"
-    python3 -B "$root/tools/policy.py" --allowlist "$root/tests/starter-public.txt" --openapi "$tmp/starter.json"
+    blood run "$root/tools/policy.blood" -- --allowlist "$root/tests/starter-public.txt" --openapi "$tmp/starter.json"
     blood build api.main --release -o "$tmp/starter-server"
 }
 
-addons() { python3 -B tests/addons_test.py; }
+addons() { blood run tests/addons_test.blood; }
 
 contract() {
-    python3 -B tests/peer_report_test.py
-    python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --contracts --scratch "$tmp"
+    blood run bench/dx/features/contracts.blood -- --report security/peers >"$tmp/report.md"
+    diff -u security/peers/report.md "$tmp/report.md"
+    # Each fixture changes one independent invariant in an otherwise complete report.
+    reject_report() {
+        if blood run bench/dx/features/contracts.blood -- --report "$tmp" >/dev/null; then
+            echo "Report accepted $1" >&2
+            exit 1
+        fi
+    }
+    sed '1s/"status":200/"status":500/' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    reject_report "a stale verdict"
+    sed '1p;2d' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    reject_report "a duplicate replacing a missing observation"
+    sed '/"name":"bloodline","case":"wrong media"/s/"required":true/"required":false/' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    reject_report "a peer policy exemption on Bloodline"
+    sh bench/dx/features/run.sh "$tmp/check" --bloodline-only
 }
 
 pids=""

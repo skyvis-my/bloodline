@@ -1,0 +1,572 @@
+// Native loopback harness. Each fake Collector binds an ephemeral port.
+priv const SECRET: str = "demo-secret-marker-91"
+
+priv fn require(ok: bool, label: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io_of(std.os.EINVAL, label) }
+}
+
+priv fn sleep(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000).to_i64() })
+}
+
+priv struct Request {
+    path: str,
+    content_type: str,
+    body: str,
+}
+
+priv struct Collector {
+    base: str,
+    requests: std.sync.Shared<std.sync.Mutex<Vec<Request>>>,
+}
+
+priv struct Mode {
+    delay_ms: u64 = 0,
+    failures: u64 = 0,
+    status: u64 = 503,
+    echo: bool = false,
+    redirect: str = "",
+}
+
+priv fn read_post(fd: std.os.Fd) -> Request
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(8192)
+    let deadline = std.sys.Clock.now() + 2000000000
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buffer, 8192) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock { fail std.sys.io_of(std.os.EINVAL, "collector read") }
+                if std.sys.Clock.now() >= deadline { fail std.sys.io_of(std.os.ETIMEDOUT, "collector read") }
+                sleep(2)
+                continue
+            },
+        }
+        require(n > 0 && buffer.len() <= 1048576, "collector HTTP frame bounds")?
+        let wire = buffer.to_str() ?? continue
+        let offset = wire.find("\r\n\r\n") ?? continue
+        let head = wire[..offset].clone().split("\r\n")
+        let path = head[0].split(" ")
+        require(path.len() == 3 && path[0] == "POST", "collector HTTP method")?
+        let content_type = ""
+        let length: u64 = 0
+        for field in head {
+            let at = field.find(":") ?? continue
+            let key = std.text.ascii_lower_str(field[..at].clone())
+            let value = field[at + 1..].trim()
+            if key == "content-length" { length = std.num.parse_u64(value) ?? 0 }
+            if key == "content-type" { content_type = move value }
+        }
+        if wire.len() < offset + 4 + length { continue }
+        require(length > 0, "collector Content-Length")?
+        return Request { path: path[1].clone(), content_type: move content_type, body: wire[offset + 4..].clone() }
+    }
+}
+
+priv fn reply(fd: std.os.Fd, request: Request, mode: Mode, status: u64)
+    needs { std.sys.Net, std.sys.Clock } {
+    if mode.delay_ms > 0 { sleep(mode.delay_ms) }
+    let data = if mode.echo { request.body.clone() } else { "{}" }
+    let location = if mode.redirect.is_empty() { "" } else { "Location: ${mode.redirect}\r\n" }
+    let wire = "HTTP/1.1 $status Response\r\nConnection: close\r\nContent-Type: application/json\r\n${location}Content-Length: ${data.len()}\r\n\r\n$data"
+    std.sys.Net.send(fd, wire) ?? ()
+}
+
+priv fn serve(listener: std.os.Fd, collector: Collector, mode: Mode, stopped: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } {
+    let count: u64 = 0
+    while !stopped.load(.Acquire) {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => sleep(2),
+            .Ok(fd) => {
+                defer std.sys.Net.close_quiet(move fd)
+                let request = read_post(fd) ?? continue
+                count += 1
+                let status = if count <= mode.failures { mode.status } else { 200 }
+                collector.requests.with_mutex { mut requests => requests.push(request.clone()) }
+                reply(fd, request, mode, status)
+            },
+        }
+    }
+}
+
+@inline
+priv fn with_collector<E>(mode: Mode, body: (Collector) -> () fails E)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let requests = std.sync.Shared.new_mutex<Vec<Request>>([])
+    let collector = Collector { base: "http://127.0.0.1:$port", requests: move requests }
+    defer std.sync.Shared.release_mutex(move collector.requests)
+    let stopped = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { serve(listener, collector, mode, stopped) }
+        defer {
+            stopped.store(true, .Release)
+            std.tasks.Task.join_ok(move server)
+        }
+        body(collector)?
+    }
+}
+
+priv fn span(i: u64, route: str = "/orders/{id}") -> str {
+    let quoted = std.json.encode("GET $route")
+    "{\"traceId\":\"0123456789abcdef0123456789abcdef$i\",\"spanId\":\"0123456789abcdef$i\",\"name\":$quoted,\"kind\":2,\"flags\":1,\"attributes\":[{\"key\":\"demo.marker\",\"value\":{\"stringValue\":\"$SECRET\"}}]}"
+}
+
+priv fn line(spans: str, service: str = "dx") -> str {
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"$service\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"bloodline.http\"},\"spans\":[$spans]}]}]}\n"
+}
+
+priv fn repeat(count: u64, start: u64 = 0) -> str {
+    let input = ""
+    for i in start..start + count { input.push(line(span(i))) }
+    move input
+}
+
+priv fn root() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODLINE_ROOT") ?? std.sys.Env.var("PWD") ?? "." }
+
+priv fn run_cmd(args: Vec<str>, general: str = "", traces: str = "") -> std.sys.Command needs { std.sys.Env } {
+    let argv: Vec<str> = ["blood", "run", std.path.join(root(), "tools/otlp_forward.blood"), "--"]
+    for arg in args { argv.push(arg.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}",
+        "HOME=${std.sys.Env.var("HOME") ?? ""}",
+        "OTEL_EXPORTER_OTLP_ENDPOINT=$general", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=$traces"])
+    cmd.timeout_ns = 15000000000
+    move cmd
+}
+
+priv fn launch(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false,
+    })?
+}
+
+priv fn run(input: str, args: Vec<str>, general: str = "", traces: str = "") -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let child = launch(run_cmd(args, general, traces))?
+    child.write_all(input) ?? ()
+    std.sys.IoChild.close(move child)?
+}
+
+priv fn stat(output: std.sys.Output, key: str) -> u64 {
+    let result: u64 = 0
+    for raw in output.stderr.lines() {
+        let json = std.json.Cursor.new(raw)
+        let event = json.str_or("event", "") ?? continue
+        if event == "otlp_forward.stats" { result = json.u64_or(key, 0) ?? 0 }
+    }
+    result
+}
+
+priv fn contains_event(output: std.sys.Output, name: str, kind: str = "") -> bool {
+    for raw in output.stderr.lines() {
+        let json = std.json.Cursor.new(raw)
+        let event = json.str_or("event", "") ?? continue
+        if event == "otlp_forward.$name" && (kind.is_empty() || (json.str_or("kind", "") ?? "") == kind) { return true }
+    }
+    false
+}
+
+priv fn no_secret(output: std.sys.Output) fails { std.sys.IoError } {
+    require(!output.stderr.contains(SECRET) && !output.stderr.contains("demo.marker")
+        && !output.stderr.contains("stringValue"), "forwarder leaked span content")?
+}
+
+priv fn reconcile(output: std.sys.Output, expected: u64) fails { std.sys.IoError } {
+    require(stat(output, "forwarded_spans") + stat(output, "dropped_spans")
+        + stat(output, "unusable_spans") == expected, "forwarding accounting")?
+}
+
+priv fn size(data: str, entry: u64) -> u64 {
+    let doc = std.json.Doc.parse(data) ?? return 0
+    let resources = doc.root().get("resourceSpans") ?? return 0
+    let resource = resources.at(entry) ?? return 0
+    let scopes = resource.get("scopeSpans") ?? return 0
+    let scope = scopes.at(0) ?? return 0
+    (scope.get("spans") ?? return 0).len()
+}
+
+priv fn batch_bounds() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let start = std.sys.Clock.now()
+        let out = run(repeat(7), ["--endpoint", collector.base.clone(), "--batch-size", "4", "--flush", "30", "--grace", "1"])?
+        require(out.status == .Code { code: 0 }, out.stderr)?
+        require(std.sys.Clock.now() - start < 5000000000, "EOF did not promptly flush the partial batch")?
+        {
+            let requests = collector.requests.with_mutex { captured => captured.clone() }
+            require(requests.len() == 2 && size(requests[0].body, 0) == 4 && size(requests[1].body, 0) == 3,
+                "span limit or EOF batch size")?
+            let first = requests[0]
+            let second = requests[1]
+            for i in 0..4 { require(first.body.contains("0123456789abcdef$i"), "first batch span missing")? }
+            for i in 4..7 { require(second.body.contains("0123456789abcdef$i"), "EOF span missing")? }
+            for request in requests {
+                require(request.path == "/v1/traces" && request.content_type.starts_with("application/json"), "POST path or type")?
+            }
+        }
+        let out_bytes = run(repeat(15), ["--endpoint", collector.base.clone(), "--batch-bytes", "1024"])?
+        require(out_bytes.status == .Code { code: 0 } && stat(out_bytes, "requests") > 1, out_bytes.stderr)?
+        {
+            let requests = collector.requests.with_mutex { captured => captured.clone() }
+            for i in 2..requests.len() { require(requests[i].body.len() <= 1024, "POST byte limit")? }
+        }
+        no_secret(out)?
+    }?
+}
+
+priv fn coalescing() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let two_spans = "${span(2)},${span(3)}"
+        let input = "${repeat(2)}${line(two_spans)}${line(span(4, "/health"))}${line(span(5), "other")}"
+        let out = run(input, ["--endpoint", collector.base.clone()])?
+        require(out.status == .Code { code: 0 }, out.stderr)?
+        {
+            let requests = collector.requests.with_mutex { captured => captured.clone() }
+            require(requests.len() == 1, "coalesced requests")?
+            let body = requests[0].body
+            require(size(body, 0) == 5 && size(body, 1) == 1
+                && body.contains("bloodline.http") && body.contains("other") && body.contains("dx"),
+                "coalesced resource and scope entries")?
+        }
+    }?
+}
+
+priv fn invalid_and_oversize() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let large = std.bytes.Bytes.with_capacity(80000)
+        for _ in 0..80000 { large.push_byte('x') }
+        let text = large.to_str() ?? ""
+        let good = line(span(9))
+        let forge = line(r#"{"traceId":"zz","spanId":"","name":"GET"}"#)
+        let inputs = "not-json $SECRET\n{\"other\":1}\n\n$text\n$good$forge"
+        let out = run(inputs, ["--endpoint", collector.base.clone(), "--line-limit", "65536"])?
+        require(out.status == .Code { code: 2 } && stat(out, "invalid_lines") == 3
+            && stat(out, "oversize_lines") == 1 && stat(out, "spans_rejected") == 1
+            && stat(out, "forwarded_spans") == 1 && stat(out, "dropped_spans") == 0
+            && contains_event(out, "drop"), out.stderr)?
+        no_secret(out)?
+    }?
+}
+
+priv fn timeouts() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode { delay_ms: 1400 }) { collector =>
+        let start = std.sys.Clock.now()
+        let out = run(repeat(3), ["--endpoint", collector.base.clone(), "--timeout", "0.2", "--retries", "0",
+            "--grace", "0.5", "--batch-size", "1"])?
+        require(out.status == .Code { code: 2 } && stat(out, "timeouts") == 3 && stat(out, "dropped_spans") == 3
+            && contains_event(out, "failed", "timeout"), out.stderr)?
+        require(std.sys.Clock.now() - start < 6000000000, "collector stall exceeded timeout bound")?
+        no_secret(out)?
+    }?
+}
+
+priv fn retry() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode { failures: 1 }) { collector =>
+        let out = run(repeat(1), ["--endpoint", collector.base.clone(), "--retries", "2", "--backoff", "0.05", "--grace", "1"])?
+        require(out.status == .Code { code: 0 } && stat(out, "requests") == 1
+            && stat(out, "sent_spans") == 1 && !contains_event(out, "cooldown"), out.stderr)?
+        require(collector.requests.with_mutex { entries => entries.len() } == 2, "503 was not retried")?
+    }?
+}
+
+priv fn cooldown() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode { failures: 2 }) { collector =>
+        let child = launch(run_cmd(["--endpoint", collector.base.clone(), "--batch-size", "1", "--max-failures", "2",
+            "--cooldown", "0.3", "--retries", "0"]))?
+        child.write_all(repeat(3)) ?? ()
+        sleep(850)
+        child.write_all(repeat(3, 3)) ?? ()
+        let out = std.sys.IoChild.close(move child)?
+        require(out.status == .Code { code: 2 } && stat(out, "cooldown_events") == 1
+            && stat(out, "dropped_cooldown") == 1 && stat(out, "sent_spans") == 3
+            && contains_event(out, "recovered"), out.stderr)?
+        reconcile(out, 6)?
+        no_secret(out)?
+    }?
+}
+
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.local_port(socket)?
+}
+
+priv fn dead_collector() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let port = closed_port()?
+    let start = std.sys.Clock.now()
+    let out = run(repeat(60), ["--endpoint", "http://127.0.0.1:$port", "--batch-size", "2",
+        "--timeout", "0.2", "--retries", "0", "--max-failures", "2", "--cooldown", "0.6"])?
+    require(out.status == .Code { code: 2 } && stat(out, "cooldown_events") >= 1 && stat(out, "sent_spans") == 0
+        && out.stderr.contains("ConnectionRefusedError"), out.stderr)?
+    require(std.sys.Clock.now() - start < 8000000000, "closed-port shedding too slow")?
+    reconcile(out, 60)?
+    no_secret(out)?
+}
+
+priv fn overflow() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode { delay_ms: 110 }) { collector =>
+        let out = run(repeat(400), ["--endpoint", collector.base.clone(), "--queue", "8", "--batch-size", "1",
+            "--timeout", "5", "--retries", "0", "--stats", "0.2"])?
+        let dropped = stat(out, "dropped_queue")
+        require(out.status == .Code { code: 2 } && stat(out, "lines") == 400 && dropped > 0 && dropped < 400
+            && stat(out, "sent_spans") > 0 && stat(out, "spans_read") + dropped == 400, out.stderr)?
+        reconcile(out, 400)?
+        no_secret(out)?
+    }?
+}
+
+priv fn refusals() needs { std.sys.Net, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let out = run(repeat(1), ["--endpoint", "http://forwarder:hw@example.invalid:4318/v1/traces?token=abc123"])?
+    require(out.status == .Code { code: 1 } && out.stderr.contains("not loopback")
+        && !out.stderr.contains("hw") && !out.stderr.contains("abc123") && !out.stderr.contains("forwarder"), out.stderr)?
+    let port = closed_port()?
+    let credentialed = run(repeat(1), ["--endpoint", "http://u:p@127.0.0.1:$port"])?
+    require(credentialed.status == .Code { code: 1 } && !credentialed.stderr.contains("u:p@")
+        && credentialed.stderr.contains("127.0.0.1:$port"), credentialed.stderr)?
+    no_secret(out)?
+    for host in ["localhost", "[::1]"] {
+        let local = run(repeat(1), ["--endpoint", "http://$host:$port", "--retries", "0", "--timeout", "0.2"])?
+        require(local.status == .Code { code: 2 } && !local.stderr.contains("not loopback"), local.stderr)?
+    }
+}
+
+priv fn echoes() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode { failures: 99, status: 400, echo: true }) { collector =>
+        let out = run(repeat(5), ["--endpoint", collector.base.clone(), "--batch-size", "1", "--retries", "0",
+            "--error-events", "3", "--max-failures", "99"])?
+        require(out.status == .Code { code: 2 } && stat(out, "dropped_export") == 5, out.stderr)?
+        no_secret(out)?
+        let statuses: u64 = 0
+        let suppressions: u64 = 0
+        for raw in out.stderr.lines() {
+            let json = std.json.Cursor.new(raw)
+            if (json.str_or("event", "") ?? "") != "otlp_forward.failed" { continue }
+            let kind = json.str_or("kind", "") ?? ""
+            if kind == "status400" { statuses += 1 }
+            if kind == "suppressing" { suppressions += 1 }
+            let fields = json
+            while (fields.next_field() ?? .None) is .Some(field) {
+                let allowed: Vec<str> = ["event", "kind", "attempt", "spans", "detail", "endpoint"]
+                require(allowed.contains(std.text.from_utf8_slice(field.key_raw) ?? ""), "unexpected diagnostic field")?
+            }
+        }
+        require(statuses == 3 && suppressions == 1, out.stderr)?
+        require(collector.requests.with_mutex { entries => entries.len() } == 5, "400 was retried or skipped")?
+    }?
+}
+
+priv fn quiet_and_empty() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let args: Vec<str> = ["--endpoint", collector.base.clone(), "--quiet"]
+        let out = run(repeat(1), args)?
+        require(out.status == .Code { code: 0 } && out.stderr.is_empty() && out.stdout.is_empty(), out.stderr)?
+        let empty = run("", args)?
+        require(empty.status == .Code { code: 0 } && empty.stderr.is_empty() && empty.stdout.is_empty(), empty.stderr)?
+        let stats = run("", ["--endpoint", collector.base.clone()])?
+        require(stats.status == .Code { code: 0 } && contains_event(stats, "stats") && stat(stats, "dropped_spans") == 0
+            && stat(stats, "lines") == 0, stats.stderr)?
+        require(collector.requests.with_mutex { entries => entries.len() } == 1, "quiet did not forward")?
+    }?
+}
+
+priv fn precedence() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { general =>
+        with_collector<std.sys.IoError>(Mode {}) { traces =>
+            let above = run(repeat(1), [], "${general.base}/")?
+            require(above.status == .Code { code: 0 } && contains_event(above, "start"), above.stderr)?
+            let flag = run(repeat(1), ["--endpoint", traces.base.clone()], "", "${general.base}/wrong")?
+            require(flag.status == .Code { code: 0 } && flag.stderr.contains("${traces.base}/v1/traces"), flag.stderr)?
+            let precise = run(repeat(1), [], general.base, "${traces.base}/custom")?
+            require(precise.status == .Code { code: 0 }, precise.stderr)?
+            {
+            let records = general.requests.with_mutex { captured => captured.clone() }
+                require(records.len() == 1 && records[0].path == "/v1/traces", "generic OTLP endpoint precedence")?
+            }
+            {
+            let records = traces.requests.with_mutex { captured => captured.clone() }
+                require(records.len() == 2 && records[0].path == "/v1/traces" && records[1].path == "/custom",
+                    "traces endpoint path or flag precedence")?
+            }
+        }?
+    }?
+}
+
+priv fn redirect() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { sink =>
+        with_collector<std.sys.IoError>(Mode { failures: 99, status: 307, redirect: "${sink.base}/leak" }) { collector =>
+            let out = run(repeat(1), ["--endpoint", collector.base.clone()])?
+            require(out.status == .Code { code: 2 } && contains_event(out, "failed", "status307"), out.stderr)?
+            require(sink.requests.with_mutex { records => records.is_empty() }, "collector redirect received telemetry")?
+        }?
+    }?
+}
+
+priv fn signal_flush() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let child = launch(run_cmd(["--endpoint", collector.base.clone(), "--flush", "30", "--grace", "0.5"]))?
+        let started = std.bytes.Bytes.new()
+        let input = (child.read_stderr_within(mut started, 5000000000) ?? 0) > 0
+        let sent = (try child.write_all(repeat(1))).is_ok()
+        sleep(130)
+        let delivered = (try std.sys.Process.kill(child.pid().to_u64(), 15)).is_ok()
+        let exited = child.wait_within(3000000000) ?? .None
+        let out = std.sys.IoChild.close(move child)?
+        require(input && sent && delivered && exited.is_some() && out.status == .Code { code: 2 }
+            && stat(out, "forwarded_spans") == 1, "SIGTERM did not flush the partially filled batch: startup=$input write=$sent kill=$delivered ${std.text.show(out)}")?
+    }?
+}
+
+priv fn traced_request(route: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["curl", "-q", "--silent", "--noproxy", "*", "--max-time", "1",
+        "--include", "--show-error", "--header", "Connection: close", "--header", "traceparent: 00-abababababababababababababababab-1111111111111111-01",
+        "http://127.0.0.1:18485$route"])
+    cmd.timeout_ns = 2000000000
+    cmd.stdout = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    require(out.status == .Code { code: 0 } && out.stdout.starts_with("HTTP/1.1 "), "traced sample request failed: ${std.text.show(out)}")?
+    for raw in out.stdout.lines() {
+        let colon = raw.find(":") ?? continue
+        if std.text.ascii_lower_str(raw[..colon].clone()) == "x-request-id" { return raw[colon + 1..].trim() }
+    }
+    fail std.sys.io_of(std.os.EINVAL, "traced sample omitted X-Request-Id")
+}
+
+priv fn trace_requests(mut demo: std.sys.IoChild, mut forwarder: std.sys.IoChild) -> Vec<str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError } {
+    let ids: Vec<str> = []
+    let until = std.sys.Clock.now() + 5000000000
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 18485)
+    loop {
+        match move (try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                break
+            },
+            .Err(_) => {
+                require(std.sys.Clock.now() < until && (demo.try_wait() ?? .Some(.Unknown)).is_none(),
+                    "traced listener did not start")?
+                sleep(20)
+            },
+        }
+    }
+    for route in ["/health", "/orders/42", "/health", "/orders/7"] {
+        ids.push(traced_request(route)?)
+        let stream = std.bytes.Bytes.new()
+        loop {
+            let now = std.sys.Clock.now()
+            require(now < until, "traced sample did not emit its spans")?
+            let n = demo.read_stdout_within(mut stream, until - now)?
+            require(n > 0 && stream.len() < 65536, "traced sample stdout ended or exceeded its bound")?
+            if stream.byte(stream.len() - 1) == '\n' { break }
+        }
+        forwarder.write_all(stream)?
+    }
+    move ids
+}
+
+priv fn wait_for_delivery(collector: Collector) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 5000000000
+    loop {
+        if (collector.requests.with_mutex { records => !records.is_empty() }) { return }
+        require(std.sys.Clock.now() < until, "traced spans did not arrive before EOF")?
+        sleep(10)
+    }
+}
+
+priv fn trace_ids(request: Request, ids: Vec<str>, mut seen: Set<str>) fails { std.sys.IoError } {
+    let doc = std.json.Doc.parse(request.body) ?? fail std.sys.io_of(std.os.EINVAL, "invalid traced payload")
+    let resources = doc.root().get("resourceSpans") ?? fail std.sys.io_of(std.os.EINVAL, "missing traced resources")
+    let iter = resources.elems()
+    while std.json.DocElems.next(mut iter, resources) is .Some(resource) {
+        require(resource.encode().contains(r#"{"key":"service.name","value":{"stringValue":"dx"}}"#), "missing traced service attribute")?
+        let scopes = resource.get("scopeSpans") ?? continue
+        let scopes_it = scopes.elems()
+        while std.json.DocElems.next(mut scopes_it, scopes) is .Some(scope) {
+            let spans = scope.get("spans") ?? continue
+            let spans_it = spans.elems()
+            while std.json.DocElems.next(mut spans_it, spans) is .Some(span) {
+                let id = (span.get("spanId") ?? continue).as_str() ?? ""
+                let trace = (span.get("traceId") ?? continue).as_str() ?? ""
+                let parent = (span.get("parentSpanId") ?? continue).as_str() ?? ""
+                let flags = (span.get("flags") ?? continue).as_u64() ?? 0
+                let kind = (span.get("kind") ?? continue).as_u64() ?? 0
+                require(ids.contains(id) && !seen.contains(id) && trace == "abababababababababababababababab"
+                    && parent == "1111111111111111" && flags == 1 && kind == 2, "traced span correlation")?
+                let _ = seen.insert(move id)
+            }
+        }
+    }
+}
+
+priv fn live_traced() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let binary = std.path.join(root(), "bin/traced")
+    if !std.sys.Fs.exists(binary)? {
+        fail std.sys.io(.Invalid, "Build bin/traced with sh tests/tools.sh before running the live trace checks")
+    }
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 18485)
+    match move (try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.io(.Invalid, "Live trace checks require free loopback port 18485")
+        },
+        .Err(_) => {},
+    }
+    with_collector<std.sys.IoError>(Mode {}) { collector =>
+        let cmd = std.sys.command(binary)
+        cmd.timeout_ns = 10000000000
+        let demo = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false,
+        })?
+        defer std.sys.IoChild.abort(move demo)
+        let forwarder = launch(run_cmd(["--endpoint", collector.base.clone(), "--flush", "0.2", "--grace", "1"]))?
+        let traced = try trace_requests(mut demo, mut forwarder)
+        let delivered = try wait_for_delivery(collector)
+        let out = std.sys.IoChild.close(move forwarder)?
+        let ids = traced?
+        delivered?
+        require(out.status == .Code { code: 0 } && stat(out, "forwarded_spans") >= 3
+            && stat(out, "unusable_lines") == 0 && stat(out, "unusable_spans") == 0, out.stderr)?
+        {
+            let records = collector.requests.with_mutex { captured => captured.clone() }
+            let seen: Set<str> = Set.new()
+            for request in records { trace_ids(request, ids, mut seen)? }
+            require(seen.len() == stat(out, "forwarded_spans"), "forwarded spans differed from traced request ids")?
+        }
+    }?
+}
+
+priv fn verify() needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    batch_bounds()?
+    coalescing()?
+    invalid_and_oversize()?
+    timeouts()?
+    retry()?
+    cooldown()?
+    dead_collector()?
+    overflow()?
+    refusals()?
+    echoes()?
+    quiet_and_empty()?
+    precedence()?
+    redirect()?
+    signal_flush()?
+    live_traced()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        verify() catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("OTLP test failed: $path"); return 1 },
+        }
+        std.sys.Stdio.write_out("OTLP loopback checks passed for framing, batching, retries, cooldown, queue overflow, diagnostics, endpoint resolution, and shutdown\n") ?? ()
+        0
+    }
+}

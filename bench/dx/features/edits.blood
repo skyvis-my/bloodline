@@ -1,0 +1,606 @@
+@derive(std.Json)
+priv struct Case {
+    title: str, path: str, status: u64, expected: str, role: str,
+    body: str, media: str, compare: bool, method: str,
+}
+@derive(std.Json)
+priv struct Trial {
+    name: str, trial: i64, limit: u64, fresh: bool = false, config: bool = false,
+    lines: u64, size: u64, prepare_ms: f64, ready_ms: f64,
+    contract_ms: f64, total_ms: f64, restart_ms: f64, recheck_ms: f64,
+    cases: Vec<str>, schema: std.json.Value,
+}
+@derive(std.Json, Copy)
+priv struct Pair { pair: u64, fresh: bool, ms: f64, cases: u64 }
+@derive(std.Json)
+priv struct Feedback {
+    name: str, trial: i64, limit: u64, timed: bool, edit_ms: f64, check_ms: f64,
+    test_ms: f64, incremental: std.json.Value, suite: std.json.Value,
+}
+priv struct Failure { message: str }
+priv struct Options {
+    out: str, report: bool, feedback: bool, check: bool, rules: bool,
+    only: bool, interactive: bool, fresh: bool, pairs: bool, contracts: bool,
+    rounds: u64, source: str, scratch: str,
+}
+priv struct Lane { name: str, cwd: str, target: str, template: str, argv: Vec<str>, argument: bool }
+priv struct Timing { ready: u64, done: u64, cases: Vec<str>, schema: std.json.Value }
+priv struct ReportRow { total: f64, text: str }
+priv const URL: str = "http://127.0.0.1:18487"
+priv const PEERS: Vec<str> = ["bloodline", "elysia", "express", "fastify", "hono", "koa", "polka", "tinyhttp", "itty", "h3", "hapi"]
+priv const LIMITS: Vec<u64> = [8, 12, 7, 11, 9]
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Failure } {
+    let cfg = Options {
+        out: "", report: false, feedback: false, check: false, rules: false,
+        only: false, interactive: false, fresh: false, pairs: false, contracts: false,
+        rounds: 5, source: "", scratch: "",
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "--report" => { cfg.report = true },
+            "--feedback" => { cfg.feedback = true },
+            "--check" => { cfg.check = true },
+            "--rules" => { cfg.rules = true },
+            "--bloodline-only" => { cfg.only = true },
+            "--interactive" => { cfg.interactive = true },
+            "--fresh" => { cfg.fresh = true },
+            "--client-pairs" => { cfg.pairs = true },
+            "--contracts" => { cfg.contracts = true },
+            "--rounds" | "--source" | "--scratch" => {
+                require(i < args.len(), "$arg requires a value")?
+                match arg {
+                    "--rounds" => { cfg.rounds = std.num.parse_u64(args[i]) ?? 0 },
+                    "--source" => { cfg.source = args[i].clone() },
+                    _ => { cfg.scratch = args[i].clone() },
+                }
+                i += 1
+            },
+            _ => {
+                require(!arg.starts_with("-") && cfg.out.is_empty(), "Unexpected argument $arg")?
+                cfg.out = arg.clone()
+            },
+        }
+    }
+    require(!cfg.out.is_empty(), "usage: edits.blood [--report|--feedback] OUTPUT [--check|--bloodline-only|--rules|--interactive|--fresh|--client-pairs]")?
+    require(cfg.rounds >= 1 && cfg.rounds <= LIMITS.len(), "--rounds must be 1 through 5")?
+    require(!cfg.contracts || !(cfg.rules || cfg.interactive || cfg.fresh || cfg.pairs), "--contracts requires the standard baseline")?
+    require(cfg.scratch.is_empty() || (cfg.check && cfg.only), "--scratch requires --check --bloodline-only")?
+    require(cfg.source.is_empty() || cfg.feedback, "--source only applies to --feedback")?
+    cfg.rules = cfg.rules || cfg.interactive
+    cfg.only = cfg.only || cfg.rules || cfg.pairs || cfg.feedback
+    cfg.check = cfg.check || cfg.pairs
+    cfg
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+priv fn record<T: std.Json>(path: str, data: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, "${std.json.encode(data)}\n")?
+}
+
+priv fn command(argv: Vec<str>, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd
+}
+
+priv fn checked(argv: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let result = std.sys.Process.run_status(command(argv, cwd))?
+    if result.status != (.Code { code: 0 }) {
+        fail Failure { message: "${std.text.join(argv, " ")} failed:\n${result.stdout}\n${result.stderr}" }
+    }
+    result.stdout.clone()
+}
+
+priv fn port_busy() -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(18487), .Some(std.os.Timespec { sec: 0, nsec: 250000000 })) ?? return false
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn await_ready(mut child: std.sys.IoChild) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let deadline = std.sys.Clock.now() + 15000000000
+    while std.sys.Clock.now() < deadline {
+        require(child.try_wait()?.is_none(), "fixture exited before responding to /health")?
+        let result = std.sys.Process.run_status(command(["curl", "-qfs", "--noproxy", "*", "--max-time", "1", "-w", " %{http_code}", "$URL/health"], "."))?
+        if result.status == (.Code { code: 0 }) && result.stdout == "ready 200" { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail Failure { message: "fixture did not become ready on port 18487" }
+}
+
+priv fn field(head: str, key: str) -> str {
+    let result = ""
+    for line in head.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("$key:") {
+            if !result.is_empty() { return "<duplicate>" }
+            result = line[key.len() + 1..line.len()].trim()
+        }
+    }
+    result
+}
+
+priv fn elapsed(start: u64, finish: u64) -> f64 { (finish - start).to_f64() / 1000000.0 }
+
+priv fn replace_once(text: str, old: str, updated: str) -> str fails { Failure } {
+    require(text.split(old).len() == 2, "fixture must contain exactly one $old")?
+    text.replace(old, updated)
+}
+
+priv fn contract(limit: u64, base: Vec<Case>, fresh: bool) -> Vec<str>
+    needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let rows = base.clone()
+    for row in mut rows {
+        if row.title == "over limit" { row.body = "{\"quantity\":${limit + 1}}" }
+        if row.title == "declared output" && limit == 1 {
+            row.body = r#"{"quantity":1,"extra":"discard"}"#
+            row.expected = r#"{"quantity":1}"#
+        }
+        if row.title == "maximum" {
+            row.body = "{\"quantity\":$limit}"
+            row.expected = row.body.clone()
+        }
+    }
+    rows.push(Case {
+        title: "original boundary", path: "/orders", status: if limit >= 10 { 201 } else { 422 },
+        expected: if limit >= 10 { r#"{"quantity":10}"# } else { r#"{"error":"invalid"}"# },
+        role: "member", body: r#"{"quantity":10}"#, media: "application/json", compare: false, method: "POST",
+    })
+    require(rows.len() == 18, "the edit contract needs 18 protected cases")?
+    let argv: Vec<str> = ["curl", "-q", "--fail-early"]
+    for row in rows {
+        if argv.len() > 3 { argv.push("--next") }
+        for arg in ["--noproxy", "*", "-siS", "--max-time", "4", "-w", "\n--bloodline-edit-end--\n", "-X", row.method.clone()] {
+            argv.push(arg.clone())
+        }
+        if fresh {
+            argv.push("-H")
+            argv.push("Connection: close")
+        }
+        if !row.role.is_empty() {
+            argv.push("-H")
+            argv.push("X-Demo-Role: ${row.role}")
+        }
+        if row.method == "POST" {
+            argv.push("-H")
+            argv.push("Content-Type: ${row.media}")
+            argv.push("--data-raw")
+            argv.push(row.body.clone())
+        }
+        argv.push("$URL${row.path}")
+    }
+    let response = checked(argv, ".")?
+    let replies = response.split("\n--bloodline-edit-end--\n")
+    require(replies.len() == rows.len() + 1, "incomplete edit contract response")?
+    let names: Vec<str> = ["public health"]
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let parts = replies[i].split("\r\n\r\n")
+        let head = parts[0]
+        let body = parts.get_cloned(1) ?? ""
+        let code = std.num.parse_u64((head.split(" ")).get_cloned(1) ?? "") ?? 0
+        let media = field(head, "content-type").split(";")
+        require(code == row.status && std.json.Value.parse(body)?.encode() == row.expected &&
+                field(head, "cache-control") == "no-store" && field(head, "x-content-type-options") == "nosniff" &&
+                media[0].trim() == "application/json", "${row.title} at limit $limit: expected ${row.status} ${row.expected}, got $code $body")?
+        names.push(row.title.clone())
+    }
+    names
+}
+
+priv fn schema(limit: u64) -> std.json.Value needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
+    let text = checked(["curl", "-qfsS", "--noproxy", "*", "--max-time", "5", "$URL/openapi.json"], ".")?
+    let doc = std.json.Value.parse(text)?
+    let routes = doc.get("paths")?
+    let post = routes.get("/orders")?.get("post")?
+    let input = post.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?
+    if (try input.get("$$ref")) is .Ok(ref) {
+        let names = (ref.as_str() ?? "").split("/")
+        input = doc.get("components")?.get("schemas")?.get(names[names.len() - 1])?
+    }
+    let qty = input.get("properties")?.get("quantity")?
+    require((qty.get("maximum")?.as_u64() ?? 0) == limit && (qty.get("minimum")?.as_u64() ?? 0) == 1, "OpenAPI quantity bounds are stale")?
+    let parameter = routes.get("/orders/{id}")?.get("get")?.get("parameters")?.at(0)?
+    require((parameter.get("name")?.as_str() ?? "") == "id" && (parameter.get("in")?.as_str() ?? "") == "path" &&
+            (parameter.get("required")?.as_bool() ?? false) && (parameter.get("schema")?.get("type")?.as_str() ?? "") == "string",
+            "OpenAPI path parameter missing")?
+    require(post.get("x-bloodline-guarded")?.as_bool() ?? false, "OpenAPI guard marker missing")?
+    let responses = post.get("responses")?
+    require(input.get("required")?.encode() == r#"["quantity"]"# &&
+            (try responses.get("403")).is_ok() && (try responses.get("404")).is_ok() &&
+            (try responses.get("422")).is_ok(), "OpenAPI contract is incomplete")?
+    std.json.Value.parse("{\"openapi\":${doc.get("openapi")?.encode()},\"quantity\":${qty.encode()}}")?
+}
+
+priv fn with_server(lane: Lane, cfg: Options, limit: u64, args: Vec<str>, base: Vec<Case>, log: str, inspect: bool) -> Timing
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
+    require(!port_busy(), "port 18487 already has a listener")?
+    let child = std.sys.spawn_io(command(args, lane.cwd), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    })?
+    defer { std.sys.IoChild.abort(move child) }
+    await_ready(mut child)?
+    let ready = std.sys.Clock.now()
+    let cases = contract(limit, base, cfg.fresh)?
+    let done = std.sys.Clock.now()
+    let doc = if inspect && lane.name == "bloodline" { schema(limit)? } else { std.json.Value.Null }
+    if inspect && cfg.pairs {
+        for pair in 0..20 {
+            for fresh in [pair % 2 == 1, pair % 2 == 0] {
+                let start = std.sys.Clock.now()
+                let paired = contract(limit, base, fresh)?
+                require(paired == cases, "connection policy changed contract coverage")?
+                let ms = elapsed(start, std.sys.Clock.now())
+                record("${cfg.out}/pairs.jsonl", Pair { pair, fresh, ms, cases: paired.len() - 1 })?
+            }
+        }
+    }
+    Timing { ready, done, cases, schema: doc }
+}
+
+priv fn snapshot(root: str, parent: str, source: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let ws = "$parent/workspace"
+    let args: Vec<str> = ["$root/bloodline-cli", "new", ws.clone()]
+    if !source.is_empty() {
+        args.push("--source")
+        args.push(source.clone())
+    }
+    let _ = checked(args, root)?
+    for file in std.sys.Fs.list("$ws/api")? {
+        if file.name.ends_with(".blood") && file.name != "package.blood" {
+            std.sys.Fs.remove("$ws/api/${file.name}")?
+        }
+    }
+    let _ = checked(["blood", "pkg", "fetch"], ws)?
+    ws
+}
+
+priv fn setup(name: str, here: str, root: str, temp: str) -> Lane
+    needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let shared = name == "polka" || name == "tinyhttp" || name == "itty" || name == "h3" || name == "hapi"
+    if shared {
+        let template = std.sys.Fs.read_text("$here/peers.mjs")?
+        return Lane { name: name.clone(), cwd: here.clone(), target: "", template,
+                      argv: ["node", "$here/peers.mjs", name.clone(), "18487"], argument: true }
+    }
+    if name == "bloodline" {
+        let ws = snapshot(root, temp, "")?
+        let template = std.sys.Fs.read_text("$here/bloodline.blood")?
+        return Lane { name: name.clone(), cwd: ws.clone(), target: "$ws/api/main.blood",
+                      template, argv: ["$ws/server"], argument: false }
+    }
+    let template = std.sys.Fs.read_text("$here/$name.mjs")?
+    Lane { name: name.clone(), cwd: temp.clone(), target: "$temp/$name.mjs",
+           template, argv: [if name == "elysia" { "bun" } else { "node" }, "$temp/$name.mjs"], argument: false }
+}
+
+priv fn execute(lane: Lane, cfg: Options, trial: i64, limit: u64, base: Vec<Case>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
+    let start = std.sys.Clock.now()
+    let args = lane.argv.clone()
+    let text = lane.template.clone()
+    if cfg.rules {
+        if trial < 0 {
+            text = replace_once(text, "maximum: 10", "maximum: maximum")?
+            text = replace_once(text, "    let orders =", "    let maximum = provide { std.sys.Host } {\n        std.num.parse_u64(std.os.args()[0]) ?? return\n    }\n    let orders =")?
+            std.sys.write_text(lane.target, text)?
+        } else {
+            text = std.sys.Fs.read_text(lane.target)?
+        }
+        let file = "${lane.cwd}/maximum.txt"
+        std.sys.write_text(file, "$limit")?
+        args.push(std.sys.Fs.read_text(file)?)
+    } else if lane.argument {
+        args.push("$limit")
+    } else {
+        let boundary = if lane.name == "hono" || lane.name == "express" || lane.name == "koa" { "> 10" } else { "maximum: 10" }
+        let prefix = boundary[0..boundary.len() - 2]
+        std.sys.write_text(lane.target, replace_once(text, boundary, "$prefix$limit")?)?
+    }
+    if lane.name == "bloodline" && (!cfg.rules || trial < 0) {
+        let _ = checked(["blood", "build", "api.main", "--dev", "-o", "server"], lane.cwd)?
+    }
+    let launch = std.sys.Clock.now()
+    let first = with_server(lane, cfg, limit, args, base, "${cfg.out}/${lane.name}-trial-$trial.log", true)?
+    let restart = std.sys.Clock.now()
+    let again = with_server(lane, cfg, limit, args, base, "${cfg.out}/${lane.name}-restart-$trial.log", false)?
+    require(first.cases == again.cases, "restart contract mismatch")?
+    let row = Trial {
+        name: lane.name.clone(), trial, limit, fresh: cfg.fresh, config: cfg.rules,
+        lines: text.lines().filter({ line => !line.trim().is_empty() }).len(), size: text.len(),
+        prepare_ms: elapsed(start, launch), ready_ms: elapsed(launch, first.ready),
+        contract_ms: elapsed(first.ready, first.done), total_ms: elapsed(start, first.done),
+        restart_ms: elapsed(restart, again.ready), recheck_ms: elapsed(restart, again.done),
+        cases: first.cases, schema: first.schema,
+    }
+    record("${cfg.out}/runs.jsonl", row)?
+    say("${lane.name} $trial ${row.total_ms} ms")?
+}
+
+priv fn median(items: Vec<f64>) -> f64 {
+    let values = items.clone()
+    values.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let half = values.len() / 2
+    if values.len() == 0 { return 0.0 }
+    if values.len() % 2 == 1 { return values[half] }
+    (values[half - 1] + values[half]) / 2.0
+}
+
+priv fn report(folder: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let rows: Vec<Trial> = []
+    for line in std.sys.Fs.read_text("$folder/runs.jsonl")?.lines() {
+        if !line.is_empty() { rows.push(std.json.decode<Trial>(line)?) }
+    }
+    let only = rows.len() == 6
+    require(only || rows.len() == 66, "expected all six trials for the Bloodline or eleven-stack cohort")?
+    let archived = !only && rows.filter({ row => row.name == "fastapi" }).len() == 6
+    let names: Vec<str> = if only { ["bloodline"] } else if archived {
+        ["bloodline", "elysia", "express", "fastify", "hono", "koa", "django", "fastapi", "flask", "litestar", "starlette"]
+    } else { PEERS.clone() }
+    let table: Vec<ReportRow> = []
+    let peers: Vec<f64> = []
+    let lines: Vec<f64> = []
+    for name in names {
+        let runs = rows.filter({ r => r.name == name })
+        require(runs.len() == 6, "$name has incomplete results")?
+        let baseline = runs[0]
+        let measured = runs.slice(1, runs.len())
+        for i in 0..runs.len() {
+            let row = runs[i]
+            let expected = if i == 0 { 10 } else { LIMITS[i - 1] }
+            require(row.trial == i.to_i64() - 1 && row.limit == expected, "$name has stale trial ordering or bounds")?
+            require(row.lines == baseline.lines && row.size == baseline.size && row.cases == rows[0].cases &&
+                    row.cases.len() == 19, "$name has mismatched source size or contract coverage")?
+            if (name == "bloodline" && (!archived || row.config)) || name == "fastapi" || name == "litestar" {
+                let qty = row.schema.get("quantity")?
+                require((qty.get("maximum")?.as_f64() ?? 0.0) == row.limit.to_f64() &&
+                        (qty.get("minimum")?.as_f64() ?? 0.0) == 1.0, "$name schema does not match the tested limit")?
+            }
+        }
+        let times = measured.map({ row => row.total_ms })
+        times.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let total = median(times)
+        let build = median(measured.map({ row => row.prepare_ms }))
+        let ready = median(measured.map({ row => row.ready_ms }))
+        let checks = median(measured.map({ row => row.contract_ms }))
+        let restart = median(measured.map({ row => row.restart_ms }))
+        let recheck = median(measured.map({ row => row.recheck_ms }))
+        let label = if archived {
+            match name {
+                "elysia" => "Elysia RC", "express" => "Express", "fastify" => "Fastify",
+                "hono" => "Hono", "koa" => "Koa", "django" => "Django", "fastapi" => "FastAPI",
+                "flask" => "Flask", "litestar" => "Litestar", "starlette" => "Starlette",
+                _ => "Bloodline"
+            }
+        } else { name.clone() }
+        let text = "| $label | ${baseline.lines} | ${baseline.size} | ${decimal(build)} | ${decimal(ready)} | ${decimal(checks)} | ${decimal(total)} | ${decimal(times[0])}–${decimal(times[times.len() - 1])} | ${decimal(restart)} | ${decimal(recheck)} |"
+        table.push(ReportRow { total, text })
+        if name != "bloodline" { peers.push(total); lines.push(baseline.lines.to_f64()) }
+    }
+    table.sort_by({ a, b => if a.total < b.total { .Less } else if a.total > b.total { .Greater } else { .Equal } })
+    say("| Stack | Lines | Bytes | Write + build | Start | Checks | Total | Range | Restart | Recheck |")?
+    say("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")?
+    for row in table { say(row.text)? }
+    if archived {
+        say("\nPeer medians across ten stacks, excluding Bloodline, were ${decimal(median(lines))} lines and ${decimal(median(peers))} ms per edit.")?
+    } else if !only { say("Peer median across ten stacks: ${decimal(median(peers))} ms per edit.")? }
+}
+
+priv fn decimal(value: f64) -> str { std.text.fmt_f64_fixed(value, 1) }
+
+priv const FOCUSED: str = r###"
+namespace api
+test "quantity boundary follows the edited maximum" {
+    let maximum: u64 = 10
+    provide { bloodline.Unconfigured, bloodline.ServePair(application()) } {
+        let health = http.call_req(http.TestReq.get("/health"))
+        assert health.status == 200
+        assert health.body_text()? == "ready"
+        let read = http.call_req(http.TestReq.get("/orders/42").header("x-demo-role", "member"))
+        assert read.status == 200
+        assert read.body_text()? == r#"{"id":42}"#
+        assert http.call_req(http.TestReq.get("/orders/43").header("x-demo-role", "member")).status == 404
+        let guest = http.call_req(http.TestReq.post("/orders").header("x-demo-role", "guest").body_json("{"))
+        assert guest.status == 403
+        assert guest.body_text()? == r#"{"error":"denied"}"#
+        assert guest.header("Cache-Control") == .Some("no-store")
+        assert guest.header("X-Content-Type-Options") == .Some("nosniff")
+        for n in [1u64, maximum - 1, maximum, maximum + 1, 0] {
+            let body = "{\"quantity\":${n}}"
+            let hit = http.call_req(http.TestReq.post("/orders").header("x-demo-role", "member").body_json(body))
+            if n >= 1 && n <= maximum {
+                assert hit.status == 201
+                assert hit.body_text()? == body
+            } else {
+                assert hit.status == 422
+                assert hit.body_text()? == r#"{"error":"invalid"}"#
+            }
+        }
+        let text = http.call_req(http.TestReq.post("/orders").header("x-demo-role", "member").body_json(r#"{"quantity":"1"}"#))
+        assert text.status == 422
+        assert text.body_text()? == r#"{"error":"invalid"}"#
+        let missing = http.call_req(http.TestReq.post("/orders").header("x-demo-role", "member").body_json("{}"))
+        assert missing.status == 422
+    }
+}
+"###
+
+priv fn feedback(cfg: Options, root: str, here: str, temp: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    require(!port_busy(), "port 18487 already has a listener")?
+    let ws = snapshot(root, temp, cfg.source)?
+    let source = std.sys.Fs.read_text("$here/bloodline.blood")?
+    let app = replace_once(source, "pub fn main() fails { std.sys.IoError, http.RouteConflict } {",
+                          "priv fn application() -> bloodline.Pair<bloodline.Public> {")?
+    let app = replace_once(app, "    provide { std.sys.Host } { bloodline.serve_pair(18487, move orders, true)? }",
+        "    bloodline.pair(bloodline.health(), move orders, true)")?
+    app.push("\npub fn main() fails { std.sys.IoError, http.RouteConflict } {\n    provide { std.sys.Host, bloodline.Unconfigured, bloodline.ServePair(application()) } {\n        http.serve(18487)?\n    }\n}\n")
+    let observations: Vec<Feedback> = []
+    for i in 0..cfg.rounds + 1 {
+        let limit = if i == 0 { 10 } else { LIMITS[i - 1] }
+        let application = replace_once(app, "maximum: 10", "maximum: $limit")?
+        let suite = replace_once(FOCUSED, "maximum: u64 = 10", "maximum: u64 = $limit")?
+        let start = std.sys.Clock.now()
+        std.sys.write_text("$ws/api/main.blood", application)?
+        std.sys.write_text("$ws/api/tests.blood", suite)?
+        let edited = std.sys.Clock.now()
+        let checked_output = checked(["blood", "check", "api", "--json"], ws)?
+        let checked_at = std.sys.Clock.now()
+        let test_output = checked(["blood", "test", "api", "--json"], ws)?
+        let done = std.sys.Clock.now()
+        let check = std.json.Value.parse(checked_output)?
+        let test_report = std.json.Value.parse(test_output)?
+        require((check.get("ok")?.as_bool() ?? false) && (test_report.get("ok")?.as_bool() ?? false), "compiler feedback rejected trial")?
+        require((test_report.get("picked")?.as_u64() ?? 0) == 1 && (test_report.get("executed")?.as_u64() ?? 0) == 1 &&
+                (test_report.get("passed")?.as_u64() ?? 0) == 1, "focused test suite did not execute once")?
+        require(i == 0 || !((check.get("cold")?.as_bool() ?? false)), "timed check reported a cold store")?
+        let row = Feedback {
+            name: "bloodline", trial: i.to_i64() - 1, limit, timed: i > 0,
+            edit_ms: elapsed(start, edited), check_ms: elapsed(edited, checked_at),
+            test_ms: elapsed(checked_at, done), incremental: check, suite: test_report,
+        }
+        record("${cfg.out}/feedback.jsonl", row)?
+        say("$limit check ${row.check_ms} ms test ${row.test_ms} ms")?
+        observations.push(move row)
+    }
+    require(!port_busy(), "a listener appeared during in-process testing")?
+    let timed = observations.slice(1, observations.len())
+    let edit = median(timed.map({ row => row.edit_ms }))
+    let check = median(timed.map({ row => row.check_ms }))
+    let tests = median(timed.map({ row => row.test_ms }))
+    let summary = std.json.Value.parse("{\"limits\":${std.json.encode(LIMITS.slice(0, cfg.rounds))},\"listeners\":false,\"medians\":{\"edit_ms\":$edit,\"check_ms\":$check,\"test_ms\":$tests},\"check_share_of_test_ms\":${check / tests}}")?
+    std.sys.write_text("${cfg.out}/summary.json", "${summary.encode()}\n")?
+    say("Median edit $edit ms, check $check ms, test $tests ms")?
+}
+
+priv fn interactive(lane: Lane, cfg: Options, base: Vec<Case>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    say("Enter one maximum per line, or EOF to finish.")?
+    let pending = ""
+    let trial: i64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in(mut chunk)?
+        pending.push(chunk.to_str()?)
+        let rows = pending.split("\n")
+        let complete = if count == 0 { rows.len() } else { rows.len() - 1 }
+        for i in 0..complete {
+            let input = rows[i].trim()
+            if count == 0 && input.is_empty() { continue }
+            let limit = std.num.parse_u64(input) ?? 0
+            if input.starts_with("0") || limit < 1 || limit > 999999999 {
+                say("Expected a positive integer up to 999999999")?
+                continue
+            }
+            execute(lane, cfg, trial, limit, base)?
+            trial += 1
+        }
+        if count == 0 { break }
+        pending = rows[rows.len() - 1].clone()
+    }
+}
+
+priv fn timed(cfg: Options, root: str, here: str, temp: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let base: Vec<Case> = []
+    for line in std.sys.Fs.read_text("$here/baseline.jsonl")?.lines() {
+        if !line.is_empty() { base.push(std.json.decode<Case>(line)?) }
+    }
+    let lanes: Vec<Lane> = []
+    let names: Vec<str> = if cfg.only { ["bloodline"] } else { PEERS.clone() }
+    if !cfg.only {
+        std.sys.Fs.symlink("$root/bench/dx/node_modules", "$temp/node_modules")?
+    }
+    for name in names {
+        lanes.push(setup(name, here, root, temp)?)
+    }
+    for lane in lanes { execute(lane, cfg, -1, 10, base)? }
+    if cfg.interactive {
+        interactive(lanes[0], cfg, base)?
+    } else if !cfg.check {
+        for i in 0..cfg.rounds {
+            // Rotate the lead lane across the cohort.
+            for j in 0..lanes.len() {
+                execute(lanes[(j + i + 1) % lanes.len()], cfg, i.to_i64(), LIMITS[i], base)?
+            }
+        }
+    }
+}
+
+priv fn run(mut cfg: Options, root: str, temp: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let here = "$root/bench/dx/features"
+    if cfg.report {
+        report(cfg.out)?
+        return
+    }
+    if cfg.contracts {
+        let args: Vec<str> = ["sh", "$here/run.sh", cfg.out.clone()]
+        if cfg.only { args.push("--bloodline-only") }
+        say(checked(args, root)?)?
+        return
+    }
+    require(!port_busy(), "port 18487 already has a listener")?
+    std.sys.Fs.create_dir_mode(cfg.out, 0o755)?
+    let out = std.sys.Fs.resolve(cfg.out)?
+    cfg.out = out
+    for args in [["blood", "--version"], ["uname", "-sm"]] {
+        let result = checked(args.to_vec(), root)?
+        record("${cfg.out}/env.jsonl", [std.text.join(args.to_vec(), " "), result.trim()].to_vec())?
+    }
+    if !cfg.only {
+        for program in ["node", "bun"] {
+            let result = checked([program.clone(), "--version"], root)?
+            record("${cfg.out}/env.jsonl", ["$program --version", result.trim()].to_vec())?
+        }
+    }
+    record("${cfg.out}/env.jsonl", ["date", std.time.format_rfc3339(std.sys.Clock.wall())].to_vec())?
+    if cfg.feedback {
+        feedback(cfg, root, here, temp)?
+    } else {
+        timed(cfg, root, here, temp)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("BLOODLINE_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+        let cfg = options(std.os.args()) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 2 },
+        }
+        let temp = std.r#test.TempDir.with_prefix("bloodline-edits-") catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+        }
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let workspace = if cfg.scratch.is_empty() { temp.path() } else { cfg.scratch.clone() }
+        run(mut cfg, root, workspace) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 in benchmark input"); return 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid benchmark JSON"); return 1 },
+            std.NotFound { .. } => { std.sys.Stdio.eprintln("Missing benchmark data"); return 1 },
+        }
+        0
+    }
+}

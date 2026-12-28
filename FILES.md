@@ -38,11 +38,11 @@ Use canonical lowercase media types. PNG and JPEG checks inspect signatures, fra
 
 ## Incremental uploads and storage
 
-[Count only](sample/stream_files.blood) · [Private storage](sample/store_files.blood) · [Disconnect checks](tests/store.py)
+[Count only](sample/stream_files.blood) · [Private storage](sample/store_files.blood) · [Disconnect checks](tests/integration/store.blood)
 
 ```sh
 blood build sample.store_files.main -o bin/store-files
-python3 -B tests/store.py bin/store-files
+(cd tests/integration && blood run integration.store.main -- "$OLDPWD/bin/store-files")
 ```
 
 Blood 0.0.25 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.

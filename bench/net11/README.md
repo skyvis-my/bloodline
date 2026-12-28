@@ -26,15 +26,14 @@ root=$PWD
   blood build --release sample.comparison.main -o "$root/bin/net11-bloodline"
   blood build --release sample.dx.main -o "$root/bin/net11-orders"
 )
-cd bench/net11
-dotnet build -c Release
-python3 run.py new-results
-python3 report.py new-results
+(cd bench/net11 && dotnet build -c Release)
+sh bench/run.sh new-results --net11
+sh bench/report.sh net11 new-results
 ```
 
 ## Results
 
-[Raw warmup and measured runs](results/runs.jsonl) · [Summary script](report.py)
+[Raw warmup and measured runs](results/runs.jsonl) · [Summary source](../harness/report_http.blood)
 
 | GET | Server | Median req/s | Range | p99 ms | Ready ms | RSS MiB |
 |---|---|---:|---:|---:|---:|---:|
@@ -48,3 +47,5 @@ python3 report.py new-results
 15,833,597 measured requests. No socket errors or non-2xx/3xx responses reported by wrk.
 
 Bloodline led throughput in all four paired JSON and guarded rounds. Plaintext split two rounds each. The median guarded p99 was lower on .NET. The wide ranges, particularly for plaintext, make the exact margins uncertain. These results do not predict performance on a dedicated host.
+
+For parity only, append `--check` to the run command. The current driver includes curl process startup in its readiness measurements.

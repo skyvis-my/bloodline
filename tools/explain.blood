@@ -1,0 +1,732 @@
+// Explain the route declarations in a Bloodline OpenAPI document.
+priv const REPORT_SCHEMA: str = "bloodline-explain/1"
+priv const OWNER_KEY: str = "x-bloodline-owner"
+priv const POLICY_KEY: str = "x-bloodline-policy"
+priv const GUARD_KEY: str = "x-bloodline-guarded"
+priv const CAP_KEY: str = "x-bloodline-max-body"
+priv const CAP_ALIAS: str = "x-bloodline-cap"
+priv const HOOKS_KEY: str = "x-bloodline-hooks"
+priv const MIDDLEWARE_KEY: str = "x-bloodline-middleware"
+priv const FEATURES_KEY: str = "x-bloodline-features"
+
+priv struct Row {
+    method: str
+    path: str
+    operation: std.json.Value
+    shared_params: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Problem { method: str, path: str, detail: str }
+
+priv struct Inventory { rows: Vec<Row>, problems: Vec<Problem> }
+
+@derive(std.Json)
+priv struct Parameter {
+    name: str
+    @std.Json(rename: "in")
+    location: str
+    required: bool
+    @std.Json(rename: "type", omit_empty: true)
+    kind: Option<str>
+    @std.Json(rename: "enum", omit_empty: true)
+    choices: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct Summary {
+    method: str
+    path: str
+    params: Vec<Parameter>
+    @std.Json(omit_empty: true)
+    owner: Option<str>
+    @std.Json(omit_empty: true)
+    policy: Option<str>
+    @std.Json(omit_empty: true)
+    cap: Option<std.json.Value>
+    @std.Json(omit_empty: true)
+    hooks: Option<std.json.Value>
+    @std.Json(omit_empty: true)
+    features: Option<Vec<str>>
+    @std.Json(omit_empty: true)
+    extensions: Option<Map<str, std.json.Value>>
+    problems: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Query {
+    method: str
+    path: str
+    via: Option<str>
+    captured: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct RouteError {
+    kind: str
+    detail: str
+    candidates: Vec<str>
+    @std.Json(omit_empty: true)
+    allowed: Option<Vec<str>>
+    @std.Json(omit_empty: true)
+    candidates_total: Option<u64>
+}
+
+priv struct Resolution { row: Option<Row>, query: Query, error: Option<RouteError> }
+
+@derive(std.Json)
+priv struct Report {
+    schema: str
+    ok: bool
+    mode: str
+    source: str
+    openapi_version: Option<str>
+    operations: u64
+    query: Option<Query>
+    matches: Vec<Summary>
+    error: Option<RouteError>
+    problems: Vec<Problem>
+}
+
+priv fn field(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+
+priv fn keys(value: std.json.Value) -> Vec<str> {
+    let sorted: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if value is .Object { keys: raw, values: _ } {
+        for key in raw.view_of() {
+            if seen.insert(key.clone()) { sorted.push(key.clone()) }
+        }
+    }
+    sorted.sort()
+    sorted
+}
+
+priv fn is_method(value: str) -> bool {
+    match value {
+        "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace" | "query" | "connect" => true
+        _ => false
+    }
+}
+
+priv fn is_operation_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    match key {
+        "summary" | "description" | "servers" | "parameters" => { return false }
+        _ => {}
+    }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_lower(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn collect(paths: std.json.Value) -> Inventory {
+    let rows: Vec<Row> = []
+    let problems: Vec<Problem> = []
+    for path in keys(paths) {
+        if !path.starts_with("/") {
+            problems.push(Problem { method: "*", path: path.clone(), detail: "path key must be a template starting with '/'" })
+            continue
+        }
+        let item = field(paths, path)
+        if !item.is_object() {
+            problems.push(Problem { method: "*", path: path.clone(), detail: "path item is not a JSON object" })
+            continue
+        }
+        let shared = field(item, "parameters")
+        for key in keys(item) {
+            if !is_operation_key(key) { continue }
+            let method = std.text.ascii_upper_str(key)
+            if !is_method(key) {
+                problems.push(Problem { method: move method, path: path.clone(), detail: "path item key is not an HTTP method" })
+                continue
+            }
+            let operation = field(item, key)
+            if !operation.is_object() {
+                problems.push(Problem { method: move method, path: path.clone(), detail: "operation is not a JSON object" })
+                continue
+            }
+            rows.push(Row { method: move method, path: path.clone(), operation: move operation, shared_params: shared.clone() })
+        }
+    }
+    Inventory { rows: move rows, problems: move problems }
+}
+
+priv struct Reference { node: std.json.Value, detail: str }
+
+priv fn deref(document: std.json.Value, entry: std.json.Value) -> Reference {
+    let node = entry.clone()
+    let depth: u64 = 0
+    while node.is_object() {
+        let raw = field(node, r"$ref").as_str()
+        let .Some(pointer) = raw else { break }
+        if depth >= 8 {
+            return Reference { node: .Null, detail: r"$ref chain is deeper than 8 steps" }
+        }
+        if !pointer.starts_with("#/") {
+            return Reference { node: .Null, detail: "'$pointer' is not a local reference; only '#/' targets are read" }
+        }
+        let target = document.clone()
+        let parts = pointer[2..pointer.len()].clone().split("/")
+        for part in parts {
+            let key = part.replace("~1", "/").replace("~0", "~")
+            let next: Option<std.json.Value> = if target.is_array() {
+                let index: Option<u64> = try std.num.parse_u64(key)
+                if index is .Some(i) {
+                    try target.at(i)
+                } else { .None }
+            } else {
+                try target.get(key)
+            }
+            let .Some(value) = next else {
+                let prefix = r"cannot resolve $ref"
+                return Reference { node: .Null, detail: "$prefix '$pointer'" }
+            }
+            target = move value
+        }
+        node = move target
+        depth += 1
+    }
+    Reference { node: move node, detail: "" }
+}
+
+priv fn truthy(node: std.json.Value) -> bool {
+    if node.is_bool() { return node.as_bool() ?? false }
+    if node.is_number() { return (node.as_f64() ?? 0.0) != 0.0 }
+    if node.is_str() { return !(node.as_str() ?? "").is_empty() }
+    node.len() != 0
+}
+
+priv fn string_values(source: std.json.Value, nonempty: bool) -> Option<Vec<str>> {
+    let .List { items } = source else { return .None }
+    let values: Vec<str> = []
+    for item in items.view_of() {
+        let .Some(value) = item.as_str() else { return .None }
+        if nonempty && value.is_empty() { return .None }
+        values.push(move value)
+    }
+    .Some(move values)
+}
+
+priv fn schema_type(schema: std.json.Value) -> Option<str> {
+    let kind = field(schema, "type")
+    let text = if kind.as_str() is .Some(value) { value } else {
+        let variants = string_values(kind, false) ?? []
+        std.text.join(variants, "|")
+    }
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+priv fn add_params(document: std.json.Value, entries: std.json.Value, label: str, mut merged: Map<str, Parameter>, mut problems: Vec<str>) {
+    if entries.is_null() { return }
+    let .List { items } = entries else {
+        problems.push("$label parameters is not a JSON array; its entries were skipped")
+        return
+    }
+    for i in 0..items.len() {
+        let resolved = deref(document, items[i])
+        if !resolved.detail.is_empty() {
+            problems.push("$label parameter $i: ${resolved.detail}")
+            continue
+        }
+        let node = resolved.node
+        if !node.is_object() {
+            problems.push("$label parameter $i is not a JSON object; skipped")
+            continue
+        }
+        let name = field(node, "name").as_str() ?? ""
+        if name.is_empty() {
+            problems.push("$label parameter $i has no name; skipped")
+            continue
+        }
+        let location = field(node, "in").as_str() ?? ""
+        if location.is_empty() {
+            problems.push("parameter '$name' has no location; read as unknown")
+            location = "unknown"
+        } else if location != "path" && location != "query" && location != "header" && location != "cookie" {
+            problems.push("parameter '$name' declares location '$location', which is not one of cookie, header, path, query")
+        }
+        let required = location == "path"
+        if node.get_view("required") is .Some(flag) {
+            required = truthy(flag)
+            if !flag.is_bool() { problems.push("parameter '$name' has a non-boolean required flag; read as $required") }
+        }
+        let schema = field(node, "schema")
+        let choices = field(schema, "enum")
+        let key = std.json.encode(name)
+        merged.insert("$key $location", Parameter {
+            name: move name, location: move location, required, kind: schema_type(schema),
+            choices: if choices.is_array() { .Some(move choices) } else { .None },
+        })
+    }
+}
+
+priv fn declared_params(document: std.json.Value, row: Row, mut problems: Vec<str>) -> Vec<Parameter> {
+    let merged: Map<str, Parameter> = Map.new()
+    add_params(document, row.shared_params, "path item", mut merged, mut problems)
+    add_params(document, field(row.operation, "parameters"), "operation", mut merged, mut problems)
+    let output: Vec<Parameter> = []
+    for key in merged.keys_view() {
+        if merged.lookup(key) is .Some(param) { output.push(move param) }
+    }
+    output
+}
+
+priv fn nonnegative_integer(value: std.json.Value) -> bool {
+    if value is .Number { value: number } {
+        let s = number.text
+        if s.is_empty() { return false }
+        if s == "-0" { return true }
+        for i in 0..s.len() {
+            if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn valid_hooks(value: std.json.Value) -> bool {
+    if nonnegative_integer(value) { return true }
+    if value.is_array() { return string_values(value, true).is_some() }
+    if value.is_object() {
+        for key in keys(value) {
+            if !nonnegative_integer(field(value, key)) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn read_owner(operation: std.json.Value, mut problems: Vec<str>) -> Option<str> {
+    let .Some(value) = operation.get_view(OWNER_KEY) else { return .None }
+    let owner = value.as_str()
+    if owner.is_none() { problems.push("$OWNER_KEY is not a JSON string; owner omitted") }
+    owner
+}
+
+priv fn read_policy(operation: std.json.Value, mut problems: Vec<str>) -> Option<str> {
+    if operation.get_view(POLICY_KEY) is .Some(value) {
+        let label = std.text.lower(value.as_str() ?? "")
+        if label == "guarded" || label == "public" { return .Some(move label) }
+        problems.push("$POLICY_KEY is not 'guarded' or 'public'; policy omitted")
+    } else if operation.get_view(GUARD_KEY) is .Some(value) {
+        if value.as_bool() is .Some(guarded) {
+            if guarded { return .Some("guarded") }
+            return .Some("public")
+        }
+        problems.push("$GUARD_KEY is not a JSON boolean; policy omitted")
+    } else {
+        problems.push("operation has no $GUARD_KEY or $POLICY_KEY marker; policy unknown")
+    }
+    .None
+}
+
+priv fn read_cap(operation: std.json.Value, mut problems: Vec<str>) -> Option<std.json.Value> {
+    for key in [CAP_KEY, CAP_ALIAS] {
+        let cap: Option<std.json.Value> = try operation.get(key)
+        if cap is .Some(value) {
+            if nonnegative_integer(value) { return .Some(move value) }
+            problems.push("$key is not a non-negative JSON integer; cap omitted")
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn read_hooks(operation: std.json.Value, mut problems: Vec<str>) -> Option<std.json.Value> {
+    let direct: Option<std.json.Value> = try operation.get(HOOKS_KEY)
+    let label = HOOKS_KEY.clone()
+    let value = if direct is .Some(hooks) { hooks } else {
+        let middleware = field(operation, MIDDLEWARE_KEY)
+        let nested: Option<std.json.Value> = try middleware.get("hooks")
+        let .Some(hooks) = nested else { return .None }
+        label = "$MIDDLEWARE_KEY hooks"
+        hooks
+    }
+    if valid_hooks(value) { return .Some(move value) }
+    problems.push("$label is neither a count, a list of names, nor a level breakdown; hooks omitted")
+    .None
+}
+
+priv fn read_features(operation: std.json.Value, mut problems: Vec<str>) -> Option<Vec<str>> {
+    let .Some(value) = operation.get_view(FEATURES_KEY) else { return .None }
+    if value.as_str() is .Some(text) {
+        let one: Vec<str> = []
+        one.push(move text)
+        return .Some(move one)
+    }
+    let features = string_values(value, false)
+    if features.is_none() { problems.push("$FEATURES_KEY is not a string or list of strings; features omitted") }
+    features
+}
+
+priv fn extensions(operation: std.json.Value) -> Option<Map<str, std.json.Value>> {
+    let extra: Map<str, std.json.Value> = Map.new()
+    for key in keys(operation) {
+        if key.starts_with("x-bloodline-") && key != OWNER_KEY && key != POLICY_KEY && key != GUARD_KEY &&
+            key != CAP_KEY && key != CAP_ALIAS && key != HOOKS_KEY && key != FEATURES_KEY {
+            extra.insert(key.clone(), field(operation, key))
+        }
+    }
+    if extra.is_empty() { .None } else { .Some(move extra) }
+}
+
+priv fn summarize(document: std.json.Value, row: Row) -> Summary {
+    let problems: Vec<str> = []
+    let params = declared_params(document, row, mut problems)
+    let owner = read_owner(row.operation, mut problems)
+    let policy = read_policy(row.operation, mut problems)
+    let cap = read_cap(row.operation, mut problems)
+    let hooks = read_hooks(row.operation, mut problems)
+    let features = read_features(row.operation, mut problems)
+    Summary {
+        method: row.method.clone(), path: row.path.clone(), params: move params,
+        owner: move owner, policy: move policy, cap: move cap, hooks: move hooks,
+        features: move features, extensions: extensions(row.operation), problems: move problems,
+    }
+}
+
+priv fn segments(path: str) -> Vec<str> { path[1..path.len()].clone().split("/") }
+
+priv fn wildcard(segment: str) -> bool {
+    segment.len() > 2 && segment.starts_with("{") && segment.ends_with("}")
+}
+
+priv struct Match {
+    row: Row
+    captures: Map<str, str>
+    wildcards: u64
+}
+
+priv fn match_path(row: Row, request: Vec<str>) -> Option<Match> {
+    let template = segments(row.path)
+    if template.len() != request.len() { return .None }
+    let captures: Map<str, str> = Map.new()
+    let wildcards: u64 = 0
+    for i in 0..template.len() {
+        let declared = template[i]
+        let given = request[i]
+        if wildcard(declared) {
+            wildcards += 1
+            let name = declared[1..declared.len() - 1].clone()
+            if captures.get_view(name) is .Some(previous) {
+                if previous != given { return .None }
+            }
+            captures.insert(move name, given.clone())
+        } else if declared != given { return .None }
+    }
+    .Some(Match { row: row.clone(), captures: move captures, wildcards })
+}
+
+priv fn unique_add(mut found: Vec<str>, text: str) {
+    if !found.contains(text) { found.push(text.clone()) }
+}
+
+priv fn method_error(method: str, path: str, via: str, detail: str, candidates: Vec<str>, allowed: Vec<str>) -> Resolution {
+    Resolution {
+        row: .None,
+        query: Query { method: method.clone(), path: path.clone(), via: .Some(via.clone()), captured: Map.new() },
+        error: .Some(RouteError { kind: "method_not_allowed", detail: detail.clone(),
+            candidates: candidates.clone(), allowed: .Some(allowed.clone()), candidates_total: .None }),
+    }
+}
+
+priv fn resolve(rows: Vec<Row>, method: str, path: str) -> Resolution {
+    let query = Query { method: method.clone(), path: path.clone(), via: .Some("template"), captured: Map.new() }
+    let allowed: Vec<str> = []
+    for row in rows {
+        if row.path != path { continue }
+        if row.method == method { return Resolution { row: .Some(row.clone()), query: move query, error: .None } }
+        unique_add(mut allowed, row.method)
+    }
+    if !allowed.is_empty() {
+        let candidates: Vec<str> = []
+        candidates.push(path.clone())
+        return method_error(method, path, "template", "this template is registered for other methods only", candidates, allowed)
+    }
+    let request = segments(path)
+    let served: Vec<Match> = []
+    let all_paths: Vec<str> = []
+    let peers: Vec<str> = []
+    let best_method = std.u64.MAX
+    let best_path = std.u64.MAX
+    for row in rows {
+        unique_add(mut all_paths, row.path)
+        if segments(row.path).len() == request.len() { unique_add(mut peers, row.path) }
+        if match_path(row, request) is .Some(candidate) {
+            best_path = std.num.min(best_path, candidate.wildcards)
+            if row.method == method { best_method = std.num.min(best_method, candidate.wildcards) }
+            served.push(move candidate)
+        }
+    }
+    let matches: Vec<str> = []
+    let winner: Option<Match> = .None
+    let closest: Vec<str> = []
+    for candidate in served {
+        if candidate.row.method == method && candidate.wildcards == best_method {
+            unique_add(mut matches, candidate.row.path)
+            winner = .Some(candidate.clone())
+        }
+        if candidate.wildcards == best_path { unique_add(mut closest, candidate.row.path) }
+        unique_add(mut allowed, candidate.row.method)
+    }
+    query.via = .Some("concrete")
+    if matches.len() > 1 {
+        return Resolution { row: .None, query: move query,
+            error: .Some(RouteError { kind: "ambiguous",
+                detail: "several templates serve this request with the same wildcard count; pass the exact template to settle it",
+                candidates: move matches, allowed: .None, candidates_total: .None }) }
+    }
+    if winner is .Some(candidate) {
+        query.captured = candidate.captures.clone()
+        return Resolution { row: .Some(candidate.row.clone()), query: move query, error: .None }
+    }
+    if !served.is_empty() {
+        allowed.sort()
+        return method_error(method, path, "concrete", "this request path is registered for other methods only", closest, allowed)
+    }
+    let pool = if peers.is_empty() { all_paths } else { peers }
+    query.via = .None
+    Resolution { row: .None, query: move query,
+        error: .Some(RouteError { kind: "no_match", detail: "no operation declares this method and path",
+            candidates: pool.slice(0, std.num.min(10, pool.len())), allowed: .None, candidates_total: .Some(pool.len()) }) }
+}
+
+priv fn report(document: std.json.Value, method: str, path: str, label: str) -> Report {
+    let inventory = collect(field(document, "paths"))
+    let matches: Vec<Summary> = []
+    let query: Option<Query> = .None
+    let error: Option<RouteError> = .None
+    if !path.is_empty() {
+        let result = resolve(inventory.rows, method, path)
+        if result.row is .Some(row) { matches.push(summarize(document, row)) }
+        query = .Some(result.query.clone())
+        error = result.error.clone()
+    } else {
+        for row in inventory.rows { matches.push(summarize(document, row)) }
+    }
+    let ok = error.is_none() && inventory.problems.is_empty()
+    for row in matches {
+        if !row.problems.is_empty() { ok = false }
+    }
+    Report { schema: REPORT_SCHEMA.clone(), ok, mode: if path.is_empty() { "index" } else { "resolve" },
+        source: label.clone(), openapi_version: field(document, "openapi").as_str(),
+        operations: inventory.rows.len(), query: move query, matches: move matches, error: move error,
+        problems: inventory.problems.clone() }
+}
+
+priv fn value_text(value: std.json.Value) -> str {
+    if value is .List { items } {
+        if items.len() == 0 { return "none" }
+        let parts: Vec<str> = []
+        for item in items.view_of() { parts.push(value_text(item)) }
+        return std.text.join(parts, ", ")
+    }
+    if value.is_object() {
+        let parts: Vec<str> = []
+        for key in keys(value) { parts.push("$key=${value_text(field(value, key))}") }
+        if parts.is_empty() { return "none" }
+        return std.text.join(parts, ", ")
+    }
+    if value.is_null() { return "None" }
+    value.as_str() ?? value.encode()
+}
+
+priv fn hook_token(value: std.json.Value) -> str {
+    if !value.is_object() { return value_text(value) }
+    let parts: Vec<str> = []
+    for key in keys(value) { parts.push("$key=${value_text(field(value, key))}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn map_keys<T>(values: Map<str, T>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for key in values.keys_view() { sorted.push(key.clone()) }
+    sorted.sort()
+    sorted
+}
+
+priv fn line(summary: Summary) -> str {
+    let out = "${summary.method} ${summary.path}"
+    if summary.owner is .Some(owner) {
+        if owner.is_empty() { out.push(" -") } else { out.push(" $owner") }
+    }
+    if summary.policy is .Some(policy) { out.push(" $policy") }
+    if summary.hooks is .Some(hooks) { out.push(" hooks=${hook_token(hooks)}") }
+    if summary.extensions is .Some(extra) {
+        let timeout = extra.lookup("x-bloodline-timeout-ms") ?? .Null
+        if nonnegative_integer(timeout) { out.push(" timeout=${value_text(timeout)}ms") }
+    }
+    if summary.cap is .Some(cap) { out.push(" cap=${value_text(cap)}") }
+    if !summary.params.is_empty() {
+        let names: Vec<str> = []
+        for param in summary.params { names.push(param.name.clone()) }
+        out.push(" params=${std.text.join(names, ",")}")
+    }
+    if !summary.problems.is_empty() { out.push(" issues=${summary.problems.len()}") }
+    out
+}
+
+priv fn print_label(mut out: str, label: str, text: str) {
+    out.push("  $label")
+    for _ in label.len()..11 { out.push(" ") }
+    out.push("$text\n")
+}
+
+priv fn detail(mut out: str, summary: Summary) {
+    out.push("  ${line(summary)}\n")
+    print_label(mut out, "owner", summary.owner ?? "-")
+    print_label(mut out, "policy", summary.policy ?? "-")
+    print_label(mut out, "method", summary.method)
+    let cap = if summary.cap is .Some(value) { value_text(value) } else { "-" }
+    print_label(mut out, "cap", cap)
+    let hooks = if summary.hooks is .Some(value) { value_text(value) } else { "-" }
+    print_label(mut out, "hooks", hooks)
+    let features = if summary.features is .Some(values) {
+        if values.is_empty() { "none" } else { std.text.join(values, ", ") }
+    } else { "-" }
+    print_label(mut out, "features", features)
+    if summary.extensions is .Some(extra) {
+        let parts: Vec<str> = []
+        for key in map_keys(extra) { parts.push("$key=${value_text(extra.lookup(key) ?? .Null)}") }
+        print_label(mut out, "extensions", std.text.join(parts, ", "))
+    }
+    if summary.params.is_empty() { print_label(mut out, "params", "none declared") }
+    for i in 0..summary.params.len() {
+        let param = summary.params[i]
+        let required = if param.required { "required" } else { "optional" }
+        let body = "${param.name} (${param.location}, $required"
+        if param.kind is .Some(kind) { body.push(", $kind") }
+        if param.choices is .Some(choices) { body.push(", one of ${value_text(choices)}") }
+        let label = if i == 0 { "params" } else { "" }
+        print_label(mut out, label, "$body)")
+    }
+}
+
+priv fn render(result: Report) -> str {
+    let version = result.openapi_version ?? ""
+    let count = result.operations
+    let source = if version.is_empty() { result.source.clone() } else { "${result.source} (openapi $version)" }
+    let out = ""
+    if result.query is .Some(query) {
+        if result.error is .Some(error) {
+            out.push("bloodline-explain: ${error.kind} for ${query.method} ${query.path}\n")
+            out.push("  ${error.detail}\n")
+            if error.allowed is .Some(allowed) { out.push("  allowed: ${std.text.join(allowed, ", ")}\n") }
+            if !error.candidates.is_empty() {
+                out.push("  candidates: ${std.text.join(error.candidates, ", ")}\n")
+                if error.candidates_total is .Some(total) {
+                    out.push("  ${error.candidates.len()} of $total templates have this shape\n")
+                }
+            }
+            out.push("  $count operations in $source\n")
+        } else {
+            out.push("bloodline-explain: ${result.matches.len()} of $count operations in $source\n")
+            if query.via == .Some("concrete") && !result.matches.is_empty() {
+                let parts: Vec<str> = []
+                for name in map_keys(query.captured) { parts.push("$name=${query.captured.lookup(name) ?? ""}") }
+                let capture = if parts.is_empty() { "" } else { " {${std.text.join(parts, ", ")}}" }
+                out.push("  ${query.method} ${query.path} -> ${result.matches[0].path}$capture\n")
+            }
+        }
+    } else {
+        out.push("bloodline-explain: $count operations in $source\n")
+    }
+    for row in result.matches {
+        if result.mode == "resolve" { detail(mut out, row) } else { out.push("  ${line(row)}\n") }
+        for problem in row.problems { out.push("  ! ${row.method} ${row.path}: $problem\n") }
+    }
+    for problem in result.problems {
+        out.push("  ! ${problem.method} ${problem.path}: ${problem.detail}\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct UsageDetail { kind: str, detail: str }
+
+@derive(std.Json)
+priv struct UsageFailure { schema: str, ok: bool, error: UsageDetail }
+
+priv fn usage(detail: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let response = UsageFailure { schema: REPORT_SCHEMA.clone(), ok: false, error: UsageDetail { kind: "usage", detail: detail.clone() } }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(response)}\n")?
+    2
+}
+
+priv fn sorted_value(value: std.json.Value) -> std.json.Value {
+    if value.is_object() {
+        let names: buf<str> = std.buf.new()
+        let contents: buf<std.json.Value> = std.buf.new()
+        for key in keys(value) {
+            names.push(key.clone())
+            contents.push(sorted_value(field(value, key)))
+        }
+        return .Object { keys: move names, values: move contents }
+    }
+    if value is .List { items } {
+        let contents: buf<std.json.Value> = std.buf.new()
+        for item in items.view_of() { contents.push(sorted_value(item)) }
+        return .List { items: move contents }
+    }
+    value.clone()
+}
+
+priv fn report_json(result: Report) -> str {
+    let encoded = std.json.encode(result)
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(encoded)
+    if parsed is .Some(value) { std.json.encode_pretty_with(sorted_value(value), std.json.PrettyOptions { escape_non_ascii: true }) } else { encoded }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let operands: Vec<str> = []
+    let json = false
+    let positional = false
+    for arg in args {
+        if positional || arg == "-" || !arg.starts_with("-") {
+            operands.push(arg.clone())
+        } else if arg == "--" {
+            positional = true
+        } else if arg == "--json" {
+            json = true
+        } else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("Usage: bloodline-cli explain [SPEC|-] [METHOD PATH] [--json]\nExplain and resolve routes in a Bloodline-generated OpenAPI document.\nExit codes: 0 answered cleanly, 1 unresolved or unreadable metadata, 2 could not run.\n")?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("bloodline-cli explain: unrecognized arguments: $arg")
+            return 2
+        }
+    }
+    if operands.len() > 3 { return usage("expected SPEC and an optional METHOD PATH pair")? }
+    let spec = operands.get_cloned(0) ?? "-"
+    let method = operands.get_cloned(1) ?? ""
+    let path = operands.get_cloned(2) ?? ""
+    if operands.len() > 1 && !is_method(std.text.lower(method)) { return usage("unknown method '$method'")? }
+    if operands.len() == 2 { return usage("METHOD and PATH must be given together")? }
+    if operands.len() == 3 && !path.starts_with("/") { return usage("path must start with '/': $path")? }
+    let label = if spec == "-" { "<stdin>" } else { spec.clone() }
+    let read: Option<str> = if spec == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        try bytes.to_str()
+    } else { try std.sys.Fs.read_text(spec) }
+    let .Some(raw) = read else { return usage("cannot read $spec")? }
+    let parsed = try std.json.Value.parse(raw)
+    let document = match parsed {
+        .Ok(value) => value
+        .Err(problem) => { return usage("cannot parse $label: ${problem.format_in(raw)}")? }
+    }
+    if !document.is_object() { return usage("$label is not a JSON object")? }
+    if !field(document, "paths").is_object() { return usage("$label has no 'paths' object")? }
+    let result = report(document, std.text.upper(method), path, label)
+    if json {
+        std.sys.Stdio.write_out("${report_json(result)}\n")?
+    } else {
+        std.sys.Stdio.write_out(render(result))?
+    }
+    if result.ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } { run(std.os.args())? }
+}

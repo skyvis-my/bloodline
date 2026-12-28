@@ -1,0 +1,157 @@
+namespace dxbench
+
+@derive(std.Json)
+pub struct Ready { name: str, trial: i64, ms: f64 }
+@derive(std.Json)
+pub struct ChainLoad { name: str, trial: i64, n: u64, reject: bool, warm: bool, cmd: Vec<str>, raw: str, rss_kib: u64 }
+@derive(std.Json, Copy)
+pub struct Heap { n: u64, reject: bool, trial: u64, allocs: u64, bytes: u64 }
+@derive(std.Json, Copy)
+pub struct Calibration { allocs: u64, bytes: u64 }
+@derive(std.Json)
+pub struct Edit { name: str, trial: i64, order_id: u64, prepare_ms: f64, total_ms: f64 }
+
+pub fn chain_depths() -> Vec<u64> { [0, 1, 3, 5, 10] }
+
+priv fn chain_request(n: u64, role: str, bits: str, key: u64, expected: u64, id: u64) -> Reply
+needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { BenchError, std.sys.IoError } {
+    let reply = request(18489, .Get, "/orders/$n/$key", "x-demo-role: $role\r\nx-permits: $bits\r\n")?
+    order_reply(reply, expected, id)?
+    move reply
+}
+
+priv fn chain_outcome(n: u64, reject: bool) -> (str, str, u64) {
+    let role = if reject && n == 0 { "guest" } else { "member" }
+    let bits = if reject && n > 0 { "0111111111" } else { "1111111111" }
+    (move role, move bits, if reject { 403 } else { 200 })
+}
+
+priv fn chain_trial(out: str, cwd: str, app: Fixture, trial: i64, id: u64, edits: bool, rng: u64) -> f64
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero } {
+    let port: u16 = 18489
+    port_free(port)?
+    let name = app.name
+    let start = std.sys.Clock.now()
+    let proc = spawn(app.argv, cwd, .File { path: "$out/$name.log", append: true })?
+    defer { std.sys.IoChild.abort(move proc) }
+    let member = "x-demo-role: member\r\n"
+    order_reply(wait_http(mut proc, name, port, "/orders/0/42", member, 2)?, 200, id)?
+    let ready = ms(start)
+    let depth = chain_depths()
+    for n in depth {
+        let _ = chain_request(n, "member", "1111111111", 42, 200, id)?
+        let _ = chain_request(n, "member", "1111111111", 43, 404, id)?
+        let _ = chain_request(n, "guest", "1111111111", 42, 403, id)?
+        let _ = chain_request(n, "member", std.text.repeat("1", n), 42, 200, id)?
+        for i in 0..n {
+            let bits = "${std.text.repeat("1", i)}0${std.text.repeat("1", 9 - i)}"
+            let _ = chain_request(n, "member", bits, 43, 403, id)?
+        }
+        if n > 0 {
+            let _ = chain_request(n, "member", "", 42, 403, id)?
+            let _ = chain_request(n, "member", "0111111111", 42, 403, id)?
+        }
+    }
+    record(out, "startup", Ready { name: name.clone(), trial: trial, ms: ready })?
+    if name == "probe" {
+        let positive = request(port, .Get, "/orders/0/42", "x-calibrate: yes\r\n")?
+        let allocs = header_u64(positive, "x-allocs")?
+        let bytes = header_u64(positive, "x-bytes")?
+        require(positive.body == std.text.repeat("x", 1024) && allocs > 0 && bytes >= 1024, "invalid heap calibration")?
+        record(out, "calibration", Calibration { allocs: allocs, bytes: bytes })?
+        for n in depth {
+            for outcome in 0..2 {
+                let reject = outcome == 1
+                let (role, bits, expected) = chain_outcome(n, reject)
+                for i in 0..10 {
+                    let reply = chain_request(n, role, bits, 42, expected, id)?
+                    record(out, "heap", Heap { n: n, reject: reject, trial: i,
+                        allocs: header_u64(reply, "x-allocs")?, bytes: header_u64(reply, "x-bytes")? })?
+                }
+            }
+        }
+    }
+    if trial >= 0 && !edits {
+        chain_load(out, name, trial, 10, false, true, proc.pid())?
+        chain_load(out, name, trial, 1, true, true, proc.pid())?
+        let grid: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        let random = std.rand.seeded(rng)
+        shuffle(mut grid, mut random)
+        for case in grid {
+            chain_load(out, name, trial, depth[case / 2], case % 2 == 1, false, proc.pid())?
+        }
+    }
+    say("$name $trial passed")
+    ms(start)
+}
+
+priv fn header_u64(reply: Reply, key: str) -> u64 fails { BenchError } {
+    std.num.parse_u64(reply.headers.get(key) ?? "") ?? fail BenchError { message: "missing HTTP counter $key" }
+}
+
+priv fn chain_load(out: str, name: str, trial: i64, n: u64, reject: bool, warm: bool, pid: u32)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero } {
+    let (role, bits, expected) = chain_outcome(n, reject)
+    let argv: Vec<str> = ["wrk", "-t2", "-c32", "-d1s", "--latency", "-H", "x-demo-role: $role", "-H", "x-permits: $bits",
+        "http://127.0.0.1:18489/orders/$n/42"]
+    let raw = command(argv)?
+    let _ = check_wrk(raw, reject)?
+    let _ = chain_request(n, role, bits, 42, expected, 42)?
+    record(out, "wrk", ChainLoad { name: name.clone(), trial: trial, n: n, reject: reject, warm: warm,
+        cmd: move argv, raw: move raw, rss_kib: rss_kib(pid) })?
+}
+
+pub fn chains(root: str, out: str, flags: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let port: u16 = 18489
+    let cwd = "$root/bench/dx/chains"
+    let apps: Vec<Fixture> = [
+        Fixture { name: "bloodline", argv: ["$root/bin/chains"], source: "$root/sample/chains.blood", port: port },
+        Fixture { name: "hono", argv: ["node", "hono.mjs"], source: "$cwd/hono.mjs", port: port },
+        Fixture { name: "elysia", argv: ["bun", "elysia.mjs"], source: "$cwd/elysia.mjs", port: port },
+    ]
+    let rng = std.rand.seeded(20261228)
+    let order: Vec<u64> = [0, 1, 2]
+    if flags.contains("--edits") {
+        // Keep the JS copies beneath the fixtures so import resolution uses the pinned dependencies.
+        let work = command(["mktemp", "-d", "$cwd/.edits.XXXXXX"])?.trim()
+        defer { std.sys.Fs.remove_tree(work) ?? () }
+        let _ = command(["cp", "-R", "$root/sample", "$root/bloodline", "$root/plain", "$root/workspace.blood", "$root/package.lock", work.clone()])?
+        let _ = command(["blood", "pkg", "fetch"], work)?
+        for id in 42..48 {
+            shuffle(mut order, mut rng)
+            for index in order {
+                let app = apps[index]
+                let text = std.sys.Fs.read_text(app.source)?
+                require(text.split("id: 42").len() == 2, "expected one response literal in ${app.source}")?
+                let name = app.name
+                let blood = name == "bloodline"
+                let path = if blood { "$work/sample/chains.blood" } else { "$work/$name.mjs" }
+                let start = std.sys.Clock.now()
+                std.sys.write_text(path, text.replace("id: 42", "id: $id"))?
+                let argv: Vec<str> = if blood {
+                    let _ = command(["blood", "build", "sample.chains.main", "--dev", "-o", "server"], work)?
+                    ["$work/server"]
+                } else { [app.argv[0].clone(), path.clone()] }
+                let prepare = ms(start)
+                let trial = id.to_i64() - 43
+                let run = chain_trial(out, cwd, Fixture { name: name.clone(), argv: move argv, port: port }, trial, id, true, 0)?
+                record(out, "edits", Edit { name: name.clone(), trial: trial, order_id: id, prepare_ms: prepare, total_ms: prepare + run })?
+            }
+        }
+        return
+    }
+    for app in apps { let _ = chain_trial(out, cwd, app, -1, 42, false, 0)? }
+    let _ = chain_trial(out, cwd, Fixture { name: "probe", argv: ["$root/bin/chain-probe"], port: port }, -1, 42, false, 0)?
+    if flags.contains("--check") { return }
+    shuffle(mut order, mut rng)
+    for trial in 0..3 {
+        for offset in 0..3 {
+            let index = order[(trial + offset) % 3]
+            let _ = chain_trial(out, cwd, apps[index], trial.to_i64(), 42, false, rng.next())?
+        }
+    }
+}

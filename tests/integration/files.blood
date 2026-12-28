@@ -1,0 +1,210 @@
+namespace integration.files
+
+pub const BOUNDARY: str = "bloodline-files-fixture-28"
+pub const MULTIPART: str = "Content-Type: multipart/form-data; boundary=bloodline-files-fixture-28\r\n"
+
+pub fn content(size: u64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size { body.push_byte((i % 256).to_u8()) }
+    move body
+}
+
+pub fn frame(body: [u8], name: str = "file", filename: str = "bench.bin",
+    media: str = "application/octet-stream", terminator: bool = true) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\nContent-Type: $media\r\n\r\n")
+    request.push_bytes(body)
+    if terminator { request.push_str("\r\n--$BOUNDARY--\r\n") }
+    move request
+}
+
+priv fn post(port: u16, body: [u8], splits: [u64] = []) -> integration.wire.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let fd = integration.wire.dial(port)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, integration.wire.head(port, "POST", "/upload", MULTIPART, body.len()))?
+    let at: u64 = 0
+    for amount in splits {
+        let end = std.num.min(at + amount, body.len())
+        std.sys.Net.send(fd, body[at..end])?
+        at = end
+    }
+    std.sys.Net.send(fd, body[at..body.len()])?
+    integration.wire.read(fd, 30000000000)?
+}
+
+priv fn accepted(port: u16, body: [u8], splits: [u64] = [])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let request = frame(body)
+    let reply = post(port, request.view_of(), splits)?
+    integration.wire.status(reply, 200, "uploading ${body.len()} bytes")?
+    integration.wire.require(reply.body == "${body.len()}", "upload count ${reply.body} differs from ${body.len()}")?
+}
+
+priv fn refused(port: u16, body: [u8], label: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let reply = post(port, body)?
+    integration.wire.require(reply.status >= 400 && reply.status < 500, "$label got HTTP ${reply.status} ${reply.body}")?
+}
+
+priv fn recovered(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    for attempt in 0..2 {
+        let deadline = std.sys.Clock.now() + 10000000000
+        loop {
+            let health: Option<integration.wire.Reply> = try integration.wire.request(port, "GET", "/health", "", [], 500000000)
+            if health is .Some(res) {
+                if res.status == 200 && res.body == "ready" { break }
+            }
+            integration.wire.require(std.sys.Clock.now() < deadline, "no health after disconnect on port $port")?
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        accepted(port, content(4093).view_of())?
+    }
+}
+
+priv fn disconnect(port: u16, body: [u8], sent: u64, half_close: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let fd = integration.wire.dial(port)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, integration.wire.head(port, "POST", "/upload", MULTIPART, body.len()))?
+    std.sys.Net.send(fd, body[0..sent])?
+    if half_close {
+        std.sys.Net.shutdown_write(fd)?
+        let reply = integration.wire.read(fd, 8000000000, true)?
+        integration.wire.require(reply.status == 0 || (reply.status >= 400 && reply.status < 500),
+            "truncated body returned HTTP ${reply.status}")?
+    }
+}
+
+priv fn uploads(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let sizes: Vec<u64> = [1, 8192, 16383, 16384, 16385, 65535, 65536, 65537, 300]
+    for size in sizes { accepted(port, content(size).view_of())? }
+    accepted(port, content(65537).view_of(), [1, 2, 7, 4096, 3000])?
+    let lookalike = std.bytes.Bytes.new()
+    lookalike.push_str("\r\n--${BOUNDARY[0..BOUNDARY.len() - 2]}\r\n")
+    lookalike.push_bytes(content(300).view_of())
+    accepted(port, lookalike.view_of())?
+    let invalid = content(2048)
+    refused(port, frame(invalid.view_of(), "upload").view_of(), "wrong upload field name")?
+    refused(port, frame(invalid.view_of(), "file", "bench.bin", "text/plain").view_of(), "wrong upload media type")?
+    let note = "--$BOUNDARY\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nplain text\r\n--$BOUNDARY--\r\n"
+    refused(port, std.bytes.of_str(note), "missing file part")?
+    refused(port, frame(invalid.view_of(), "file", "bench.bin", "application/octet-stream", false).view_of(), "missing closing delimiter")?
+    let partial = frame(content(4096).view_of())
+    disconnect(port, partial.view_of(), partial.len() - 800, true)?
+    recovered(port)?
+    disconnect(port, partial.view_of(), 512, false)?
+    recovered(port)?
+}
+
+priv fn cookies(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let reply = integration.wire.request(port, "GET", "/cookie", "Cookie: theme=dark\r\nCookie: theme=light\r\n")?
+    integration.wire.status(reply, 403, "duplicate Cookie lines")?
+    for cookie in ["test=1; theme=dark", "theme=dark"] {
+        let hardened = integration.wire.request(port, "GET", "/cookie", "Cookie: $cookie\r\n")?
+        integration.wire.status(hardened, 200, "cookie $cookie")?
+        integration.wire.require(hardened.body == "dark", "cookie $cookie did not return dark")?
+        let attrs = Set.new<str>()
+        for line in hardened.headers {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.starts_with("set-cookie:") {
+                for attr in lower[11..lower.len()].clone().split(";") {
+                    let _ = attrs.insert(attr.trim())
+                }
+            }
+        }
+        for attr in ["theme=dark", "secure", "httponly", "samesite=lax", "path=/"] {
+            integration.wire.require(attrs.contains(attr), "cookie $cookie missing attribute $attr")?
+        }
+    }
+    for cookie in ["", "test=1; theme=light", "theme=dark; theme=dark", "theme=dark; theme=light"] {
+        let headers = if cookie.is_empty() { "" } else { "Cookie: $cookie\r\n" }
+        let rejected = integration.wire.request(port, "GET", "/cookie", headers)?
+        integration.wire.status(rejected, 403, "refusing cookie '$cookie'")?
+    }
+}
+
+priv fn overlap(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, integration.wire.Failure } {
+    let first = integration.wire.dial(port)?
+    defer { std.sys.Net.close_quiet(move first) }
+    let large = Vec.filled<u8>(65536, 97)
+    let data = frame(large)
+    let cut = data.len() - 4096
+    std.sys.Net.send(first, integration.wire.head(port, "POST", "/upload", MULTIPART, data.len()))?
+    std.sys.Net.send(first, data.view_of()[0..cut])?
+    // The first upload cannot complete until the second succeeds.
+    let second = frame(std.bytes.of_str("abc"))
+    let fast = integration.wire.request(port, "POST", "/upload", MULTIPART, second.view_of(), 4000000000)?
+    integration.wire.status(fast, 200, "parallel short upload")?
+    integration.wire.require(fast.body == "3", "parallel short upload count ${fast.body}")?
+    std.sys.Net.send(first, data.view_of()[cut..data.len()])?
+    let slow = integration.wire.read(first, 4000000000)?
+    integration.wire.status(slow, 200, "parallel long upload")?
+    integration.wire.require(slow.body == "65536", "parallel long upload count ${slow.body}")?
+}
+
+@derive(Copy)
+pub enum Lane {
+    Buffered,
+    Stream,
+    Concurrent,
+}
+
+pub fn lane(binary: str, lane_kind: Lane) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (label, port) = match lane_kind {
+        .Buffered => ("buffered", 18490u16),
+        .Stream => ("stream", 18492u16),
+        .Concurrent => ("concurrent", 18495u16),
+    }
+    try {
+        let work = std.r#test.TempDir.with_prefix("bloodline-upload")?
+        defer { std.r#test.TempDir.close_quiet(move work) }
+        let log = work.join("server.log")?
+        let child = integration.wire.launch(binary, port, log)?
+        defer { std.sys.IoChild.abort(move child) }
+        try {
+            integration.wire.ready(mut child, port, 10)?
+            if lane_kind is .Concurrent { overlap(port)? }
+            uploads(port)?
+            if lane_kind is .Buffered { cookies(port)? }
+        } catch {
+            integration.wire.Failure { message } => {
+                integration.wire.report(label, message, log)
+                return false
+            }
+            std.sys.IoError { kind, path } => {
+                integration.wire.report(label, "${kind.message()} $path", log)
+                return false
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("$label lane passed on port $port\n"))?
+        true
+    } catch {
+        integration.wire.Failure { message } => {
+            integration.wire.report(label, message)
+            false
+        }
+        std.sys.IoError { kind, path } => {
+            integration.wire.report(label, "${kind.message()} $path")
+            false
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: blood run integration.files.main -- BUFFERED_BINARY STREAM_BINARY")
+            return 2
+        }
+        if !lane(args[0], .Buffered) { return 1 }
+        if !lane(args[1], .Stream) { return 1 }
+        0
+    }
+}

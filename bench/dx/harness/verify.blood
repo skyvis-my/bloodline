@@ -1,0 +1,110 @@
+namespace dxbench
+
+priv fn verify_child(root: str, binary: str, port: u16, work: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    port_free(port)?
+    let stdout = "$work/$binary.out"
+    let stderr = "$work/$binary.err"
+    let options = std.sys.SpawnOptions { stdin: .Null,
+        stdout: .File { path: stdout.clone() }, stderr: .File { path: stderr.clone() },
+        reset_sigpipe: true, own_group: true }
+    let child = std.sys.spawn_io(std.sys.command("$root/bin/$binary"), options)?
+    let ids = scope {
+        defer { std.sys.IoChild.abort(move child) }
+        let deadline = std.sys.Clock.now() + 5000000000
+        let ready = false
+        while std.sys.Clock.now() < deadline && child.try_wait()?.is_none() {
+            let result = try dial(port)
+            if move result is .Ok(fd) {
+                std.sys.Net.close_quiet(move fd)
+                ready = true
+                break
+            }
+            sleep_ms(20)
+        }
+        require(ready, "$binary startup failed")?
+        let trace = "0123456789abcdef0123456789abcdef"
+        let parent = "1111222233334444"
+        let secret = "omit-this-marker"
+        let paths: Vec<str> = ["/orders/42", "/orders/$secret", "/$secret", "/orders/42", "/users"]
+        let count: u64 = if binary == "sample" { 5 } else { 4 }
+        let ids: Vec<str> = []
+        for i in 0..count {
+            let traceparent = if i == 0 { "00-$trace-$parent-01" } else { "invalid" }
+            let headers = "x-demo-role: member\r\nTraceparent: $traceparent\r\nAuthorization: Bearer $secret\r\nCookie: test=$secret\r\nX-Request-ID: $secret\r\nContent-Type: application/json\r\n"
+            let method: WireMethod = if i < 3 { .Get } else { .Post }
+            let body = if i < 3 { "" } else { "omit-this-marker" }
+            let reply = request(port, method, "${paths[i]}?q=$secret", headers, body)?
+            let status = observed_status(binary, i)
+            require(reply.status == status && (reply.headers.get("x-content-type-options") ?? "") == "nosniff"
+                && (reply.headers.get("cache-control") ?? "") == "no-store", "$binary response contract failed for ${paths[i]}")?
+            let id = reply.headers.get("x-request-id") ?? ""
+            require(id.len() == 16 && (std.enc.hex_decode_vec(id) ?? []).len() == 8 && !ids.contains(id), "$binary invalid request ID")?
+            ids.push(id)
+        }
+        if binary == "sample" {
+            let large = request(port, .Post, "/users", "Content-Type: application/json\r\n", std.text.repeat(" ", 65537))?
+            require(large.status == 413, "sample accepted oversized body")?
+        }
+        let deadline = std.sys.Clock.now() + 3000000000
+        while std.sys.Clock.now() < deadline {
+            let err = std.sys.Fs.read_text(stderr) ?? ""
+            let out = std.sys.Fs.read_text(stdout) ?? ""
+            if err.lines().len() >= count &&
+                ((binary != "buffered" && binary != "traced") || out.lines().len() >= count) { break }
+            sleep_ms(2)
+        }
+        move ids
+    }
+    let out = std.sys.Fs.read_text(stdout)?
+    let err = std.sys.Fs.read_text(stderr)?
+    let events = err.lines()
+    let spans = out.lines()
+    let exports = binary == "traced" || binary == "buffered"
+    require(!out.contains("omit-this-marker") && !err.contains("omit-this-marker"), "$binary leaked private request data")?
+    require(events.len() == ids.len() && spans.len() == (if exports { ids.len() } else { 0 }), "$binary emitted wrong observation count")?
+    for i in 0..events.len() {
+        let data = std.bytes.of_str(events[i])
+        let event = std.json.Cursor.new(data)
+        let route = if i < 2 { "/orders/{id}" } else if i == 4 { "/users" } else { "" }
+        let method = if i < 3 { "GET" } else { "POST" }
+        let trace = event.field("trace_id")?.as_str()?
+        let duration = event.field("duration_ns")?.as_u64()?
+        let _ = event.field("start_unix_ns")?.as_u64()?
+        require(std.json.Value.parse(events[i])?.len() == 7 && event.field("span_id")?.as_str()? == ids[i] &&
+            event.field("status")?.as_u64()? == observed_status(binary, i) &&
+            event.field("route")?.as_str()? == route && event.field("method")?.as_str()? == method &&
+            (trace == "0123456789abcdef0123456789abcdef") == (binary == "traced" && i == 0),
+            "$binary invalid observation event $i")?
+        if exports {
+            let data = std.bytes.of_str(spans[i])
+            let span = std.json.Cursor.new(data).field("resourceSpans")?.index(0)?
+                .field("scopeSpans")?.index(0)?.field("spans")?.index(0)?
+            let parent = span.opt_str("parentSpanId")?
+            let expected_parent: Option<str> = if i == 0 && binary == "traced" { .Some("1111222233334444") } else { .None }
+            let begin = std.num.parse_u64(span.field("startTimeUnixNano")?.as_str()?) ?? 0
+            let end = std.num.parse_u64(span.field("endTimeUnixNano")?.as_str()?) ?? 0
+            require(span.field("spanId")?.as_str()? == ids[i] && span.field("traceId")?.as_str()? == trace &&
+                parent == expected_parent && begin > 0 && end >= begin && end - begin == duration &&
+                span.field("kind")?.as_u64()? == 2, "$binary invalid OTLP span $i")?
+        }
+    }
+    say("$binary ${events.len()} events verified")
+}
+
+priv fn observed_status(binary: str, i: u64) -> u64 {
+    if i < 2 && binary == "sample" { return 403 }
+    match i { 0 => 200, 1 => 404, 2 => 404, 3 => 405, _ => 422 }
+}
+
+pub fn verify(root: str)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.json.Bad } {
+    let work = command(["mktemp", "-d"])?.trim()
+    defer { std.sys.Fs.remove_tree(work) ?? () }
+    verify_child(root, "sample", 18481, work)?
+    verify_child(root, "logged", 18485, work)?
+    verify_child(root, "traced", 18485, work)?
+    verify_child(root, "buffered", 18488, work)?
+}

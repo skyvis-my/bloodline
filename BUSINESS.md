@@ -139,7 +139,7 @@ The CLI copies each selected source and test pair from `addons/` into the worksp
 
 Remove application references before disabling a module. The CLI refuses to remove edited files or leave webhooks without receipts. For a manual installation, copy both files from each selected directory into the vendored library. Older snapshots with these APIs built in should refresh the core before enabling add-ons.
 
-Run `python3 -B tests/addons_test.py` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises redaction. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
+Run `blood run tests/addons_test.blood` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises redaction. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
 
 ## Audit work and reconcile an uncertain result
 
@@ -188,7 +188,7 @@ The generator extends the starter with a protected scope and separate POST route
 ```sh
 mkdir -p bin
 blood build sample.business.main -o bin/business
-python3 tests/business.py bin/business
+(cd tests/integration && blood run integration.business.main -- "$OLDPWD/bin/business")
 sh tests/slice_cli.sh
 ```
 

@@ -1,0 +1,690 @@
+// Build, launch, and smoke a release binary with sequential loopback requests.
+priv const SCHEMA: str = "bloodline-smoke/1"
+priv const HOST: str = "127.0.0.1"
+priv const READY_NS: u64 = 15_000_000_000
+priv const REQUEST_NS: u64 = 5_000_000_000
+priv const DETAIL_LIMIT: u64 = 160
+priv const HELP: str = """
+Usage: bloodline-cli smoke --entry ENTRY [--port PORT] [--path PATH] [--requests N] [--json]
+Build a release binary and measure sequential GETs on 127.0.0.1.
+Defaults are port 18481, path /, and 100 requests. Exit 0 on success, 1 if
+the artifact misbehaves, and 2 if the gate could not run.
+"""
+
+priv struct Problem { message: str }
+priv struct Readiness { message: str }
+
+@derive(std.Json)
+priv struct Target {
+    entry: str = "",
+    host: str = HOST,
+    port: u16 = 18481,
+    path: str = "/",
+    requests: u64 = 100,
+    warmup: u64 = 5,
+}
+
+priv struct Options { target: Target, json: bool = false, help: bool = false }
+
+@derive(std.Json)
+priv struct Build { seconds: f64, bytes: u64 }
+
+@derive(std.Json)
+priv struct Launch {
+    pid: u32,
+    ready_ms: f64,
+    ready_status: u64,
+    ready_bytes: u64,
+    listeners: Vec<str>,
+    loopback_only: Option<bool>,
+    checked: bool,
+    @std.Json(omit_empty)
+    external: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct Warmup { issued: u64, clean: u64 }
+
+@derive(std.Json)
+priv struct Throughput { issued: u64, responses: u64, elapsed_s: f64, req_per_s: f64 }
+
+@derive(std.Json)
+priv struct Latency {
+    count: u64 = 0,
+    @std.Json(omit_empty)
+    min: Option<f64> = .None,
+    @std.Json(omit_empty)
+    mean: Option<f64> = .None,
+    @std.Json(omit_empty)
+    median: Option<f64> = .None,
+    @std.Json(omit_empty)
+    p95: Option<f64> = .None,
+    @std.Json(omit_empty)
+    p99: Option<f64> = .None,
+    @std.Json(omit_empty)
+    max: Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv struct Bytes { total: u64, per_s: u64, mean_per_response: f64, max_per_response: u64 }
+
+@derive(std.Json)
+priv struct Fault { kind: str, detail: str }
+
+@derive(std.Json)
+priv struct Errors { total: u64, kinds: Map<str, u64>, samples: Vec<Fault> }
+
+@derive(std.Json)
+priv struct Cleanup { returncode: i64, temp_removed: bool }
+
+@derive(std.Json)
+priv struct Report {
+    schema: str = SCHEMA,
+    ok: bool = false,
+    stage: str = "setup",
+    target: Target,
+    @std.Json(omit_empty)
+    build: Option<Build> = .None,
+    @std.Json(omit_empty)
+    launch: Option<Launch> = .None,
+    @std.Json(omit_empty)
+    warmup: Option<Warmup> = .None,
+    @std.Json(omit_empty)
+    throughput: Option<Throughput> = .None,
+    @std.Json(omit_empty)
+    latency_ms: Option<Latency> = .None,
+    @std.Json(omit_empty)
+    bytes: Option<Bytes> = .None,
+    @std.Json(omit_empty)
+    statuses: Option<Map<str, u64>> = .None,
+    @std.Json(omit_empty)
+    errors: Option<Errors> = .None,
+    @std.Json(omit_empty)
+    cleanup: Option<Cleanup> = .None,
+    @std.Json(omit_empty)
+    error: Option<str> = .None,
+    @std.Json(omit_empty)
+    log_tail: Option<str> = .None,
+}
+
+priv struct Sample { ms: f64, status: u64, bytes: u64 }
+priv struct Protocol { detail: str }
+priv struct Head { status: u64, length: Option<u64> = .None, chunked: bool = false }
+priv struct Input {
+    buffer: std.bytes.Bytes,
+    offset: u64 = 0,
+    eof: bool = false,
+}
+
+priv fn identifier(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn valid_entry(entry: str) -> bool {
+    if entry.is_empty() { return false }
+    for part in entry.split(".") {
+        if part.is_empty() || !identifier(part.byte(0)) { return false }
+        for i in 1..part.len() {
+            let b = part.byte(i)
+            if !identifier(b) && (b < '0' || b > '9') { return false }
+        }
+    }
+    true
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Problem } {
+    let opts = Options { target: Target {} }
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--json" { opts.json = true }
+        else if arg == "--help" || arg == "-h" { opts.help = true }
+        else {
+            let split = arg.find("=") ?? arg.len()
+            let name = arg[0..split]
+            if name != "--entry" && name != "--port" && name != "--path" && name != "--requests" {
+                fail Problem { message: "unexpected argument $arg" }
+            }
+            let value = if split < arg.len() {
+                arg[split + 1..arg.len()].clone()
+            } else {
+                if index == args.len() || args[index].starts_with("--") { fail Problem { message: "$name requires a value" } }
+                let next = args[index].clone()
+                index += 1
+                move next
+            }
+            match name {
+                "--entry" => { opts.target.entry = move value }
+                "--path" => { opts.target.path = move value }
+                "--port" => {
+                    let port = std.num.parse_u64(value) ?? 0
+                    if port == 0 || port > 65_535 { fail Problem { message: "--port must be between 1 and 65535" } }
+                    opts.target.port = port.to_u16()
+                }
+                "--requests" => {
+                    opts.target.requests = std.num.parse_u64(value) ?? 0
+                    if opts.target.requests == 0 || opts.target.requests > 10_000 { fail Problem { message: "--requests must be between 1 and 10000" } }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !opts.help {
+        if !valid_entry(opts.target.entry) { fail Problem { message: "--entry must be a dotted Blood entry point such as sample.main" } }
+        if !opts.target.path.starts_with("/") { fail Problem { message: "--path must start with /" } }
+        for i in 0..opts.target.path.len() {
+            let byte = opts.target.path.byte(i)
+            if byte < 0x21 || byte == 0x7f { fail Problem { message: "--path must not contain whitespace or control characters" } }
+        }
+    }
+    opts.target.warmup = std.num.min(opts.target.requests, 5)
+    move opts
+}
+
+priv fn address(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+}
+
+priv fn time_spec(ns: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+}
+
+priv fn port_free(port: u16) -> bool needs { std.sys.Net } {
+    let socket = std.sys.Net.connect(address(port), .Some(time_spec(500_000_000))) ?? return true
+    let _ = try std.sys.Net.close(move socket)
+    false
+}
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < deadline { deadline - now } else { 0 }
+}
+
+priv fn ready_io(mut poll: std.sys.Poller, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while remaining(deadline) > 0 {
+        if std.sys.Poll.wait(mut poll, mut events, .Some(remaining(deadline)))? > 0 { return }
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: HOST }
+}
+
+priv fn read_more(fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, mut input: Input)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if input.eof { return }
+    loop {
+        let received = std.sys.Net.recv_upto(fd, mut input.buffer, 65536) catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .WouldBlock {
+                    ready_io(mut poll, deadline)?
+                    continue
+                }
+                fail std.sys.IoError { kind, path: move path }
+            },
+        }
+        input.eof = received == 0
+        return
+    }
+}
+
+priv fn read_line(fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, mut input: Input) -> str
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Protocol } {
+    loop {
+        let bytes = input.buffer.view_of()
+        let end = std.bytes.find(bytes, input.offset, bytes.len(), "\r\n")
+        if end < bytes.len() {
+            let text = std.text.from_utf8_slice(bytes[input.offset..end]) ?? fail Protocol { detail: "invalid HTTP response text" }
+            input.offset = end + 2
+            return move text
+        }
+        if input.eof { fail Protocol { detail: "incomplete HTTP response line" } }
+        if bytes.len() - input.offset >= 65536 { fail Protocol { detail: "HTTP response line exceeds 64 KiB" } }
+        read_more(fd, mut poll, deadline, mut input)?
+    }
+}
+
+priv fn consume(fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, mut input: Input, amount: u64)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Protocol } {
+    let left = amount
+    while left > 0 {
+        let count = std.num.min(left, input.buffer.len() - input.offset)
+        input.offset += count
+        left -= count
+        if left == 0 { break }
+        if input.eof { fail Protocol { detail: "incomplete HTTP response body" } }
+        input.buffer.clear()
+        input.offset = 0
+        read_more(fd, mut poll, deadline, mut input)?
+    }
+}
+
+priv fn header(fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, mut input: Input) -> Head
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Protocol } {
+    let first = read_line(fd, mut poll, deadline, mut input)?
+    let parts = first.split(" ")
+    let status_text = parts.get_cloned(1) ?? ""
+    let status = std.num.parse_u64(status_text) ?? 0
+    if !first.starts_with("HTTP/") || status_text.len() != 3 || status < 100 || status > 999 {
+        fail Protocol { detail: "invalid HTTP response status" }
+    }
+    let head = Head { status }
+    loop {
+        let row = read_line(fd, mut poll, deadline, mut input)?
+        if row.is_empty() { break }
+        let delimiter = row.find(":") ?? fail Protocol { detail: "invalid HTTP response header" }
+        let key = std.text.ascii_lower_str(row[0..delimiter].clone())
+        let value = row[delimiter + 1..row.len()].trim()
+        if key == "content-length" {
+            let length = std.num.parse_u64(value) ?? fail Protocol { detail: "invalid HTTP content length" }
+            if head.length.is_some() && head.length != .Some(length) { fail Protocol { detail: "conflicting HTTP content lengths" } }
+            head.length = .Some(length)
+        } else if key == "transfer-encoding" && std.text.ascii_lower_str(value) == "chunked" {
+            head.chunked = true
+        }
+        if input.offset > 1_048_576 { fail Protocol { detail: "HTTP response headers exceed 1 MiB" } }
+    }
+    move head
+}
+
+priv fn chunk_size(line: str) -> u64 fails { Protocol, std.Overflow } {
+    let stop = line.find(";") ?? line.len()
+    if stop == 0 { fail Protocol { detail: "missing HTTP chunk size" } }
+    let length: u64 = 0
+    for i in 0..stop {
+        let byte = std.enc.hex_nibble(line.byte(i)) ?? fail Protocol { detail: "invalid HTTP chunk size" }
+        length = std.u64.checked_add(std.u64.checked_mul(length, 16)?, byte.to_u64())?
+    }
+    length
+}
+
+priv fn body_size(fd: std.os.Fd, mut poll: std.sys.Poller, deadline: u64, mut input: Input, head: Head) -> u64
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Protocol, std.Overflow } {
+    if head.status < 200 || head.status == 204 || head.status == 304 { return 0 }
+    let size: u64 = 0
+    if head.chunked {
+        loop {
+            let row = read_line(fd, mut poll, deadline, mut input)?
+            let length = chunk_size(row)?
+            if length == 0 {
+                loop {
+                    if (read_line(fd, mut poll, deadline, mut input)?).is_empty() { return size }
+                }
+            }
+            consume(fd, mut poll, deadline, mut input, length)?
+            if !(read_line(fd, mut poll, deadline, mut input)?).is_empty() {
+                fail Protocol { detail: "invalid HTTP chunk terminator" }
+            }
+            size = std.u64.checked_add(size, length)?
+        }
+    }
+    if head.length is .Some(length) {
+        consume(fd, mut poll, deadline, mut input, length)?
+        return length
+    }
+    loop {
+        size = std.u64.checked_add(size, input.buffer.len() - input.offset)?
+        if input.eof { return size }
+        input.buffer.clear()
+        input.offset = 0
+        read_more(fd, mut poll, deadline, mut input)?
+    }
+}
+
+priv fn get(target: Target, timeout: u64) -> Sample
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Protocol, std.Overflow } {
+    let started = std.sys.Clock.now()
+    let deadline = started + timeout
+    let fd = std.sys.Net.connect(address(target.port), .Some(time_spec(timeout)))?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET ${target.path} HTTP/1.1\r\nHost: $HOST:${target.port}\r\nConnection: close\r\nAccept: */*\r\nUser-Agent: $SCHEMA\r\n\r\n")
+    let sent: u64 = 0
+    while sent < request.len() {
+        let count = std.sys.Net.send_from(fd, request, sent) catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .WouldBlock { ready_io(mut poll, deadline)?; continue }
+                fail std.sys.IoError { kind, path: move path }
+            },
+        }
+        if count == 0 { fail Protocol { detail: "the listener closed during the request" } }
+        sent += count
+    }
+    std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), token, std.sys.Interest.of(.Readable))?
+    let input = Input { buffer: std.bytes.Bytes.new() }
+    let head = header(fd, mut poll, deadline, mut input)?
+    while head.status >= 100 && head.status < 200 && head.status != 101 {
+        head = header(fd, mut poll, deadline, mut input)?
+    }
+    let bytes = body_size(fd, mut poll, deadline, mut input, head)?
+    Sample { ms: (std.sys.Clock.now() - started).to_f64() / 1_000_000.0, status: head.status, bytes }
+}
+
+priv fn status_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .Read) ?? return ""
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let stat = std.sys.Fs.stat_fd(file) ?? return ""
+    let length = std.num.min(stat.len, 800)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, stat.len - length, length, mut bytes) ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn build(root: str, target: Target, binary: str, log: str) -> Build
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let blood = std.sys.which("blood", .AllowScripts) ?? fail Problem { message: "blood is not on PATH" }
+    let argv: Vec<str> = [move blood, "build", target.entry.clone(), "--release", "-o", binary.clone()]
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, root)
+    cmd.stdout = .File { path: log.clone() }
+    cmd.stderr = .MergeStdout
+    let started = std.sys.Clock.now()
+    let result = std.sys.run_bytes(cmd, 65536)?
+    if result.spawn is .Some(error) { fail Problem { message: "blood could not run: ${error.kind}" } }
+    if result.status != (.Code { code: 0 }) {
+        fail Problem { message: "`blood build ${target.entry} --release` exited ${status_code(result.status)}\n${log_tail(log)}" }
+    }
+    let info = std.sys.Fs.stat(binary) ?? fail Problem { message: "the release build wrote no binary" }
+    if info.kind != .File { fail Problem { message: "the release build wrote no binary" } }
+    Build { seconds: round3((std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0), bytes: info.len }
+}
+
+priv fn round3(n: f64) -> f64 { std.f64.round_ties_even(n * 1000.0) / 1000.0 }
+
+priv fn readiness(mut child: std.sys.IoChild, target: Target) -> Sample
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Readiness, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + READY_NS
+    let last = "None"
+    while remaining(deadline) > 0 {
+        if child.try_wait()? is .Some(exit) {
+            fail Readiness { message: "the release binary exited with ${status_code(exit)} before readiness" }
+        }
+        let response: Option<Sample> = try get(target, std.num.min(REQUEST_NS, remaining(deadline)))
+        if response is .Some(sample) {
+            if sample.status < 500 { return sample }
+            last = "${sample.status}"
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    fail Readiness { message: "no sub-500 status on $HOST:${target.port}${target.path} within 15s (last status: $last)" }
+}
+
+priv fn parse_listeners(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let row = lines[i]
+        if !row.ends_with("(LISTEN)") { continue }
+        let columns: Vec<str> = []
+        for word in row.replace("\t", " ").split(" ") {
+            if !word.is_empty() { columns.push(word.clone()) }
+        }
+        if columns.len() < 9 { continue }
+        let address = columns[columns.len() - 2]
+        let zone = address.find("%") ?? address.len()
+        let clean = address[0..zone].clone()
+        if !found.contains(clean) { found.push(move clean) }
+    }
+    move found
+}
+
+priv fn loopback(address: str) -> bool {
+    address.starts_with("127.") || address.starts_with("[::1]:") || address.starts_with("localhost:")
+}
+
+priv fn audit(pid: u32, sample: Sample) -> Launch needs { std.sys.Process } {
+    let report = Launch { pid, ready_ms: round3(sample.ms), ready_status: sample.status, ready_bytes: sample.bytes,
+        listeners: [], loopback_only: .None, checked: false, external: .None }
+    let argv: Vec<str> = ["lsof", "-nP", "-a", "-p", "$pid", "-iTCP", "-sTCP:LISTEN"]
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let done = std.sys.run_bytes(cmd, 1_048_576) ?? return move report
+    if done.spawn.is_some() || (done.status != (.Code { code: 0 }) && done.status != (.Code { code: 1 })) { return move report }
+    report.checked = true
+    report.listeners = parse_listeners(std.text.from_utf8(done.stdout) ?? "")
+    if !report.listeners.is_empty() {
+        let external: Vec<str> = []
+        for address in report.listeners {
+            if !loopback(address) { external.push(address.clone()) }
+        }
+        report.loopback_only = .Some(external.is_empty())
+        report.external = .Some(move external)
+    }
+    move report
+}
+
+priv fn detail(text: str) -> str {
+    let trim = text.trim()
+    if trim.len() <= DETAIL_LIMIT { return move trim }
+    trim[0..trim.floor_char_boundary(DETAIL_LIMIT)].clone()
+}
+
+priv fn fault(kind: str, message: str) -> Fault { Fault { kind: kind.clone(), detail: detail(message) } }
+
+priv fn transport(kind: std.sys.IoKind) -> Fault {
+    if kind == .TimedOut { return fault("timeout", "timed out") }
+    if kind is .Other { code } {
+        if code == std.os.ECONNREFUSED { return fault("connect", "Connection refused") }
+    }
+    fault("connect", "$kind")
+}
+
+priv fn is_clean(status: u64) -> bool { status >= 200 && status < 300 }
+
+priv fn percentile(ordered: Vec<f64>, numerator: u64) -> f64 {
+    let rank = (ordered.len() * numerator + 99) / 100
+    ordered[rank - 1]
+}
+
+priv fn latency(mut times: Vec<f64>) -> Latency {
+    if times.is_empty() { return Latency {} }
+    times.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let total = 0.0
+    for time in times { total += time }
+    Latency { count: times.len(), min: .Some(times[0]), mean: .Some(round3(total / times.len().to_f64())),
+        median: .Some(percentile(times, 50)), p95: .Some(percentile(times, 95)),
+        p99: .Some(percentile(times, 99)), max: .Some(times[times.len() - 1]) }
+}
+
+priv fn add_fault(mut errors: Errors, item: Fault) {
+    errors.total += 1
+    let count = errors.kinds.lookup(item.kind) ?? 0
+    errors.kinds.insert(item.kind.clone(), count + 1)
+    if errors.samples.len() < 5 { errors.samples.push(Fault { kind: item.kind.clone(), detail: item.detail.clone() }) }
+}
+
+priv fn measure(mut report: Report) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let target = report.target
+    let warmup = Warmup { issued: target.warmup, clean: 0 }
+    for _ in 0..warmup.issued {
+        let response: Option<Sample> = try get(target, REQUEST_NS)
+        if response is .Some(sample) && is_clean(sample.status) { warmup.clean += 1 }
+    }
+    let times: Vec<f64> = []
+    let statuses = Map.new<str, u64>()
+    let errors = Errors { total: 0, kinds: Map.new(), samples: [] }
+    let total: u64 = 0
+    let max: u64 = 0
+    let started = std.sys.Clock.now()
+    for _ in 0..target.requests {
+        let sample = get(target, REQUEST_NS) catch {
+            std.sys.IoError { kind, .. } => { add_fault(mut errors, transport(kind)); continue },
+            Protocol { detail: error } => { add_fault(mut errors, fault("protocol", error)); continue },
+            std.Overflow { .. } => { add_fault(mut errors, fault("protocol", "HTTP response body size overflow")); continue },
+        }
+        times.push(round3(sample.ms))
+        let key = "${sample.status}"
+        let count = statuses.lookup(key) ?? 0
+        statuses.insert(move key, count + 1)
+        if !is_clean(sample.status) {
+            add_fault(mut errors, fault("status", "GET ${target.path} -> ${sample.status}"))
+        }
+        total += sample.bytes
+        max = std.num.max(max, sample.bytes)
+    }
+    let seconds = std.num.max((std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0, 0.000000001)
+    let responses = times.len()
+    report.warmup = .Some(move warmup)
+    report.throughput = .Some(Throughput { issued: target.requests, responses, elapsed_s: round3(seconds), req_per_s: round3(target.requests.to_f64() / seconds) })
+    report.latency_ms = .Some(latency(mut times))
+    report.bytes = .Some(Bytes { total, per_s: std.f64.round_ties_even(total.to_f64() / seconds).to_u64(),
+        mean_per_response: if responses > 0 { round3(total.to_f64() / responses.to_f64()) } else { 0.0 }, max_per_response: max })
+    report.statuses = .Some(move statuses)
+    report.ok = errors.total == 0
+    report.errors = .Some(move errors)
+}
+
+priv fn stop(move child: std.sys.IoChild) -> i64 needs { std.sys.Process } {
+    if (child.try_wait() ?? .None).is_some() {
+        return status_code(std.sys.IoChild.wait(move child) ?? .Unknown)
+    }
+    let pid = child.pid()
+    if pid > 0 && (std.os.target() is .MacOs || std.os.target() is .Linux) {
+        let signal: Vec<str> = ["/bin/kill", "-TERM", "-$pid"]
+        let _ = try std.sys.run_bytes(std.sys.argv_command(signal), 4096)
+        if (child.wait_within(5_000_000_000) ?? .None).is_some() {
+            return status_code(std.sys.IoChild.wait(move child) ?? .Unknown)
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    -9
+}
+
+priv fn exercise(mut child: std.sys.IoChild, mut report: Report)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    report.stage = "readiness"
+    let ready = readiness(mut child, report.target) catch {
+        Readiness { message } => { report.error = .Some(move message); return },
+        std.sys.IoError { kind, .. } => { report.error = .Some("cannot wait for release binary: $kind"); return },
+    }
+    let launch = audit(child.pid(), ready)
+    let exposed = launch.loopback_only == .Some(false)
+    if exposed {
+        let addresses: Vec<str> = launch.external ?? []
+        report.error = .Some("the release binary listens beyond loopback: ${std.text.join(addresses, ", ")}")
+    }
+    report.launch = .Some(move launch)
+    if exposed { return }
+    report.stage = "smoke"
+    measure(mut report)
+    if report.ok { report.stage = "complete" }
+}
+
+priv fn run(target: Target) -> Report
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    if !port_free(target.port) { fail Problem { message: "loopback port ${target.port} is busy; free it or pass another --port" } }
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? std.sys.Fs.resolve(".")?
+    let temp = std.r#test.TempDir.with_prefix("bloodline-smoke-")?
+    errdefer { std.r#test.TempDir.close_quiet(move temp) }
+    let work = temp.path()
+    let binary = "$work/server"
+    let stdout = "$work/stdout.log"
+    let stderr = "$work/stderr.log"
+    let report = Report { target: Target { entry: target.entry.clone(), host: target.host.clone(), port: target.port,
+        path: target.path.clone(), requests: target.requests, warmup: target.warmup } }
+    report.build = .Some(build(root, target, binary, "$work/build.log")?)
+    report.stage = "launch"
+    let cmd = std.sys.command(binary)
+    std.sys.in_dir(mut cmd, work)
+    let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: stdout.clone() },
+        stderr: .File { path: stderr.clone() }, own_group: true, reset_sigpipe: true })
+    let returncode = match move result {
+        .Ok(child) => {
+            exercise(mut child, mut report)
+            stop(move child)
+        },
+        .Err(error) => {
+            report.error = .Some("could not launch the release binary: ${error.kind}")
+            1
+        },
+    }
+    if !report.ok {
+        let parts: Vec<str> = []
+        for file in [stderr, stdout] {
+            let tail = log_tail(file)
+            if !tail.is_empty() { parts.push(move tail) }
+        }
+        report.log_tail = .Some(std.text.join(parts, "\n"))
+    }
+    std.r#test.TempDir.close_quiet(move temp)
+    report.cleanup = .Some(Cleanup { returncode, temp_removed: !(std.sys.Fs.exists(work) ?? true) })
+    move report
+}
+
+priv fn text_value(value: Option<f64>) -> str {
+    if value is .Some(number) { "$number" } else { "None" }
+}
+
+priv fn render(report: Report) -> str {
+    let t = report.target
+    let lines: Vec<str> = ["bloodline smoke · ${t.entry} · GET ${t.path} on ${t.host}:${t.port}"]
+    if report.build is .Some(build) { lines.push("  build     ${build.seconds}s release · ${build.bytes} bytes") }
+    if report.launch is .Some(launch) {
+        let scope = if launch.loopback_only == .Some(true) { "loopback only" } else { "listener audit unavailable" }
+        lines.push("  launch    ready in ${launch.ready_ms} ms · status ${launch.ready_status} · ${launch.ready_bytes} bytes · $scope · pid ${launch.pid}")
+    }
+    if report.warmup is .Some(warmup) { lines.push("  warmup    ${warmup.issued} issued · ${warmup.clean} clean") }
+    if report.throughput is .Some(sweep) {
+        lines.push("  sweep     ${sweep.responses}/${sweep.issued} responses in ${sweep.elapsed_s}s · ${sweep.req_per_s} req/s")
+    }
+    if report.latency_ms is .Some(span) {
+        lines.push("  latency   min ${text_value(span.min)} median ${text_value(span.median)} p95 ${text_value(span.p95)} p99 ${text_value(span.p99)} max ${text_value(span.max)} ms")
+    }
+    if report.bytes is .Some(body) {
+        lines.push("  bytes     ${body.total} total · ${body.per_s} B/s · ${body.mean_per_response} per response")
+    }
+    if report.errors is .Some(errors) {
+        let kinds: Vec<str> = []
+        for name in errors.kinds.keys_view() { kinds.push("$name ${errors.kinds.lookup(name) ?? 0}") }
+        kinds.sort()
+        let suffix = if kinds.is_empty() { "" } else { " · ${std.text.join(kinds, ", ")}" }
+        lines.push("  errors    ${errors.total}$suffix")
+        for fault in errors.samples { lines.push("            ${fault.kind}: ${fault.detail}") }
+    }
+    if report.cleanup is .Some(cleanup) {
+        let removed = if cleanup.temp_removed { "True" } else { "False" }
+        lines.push("  cleanup   exit ${cleanup.returncode} · temp removed $removed")
+    }
+    if report.error is .Some(message) { lines.push("  failed at ${report.stage}: $message") }
+    if report.log_tail is .Some(tail) && !tail.is_empty() {
+        lines.push("  last output:")
+        for row in tail.lines() { lines.push("            $row") }
+    }
+    let status = if report.ok { "PASS" } else { "FAIL" }
+    lines.push("$status ${t.entry}")
+    std.text.join(lines, "\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let opts = options(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("smoke: $message"); return 2 },
+        }
+        if opts.help {
+            let _ = try std.sys.Stdio.write_out(HELP)
+            return 0
+        }
+        let report = run(opts.target) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("smoke: $message"); return 2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("smoke: $path: $kind"); return 2 },
+        }
+        let output = if opts.json { std.json.encode_pretty_with(report, std.json.PrettyOptions {}) } else { render(report) }
+        let _ = try std.sys.Stdio.write_out("$output\n")
+        if report.ok { 0 } else { 1 }
+    }
+}

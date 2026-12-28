@@ -96,7 +96,7 @@ Never promise exactly-once external writes. The sample advances one in-memory re
 
 ## Contention tests
 
-[tests/business.py](../../../tests/business.py) races `100` clients and is the shape to copy. Cover
+[tests/integration/business.blood](../../../tests/integration/business.blood) races `100` clients and is the shape to copy. Cover
 both directions:
 
 - **Duplicate contention** — 100 clients, one key, one body, one revision. Assert exactly one fresh

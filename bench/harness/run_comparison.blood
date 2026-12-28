@@ -1,0 +1,106 @@
+namespace bench_harness.run
+
+priv struct Peer {
+    server: Server,
+    lang: str,
+}
+
+priv fn peers(root: str) -> Vec<Peer> {
+    let bin = std.path.join(root, ".deps/bin")
+    let result: Vec<Peer> = [
+        Peer { server: Server { name: "Bloodline", port: 18090, program: std.path.join(bin, "bloodline") }, lang: "Blood" },
+        Peer { server: Server { name: "Blust", port: 18090, program: std.path.join(bin, "blust") }, lang: "Blood" },
+        Peer { server: Server { name: "Axum", port: 18090, program: std.path.join(root, "rust/target/release/blustbench") }, lang: "Rust" },
+        Peer { server: Server { name: "Gin", port: 18090, program: "env", args: ["GOMAXPROCS=1", std.path.join(bin, "go-gin")] }, lang: "Go" },
+    ]
+    for name in ["Fastify", "Hono", "Express"] {
+        let script = std.path.join(root, "node/${name.lower()}.js")
+        result.push(Peer { server: Server { name: name.clone(), port: 18090, program: "env", args: ["NODE_ENV=production", "node", script] }, lang: "Node" })
+    }
+    result.push(Peer {
+        server: Server { name: "Polka", port: 18090, program: "env", args: ["NODE_ENV=production", "node", "bench/comparison/polka.mjs"] },
+        lang: "Node",
+    })
+    result
+}
+
+priv fn ps(pid: u32, field: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let result = std.sys.Process.run_status(process("ps", ["-o", field.clone(), "-p", "$pid"], 2000000000))?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail .Invalid { message: "Could not sample pid $pid ($field)" }
+    }
+    result.stdout.trim()
+}
+
+priv fn cpu(pid: u32) -> f64 needs { std.sys.Process } fails { std.sys.IoError, Failure, std.Malformed } {
+    cpu_text(ps(pid, "time=")?)?
+}
+
+priv fn cpu_text(raw: str) -> f64 fails { std.Malformed } {
+    let count: f64 = 0.0
+    for value in raw.split(":") {
+        count = count * 60.0 + std.num.parse_f64(value)?
+    }
+    count
+}
+
+priv fn blust_load(binary: str, path: str, n: u64) -> Vec<str> needs { std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow } {
+    let result = std.sys.Process.run_status(process(binary, ["18090", path.clone(), "64", "$n"], 120000000000))?
+    let fields = words(result.stdout)
+    if result.status != (std.sys.Exit.Code { code: 0 }) || fields.len() != 7 || std.num.parse_u64(fields[4])? != 0 || std.num.parse_u64(fields[5])? != 0 {
+        fail .Invalid { message: "Comparison load failed on $path: ${result.stdout} ${result.stderr}" }
+    }
+    fields
+}
+
+priv fn compare_peer(out: str, binary: str, peer: Peer, trial: u64, check: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let server = peer.server
+    if occupation(server.port) { fail .Invalid { message: "Port ${server.port} is busy" } }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .File { path: std.path.join(out, "${server.name}.log"), append: true }
+    options.stderr = .MergeStdout
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(process(server.program, server.args), options)?
+    let pid = child.pid()
+    defer { stop_server(move child) }
+    let checks: Vec<Case> = [
+        Case { path: "/", expected: "Hello, World!", comparison: true },
+        Case { path: "/users/42", expected: "{\"id\":42,\"name\":\"Ada\"}", comparison: true },
+    ]
+    let ready = readiness(out, server, checks[0], started, 20000000000, 5, mut child)?
+    for i in 0..2 {
+        let c = checks[i]
+        let _ = checked(out, server, c)?
+        if check { continue }
+        let _ = blust_load(binary, c.path, 5000)?
+        let cpu_before = cpu(pid)?
+        let wall = std.sys.Clock.now()
+        let stats = blust_load(binary, c.path, 200000)?
+        let cores = (cpu(pid)? - cpu_before) / ((std.sys.Clock.now() - wall).to_f64() / 1000000000.0)
+        let rss = std.num.parse_u64(ps(pid, "rss=")?)?.to_f64() / 1024.0
+        let label = if i == 0 { "plaintext" } else { "json" }
+        let columns: Vec<str> = [
+            server.name.clone(), peer.lang.clone(), label, "$trial", stats[0].clone(), stats[1].clone(), stats[3].clone(),
+            stats[4].clone(), stats[5].clone(), stats[6].clone(), std.text.fmt_f64_fixed(cores, 2), "$rss", "$ready",
+        ]
+        append(out, "runs.tsv", std.text.join(columns, "\t"))?
+    }
+    log("$trial ${server.name} passed")?
+}
+
+priv fn comparison(out: str, check: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let path = std.sys.Env.var("BLUST_DIR") ?? "bin/compare"
+    let root = std.path.join(std.sys.Fs.resolve(path)?, "bench")
+    let binary = std.path.join(out, "load")
+    let source = std.path.join(root, "load.c")
+    let build = std.sys.Process.run_status(process("clang", ["-O2", "-o", binary.clone(), source, "-lpthread"], 30000000000))?
+    if build.status != (std.sys.Exit.Code { code: 0 }) { fail .Invalid { message: build.stderr.clone() } }
+    let servers = peers(root)
+    let rounds: u64 = if check { 1 } else { 5 }
+    append(out, "runs.tsv", "server\tlang\troute\tround\trps\tp50\tp99\tfailed\tnon2xx\tload_cores\tserver_cores\trss_mib\tstartup_ms")?
+    for trial in 0..rounds {
+        for offset in 0..servers.len() {
+            compare_peer(out, binary, servers[(offset + trial * 3) % servers.len()], trial + 1, check)?
+        }
+    }
+}

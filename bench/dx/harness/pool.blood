@@ -1,0 +1,240 @@
+namespace dxbench
+
+@derive(std.Json)
+pub struct PoolCheck { kind: str, ok: bool, status: u64, body: str, ms: f64 }
+@derive(std.Json)
+pub struct PoolClient {
+    trial: u64, index: u64, cut: bool, ok: bool, status: u64, body: str, part_bytes: u64,
+    begin_ms: f64, end_ms: f64, ms: f64,
+}
+@derive(std.Json)
+pub struct PoolWave {
+    trial: u64, clients: u64, wave_aborts: u64, exact: u64, span_ms: f64, throughput_mib_s: f64,
+    median_ms: f64, min_ms: f64, max_ms: f64, concurrency_factor: f64, rss_peak: u64, samples: u64,
+    max_sending: u64, client_rss: u64,
+}
+
+priv fn option_number(args: Vec<str>, option: str, fallback: u64) -> u64 fails { BenchError } {
+    for i in 1..args.len() {
+        if args[i] != option { continue }
+        require(i + 1 < args.len(), "missing value for $option")?
+        return std.num.parse_u64(args[i + 1]) ?? fail BenchError { message: "invalid integer for $option" }
+    }
+    fallback
+}
+
+pub fn pool(root: str, out: str, args: Vec<str>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError } {
+    let binary = args.get_cloned(0) ?? "$root/bin/concurrent"
+    let clients = option_number(args, "--clients", 16)?
+    let mib = option_number(args, "--mib", 100)?
+    let trials = option_number(args, "--trials", 3)?
+    let port_number = option_number(args, "--port", 18495)?
+    let seconds = option_number(args, "--timeout", 120)?
+    let recover_seconds = option_number(args, "--recover-within", 15)?
+    let interval = option_number(args, "--interval-ms", 50)?
+    require(clients >= 1 && clients <= 64 && mib >= 1 && mib <= 100 && trials > 0 &&
+        port_number >= 1024 && port_number <= 65535 && seconds > 0 && seconds <= 3600 &&
+        recover_seconds > 0 && recover_seconds <= 3600 && interval >= 50 && interval <= 10000, "invalid pool limits")?
+    let default_aborts = std.num.min(std.num.min(std.num.max(1, clients / 4), clients - 1), 4)
+    let aborts = option_number(args, "--aborts", default_aborts)?
+    require(aborts < clients, "--aborts must be smaller than --clients")?
+    let port = port_number.to_u16()
+    let size = mib * 1048576
+    let timeout = seconds * 1000000000
+    let recovery = recover_seconds * 1000000000
+    let block = multipart_block()
+    port_free(port)?
+    record(out, "env", Environment { cmd: "harness", output: "port=$port clients=$clients mib=$mib trials=$trials aborts=$aborts rss_method=ps rss_interval_ms=$interval" })?
+    let start = std.sys.Clock.now()
+    let proc = spawn([binary.clone()], "", .File { path: "$out/binary.log" })?
+    defer { std.sys.IoChild.abort(move proc) }
+    let ready = wait_http(mut proc, "pool", port, "/health", "", 5)?
+    pool_check(out, "startup", ready, "ready", start)?
+    let warm = std.sys.Clock.now()
+    pool_check(out, "warmup", pool_transfer(port, 1024, block, false, 0, timeout)?, "1024", warm)?
+    let over = std.sys.Clock.now()
+    let oversized = oversized_upload(port)?
+    let rejected = oversized.status >= 400
+    record(out, "checks", PoolCheck { kind: "oversized", ok: rejected, status: oversized.status, body: move oversized.body, ms: ms(over) })?
+    require(rejected, "listener accepted oversized request")?
+    let first = std.sys.Clock.now()
+    let dropped = pool_transfer(port, size, block, true, 0, timeout)?
+    record(out, "checks", PoolCheck { kind: "interrupt", ok: true, status: dropped.status, body: move dropped.body, ms: ms(first) })?
+    pool_recover(out, "after-interrupt", port, size, block, timeout, recovery)?
+
+    let park = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move park) }
+    let (overlap, full, probe_ms) = scope {
+        let parked = fork { pool_parked(port, size, block, park, timeout)? }
+        let began = park.wait_timeout(timeout)
+        let probe_start = std.sys.Clock.now()
+        let probe = if began { request(port, .Get, "/health") ?? Reply { status: 0, headers: Map.new(), body: "" } }
+            else { Reply { status: 0, headers: Map.new(), body: "" } }
+        let elapsed = ms(probe_start)
+        let full = std.tasks.Task.join(move parked)?
+        (move probe, move full, elapsed)
+    }
+    let exact = full.status == 200 && full.body == "$size"
+    let overlapping = exact && overlap.status == 200 && overlap.body == "ready" && probe_ms < 50.0
+    record(out, "checks", PoolCheck { kind: "overlap", ok: overlapping,
+        status: overlap.status, body: move overlap.body, ms: probe_ms })?
+    require(exact, "parked upload failed")?
+    pool_recover(out, "after-overlap-probe", port, size, block, timeout, recovery)?
+
+    say("| Trial | Wave MiB | Exact | Span ms | MiB/s | Median ms | Range ms | Concurrency | Peak RSS MiB |")
+    say("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for trial in 0..trials {
+        let cut = if trial + 1 == trials { aborts } else { 0 }
+        pool_wave(out, proc.pid(), port, size, block, timeout, clients, cut, trial, interval)?
+        pool_recover(out, "after-wave", port, size, block, timeout, recovery)?
+    }
+}
+
+priv fn oversized_upload(port: u16) -> Reply
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { BenchError, std.sys.IoError } {
+    let fd = dial(port)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, std.bytes.of_str(multipart_head(port, 107048576, false)))?
+    receive(fd, 15000000000)?
+}
+
+priv fn pool_check(out: str, kind: str, reply: Reply, expected: str, start: u64)
+needs { std.sys.Clock, std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let ok = reply.status == 200 && reply.body == expected
+    record(out, "checks", PoolCheck { kind: kind.clone(), ok: ok, status: reply.status, body: reply.body.clone(), ms: ms(start) })?
+    require(ok, "$kind expected $expected, got ${reply.status} ${reply.body}")?
+}
+
+priv fn pool_transfer(port: u16, size: u64, block: std.bytes.Bytes, cut: bool, pause: u64, timeout: u64) -> Reply
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { BenchError, std.sys.IoError } {
+    with_timeout(std.time.Duration { ns: timeout.to_i64() }) {
+        let fd = dial(port)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        multipart_begin(fd, port, size, false)?
+        if cut {
+            multipart_send(fd, block, size / 2)?
+            std.sys.Net.shutdown_write(fd)?
+            // The server may close without sending a reply to an incomplete upload.
+            receive(fd, 5000000000) ?? Reply { status: 0, body: "", headers: Map.new() }
+        } else {
+            if pause > 0 { sleep_ms(pause) }
+            multipart_send(fd, block, size)?
+            multipart_end(fd)?
+        }
+    } catch {
+        std.tasks.Timeout { .. } => fail BenchError { message: "concurrent upload timed out" }
+        _ => ?
+    }
+}
+
+priv fn pool_parked(port: u16, size: u64, block: std.bytes.Bytes, flag: std.sync.WaitFlag, timeout: u64) -> Reply
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { BenchError } {
+    with_timeout(std.time.Duration { ns: timeout.to_i64() }) {
+        let fd = dial(port)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let cut = std.num.min(size, 4 * block.len())
+        multipart_begin(fd, port, size, false)?
+        multipart_send(fd, block, cut)?
+        flag.notify_all()
+        sleep_ms(50)
+        multipart_send(fd, block, size - cut)?
+        multipart_end(fd)?
+    } catch { _ => fail BenchError { message: "parked upload I/O failed" } }
+}
+
+priv fn pool_recover(out: str, kind: str, port: u16, size: u64, block: std.bytes.Bytes, timeout: u64, recovery: u64)
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } fails { BenchError, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let deadline = start + recovery
+    while std.sys.Clock.now() < deadline {
+        let reply = request(port, .Get, "/health") ?? Reply { status: 0, body: "", headers: Map.new() }
+        if reply.status == 200 && reply.body == "ready" {
+            let uploaded = pool_transfer(port, size, block, false, 0, timeout) ?? Reply { status: 0, body: "", headers: Map.new() }
+            if uploaded.status == 200 && uploaded.body == "$size" {
+                pool_check(out, kind, uploaded, "$size", start)?
+                return
+            }
+        }
+        sleep_ms(50)
+    }
+    record(out, "checks", PoolCheck { kind: kind.clone(), ok: false, status: 0, body: "", ms: ms(start) })?
+    fail BenchError { message: "$kind did not recover" }
+}
+
+priv fn pool_client(port: u16, size: u64, block: std.bytes.Bytes, timeout: u64, cut: bool, trial: u64, i: u64,
+    start: u64, gate: std.sync.WaitFlag) -> PoolClient
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let opened = gate.wait_timeout(timeout)
+    let begin = std.sys.Clock.now()
+    let reply = if opened { pool_transfer(port, size, block, cut, 0, timeout) catch {
+        BenchError { message } => Reply { status: 0, headers: Map.new(), body: move message },
+        std.sys.IoError { path, .. } => Reply { status: 0, headers: Map.new(), body: "upload I/O failed at $path" }
+    } } else { Reply { status: 0, headers: Map.new(), body: "client gate timed out" } }
+    let exact = reply.status == 200 && reply.body == "$size"
+    let interrupted = cut && opened && reply.status != 200 && !reply.body.starts_with("upload I/O failed") && reply.body != "concurrent upload timed out"
+    PoolClient { trial: trial, index: i, cut: cut, ok: exact || interrupted, status: reply.status, body: move reply.body,
+        part_bytes: if interrupted { size / 2 } else if exact { size } else { 0 },
+        begin_ms: (begin - start).to_f64() / 1000000.0, end_ms: ms(start), ms: ms(begin) }
+}
+
+priv fn pool_wave(out: str, pid: u32, port: u16, size: u64, block: std.bytes.Bytes, timeout: u64,
+    clients: u64, cut: u64, trial: u64, interval: u64)
+needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+fails { BenchError, std.sys.IoError } {
+    let stop = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move stop) }
+    let gate = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move gate) }
+    let start = std.sys.Clock.now()
+    let (rows, rss) = scope {
+        let sampler = fork { sample_rss(pid, stop, interval) }
+        let jobs: Vec<std.tasks.Task<PoolClient, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..clients {
+            let worker = fork { pool_client(port, size, block, timeout, i < cut, trial, i, start, gate) }
+            jobs.push_linear(move worker)
+        }
+        gate.notify_all()
+        let result: Vec<PoolClient> = []
+        jobs.drain_with { move worker => result.push(std.tasks.Task.join_ok(move worker)) }
+        stop.notify_all()
+        (move result, std.tasks.Task.join_ok(move sampler))
+    }
+    let times: Vec<f64> = []
+    let end: f64 = 0.0
+    let begin: f64 = 1000000000.0
+    let full: u64 = 0
+    let interrupted: u64 = 0
+    let sum: f64 = 0.0
+    let min: f64 = 1000000000.0
+    let max: f64 = 0.0
+    let max_sending: u64 = 0
+    for row in rows {
+        record(out, "clients", row)?
+        if row.begin_ms < begin { begin = row.begin_ms }
+        if row.end_ms > end { end = row.end_ms }
+        let active: u64 = 0
+        for other in rows {
+            if other.begin_ms <= row.begin_ms && other.end_ms > row.begin_ms { active += 1 }
+        }
+        if active > max_sending { max_sending = active }
+        if row.cut && row.ok && row.part_bytes == size / 2 { interrupted += 1 }
+        if !row.cut && row.ok {
+            full += 1
+            sum += row.ms
+            times.push(row.ms)
+            if row.ms < min { min = row.ms }
+            if row.ms > max { max = row.ms }
+        }
+    }
+    let span = end - begin
+    let wave = PoolWave { trial: trial, clients: clients, wave_aborts: cut, exact: full, span_ms: span,
+        throughput_mib_s: full.to_f64() * size.to_f64() / 1048576.0 / (span / 1000.0),
+        median_ms: median(times), min_ms: min, max_ms: max, concurrency_factor: sum / span,
+        rss_peak: max_u64(rss), samples: rss.len(), max_sending: max_sending,
+        client_rss: rss_kib(std.sys.Process.pid()) * 1024 }
+    record(out, "waves", wave)?
+    say("| $trial | ${clients * size / 1048576} | $full/${clients - cut} | ${fixed(span, 1)} | ${fixed(wave.throughput_mib_s, 0)} | ${fixed(wave.median_ms, 1)} | ${fixed(min, 0)}–${fixed(max, 0)} | ${fixed(wave.concurrency_factor, 2)}x | ${fixed(wave.rss_peak.to_f64() / 1048576.0, 1)} |")
+    require(full == clients - cut && interrupted == cut, "incomplete concurrent wave $trial")?
+}

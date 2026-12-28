@@ -8,7 +8,7 @@ Use Blood 0.0.25 in the checkout. The development server compiles edited sources
 
 ```sh
 blood pkg fetch
-python3 tools/reload.py
+blood run tools/reload.blood
 ```
 
 From a second terminal, exercise a lookup, a page, an accepted draft and a rejected draft.
@@ -82,7 +82,7 @@ The gateway is intended for small JSON requests with a known length up to 64 KiB
 
 To share a tenant limit across gateways, run the same edge binary as a single quota authority with BLOODLINE_QUOTA_LISTEN set to a private host and port, BLOODLINE_TENANT set to the tenant and BLOODLINE_PER_SECOND set to its budget. On each gateway, set BLOODLINE_QUOTA_URL to that HTTPS origin without a trailing slash. Set BLOODLINE_QUOTA_CA, BLOODLINE_QUOTA_CERT and BLOODLINE_QUOTA_KEY to PEM files on both sides. Use a dedicated CA per trust boundary with a server certificate matching the authority hostname and separate client certificates issued only to trusted gateways.
 
-The authority uses TLS 1.3 and requires a verified client certificate. It grants one reservation per request. HTTP 429 signals a full window. An unreachable authority causes HTTP 503. The in-memory counter resets when the authority restarts. Running independent copies would multiply the allowance. The [integration test](tests/quotas.py) generates temporary test certificates, starts two gateways and checks the shared limit, reset and failure behavior.
+The authority uses TLS 1.3 and requires a verified client certificate. It grants one reservation per request. HTTP 429 signals a full window. An unreachable authority causes HTTP 503. The in-memory counter resets when the authority restarts. Running independent copies would multiply the allowance. The [integration test](tests/qualification.sh) generates temporary test certificates, starts two gateways and checks the shared limit, reset and failure behavior.
 
 The gateway exposes aggregate Prometheus counters and an in-flight gauge on its loopback metrics endpoint. For application spans see the [asynchronous Blood writer](sample/queued.blood) and [OTLP forwarder](tools/OTEL.md). The forwarder sends batches to a local collector. Configure any external exporter at the collector.
 
@@ -161,17 +161,17 @@ An ARM64 Linux Docker run on December 28, 2026 measured the following cgroup v2 
 | 256 MiB | 4,096 | 84.9 MiB |
 | 512 MiB | 8,192 | 167.1 MiB |
 
-The [recovery test](tests/catalog_limits.py) fills all but one slot with partial requests, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
+The [container recovery test](tests/catalog_container.sh) fills all but one slot with partial requests, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
 
 The optional gateway bounds open client connections to the configured in-flight limit plus 32, including clients still sending headers. It caps upstream response headers at 32 KiB. The separate quota service permits 256 connections. Apply separate resource budgets for these Go processes.
 
 ## Release checks
 
-Run `sh tests/qualification.sh` from the root with Blood, Go, Python 3, OpenSSL and wrk installed. It checks the reviewed catalog schema, race tests, two-worker outage and recovery, failed and successful edits, allocation counts, RSS, p99 and throughput. The default throughput and latency budgets catch severe failures on shared runners. Set tighter values on controlled hardware. Inspect the recorded intervals in the [performance dashboard](https://skyvis-my.github.io/bloodline/history.html). Add `--baseline previous.jsonl --tolerance 0.20` to compare median throughput, p99 and RSS with a matching local run. The comparison fails on a regression above 20% in any metric.
+Run `sh tests/qualification.sh` from the root with Blood, Go, OpenSSL and wrk installed. It checks the reviewed catalog schema, race tests, two-worker outage and recovery, the shared mTLS quota, failed and successful edits, allocation counts, RSS, p99 and throughput. The default throughput and latency budgets catch severe failures on shared runners. Set tighter values on controlled hardware. Inspect the recorded intervals in the [performance dashboard](https://skyvis-my.github.io/bloodline/history.html). Add `--baseline previous.jsonl --tolerance 0.20` to compare median throughput, p99 and RSS with a matching local run. The comparison fails on a regression above 20% in any metric.
 
 ```sh
 blood build --release sample.user_allocations.main -o bin/alloc
-python3 tools/qualify_http.py bin/catalog bin/alloc bin/day.jsonl --seconds 86400 --interval 60
+blood run tools/qualify_http.blood -- bin/catalog bin/alloc bin/day.jsonl --seconds 86400 --interval 60
 ```
 
 This command generates continuous loopback load for a day. Reserve the machine and port 18672 for the allocation probe. The load test selects a free loopback port. Keep the JSONL output. RSS is a snapshot at the end of each interval. The allocation probe measures only the application call for a fixed POST with a 1,000-byte name. Its budget is two allocations and 2,200 bytes. A shorter smoke run does not qualify a day-long soak.

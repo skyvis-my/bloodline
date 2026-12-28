@@ -1,0 +1,990 @@
+// Compare the client-visible contract in two Bloodline OpenAPI documents.
+priv const REPORT_SCHEMA: str = "bloodline-openapi-diff/1"
+priv const GUARD_KEY: str = "x-bloodline-guarded"
+priv const VERIFIED_KEY: str = "x-bloodline-verified"
+priv const PROTECTED_KEY: str = "x-bloodline-protected"
+priv const OWNER_KEY: str = "x-bloodline-owner"
+priv const MAX_BODY_KEY: str = "x-bloodline-max-body"
+priv const CONTRACT_KEY: str = "x-bloodline-contract"
+priv const MIDDLEWARE_KEY: str = "x-bloodline-middleware"
+
+@derive(std.Json)
+priv struct Change {
+    code: str
+    severity: str
+    method: str
+    path: str
+    where: str
+    detail: str
+    old: std.json.Value
+    new: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Problem {
+    side: str
+    method: str
+    path: str
+    detail: str
+}
+
+priv struct Route { method: str, path: str }
+
+@derive(std.Json)
+priv struct Counts {
+    operations: Sides<u64>
+    removed: u64
+    added: u64
+    compared: u64
+    breaking: u64
+    notices: u64
+    errors: u64
+}
+
+@derive(std.Json)
+priv struct Sides<T> { old: T, new: T }
+
+@derive(std.Json)
+priv struct Report {
+    schema: str
+    ok: bool
+    sources: Sides<str>
+    openapi: Sides<std.json.Value>
+    counts: Counts
+    changes: Vec<Change>
+    errors: Vec<Problem>
+}
+
+priv fn field(node: std.json.Value, key: str) -> std.json.Value {
+    node.get(key) ?? .Null
+}
+
+priv fn has(node: std.json.Value, key: str) -> bool {
+    node.get_view(key).is_some()
+}
+
+priv fn string(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn boolean(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn names(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if list is .List { items } {
+        for value in items.view_of() {
+            if value.as_str() is .Some(name) { out.push(move name) }
+        }
+    }
+    out
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for value in values { items.push(string(value)) }
+    .List { items: move items }
+}
+
+priv fn fields(node: std.json.Value) -> Vec<str> {
+    let keys: Vec<str> = []
+    if node is .Object { keys: raw, values: _ } {
+        for key in raw.view_of() { keys.push(key.clone()) }
+    }
+    keys
+}
+
+priv fn sorted_union(left: Vec<str>, right: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for key in left { let _ = seen.insert(key.clone()) }
+    for key in right { let _ = seen.insert(key.clone()) }
+    let keys: Vec<str> = []
+    for key in seen.items_view() { keys.push(key.clone()) }
+    keys.sort()
+    keys
+}
+
+// JSON object member order has no bearing on contract compatibility.
+priv fn canonical(node: std.json.Value) -> std.json.Value {
+    if node.is_object() {
+        let sorted = sorted_union(fields(node), [])
+        let keys: buf<str> = std.buf.new()
+        let values: buf<std.json.Value> = std.buf.new()
+        for key in sorted {
+            keys.push(key.clone())
+            values.push(canonical(field(node, key)))
+        }
+        return .Object { keys: move keys, values: move values }
+    }
+    if node is .List { items } {
+        let values: buf<std.json.Value> = std.buf.new()
+        for item in items.view_of() { values.push(canonical(item)) }
+        return .List { items: move values }
+    }
+    node.clone()
+}
+
+priv fn equivalent(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b { return true }
+    if a.is_number() && b.is_number() {
+        if a.as_u64() is .Some(before) && b.as_u64() is .Some(after) { return before == after }
+        if a.as_i64() is .Some(before) && b.as_i64() is .Some(after) { return before == after }
+        return a.as_f64() == b.as_f64()
+    }
+    if a.kind() != b.kind() || a.len() != b.len() { return false }
+    if a.is_object() {
+        for key in fields(a) {
+            if !has(b, key) || !equivalent(field(a, key), field(b, key)) { return false }
+        }
+        return true
+    }
+    if a.is_array() {
+        for i in 0..a.len() {
+            if !equivalent(a.at(i) ?? .Null, b.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn truthy(node: std.json.Value) -> bool {
+    if node.is_bool() { return node.as_bool() ?? false }
+    if node.is_number() { return (node.as_f64() ?? 0.0) != 0.0 }
+    if node.is_str() { return !(node.as_str() ?? "").is_empty() }
+    node.len() != 0
+}
+
+priv fn show(value: std.json.Value) -> str {
+    if value.is_null() { return "absent" }
+    let encoded = value.encode()
+    if encoded.len() <= 72 { return encoded }
+    "${encoded[0..encoded.floor_char_boundary(69)]}..."
+}
+
+priv fn plain(value: std.json.Value) -> str {
+    if value.is_null() { return "None" }
+    if value.is_bool() { return if value.as_bool() ?? false { "True" } else { "False" } }
+    value.as_str() ?? value.encode()
+}
+
+priv fn inventory(values: Vec<str>) -> str {
+    if values.len() <= 6 { return std.text.join(values, ", ") }
+    "${std.text.join(values.slice(0, 6), ", ")}, ... (${values.len()} total)"
+}
+
+priv fn trail(where: str, name: str) -> str {
+    if where.is_empty() { name.clone() } else { "$where.$name" }
+}
+
+priv fn severity(request: bool, narrowed: bool) -> str {
+    if request == narrowed { "breaking" } else { "notice" }
+}
+
+priv fn change(mut changes: Vec<Change>, route: Route, code: str, level: str, where: str, detail: str,
+    old: std.json.Value, new: std.json.Value) {
+    changes.push(Change { code: code.clone(), severity: level.clone(), method: route.method.clone(),
+        path: route.path.clone(), where: where.clone(), detail: detail.clone(), old: old.clone(), new: new.clone() })
+}
+
+priv fn issue(mut errors: Vec<Problem>, side: str, method: str, path: str, detail: str) {
+    errors.push(Problem { side: side.clone(), method: method.clone(), path: path.clone(), detail: detail.clone() })
+}
+
+priv fn is_method(value: str) -> bool {
+    match value {
+        "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace" | "query" | "connect" => true
+        _ => false
+    }
+}
+
+priv fn is_operation_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    match key {
+        "summary" | "description" | "servers" | "parameters" => { return false }
+        _ => {}
+    }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_lower(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn route_key(path: str, method: str) -> str { "$path $method" }
+
+priv fn route_of(key: str) -> Route {
+    for distance in 1..=key.len() {
+        let i = key.len() - distance
+        if key.byte(i) == ' ' {
+            return Route { method: key[i + 1..key.len()].clone(), path: key[0..i].clone() }
+        }
+    }
+    Route { method: "", path: key.clone() }
+}
+
+priv fn operations(document: std.json.Value, side: str, mut errors: Vec<Problem>) -> Map<str, std.json.Value> {
+    let result: Map<str, std.json.Value> = Map.new()
+    let paths = field(document, "paths")
+    let root_problem = if !document.is_object() { "document root is not a JSON object" }
+        else if paths.is_null() { "document has no 'paths' object" }
+        else if !paths.is_object() { "'paths' is not a JSON object" }
+        else { "" }
+    if !root_problem.is_empty() {
+        issue(mut errors, side, "*", "", root_problem)
+        return result
+    }
+    for path in fields(paths) {
+        if !path.starts_with("/") {
+            issue(mut errors, side, "*", path, "path key must be a template starting with '/'")
+            continue
+        }
+        let item = field(paths, path)
+        if !item.is_object() {
+            issue(mut errors, side, "*", path, "path item is not a JSON object")
+            continue
+        }
+        for key in fields(item) {
+            if !is_operation_key(key) { continue }
+            let method = std.text.ascii_upper_str(key)
+            if !is_method(key) {
+                issue(mut errors, side, method, path, "path item key is not an HTTP method")
+                continue
+            }
+            let op = field(item, key)
+            let guarded = field(op, GUARD_KEY)
+            let verified = op.get(VERIFIED_KEY) ?? guarded.clone()
+            let problem = if !op.is_object() { "operation is not a JSON object" }
+                else if !guarded.is_bool() { "operation has no $GUARD_KEY boolean" }
+                else if !verified.is_bool() { "operation has no $VERIFIED_KEY boolean" }
+                else if verified != guarded { "$GUARD_KEY is ${plain(guarded)} but $VERIFIED_KEY is ${plain(verified)}" }
+                else { "" }
+            if problem.is_empty() {
+                result.insert(route_key(path, method), move op)
+            } else {
+                issue(mut errors, side, method, path, problem)
+            }
+        }
+    }
+    result
+}
+
+priv fn parameter_key(name: str, location: str) -> str { "$name $location" }
+
+priv fn parameters(operation: std.json.Value, route: Route, side: str, mut errors: Vec<Problem>) -> Map<str, std.json.Value> {
+    let found: Map<str, std.json.Value> = Map.new()
+    let source = field(operation, "parameters")
+    if source.is_null() { return found }
+    let .List { items } = source else {
+        issue(mut errors, side, route.method, route.path, "'parameters' is not a JSON array")
+        return found
+    }
+    for entry in items.view_of() {
+        if !entry.is_object() {
+            issue(mut errors, side, route.method, route.path, "entry in 'parameters' is not a JSON object")
+            continue
+        }
+        let name_value = field(entry, "name")
+        let location_value = field(entry, "in")
+        let name_text = name_value.as_str()
+        let location_text = location_value.as_str()
+        let .Some(name) = name_text else {
+            issue(mut errors, side, route.method, route.path, "parameter needs both 'name' and 'in'")
+            continue
+        }
+        let .Some(location) = location_text else {
+            issue(mut errors, side, route.method, route.path, "parameter needs both 'name' and 'in'")
+            continue
+        }
+        let lower = std.text.lower(location)
+        if lower != "path" && lower != "query" && lower != "header" && lower != "cookie" {
+            issue(mut errors, side, route.method, route.path, "parameter '$name' has unknown 'in' value '$location'")
+            continue
+        }
+        let key = parameter_key(name, lower)
+        if found.contains(key) {
+            issue(mut errors, side, route.method, route.path, "parameter '$name' in '$location' is declared twice")
+            continue
+        }
+        found.insert(move key, entry.clone())
+    }
+    found
+}
+
+priv fn responses(operation: std.json.Value, route: Route, side: str, mut errors: Vec<Problem>) -> Map<str, std.json.Value> {
+    let found: Map<str, std.json.Value> = Map.new()
+    let source = field(operation, "responses")
+    if source.is_null() { return found }
+    if !source.is_object() {
+        issue(mut errors, side, route.method, route.path, "'responses' is not a JSON object")
+        return found
+    }
+    for code in fields(source) {
+        let entry = field(source, code)
+        if entry.is_object() {
+            found.insert(code.clone(), move entry)
+        } else {
+            issue(mut errors, side, code, route.path, "response '$code' is not a JSON object")
+        }
+    }
+    found
+}
+
+priv fn map_keys(table: Map<str, std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in table.keys_view() { out.push(key.clone()) }
+    out
+}
+
+priv fn empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new(), values: std.buf.new() }
+}
+
+priv fn empty_list() -> std.json.Value {
+    .List { items: std.buf.new() }
+}
+
+priv fn schema_of(node: std.json.Value) -> std.json.Value {
+    let schema = field(node, "schema")
+    if truthy(schema) { schema } else { empty_object() }
+}
+
+priv fn numeric_bound(old: std.json.Value, new: std.json.Value, key: str, upper: bool, request: bool,
+    route: Route, where: str, mut changes: Vec<Change>) {
+    let before = field(old, key)
+    let after = field(new, key)
+    let b = before.as_f64()
+    let a = after.as_f64()
+    let had = has(old, key)
+    let has_now = has(new, key)
+    if (had && b.is_none()) || (has_now && a.is_none()) || b == a { return }
+    let narrowed = if b.is_none() { true } else if a.is_none() { false }
+        else if upper { (a ?? 0.0) < (b ?? 0.0) } else { (a ?? 0.0) > (b ?? 0.0) }
+    let old_text = if had { show(before) } else { "open" }
+    let new_text = if has_now { show(after) } else { "open" }
+    let code = if narrowed { "bound_tightened" } else { "bound_relaxed" }
+    change(mut changes, route, code, severity(request, narrowed), where, "$key $old_text -> $new_text", before, after)
+}
+
+priv fn has_value(array: std.json.Value, value: std.json.Value) -> bool {
+    if array is .List { items } {
+        for item in items.view_of() {
+            if equivalent(item, value) { return true }
+        }
+    }
+    false
+}
+
+priv fn enum_change(before: std.json.Value, after: std.json.Value, request: bool, route: Route, where: str, mut changes: Vec<Change>) {
+    let .List { items: olds } = before else { return }
+    let .List { items: news } = after else { return }
+    if equivalent(before, after) { return }
+    let dropped: buf<std.json.Value> = std.buf.new()
+    let gained: buf<std.json.Value> = std.buf.new()
+    for item in olds.view_of() {
+        if !has_value(after, item) { dropped.push(item.clone()) }
+    }
+    for item in news.view_of() {
+        if !has_value(before, item) { gained.push(item.clone()) }
+    }
+    if dropped.len() > 0 && gained.len() > 0 {
+        change(mut changes, route, "values_changed", "breaking", where, "enum replaced: ${show(before)} -> ${show(after)}", before, after)
+        return
+    }
+    let narrowed = dropped.len() > 0
+    let code = if narrowed { "values_reduced" } else { "values_widened" }
+    let values = if narrowed { std.json.Value.List { items: move dropped } } else { std.json.Value.List { items: move gained } }
+    let verb = if narrowed { "lost" } else { "gained" }
+    change(mut changes, route, code, severity(request, narrowed), where, "enum $verb ${show(values)}", before, after)
+}
+
+priv fn branch_tag(branch: std.json.Value) -> str {
+    let action = field(field(branch, "properties"), "action")
+    if has(action, "const") { plain(field(action, "const")) } else { branch.encode() }
+}
+
+priv fn branches(source: std.json.Value) -> Map<str, Vec<std.json.Value>> {
+    let grouped: Map<str, Vec<std.json.Value>> = Map.new()
+    if source is .List { items } {
+        for branch in items.view_of() {
+            let tag = branch_tag(branch)
+            let group = grouped.lookup(tag) ?? []
+            group.push(branch.clone())
+            grouped.insert(move tag, move group)
+        }
+    }
+    grouped
+}
+
+priv fn diff_branches(old: std.json.Value, new: std.json.Value, request: bool, route: Route, where: str, mut changes: Vec<Change>) {
+    let key = if has(old, "oneOf") || has(new, "oneOf") { "oneOf" } else { "anyOf" }
+    let before = old.get(key) ?? empty_list()
+    let after = new.get(key) ?? empty_list()
+    if !before.is_array() || !after.is_array() {
+        change(mut changes, route, "schema_changed", "breaking", where, "'$key' is not a list of branches", before, after)
+        return
+    }
+    let held = branches(before)
+    let wanted = branches(after)
+    let old_keys: Vec<str> = []
+    let new_keys: Vec<str> = []
+    for key in held.keys_view() { old_keys.push(key.clone()) }
+    for key in wanted.keys_view() { new_keys.push(key.clone()) }
+    let verb = if request { "accepted" } else { "returned" }
+    for tag in sorted_union(old_keys, new_keys) {
+        let olds = held.lookup(tag) ?? []
+        let news = wanted.lookup(tag) ?? []
+        let slot = trail(where, tag)
+        if news.is_empty() {
+            change(mut changes, route, "branch_removed", severity(request, true), slot,
+                "$key branch '$tag' is no longer $verb", olds[0], .Null)
+        } else if olds.is_empty() {
+            change(mut changes, route, "branch_added", severity(request, false), slot,
+                "$key branch '$tag' is newly $verb", .Null, news[0])
+        } else if olds.len() != news.len() {
+            change(mut changes, route, "schema_changed", "breaking", slot,
+                "$key branch '$tag' count ${olds.len()} -> ${news.len()}", std.json.Value.from_u64(olds.len()), std.json.Value.from_u64(news.len()))
+        } else {
+            for i in 0..olds.len() { diff_schema(olds[i], news[i], request, route, where, mut changes) }
+        }
+    }
+}
+
+priv fn required_changes(old: std.json.Value, new: std.json.Value, announced: Set<str>, request: bool, route: Route, where: str,
+    mut changes: Vec<Change>) {
+    let before = field(old, "required")
+    let after = field(new, "required")
+    if (truthy(before) && !before.is_array()) || (truthy(after) && !after.is_array()) { return }
+    let olds = names(before)
+    let news = names(after)
+    for name in sorted_union(olds, news) {
+        let demanded = news.contains(name)
+        if olds.contains(name) == demanded || announced.contains(name) { continue }
+        let code = if demanded { "property_required" } else { "property_optional" }
+        let state = if demanded { "required" } else { "optional" }
+        change(mut changes, route, code, severity(request, demanded), trail(where, name),
+            "member $name now $state", boolean(!demanded), boolean(demanded))
+    }
+}
+
+priv fn properties(old: std.json.Value, new: std.json.Value, request: bool, route: Route, where: str, mut changes: Vec<Change>) {
+    let before = field(old, "properties")
+    let after = field(new, "properties")
+    let announced: Set<str> = Set.new()
+    if !before.is_null() || !after.is_null() {
+        if !before.is_object() || !after.is_object() {
+            change(mut changes, route, "schema_changed", "breaking", where, "'properties' is not a JSON object", before, after)
+            return
+        }
+        for name in sorted_union(fields(before), fields(after)) {
+            let slot = trail(where, name)
+            if !has(after, name) {
+                let _ = announced.insert(name.clone())
+                let refused = field(new, "additionalProperties").as_bool() == .Some(false)
+                let level = if !request || refused { "breaking" } else { "notice" }
+                let detail = if !request { "response member is gone" }
+                    else if refused { "member is unnamed in a closed request object" }
+                    else { "member is no longer declared" }
+                change(mut changes, route, "property_removed", level, slot, detail, field(before, name), .Null)
+            } else if !has(before, name) {
+                let _ = announced.insert(name.clone())
+                let demanded = request && has_value(field(new, "required"), string(name))
+                let code = if demanded { "property_required" } else { "property_added" }
+                let level = if demanded { "breaking" } else { "notice" }
+                let detail = if !request { "response member is new" }
+                    else if demanded { "request member is new and required" }
+                    else { "request member is new and optional" }
+                change(mut changes, route, code, level, slot, detail, .Null, field(after, name))
+            } else {
+                diff_schema(field(before, name), field(after, name), request, route, slot, mut changes)
+            }
+        }
+    }
+    required_changes(old, new, announced, request, route, where, mut changes)
+}
+
+priv fn diff_schema(old: std.json.Value, new: std.json.Value, request: bool, route: Route, where: str, mut changes: Vec<Change>) {
+    if equivalent(old, new) { return }
+    if !old.is_object() || !new.is_object() {
+        change(mut changes, route, "schema_changed", "breaking", where, "schema replaced: ${show(old)} -> ${show(new)}", old, new)
+        return
+    }
+    if old.len() == 0 || new.len() == 0 {
+        let narrowed = new.len() != 0
+        let wording = if narrowed { "left" } else { "became" }
+        change(mut changes, route, "schema_replaced", severity(request, narrowed), where, "schema $wording the unconstrained form", old, new)
+        return
+    }
+    for key in ["oneOf", "anyOf", "allOf", "not"] {
+        let here = has(old, key)
+        let there = has(new, key)
+        let before = field(old, key)
+        let after = field(new, key)
+        if here == there && equivalent(before, after) { continue }
+        if (key == "oneOf" || key == "anyOf") && here && there {
+            diff_branches(old, new, request, route, where, mut changes)
+            continue
+        }
+        let word = if here && there { "rewritten" } else if there { "added" } else { "dropped" }
+        change(mut changes, route, "schema_changed", "breaking", where, "'$key' $word", before, after)
+        return
+    }
+    let old_type = field(old, "type")
+    let new_type = field(new, "type")
+    if !equivalent(old_type, new_type) {
+        change(mut changes, route, "type_changed", "breaking", where, "type ${show(old_type)} -> ${show(new_type)}", old_type, new_type)
+        return
+    }
+    for key in ["pattern", "format", "multipleOf", "uniqueItems", "const", r"$ref"] {
+        let before = field(old, key)
+        let after = field(new, key)
+        if !equivalent(before, after) {
+            change(mut changes, route, "schema_changed", "breaking", where, "$key ${show(before)} -> ${show(after)}", before, after)
+        }
+    }
+    for key in ["minLength", "minimum", "exclusiveMinimum", "minItems"] {
+        numeric_bound(old, new, key, false, request, route, where, mut changes)
+    }
+    for key in ["maxLength", "maximum", "exclusiveMaximum", "maxItems"] {
+        numeric_bound(old, new, key, true, request, route, where, mut changes)
+    }
+    enum_change(field(old, "enum"), field(new, "enum"), request, route, where, mut changes)
+    let before = field(old, "additionalProperties")
+    let after = field(new, "additionalProperties")
+    if !equivalent(before, after) {
+        let closed = after.as_bool() == .Some(false)
+        let code = if closed { "schema_closed" } else { "schema_opened" }
+        change(mut changes, route, code, severity(request, closed), where,
+            "additionalProperties ${show(before)} -> ${show(after)}", before, after)
+    }
+    properties(old, new, request, route, where, mut changes)
+    if has(old, "items") || has(new, "items") {
+        diff_schema(field(old, "items"), field(new, "items"), request, route, "${where}[]", mut changes)
+    }
+}
+
+priv fn access(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>) {
+    let before = field(old, GUARD_KEY)
+    let after = field(new, GUARD_KEY)
+    if before != after {
+        if after.as_bool() ?? false {
+            change(mut changes, route, "guard_required", "breaking", "guard",
+                "route now demands authentication it did not before", before, after)
+        } else {
+            change(mut changes, route, "guard_relaxed", "notice", "guard",
+                "route became public; bloodline-cli policy must review the exception", before, after)
+        }
+    }
+    let was = field(old, PROTECTED_KEY)
+    let now = field(new, PROTECTED_KEY)
+    if was.is_bool() && now.is_bool() && was != now {
+        let protected = now.as_bool() ?? false
+        let code = if protected { "protected_required" } else { "protected_relaxed" }
+        change(mut changes, route, code, severity(true, protected), "guard",
+            "$PROTECTED_KEY ${plain(was)} -> ${plain(now)}", was, now)
+    }
+}
+
+priv fn identity(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>) {
+    let before = field(old, OWNER_KEY)
+    let after = field(new, OWNER_KEY)
+    if !before.is_null() && !after.is_null() && !equivalent(before, after) {
+        change(mut changes, route, "owner_changed", "notice", OWNER_KEY,
+            "handler owner ${show(before)} -> ${show(after)}", before, after)
+    }
+    for key in [CONTRACT_KEY, MIDDLEWARE_KEY] {
+        let before = field(old, key)
+        let after = field(new, key)
+        if !before.is_null() && !after.is_null() && !equivalent(before, after) {
+            let code = if key == CONTRACT_KEY { "contract_changed" } else { "middleware_changed" }
+            change(mut changes, route, code, "notice", key, "$key metadata changed", before, after)
+        }
+    }
+}
+
+priv fn limits(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>) {
+    let timeout = "x-bloodline-timeout-ms"
+    let old_timeout = field(old, timeout)
+    let new_timeout = field(new, timeout)
+    if !equivalent(old_timeout, new_timeout) {
+        change(mut changes, route, "timeout_changed", "notice", timeout, "declared route timeout changed", old_timeout, new_timeout)
+    }
+    let before = field(old, MAX_BODY_KEY)
+    let after = field(new, MAX_BODY_KEY)
+    if !before.is_number() || !after.is_number() || equivalent(before, after) { return }
+    let lowered = if before.as_u64() is .Some(was) && after.as_u64() is .Some(now) {
+        now < was
+    } else if before.as_i64() is .Some(was) && after.as_i64() is .Some(now) {
+        now < was
+    } else {
+        (after.as_f64() ?? 0.0) < (before.as_f64() ?? 0.0)
+    }
+    let code = if lowered { "body_limit_lowered" } else { "body_limit_raised" }
+    change(mut changes, route, code, severity(true, lowered), MAX_BODY_KEY,
+        "$MAX_BODY_KEY ${plain(before)} -> ${plain(after)} bytes", before, after)
+}
+
+priv fn parameter_slot(parameter: std.json.Value) -> str {
+    let name = field(parameter, "name").as_str() ?? ""
+    let location = std.text.lower(field(parameter, "in").as_str() ?? "")
+    "param $location $name"
+}
+
+priv fn argument(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>) {
+    let slot = parameter_slot(new)
+    let was = truthy(field(old, "required"))
+    let now = truthy(field(new, "required"))
+    if was != now {
+        let code = if now { "parameter_required" } else { "parameter_optional" }
+        let before = boolean(was)
+        let after = boolean(now)
+        change(mut changes, route, code, severity(true, now), slot,
+            "required ${plain(before)} -> ${plain(after)}", before, after)
+    }
+    diff_schema(schema_of(old), schema_of(new), true, route, slot, mut changes)
+}
+
+priv fn diff_parameters(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>, mut errors: Vec<Problem>) {
+    let before = parameters(old, route, "old", mut errors)
+    let after = parameters(new, route, "new", mut errors)
+    let old_keys = map_keys(before)
+    let new_keys = map_keys(after)
+    old_keys.sort()
+    new_keys.sort()
+    let moved: Set<str> = Set.new()
+    for key in old_keys {
+        let was = before.lookup(key) ?? .Null
+        if after.lookup(key) is .Some(now) {
+            argument(was, now, route, mut changes)
+            continue
+        }
+        let match_key = moved_parameter(was, before, after, new_keys, moved)
+        if match_key is .Some(other) {
+            let _ = moved.insert(other.clone())
+            let now = after.lookup(other) ?? .Null
+            let old_location = std.text.lower(field(was, "in").as_str() ?? "")
+            let new_location = std.text.lower(field(now, "in").as_str() ?? "")
+            change(mut changes, route, "parameter_moved", "breaking", parameter_slot(now),
+                "argument moved from '$old_location' to '$new_location'", string(old_location), string(new_location))
+            argument(was, now, route, mut changes)
+        } else {
+            change(mut changes, route, "parameter_removed", "notice", parameter_slot(was),
+                "argument is no longer declared", field(was, "schema"), .Null)
+        }
+    }
+    for key in new_keys {
+        if before.contains(key) || moved.contains(key) { continue }
+        let now = after.lookup(key) ?? .Null
+        let location = std.text.lower(field(now, "in").as_str() ?? "")
+        let required = truthy(field(now, "required")) || location == "path"
+        let code = if required { "parameter_required_added" } else { "parameter_added" }
+        let word = if required { "required" } else { "optional" }
+        change(mut changes, route, code, severity(true, required), parameter_slot(now),
+            "argument is new and $word", .Null, field(now, "schema"))
+    }
+}
+
+priv fn moved_parameter(was: std.json.Value, before: Map<str, std.json.Value>, after: Map<str, std.json.Value>,
+    keys: Vec<str>, moved: Set<str>) -> Option<str> {
+    let name = field(was, "name")
+    for key in keys {
+        if before.contains(key) || moved.contains(key) { continue }
+        if name == field(after.lookup(key) ?? .Null, "name") { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn media(old: std.json.Value, new: std.json.Value, request: bool, route: Route, where: str, mut changes: Vec<Change>) {
+    let before = field(old, "content")
+    let after = field(new, "content")
+    if before.is_null() && after.is_null() { return }
+    if before.is_null() || after.is_null() {
+        let gone = after.is_null()
+        let code = if request {
+            if gone { "request_body_removed" } else { "request_body_added" }
+        } else if gone {
+            "response_body_removed"
+        } else {
+            "response_body_added"
+        }
+        let detail = if request {
+            if gone { "request content dropped" } else { "request content added" }
+        } else if gone {
+            "success response lost its body"
+        } else {
+            "success response gained a body"
+        }
+        change(mut changes, route, code, severity(true, gone), where, detail, before, after)
+        return
+    }
+    if !before.is_object() || !after.is_object() {
+        change(mut changes, route, "schema_changed", "breaking", where, "'content' is not a JSON object", before, after)
+        return
+    }
+    for key in sorted_union(fields(before), fields(after)) {
+        if key == "application/json" {
+            diff_media_entry(before, after, key, request, route, where, mut changes)
+        } else {
+            diff_media_entry(before, after, key, request, route, "$where $key", mut changes)
+        }
+    }
+}
+
+priv fn diff_media_entry(before: std.json.Value, after: std.json.Value, key: str, request: bool,
+    route: Route, slot: str, mut changes: Vec<Change>) {
+    let verb = if request { "accepted" } else { "returned" }
+    let was = field(before, key)
+    let now = field(after, key)
+    if !has(after, key) {
+        change(mut changes, route, "content_type_removed", "breaking", slot,
+            "media type $key is no longer $verb", was, .Null)
+    } else if !has(before, key) {
+        change(mut changes, route, "content_type_added", "notice", slot,
+            "media type $key is newly $verb", .Null, now)
+    } else {
+        diff_schema(schema_of(was), schema_of(now), request, route, slot, mut changes)
+    }
+}
+
+priv fn body(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>) {
+    let before = field(old, "requestBody")
+    let after = field(new, "requestBody")
+    if before.is_null() && after.is_null() { return }
+    let was = truthy(field(before, "required"))
+    let now = truthy(field(after, "required"))
+    if before.is_null() || after.is_null() {
+        let gone = after.is_null()
+        let code = if gone { "request_body_removed" } else { "request_body_added" }
+        let wording = if gone { "no longer accepted" } else { "newly accepted" }
+        change(mut changes, route, code, severity(true, was || now), "body", "request body $wording", before, after)
+        return
+    }
+    if was != now {
+        let code = if now { "body_required" } else { "body_optional" }
+        let b = boolean(was)
+        let a = boolean(now)
+        change(mut changes, route, code, severity(true, now), "body", "requestBody.required ${plain(b)} -> ${plain(a)}", b, a)
+    }
+    media(before, after, true, route, "body", mut changes)
+}
+
+priv fn diff_responses(old: std.json.Value, new: std.json.Value, route: Route, mut changes: Vec<Change>, mut errors: Vec<Problem>) {
+    let before = responses(old, route, "old", mut errors)
+    let after = responses(new, route, "new", mut errors)
+    let gained: Vec<str> = []
+    let dropped: Vec<str> = []
+    for key in sorted_union(map_keys(before), map_keys(after)) {
+        let success = key.starts_with("2")
+        let slot = "response $key"
+        let was = before.lookup(key) ?? .Null
+        let now = after.lookup(key) ?? .Null
+        if now.is_null() {
+            if success {
+                change(mut changes, route, "success_response_removed", "breaking", slot, "$key response is no longer documented", was, .Null)
+            } else {
+                dropped.push(key.clone())
+            }
+        } else if was.is_null() {
+            if success {
+                change(mut changes, route, "success_response_added", "notice", slot, "$key response is newly documented", .Null, now)
+            } else {
+                gained.push(key.clone())
+            }
+        } else {
+            media(was, now, false, route, slot, mut changes)
+        }
+    }
+    if !dropped.is_empty() {
+        change(mut changes, route, "error_response_removed", "notice", "responses",
+            "error responses are no longer documented: ${inventory(dropped)}", strings(dropped), .Null)
+    }
+    if !gained.is_empty() {
+        change(mut changes, route, "error_response_added", "notice", "responses",
+            "error responses are newly documented: ${inventory(gained)}", .Null, strings(gained))
+    }
+}
+
+priv fn digest(operation: std.json.Value) -> std.json.Value {
+    let codes = fields(field(operation, "responses"))
+    codes.sort()
+    let keys: buf<str> = std.buf.new()
+    for key in ["guarded", "parameters", "requestBody", "responses"] { keys.push(key.clone()) }
+    let values: buf<std.json.Value> = std.buf.new()
+    values.push(field(operation, GUARD_KEY))
+    values.push(std.json.Value.from_u64(field(operation, "parameters").len()))
+    values.push(boolean(has(operation, "requestBody")))
+    values.push(strings(codes))
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn change_order(a: Change, b: Change) -> Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.method != b.method { return a.method.cmp(b.method) }
+    if a.where != b.where { return a.where.cmp(b.where) }
+    if a.code != b.code { return a.code.cmp(b.code) }
+    a.detail.cmp(b.detail)
+}
+
+priv fn problem_order(a: Problem, b: Problem) -> Ordering {
+    if a.side != b.side { return a.side.cmp(b.side) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.method != b.method { return a.method.cmp(b.method) }
+    a.detail.cmp(b.detail)
+}
+
+priv fn report(old_doc: std.json.Value, new_doc: std.json.Value, old_label: str, new_label: str) -> Report {
+    let errors: Vec<Problem> = []
+    let changes: Vec<Change> = []
+    let old = operations(canonical(old_doc), "old", mut errors)
+    let new = operations(canonical(new_doc), "new", mut errors)
+    let clean = errors.is_empty()
+    let added: u64 = 0
+    let removed: u64 = 0
+    let compared: u64 = 0
+    for key in sorted_union(map_keys(old), map_keys(new)) {
+        let route = route_of(key)
+        let before = old.lookup(key) ?? .Null
+        let after = new.lookup(key) ?? .Null
+        if before.is_null() {
+            added += 1
+            if clean { change(mut changes, route, "operation_added", "notice", "", "route is newly registered", .Null, digest(after)) }
+        } else if after.is_null() {
+            removed += 1
+            if clean { change(mut changes, route, "operation_removed", "breaking", "", "route is no longer registered", digest(before), .Null) }
+        } else {
+            compared += 1
+            if !clean { continue }
+            access(before, after, route, mut changes)
+            identity(before, after, route, mut changes)
+            limits(before, after, route, mut changes)
+            diff_parameters(before, after, route, mut changes, mut errors)
+            body(before, after, route, mut changes)
+            diff_responses(before, after, route, mut changes, mut errors)
+        }
+    }
+    changes.sort_by(change_order)
+    errors.sort_by(problem_order)
+    let breaking: u64 = 0
+    for item in changes {
+        if item.severity == "breaking" { breaking += 1 }
+    }
+    Report {
+        schema: REPORT_SCHEMA.clone(),
+        ok: errors.is_empty() && breaking == 0,
+        sources: Sides { old: old_label.clone(), new: new_label.clone() },
+        openapi: Sides { old: field(old_doc, "openapi"), new: field(new_doc, "openapi") },
+        counts: Counts { operations: Sides { old: old.len(), new: new.len() }, added, removed, compared,
+            breaking, notices: changes.len() - breaking, errors: errors.len() },
+        changes: move changes,
+        errors: move errors,
+    }
+}
+
+priv fn render(result: Report) -> str {
+    let counts = result.counts
+    let operations = if counts.operations.new == 1 { "operation" } else { "operations" }
+    let out = "openapi ${plain(result.openapi.old)} -> ${plain(result.openapi.new)}  ${result.sources.old} => ${result.sources.new}\n"
+    out.push("${counts.operations.new} $operations (${counts.added} added, ${counts.removed} removed, ${counts.compared} compared)\n")
+    for error in result.errors {
+        let method = if error.method.is_empty() { "-" } else { error.method.clone() }
+        let path = if error.path.is_empty() { "-" } else { error.path.clone() }
+        out.push("  [error] ${error.side} $method $path - ${error.detail}\n")
+    }
+    out.push("${counts.breaking} breaking, ${counts.notices} notices\n")
+    for item in result.changes {
+        let slot = if item.where.is_empty() { "-" } else { item.where.clone() }
+        out.push("  [${item.severity}] ${item.method} ${item.path} $slot ${item.code} - ${item.detail}\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct UsageDetail { kind: str, detail: str }
+
+@derive(std.Json)
+priv struct UsageFailure { schema: str, ok: bool, error: UsageDetail }
+
+priv fn usage(detail: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let response = UsageFailure { schema: REPORT_SCHEMA.clone(), ok: false, error: UsageDetail { kind: "usage", detail: detail.clone() } }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(response)}\n")?
+    2
+}
+
+priv struct Input { text: str, label: str }
+
+priv fn read(spec: str) -> Input needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if spec == "-" {
+        return Input { text: std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?, label: "<stdin>" }
+    }
+    Input { text: std.sys.Fs.read_text(spec)?, label: spec.clone() }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let specs: Vec<str> = []
+    let json = false
+    let indent: i64 = 2
+    let i: u64 = 0
+    let positional = false
+    while i < args.len() {
+        let flag = args[i]
+        if positional || flag == "-" || !flag.starts_with("-") {
+            specs.push(flag.clone())
+        } else if flag == "--" {
+            positional = true
+        } else if flag == "--help" || flag == "-h" {
+            std.sys.Stdio.write_out("Usage: bloodline-cli openapi-diff OLD NEW [--json] [--indent N]\nCheck a Bloodline OpenAPI build against the published contract.\nExit codes: 0 compatible, 1 breaking changes, 2 could not run.\n")?
+            return 0
+        } else if flag == "--json" {
+            json = true
+        } else if flag == "--indent" || flag.starts_with("--indent=") {
+            let value = if flag == "--indent" {
+                i += 1
+                if i >= args.len() { return usage("expected a value for --indent")? }
+                args[i].clone()
+            } else { flag[9..flag.len()].clone() }
+            let parsed: Option<i64> = try std.num.parse_i64(value)
+            let .Some(number) = parsed else { return usage("invalid integer '$value' for --indent")? }
+            indent = number
+        } else {
+            return usage("unknown argument '$flag'")?
+        }
+        i += 1
+    }
+    if specs.len() != 2 { return usage("OLD and NEW documents are required")? }
+    if specs[0] == "-" && specs[1] == "-" {
+        return usage("only one side may be '-' (stdin); pass the other document as a file")?
+    }
+    let old_input: Option<Input> = try read(specs[0])
+    let .Some(old) = old_input else { return usage("cannot read ${specs[0]}")? }
+    let new_input: Option<Input> = try read(specs[1])
+    let .Some(new) = new_input else { return usage("cannot read ${specs[1]}")? }
+    let parsed_old = try std.json.Value.parse(old.text)
+    let before = match parsed_old {
+        .Ok(value) => value
+        .Err(problem) => { return usage("cannot parse OLD (${old.label}): ${problem.format_in(old.text)}")? }
+    }
+    let parsed_new = try std.json.Value.parse(new.text)
+    let after = match parsed_new {
+        .Ok(value) => value
+        .Err(problem) => { return usage("cannot parse NEW (${new.label}): ${problem.format_in(new.text)}")? }
+    }
+    let result = report(before, after, old.label, new.label)
+    if json {
+        let raw = std.json.encode(result)
+        let value: Option<std.json.Value> = try std.json.Value.parse(raw)
+        let sorted = canonical(value ?? .Null)
+        let encoded = if indent > 0 {
+            std.json.encode_pretty_with(sorted, std.json.PrettyOptions { indent: indent.to_u64(), escape_non_ascii: true })
+        } else {
+            sorted.encode()
+        }
+        std.sys.Stdio.write_out("$encoded\n")?
+    } else {
+        std.sys.Stdio.write_out(render(result))?
+    }
+    if result.counts.errors > 0 { return 2 }
+    if result.counts.breaking > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } { run(std.os.args())? }
+}

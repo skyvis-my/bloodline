@@ -1,0 +1,175 @@
+namespace matrix_build
+
+pub enum Failure {
+    Invalid { message: str },
+}
+
+@derive(std.Json)
+priv struct Build {
+    name: str,
+    phase: str,
+    seconds: f64,
+    bytes: u64,
+    files: Vec<str>,
+    lines: u64,
+    source_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct Scaffold {
+    name: str,
+    r#round: u64,
+    seconds: f64,
+    files: u64,
+}
+
+priv fn command(program: str, args: Vec<str>, cwd: str, quiet: bool = false) needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = if quiet { .Null } else { .Inherit }
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 900000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail .Invalid { message: "$program failed in $cwd" }
+    }
+}
+
+priv fn write(fd: std.os.Fd, row: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$row\n"))?
+}
+
+priv fn clock_seconds(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1000000000.0
+}
+
+priv fn measures(root: str, dotnet: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failure } {
+    let log = std.sys.Fs.open(std.path.join(root, "builds.jsonl"), .CreateNew)?
+    defer { std.sys.Fs.close_quiet(move log) }
+    let matrix = std.sys.Fs.resolve(".")?
+    let repository = std.sys.Fs.resolve("../..")?
+    for name in ["blood", "jit", "aot"] {
+        let dir = std.path.join(root, "build-$name")
+        std.sys.Fs.create_dir(dir)?
+        let program = ""
+        let source = ""
+        let args: Vec<str> = []
+        if name == "blood" {
+            let archive = std.path.join(dir, "source.tar")
+            command("git", ["archive", "-o", archive.clone(), "842b244d92d763271e2c8b209a661bb34dd1515a", "bloodline", "sample", "plain", "workspace.blood", "package.lock"], repository)?
+            command("tar", ["-xf", archive.clone()], dir)?
+            std.sys.Fs.remove(archive)?
+            command("blood", ["pkg", "fetch"], dir)?
+            program = "blood"
+            args = ["build", "--release", "sample.comparison.main", "-o", "app"]
+            source = std.path.join(dir, "sample/comparison.blood")
+        } else {
+            for file in ["Public.csproj", "Program.cs"] {
+                std.sys.Fs.copy_file(std.path.join(matrix, "public/$file"), std.path.join(dir, file))?
+            }
+            let options: Vec<str> = ["-p:NuGetAudit=false"]
+            if name == "aot" {
+                options.push("-r")
+                options.push("osx-arm64")
+                options.push("-p:PublishAot=true")
+            }
+            let restore: Vec<str> = ["restore"]
+            for option in options { restore.push(option.clone()) }
+            command(dotnet, restore, dir)?
+            program = dotnet.clone()
+            args = ["publish", "-c", "Release", "--no-restore", "-o", "out"]
+            for option in options { args.push(option.clone()) }
+            source = std.path.join(dir, "Program.cs")
+        }
+        let original = std.sys.Fs.read_text(source)?
+        let lines: u64 = 0
+        for line in original.lines() {
+            if !line.trim().is_empty() { lines += 1 }
+        }
+        for phase in ["clean", "edit", "restore-source"] {
+            if phase == "edit" { std.sys.write_text(source, original.replace("Ada", "Eve"))? }
+            if phase == "restore-source" { std.sys.write_text(source, original)? }
+            let started = std.sys.Clock.now()
+            command(program, args, dir)?
+            let seconds = clock_seconds(started)
+            let bytes: u64 = 0
+            let files: Vec<str> = []
+            if name == "blood" {
+                bytes = std.sys.Fs.stat(std.path.join(dir, "app"))?.len
+                files.push("app")
+            } else {
+                let published = std.path.join(dir, "out")
+                for file in std.sys.Fs.list(published)? {
+                    if file.name.ends_with(".pdb") || file.kind != std.sys.FileKind.File { continue }
+                    bytes += std.sys.Fs.stat(std.path.join(published, file.name))?.len
+                    files.push(file.name.clone())
+                }
+                files.sort()
+            }
+            write(log, std.json.encode(Build { name: name.clone(), phase: phase.clone(), seconds, bytes, files, lines, source_bytes: original.len() }))?
+        }
+    }
+}
+
+priv fn count_files(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(root)? {
+        if entry.kind == std.sys.FileKind.Dir {
+            count += count_files(std.path.join(root, entry.name))?
+        } else if entry.kind == std.sys.FileKind.File {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn scaffold(output: str, dotnet: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let cli = std.sys.Fs.resolve("../../bloodline-cli")?
+    let log = std.sys.Fs.open(std.path.join(output, "scaffold.jsonl"), .CreateNew)?
+    defer { std.sys.Fs.close_quiet(move log) }
+    for trial in 0..4 {
+        let names: Vec<str> = if trial % 2 == 0 { ["dotnet", "blood"] } else { ["blood", "dotnet"] }
+        for name in names {
+            let scratch = std.r#test.TempDir.with_prefix("matrix-scaffold")?
+            defer { scratch.close() ?? () }
+            let dir = std.path.join(scratch.path(), "Demo")
+            let program = if name == "blood" { cli.clone() } else { dotnet.clone() }
+            let args: Vec<str> = if name == "blood" { ["new", dir.clone()] } else { ["new", "web", "--no-restore", "-o", dir.clone()] }
+            let started = std.sys.Clock.now()
+            command(program, args, ".", true)?
+            let seconds = clock_seconds(started)
+            let expected = if name == "blood" { "api/main.blood" } else { "Program.cs" }
+            if !std.sys.Fs.exists(std.path.join(dir, expected))? {
+                fail .Invalid { message: "$program did not create $expected" }
+            }
+            write(log, std.json.encode(Scaffold { name: name.clone(), r#round: trial, seconds, files: count_files(dir)? }))?
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, Failure } {
+    let dotnet = std.sys.Env.var("D") ?? "dotnet"
+    if args.len() == 1 && args[0] == "builds" {
+        let root = std.sys.Fs.resolve(std.sys.Env.var("B") ?? "")?
+        measures(root, dotnet)?
+    } else if args.len() == 2 && args[0] == "scaffold" {
+        scaffold(args[1], dotnet)?
+    } else {
+        fail .Invalid { message: "Usage: blood run build.blood -- builds|scaffold [OUTPUT], with B and D set" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Failure.Invalid { message } => { std.sys.Stdio.eprintln(message)
+                return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("${std.text.show(kind)} $path")
+                return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed build source")
+                return 1 }
+        }
+        0
+    }
+}

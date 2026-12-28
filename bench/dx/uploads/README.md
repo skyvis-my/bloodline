@@ -15,9 +15,9 @@ On 28 December 2026, three shuffled loopback rounds ran on an Apple M4 Pro with 
 
 Bloodline and [Blust 0.3.1](https://github.com/amragaey/blust/tree/18c4009b44c66e1880827f2dd3f7b24e55fa1c11) use Blood 0.0.25. The [lockfile](blust/package.lock) pins the source. Both used release builds. The Blust fixture imports Bloodline's multipart and header parser into an isolated namespace at build time because this revision has no equivalent multipart helper. Routing and response differences remain. The upload comparison cannot isolate framework overhead.
 
-The other apps are Elysia 2.0.0-rc.13 on Bun 1.5.0, Express, Fastify, Hono and Koa on Node 25.9.0, and Django, FastAPI, Flask, Litestar and Starlette on Python 3.13.18 with Uvicorn. See the [parent JS versions](../package.json), [adapters](package.json) and [Python lock](requirements.txt).
+The other apps are Elysia 2.0.0-rc.13 on Bun 1.5.0, Express, Fastify, Hono and Koa on Node 25.9.0, and Django, FastAPI, Flask, Litestar and Starlette on Python 3.13.18 with Uvicorn. See the [parent JS versions](../package.json) and [upload adapters](package.json).
 
-**Upload** — Each round starts a fresh process per configuration, verifies readiness, performs a 1 KiB warmup, then sends five ascending sizes over separate connections. One local Python client sends fixed-length multipart bodies in 64 KiB blocks with a repeated binary pattern. Except for the storage fixture, every transfer must return HTTP 200 and the exact decimal file length. The storage fixture checks a generated object key and its file. The [integration test](../../../tests/store.py) additionally checks exact bytes and cleanup on malformed data and disconnect. Reported time includes client and loopback work. MiB/s is payload divided by total time. Three samples per size support a median and range, not a tail latency estimate.
+**Upload** — Each round starts a fresh process per configuration, verifies readiness, performs a 1 KiB warmup, then sends five ascending sizes over separate connections. One local Python client sends fixed-length multipart bodies in 64 KiB blocks with a repeated binary pattern. Except for the storage fixture, every transfer must return HTTP 200 and the exact decimal file length. The storage fixture checks a generated object key and its file. The [integration test](../../../tests/integration/store.blood) additionally checks exact bytes and cleanup on malformed data and disconnect. Reported time includes client and loopback work. MiB/s is payload divided by total time. Three samples per size support a median and range, not a tail latency estimate.
 
 **Memory** — RSS is the median of each trial's highest observed process RSS during the last upload. Sampling starts before the request, repeats approximately every 2 ms and ends after completion. Earlier requests in the same process affect it. Short spikes can be missed. It excludes the load generator, separate processes and filesystem cache outside the server process. This is neither an allocation count nor a per-file memory delta.
 
@@ -27,27 +27,21 @@ The other apps are Elysia 2.0.0-rc.13 on Bun 1.5.0, Express, Fastify, Hono and K
 
 The depth test alternates binary order by round and shuffles depths identically within each pair. Both check a simulated member header and parameter 42. The [preflight records](nesting-results/checks.jsonl) require 200 with body `ok` or 403 without a role. Bloodline composes nested features with one inherited guard. Blust mounts a reusable router at each full prefix and checks the role inside its handler. This measures matched path depth with one authorization decision. It does not time ten independent middleware calls. The [chain experiment](../chains/README.md) covers those. Reported p50 and p99 are medians of the three wrk percentiles. Short trials, shared-host load, runtime warmup and differences in HTTP headers limit precision.
 
-## Reproduce
+## Run the current suite
 
-Use Blood 0.0.25 on PATH, wrk, npm, Node, Bun and uv. The macOS arm64 0.0.25 release archive used here had SHA-256 `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`. Run from the repository root with unused loopback ports 18490–18494 and 18501–18510.
+Use Blood 0.0.25, wrk, npm, Node and Bun. Run from the repository root with unused loopback ports 18490–18494 and 18501–18510. Polka, tinyhttp, itty-router, h3 and Hapi replace the five Python applications in the historical measurements. The Blood client sends the same fixed-length multipart fixture and samples process RSS with `ps` at the beginning and end of each request and at 50 ms intervals during longer transfers.
 
 ```sh
-blood pkg fetch
-(cd bench/dx/uploads/blust && blood pkg fetch)
+(cd bench/dx && npm ci --ignore-scripts)
+(cd bench/dx/uploads && npm ci --ignore-scripts)
 sh bench/dx/uploads/build.sh
-python3 -B tests/files.py bin/files bin/stream-files
-python3 -B tests/store.py bin/store-files
-cd bench/dx
-npm ci --ignore-scripts
-cd uploads
-npm ci --ignore-scripts
-uv venv -p 3.13 .venv
-uv pip sync requirements.txt
 dest=$(mktemp -d)
-.venv/bin/python run.py "$dest/check" --check
-python3 nesting.py ../../../bin/nested ../../../bin/blust-nested "$dest/nesting"
-.venv/bin/python run.py "$dest/results"
-.venv/bin/python report.py "$dest/results" "$dest/nesting"
+sh bench/dx/bench.sh uploads "$dest/check" --check
+sh bench/dx/bench.sh nesting "$dest/nesting"
+sh bench/dx/bench.sh uploads "$dest/results"
+sh bench/dx/bench.sh report uploads "$dest/results" "$dest/nesting"
 ```
 
-The harness requires new output directories. Run `python3 report.py results nesting-results` here to validate and regenerate the checked-in tables without starting any listeners.
+The harness requires new output directories. Validate and regenerate the historical tables with `sh bench/dx/bench.sh report uploads bench/dx/uploads/results bench/dx/uploads/nesting-results`.
+
+For concurrent streaming, build `sample.concurrent.main` and run `sh bench/dx/bench.sh pool new-pool bin/concurrent --clients 16 --mib 100 --trials 3`. The native client records half-closed uploads, readiness and recovery, an overlap probe, per-client outcomes and sampled process RSS.

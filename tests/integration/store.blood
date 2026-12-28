@@ -1,0 +1,104 @@
+namespace integration.store
+
+priv const PORT: u16 = 18494
+priv const HEADERS: str = "Content-Type: multipart/form-data; boundary=bloodline-files-fixture-28\r\nX-Demo-Role: member\r\n"
+
+priv fn object_key(key: str) -> bool {
+    if key.len() != 32 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn disconnect(data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = integration.wire.dial(PORT)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, integration.wire.head(PORT, "POST", "/upload", HEADERS, data.len()))?
+    std.sys.Net.send(fd, data[0..100000])?
+}
+
+priv fn exercise(work: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, integration.wire.Failure } {
+    let folder = std.path.join(work, "objects")
+    // The guard must answer before the client sends any file bytes.
+    let fd = integration.wire.dial(PORT)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, integration.wire.head(PORT, "POST", "/upload", integration.files.MULTIPART, 1024))?
+    let denied = integration.wire.read(fd, 2000000000)?
+    integration.wire.status(denied, 403, "anonymous upload")?
+    integration.wire.require(!std.sys.Fs.exists(folder)?, "anonymous upload created the object directory")?
+
+    let payload = integration.files.content(1024 * 1024)
+    let boundary = integration.files.BOUNDARY
+    payload.push_str("\r\n--${boundary}X!")
+    let data = integration.files.frame(payload.view_of(), "file", "client.bin")
+    let uploaded = integration.wire.request(PORT, "POST", "/upload", HEADERS, data.view_of())?
+    integration.wire.status(uploaded, 200, "member upload")?
+    let key = uploaded.body
+    integration.wire.require(object_key(key), "invalid object key $key")?
+    let stored = std.path.join(folder, key)
+    let bytes = std.sys.Fs.read(stored)?
+    integration.wire.require(std.bytes.eq(bytes, payload.view_of()), "stored object differs from upload")?
+    let file_meta = std.sys.Fs.lstat(stored)?
+    let dir_meta = std.sys.Fs.lstat(folder)?
+    integration.wire.require((file_meta.mode & 511) == 384, "stored object permissions differ from 0600")?
+    integration.wire.require((dir_meta.mode & 63) == 0, "object directory grants access to group or other users")?
+
+    let broken = integration.wire.request(PORT, "POST", "/upload", HEADERS, data.view_of()[0..data.len() - 5])?
+    integration.wire.status(broken, 422, "malformed authorized upload")?
+    disconnect(data.view_of())?
+    let health = integration.wire.request(PORT, "GET", "/health")?
+    integration.wire.status(health, 200, "health after disconnect")?
+    integration.wire.require(health.body == "ready", "fixture was not ready after disconnect")?
+    let entries = std.sys.Fs.list(folder)?
+    integration.wire.require(entries.len() == 1 && entries[0].name == key, "invalid upload or disconnect left an object")?
+}
+
+priv fn run(binary: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let work = std.r#test.TempDir.with_prefix("bloodline-storage")?
+        defer { std.r#test.TempDir.close_quiet(move work) }
+        let log = work.join("server.log")?
+        let child = integration.wire.launch(binary, PORT, log, work.path())?
+        defer { std.sys.IoChild.abort(move child) }
+        try {
+            integration.wire.ready(mut child, PORT, 10)?
+            exercise(work.path())?
+        } catch {
+            integration.wire.Failure { message } => {
+                integration.wire.report("storage", message, log)
+                return 1
+            }
+            std.sys.IoError { kind, path } => {
+                integration.wire.report("storage", "${kind.message()} $path", log)
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("private upload, byte equality, malformed input and disconnect cleanup passed\n"))?
+        0
+    } catch {
+        integration.wire.Failure { message } => {
+            integration.wire.report("storage", message)
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            integration.wire.report("storage", "${kind.message()} $path")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: blood run integration.store.main -- ABSOLUTE_BINARY")
+            return 2
+        }
+        run(args[0])
+    }
+}

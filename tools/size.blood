@@ -1,0 +1,430 @@
+// Build and measure a release artifact, optionally gating it against a byte budget.
+priv const SCHEMA: str = "bloodline-size/1"
+priv const KNOWN_ADDONS: [str; 8] = ["cache", "compression", "observability", "proxy", "receipts", "sensitive", "webhooks", "weighted-quota"]
+
+priv struct Problem {
+    message: str,
+    hint: str = "",
+}
+
+priv struct Options {
+    entry: str = "",
+    binary: str = "",
+    workspace: str = ".",
+    blood: str = "",
+    max_bytes: Option<u64> = .None,
+    json: bool = false,
+    indent: u64 = 2,
+    help: bool = false,
+}
+
+@derive(std.Json)
+priv struct Artifact { path: str, bytes: u64, sha256: str }
+
+@derive(std.Json)
+priv struct Toolchain { active: str, pinned: str, matches: bool, reported: str }
+
+@derive(std.Json)
+priv struct Addons { installed: Vec<str>, disabled: Vec<str>, incomplete: Vec<str>, unattributed: Vec<str> }
+
+@derive(std.Json)
+priv struct Threshold { max_bytes: Option<u64>, status: str, over_bytes: u64, used_percent: Option<f64> }
+
+@derive(std.Json)
+priv struct Build { command: Vec<str>, seconds: f64, kept: bool }
+
+@derive(std.Json)
+priv struct Report {
+    schema: str,
+    ok: bool,
+    workspace: str,
+    entry: str,
+    release: bool,
+    binary: Artifact,
+    toolchain: Toolchain,
+    addons: Addons,
+    threshold: Threshold,
+    build: Build,
+}
+
+@derive(std.Json)
+priv struct Failure {
+    schema: str,
+    ok: bool,
+    error: str,
+    @std.Json(omit_empty)
+    hint: str,
+}
+
+priv fn options(args: Vec<str>, mut opts: Options) fails { Problem } {
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--json" {
+            opts.json = true
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+            continue
+        }
+        let split = arg.find("=") ?? arg.len()
+        let name = arg[0..split]
+        if name != "--entry" && name != "--binary" && name != "--max-bytes" && name != "--indent" && name != "--workspace" && name != "--blood" {
+            fail Problem { message: "unexpected argument $arg" }
+        }
+        let value = if split < arg.len() {
+            arg[split + 1..arg.len()].clone()
+        } else {
+            if index == args.len() || args[index].starts_with("--") {
+                fail Problem { message: "$name requires a value" }
+            }
+            let next = args[index].clone()
+            index += 1
+            move next
+        }
+        match name {
+            "--entry" => { opts.entry = move value }
+            "--binary" => { opts.binary = move value }
+            "--workspace" => { opts.workspace = move value }
+            "--blood" => { opts.blood = move value }
+            "--max-bytes" => {
+                if value.starts_with("-") {
+                    fail Problem { message: "--max-bytes must not be negative" }
+                }
+                opts.max_bytes = .Some(std.num.parse_u64(value) catch {
+                    std.Malformed { .. } => fail Problem { message: "--max-bytes requires an integer" },
+                    std.Overflow { .. } => fail Problem { message: "--max-bytes is too large" },
+                })
+            }
+            "--indent" => {
+                let indent = std.num.parse_i64(value) ?? fail Problem { message: "--indent requires an integer" }
+                opts.indent = std.num.max(indent, 0).to_u64()
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .File
+}
+
+priv fn discover(start: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let folder = std.sys.Fs.resolve(start) ?? start.clone()
+    let current = folder.clone()
+    loop {
+        if is_file("$current/workspace.blood") { return move current }
+        current = std.path.parent(current) catch { NotFound { .. } => break }
+    }
+    fail Problem { message: "no workspace.blood at or above $folder", hint: "Run this from a Blood workspace, or pass --workspace." }
+}
+
+priv fn manifest(path: str, label: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot read $label $path: $kind" },
+        std.Malformed { .. } => fail Problem { message: "cannot read $label $path: invalid UTF-8" },
+    }
+}
+
+priv fn field(body: str, key: str) -> str {
+    let at = body.find("$key:") ?? return ""
+    body[at + key.len() + 1..body.len()].trim()
+}
+
+priv fn quoted(value: str) -> str {
+    if !value.starts_with("\"") { return "" }
+    let end = value.find_from("\"", 1) ?? return ""
+    value[1..end].clone()
+}
+
+priv fn entry_of(body: str, root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let members = field(body, "members")
+    if members.starts_with("[") {
+        let end = members.find("]") ?? members.len()
+        let parts = members[1..end].clone().split("\"")
+        let index: u64 = 1
+        while index + 1 < parts.len() {
+            let member = parts[index]
+            if member != "bloodline" {
+                let file = "$root/$member/package.blood"
+                if is_file(file) {
+                    let entry = quoted(field(manifest(file, "package")?, "entry"))
+                    if !entry.is_empty() { return move entry }
+                }
+            }
+            index += 2
+        }
+    }
+    "api.main"
+}
+
+priv fn addons_of(root: str) -> Addons needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$root/addons") ?? [] {
+        if entry.kind == .Dir { names.push(entry.name.clone()) }
+    }
+    if names.is_empty() {
+        for name in KNOWN_ADDONS { names.push(name.clone()) }
+    }
+    names.sort()
+    let addons = Addons { installed: [], disabled: [], incomplete: [], unattributed: [] }
+    let expected = Set.new<str>()
+    let library = "$root/bloodline"
+    for name in names {
+        let stem = "addon_${name.replace("-", "_")}"
+        let source = "$stem.blood"
+        let tests = "${stem}_tests.blood"
+        let has_source = is_file("$library/$source")
+        let has_tests = is_file("$library/$tests")
+        if has_source && has_tests {
+            addons.installed.push(name.clone())
+        } else if has_source || has_tests {
+            addons.incomplete.push(name.clone())
+        } else {
+            addons.disabled.push(name.clone())
+        }
+        if has_source || has_tests {
+            let _ = expected.insert(move source)
+            let _ = expected.insert(move tests)
+        }
+    }
+    for entry in std.sys.Fs.list(library) ?? [] {
+        if entry.name.starts_with("addon_") && entry.name.ends_with(".blood") && !expected.contains(entry.name) {
+            addons.unattributed.push(entry.name.clone())
+        }
+    }
+    addons.unattributed.sort()
+    move addons
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn version(line: str) -> str {
+    let cursor: u64 = 0
+    while cursor < line.len() {
+        let start = cursor
+        if digit(line.byte(cursor)) {
+            let groups: u64 = 0
+            while groups < 3 {
+                if cursor == line.len() || !digit(line.byte(cursor)) { break }
+                while cursor < line.len() && digit(line.byte(cursor)) { cursor += 1 }
+                groups += 1
+                if groups == 3 { return line[start..cursor].clone() }
+                if cursor == line.len() || line.byte(cursor) != '.' { break }
+                cursor += 1
+            }
+        }
+        if cursor == start { cursor += 1 }
+    }
+    ""
+}
+
+priv fn first_line(s: str) -> str {
+    let clean = s.trim()
+    let end = clean.find("\n") ?? clean.len()
+    clean[0..end].clone()
+}
+
+priv fn probe(blood: str, pinned: str) -> Toolchain needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.command(blood)
+    std.sys.arg(mut command, "--version")
+    let result = std.sys.run_bytes(command, 1_048_576) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$blood could not run: $kind" },
+    }
+    if result.spawn is .Some(error) { fail Problem { message: "$blood could not run: ${error.kind}" } }
+    let raw = if result.stdout.is_empty() { result.stderr } else { result.stdout }
+    let head = first_line(std.text.from_utf8(raw) ?? "")
+    let active = version(head)
+    if result.status != (.Code { code: 0 }) || active.is_empty() {
+        fail Problem { message: "$blood --version reported no toolchain version", hint: "Pass --blood with a working compiler, or install the pinned toolchain." }
+    }
+    Toolchain { active: active.clone(), pinned: pinned.clone(), matches: pinned.is_empty() || active == pinned, reported: move head }
+}
+
+priv fn status_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn compile(blood: str, entry: str, target: str, root: str, kept: bool) -> Build needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let argv: Vec<str> = [blood.clone(), "build", entry.clone(), "--release", "-o", target.clone()]
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    std.sys.in_dir(mut command, root)
+    let started = std.sys.Clock.now()
+    let result = std.sys.run_bytes(command, 16_777_216) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$blood could not run: $kind" },
+    }
+    let seconds = std.f64.round_ties_even((std.sys.Clock.now() - started).to_f64() / 1_000_000.0) / 1000.0
+    if result.spawn is .Some(error) {
+        fail Problem { message: "$blood could not run: ${error.kind}", hint: "Install Blood or pass --blood with the compiler to use." }
+    }
+    if result.status != (.Code { code: 0 }) {
+        let errors = (std.text.from_utf8(result.stderr) ?? "").trim()
+        let output = (std.text.from_utf8(result.stdout) ?? "").trim()
+        let selected = if !errors.is_empty() { errors } else if !output.is_empty() { output } else { "no output" }
+        let lines = selected.lines()
+        let tail = lines[lines.len() - 1]
+        fail Problem {
+            message: "blood build $entry failed with status ${status_code(result.status)}: $tail",
+            hint: "Re-run `${std.text.join(argv, " ")}` in $root for the full compiler report.",
+        }
+    }
+    if !is_file(target) {
+        fail Problem { message: "blood build $entry reported success but wrote no artifact" }
+    }
+    Build { command: move argv, seconds, kept }
+}
+
+priv fn measure(target: str, root: str) -> Artifact needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !is_file(target) { fail Problem { message: "$target is not a regular file" } }
+    let file = std.sys.Fs.open(target, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let stat = std.sys.Fs.stat_fd(file)?
+    if stat.kind != .File { fail Problem { message: "$target is not a regular file" } }
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let count = std.sys.Fs.read_at(file, offset, 1_048_576, mut chunk)?
+        if count == 0 { break }
+        hash.update(chunk.view_of())
+        chunk.clear()
+        offset += count
+    }
+    let resolved = std.sys.Fs.resolve(target)?
+    let relative = std.path.relative(root, resolved)
+    let path = if relative == ".." || relative.starts_with("../") { target.clone() } else { move relative }
+    Artifact { path: move path, bytes: stat.len, sha256: std.enc.hex_32(hash.finish()) }
+}
+
+priv fn gate(total: u64, limit: Option<u64>) -> Threshold {
+    let .Some(max_bytes) = limit else {
+        return Threshold { max_bytes: .None, status: "unset", over_bytes: 0, used_percent: .None }
+    }
+    let over_bytes = if total > max_bytes { total - max_bytes } else { 0 }
+    let used_percent: Option<f64> = if max_bytes == 0 { .None } else { .Some(std.f64.round_ties_even(total.to_f64() * 10_000.0 / max_bytes.to_f64()) / 100.0) }
+    Threshold { max_bytes: .Some(max_bytes), status: if over_bytes > 0 { "fail" } else { "pass" }, over_bytes, used_percent }
+}
+
+priv fn run(opts: Options) -> Report needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let blood = if opts.blood.is_empty() {
+        std.sys.which("blood", .AllowScripts) ?? fail Problem { message: "blood is not on PATH", hint: "Install the pinned toolchain or pass --blood." }
+    } else { opts.blood.clone() }
+    let root = discover(opts.workspace)?
+    let body = manifest("$root/workspace.blood", "workspace")?
+    let entry = if opts.entry.is_empty() { entry_of(body, root)? } else { opts.entry.clone() }
+    let chain = probe(blood, quoted(field(body, "toolchain")))?
+    let addons = addons_of(root)
+    let kept = !opts.binary.is_empty()
+    let result = if kept {
+        let target = std.path.join(root, opts.binary)
+        let folder = std.path.parent(target) ?? "."
+        let stat = std.sys.Fs.lstat(folder) catch {
+            std.sys.IoError { .. } => fail Problem { message: "cannot write the artifact into $folder", hint: "Create the directory first, or omit --binary to use a temp dir." }
+        }
+        if stat.kind != .Dir {
+            fail Problem { message: "cannot write the artifact into $folder", hint: "Create the directory first, or omit --binary to use a temp dir." }
+        }
+        let build = compile(blood, entry, target, root, true)?
+        (measure(target, root)?, move build)
+    } else {
+        let scratch = std.r#test.TempDir.with_prefix("bloodline-size-")?
+        defer { std.r#test.TempDir.close_quiet(move scratch) }
+        let target = "${scratch.path()}/release"
+        let build = compile(blood, entry, target, root, false)?
+        (measure(target, root)?, move build)
+    }
+    let (binary, build) = move result
+    let threshold = gate(binary.bytes, opts.max_bytes)
+    Report { schema: SCHEMA, ok: threshold.status != "fail", workspace: std.path.relative(std.sys.Fs.resolve(".")?, root), entry: move entry,
+        release: true, binary: move binary, toolchain: move chain, addons: move addons, threshold: move threshold, build: move build }
+}
+
+priv fn human_size(total: u64) -> str {
+    let scales: [(u64, str); 3] = [(1073741824, "GiB"), (1048576, "MiB"), (1024, "KiB")]
+    for pair in scales {
+        let (scale, unit): (u64, str) = pair
+        if total >= scale { return "${std.text.fmt_f64_fixed(total.to_f64() / scale.to_f64(), 2)} $unit" }
+    }
+    "$total B"
+}
+
+priv fn render(doc: Report) -> str {
+    let binary = doc.binary
+    let chain = doc.toolchain
+    let addons = doc.addons
+    let limit = doc.threshold
+    let mismatch = if chain.matches { "" } else { ", mismatch" }
+    let pinned = if chain.pinned.is_empty() { "" } else { "  (workspace pins ${chain.pinned}$mismatch)" }
+    let installed = if addons.installed.is_empty() { "none" } else { std.text.join(addons.installed, ", ") }
+    let kept = if doc.build.kept { "kept" } else { "temp, removed" }
+    let rows: Vec<str> = [
+        "bloodline-size  ${doc.entry}  release",
+        "  workspace  ${doc.workspace}",
+        "  binary     ${binary.path}",
+        "  bytes      ${binary.bytes}  (${human_size(binary.bytes)})",
+        "  sha256     ${binary.sha256}",
+        "  toolchain  ${chain.active}$pinned",
+        "  addons     $installed",
+        "  build      ${doc.build.seconds}s  $kept",
+    ]
+    if !addons.incomplete.is_empty() || !addons.unattributed.is_empty() {
+        let partial = addons.incomplete.clone()
+        for name in addons.unattributed { partial.push(name.clone()) }
+        rows.push("  warning    partial add-ons ${std.text.join(partial, ", ")}")
+    }
+    if limit.max_bytes is .Some(max_bytes) {
+        let status = if limit.status == "fail" { "FAIL" } else { "PASS" }
+        let used = if limit.used_percent is .Some(percent) { "$percent" } else { "None" }
+        let overage = if limit.over_bytes > 0 { "  over by ${limit.over_bytes}" } else { "" }
+        rows.push("  threshold  $max_bytes bytes  $status  used $used%$overage")
+    } else {
+        rows.push("  threshold  no budget given")
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn encode<T: std.Json>(doc: T, indent: u64) -> str {
+    if indent == 0 { return std.json.encode(doc) }
+    std.json.encode_pretty_with(doc, std.json.PrettyOptions { indent })
+}
+
+priv fn failure(problem: Problem, opts: Options) -> u8 needs { std.sys.Stdio } {
+    if opts.json {
+        emit(encode(Failure { schema: SCHEMA, ok: false, error: problem.message.clone(), hint: problem.hint.clone() }, opts.indent))
+    } else {
+        std.sys.Stdio.eprintln("size: ${problem.message}")
+        if !problem.hint.is_empty() { std.sys.Stdio.eprintln("size: ${problem.hint}") }
+    }
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = Options { blood: std.sys.Env.var("BLOODLINE_BLOOD") ?? "", json: args.contains("--json") }
+        options(args, mut opts) catch { Problem { message, hint } => return failure(Problem { message: move message, hint: move hint }, opts) }
+        if opts.help {
+            emit("Usage: bloodline-cli size [--entry ENTRY] [--binary PATH] [--max-bytes N] [--json] [--indent N] [--workspace DIR] [--blood PATH]\nBuild and measure a release binary. Exit 0 within budget, 1 over budget, 2 if the command could not run.")
+            return 0
+        }
+        let doc = run(opts) catch {
+            Problem { message, hint } => return failure(Problem { message: move message, hint: move hint }, opts),
+            std.sys.IoError { kind, path } => return failure(Problem { message: "$path: $kind" }, opts),
+        }
+        if opts.json { emit(encode(doc, opts.indent)) }
+        else { emit(render(doc)) }
+        if doc.ok { 0 } else { 1 }
+    }
+}

@@ -6,14 +6,15 @@ mib=${CATALOG_MEMORY_MIB:-32}
 limit=${CATALOG_MAX_CONNECTIONS:-auto}
 if [ "$limit" = auto ]; then limit=$((mib * 16)); fi
 compose() { docker compose -p "catalog-test-$$" -f deploy/compose.yaml "$@"; }
-trap 'compose down --timeout 6' EXIT
+probe="bloodline-catalog-probe:$$"
+trap 'compose down --timeout 6; docker image rm "$probe" >/dev/null 2>&1 || :' EXIT
+docker build --target probe -f deploy/Catalog.Dockerfile -t "$probe" .
 compose up --no-build -d
 cid=$(compose ps -q catalog)
 test "$(docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' "$cid")" = "65532:65532 true $((mib * 1048576)) 16"
-docker run --rm -i --ulimit nofile=8448:8448 --network "container:$cid" --cap-drop ALL --read-only \
+docker run --rm --ulimit nofile=8448:8448 --network "container:$cid" --cap-drop ALL --read-only \
     --user 65532:65532 --security-opt no-new-privileges \
-    python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e \
-    python -B - 18670 "$limit" <tests/catalog_limits.py
+    "$probe" 18670 "$limit"
 test "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$cid")" = "true false 0"
 # Local cgroup v2 hosts expose the peak including socket memory. Remote
 # Docker engines and Docker Desktop may not expose it to this client.

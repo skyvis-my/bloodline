@@ -1,0 +1,330 @@
+namespace bench_harness.run
+
+priv struct MatrixRun {
+    out: str,
+    build: str,
+    dotnet: str,
+    check: bool,
+}
+
+priv struct MatrixJob {
+    mode: str,
+    c: Case,
+    port: u16,
+    connections: u64 = 32,
+    seconds: u64 = 4,
+    trial: u64 = 0,
+    catalog: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct MatrixLoad {
+    raw: str,
+    samples: Vec<Vec<f64>>,
+    requests: u64,
+    rate: f64,
+    cpu_s_per_million: f64,
+    p99_ms: f64,
+    errors: bool,
+}
+
+@derive(std.Json)
+priv struct MatrixCell {
+    engine: str,
+    mode: str,
+    path: str,
+    port: u16,
+    c: u64,
+    seconds: u64,
+    r#round: u64,
+    loadavg: Vec<f64>,
+    ready_ms: f64,
+    warm: MatrixLoad,
+    raw: str,
+    samples: Vec<Vec<f64>>,
+    requests: u64,
+    rate: f64,
+    cpu_s_per_million: f64,
+    p99_ms: f64,
+    errors: bool,
+}
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail .Invalid { message: message.clone() } }
+}
+
+priv fn matrix_server(build: str, dotnet: str, engine: str, job: MatrixJob, db: str) -> Server {
+    let mode = job.mode
+    let cmd: Vec<str> = []
+    if mode == "public" {
+        if engine == "blood" {
+            cmd.push(std.path.join(build, "build-blood/app"))
+        } else if engine == "jit" {
+            cmd.push(dotnet.clone())
+            cmd.push(std.path.join(build, "build-jit/out/Public.dll"))
+        } else {
+            cmd.push(std.path.join(build, "build-aot/out/Public"))
+        }
+    } else if engine != "blood" {
+        if engine == "jit" {
+            cmd.push(dotnet.clone())
+            cmd.push(std.path.join(build, "jit/More.dll"))
+        } else {
+            cmd.push(std.path.join(build, "aot/More"))
+        }
+        cmd.push(mode.clone())
+    } else if (std.num.parse_u64(mode) ?? 10001) <= 10000 {
+        cmd.push(std.path.join(build, "extra"))
+        cmd.push(mode.clone())
+    } else {
+        cmd.push(std.path.join(build, mode))
+    }
+    if db != "" {
+        let args: Vec<str> = ["MATRIX_DB=$db"]
+        for arg in cmd { args.push(arg.clone()) }
+        return Server { name: engine.clone(), port: job.port, program: "env", args: move args }
+    }
+    Server { name: engine.clone(), port: job.port, program: cmd[0].clone(), args: cmd.slice(1, cmd.len()) }
+}
+
+priv fn matrix_start(server: Server, destination: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Net, std.sys.Process } fails { Failure, std.sys.IoError } {
+    require(!occupation(server.port), "Port ${server.port} is busy")?
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = destination.clone()
+    options.stderr = .MergeStdout
+    std.sys.spawn_io(process(server.program, server.args), options)?
+}
+
+priv fn matrix_load(server: Server, job: MatrixJob, pid: u32, seconds: u64) -> MatrixLoad needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let first = ps(pid, "rss=")?
+    let first_cpu = cpu(pid)?
+    let wrk = measure(server, job.c, pid, Job { server: 0, route: 0, connections: job.connections }, job.trial, seconds, 2, true, 1000)?
+    let last = ps(pid, "rss=")?
+    let last_cpu = cpu(pid)?
+    let samples: Vec<Vec<f64>> = [[std.num.parse_f64(first)?, first_cpu]]
+    for i in 0..wrk.rss_kib.len() {
+        samples.push([wrk.rss_kib[i].to_f64(), wrk.cpu_pct[i]])
+    }
+    samples.push([std.num.parse_f64(last)?, last_cpu])
+    let request_end = wrk.raw.find(" requests in")?
+    let prefix = wrk.raw[0..request_end].clone().trim().lines()
+    let requests = std.num.parse_u64(prefix[prefix.len() - 1].trim())?
+    require(requests > 0, "wrk recorded no responses")?
+    let rate_start = wrk.raw.find("Requests/sec:")? + 13
+    let rate = std.num.parse_f64(wrk.raw[rate_start..wrk.raw.len()].clone().trim().lines()[0])?
+    let tail_start = wrk.raw.find(" 99%")? + 4
+    let tail = wrk.raw[tail_start..wrk.raw.len()].clone().trim().lines()[0].trim()
+    let unit = if tail.ends_with("us") { "us" } else if tail.ends_with("ms") { "ms" } else { "s" }
+    let factor = if unit == "us" { 0.001 } else if unit == "ms" { 1.0 } else { 1000.0 }
+    MatrixLoad {
+        samples, requests, rate, cpu_s_per_million: (last_cpu - first_cpu) * 1000000.0 / requests.to_f64(),
+        p99_ms: std.num.parse_f64(tail[0..tail.len() - unit.len()])? * factor,
+        errors: wrk.raw.contains("Socket errors") || wrk.raw.contains("Non-2xx"),
+        raw: wrk.raw,
+    }
+}
+
+priv fn sqlite(path: str, statement: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let result = std.sys.Process.run_status(process("sqlite3", [path.clone(), statement.clone()], 5000000000))?
+    require(result.status == (std.sys.Exit.Code { code: 0 }), result.stderr)?
+    result.stdout.trim()
+}
+
+priv fn quoted(revision: u64) -> str {
+    "\"$revision\""
+}
+
+priv fn approval_case(key: str, revision: u64, role: str = "member", path: str = "/api/deals/7", status: u64 = 200, note: str = "ok") -> Case {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-demo-role", role.clone())
+    headers.insert("If-Match", quoted(revision))
+    headers.insert("Idempotency-Key", key.clone())
+    let body = "{\"action\":\"approve\",\"data\":{\"note\":\"$note\"}}"
+    let expected = "{\"revision\":${revision + 1}}"
+    Case {
+        path: path.clone(), headers, status, expected, body: .Some(body), skip_body: status != 200, comparison: true,
+        load_script: "bench/net11-matrix/replay.lua",
+    }
+}
+
+priv fn assert_header(res: Response, key: str, value: str, context: str) fails { Failure } {
+    require(header(res.headers, key) == .Some(value.clone()), "$context has unexpected $key")?
+}
+
+priv fn matrix_probe(out: str, server: Server, job: MatrixJob, first: Response) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    if job.catalog > 0 {
+        let _ = checked(out, server, Case { path: "/catalog/0", expected: "ok", net: true, comparison: true })?
+        let _ = checked(out, server, Case { path: "/catalog/${job.catalog}", skip_body: true, status: 404, comparison: true })?
+    }
+    if job.mode == "dx" || job.mode == "logged" || job.mode == "traced" {
+        let _ = checked(out, server, net_requests(2)[1])?
+    }
+    if job.mode == "business" {
+        assert_header(first, "etag:", quoted(2), "Approval")?
+        let _ = checked(out, server, approval_case("seed", 1, "guest", "/api/deals/7", 403))?
+        let _ = checked(out, server, approval_case("seed", 1, "member", "/api/deals/8", 403))?
+        let alias = checked(out, server, approval_case("seed", 1, "member", "/v1/deals/7"))?
+        assert_header(alias, "idempotent-replayed:", "true", "Approval alias")?
+        let _ = checked(out, server, approval_case("seed", 1, "member", "/api/deals/7", 409, "changed"))?
+        let _ = checked(out, server, approval_case("stale", 1, "member", "/api/deals/7", 412))?
+        let _ = checked(out, server, approval_case("bad", 2, "member", "/api/deals/7", 422, ""))?
+    }
+    if job.mode == "database" {
+        let n = std.num.parse_u64(first.body)?
+        require(n > 0, "SQLite returned no increment")?
+        return n
+    }
+    0
+}
+
+priv fn matrix_ready(out: str, server: Server, job: MatrixJob, started: u64, mut child: std.sys.IoChild) -> (Response, f64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    while child.try_wait()?.is_none() && std.sys.Clock.now() - started < 25000000000 {
+        if request(out, server, job.c)? is .Some(first) {
+            let ready = (std.sys.Clock.now() - started).to_f64() / 1000000.0
+            return (move first, ready)
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail .Invalid { message: "Matrix launch failed for ${server.name} ${job.mode}" }
+}
+
+priv fn matrix_telemetry(out: str, server: Server, job: MatrixJob) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    let destination = std.path.join(out, "${server.name}-${job.mode}-${job.trial}-validation.log")
+    {
+        let started = std.sys.Clock.now()
+        let child = matrix_start(server, .File { path: destination.clone() })?
+        defer { stop_server(move child) }
+        let (first, _) = matrix_ready(out, server, job, started, mut child)?
+        let _ = matrix_probe(out, server, job, first)?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let trace = ""
+    let spans: Vec<str> = []
+    let records = std.sys.Fs.read_text(destination)?.lines()
+    for line in records {
+        if line.trim().is_empty() { continue }
+        let bytes = std.bytes.of_str(line)
+        let event = std.json.Cursor.new(bytes)
+        if event.opt_u64("status")? == .Some(200u64) {
+            trace = event.field("trace_id")?.as_str()?
+        }
+        if event.get_field("resourceSpans")? is .Some(resources) {
+            let span = resources.index(0)?.field("scopeSpans")?.index(0)?.field("spans")?.index(0)?
+            spans.push(span.field("traceId")?.as_str()?)
+        }
+    }
+    require(trace.len() == 32 && (job.mode != "traced" || spans.contains(trace)), "${server.name} emitted invalid ${job.mode} telemetry")?
+}
+
+priv fn matrix_workflow(out: str, server: Server, job: MatrixJob) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let started = std.sys.Clock.now()
+    let child = matrix_start(server, .Null)?
+    defer { stop_server(move child) }
+    let (first, _) = matrix_ready(out, server, job, started, mut child)?
+    let _ = matrix_probe(out, server, job, first)?
+    let times: Vec<f64> = []
+    for revision in 2..302 {
+        let start = std.sys.Clock.now()
+        let response = checked(out, server, approval_case("$revision", revision))?
+        times.push((std.sys.Clock.now() - start).to_f64() / 1000000.0)
+        assert_header(response, "etag:", quoted(revision + 1), "Fresh approval")?
+        require(header(response.headers, "idempotent-replayed:").is_none(), "Fresh approval was replayed")?
+    }
+    let replay = checked(out, server, approval_case("301", 301))?
+    assert_header(replay, "idempotent-replayed:", "true", "Final approval replay")?
+    std.sys.write_text(std.path.join(out, "workflow-${server.name}-0.txt"), "${std.json.encode(times)}\n")?
+}
+
+priv fn matrix_trial(run: MatrixRun, engine: str, job: MatrixJob) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad, NotFound } {
+    let out = run.out
+    let destination = if job.mode == "public" && job.seconds < 60 { std.path.join(out, "public") } else { std.path.join(out, "extra") }
+    let leaf = job.c.path[1..job.c.path.len()].clone()
+    let label = "${job.mode}-${leaf.replace("/", "_")}-${job.connections}-${job.seconds}-${job.trial}-$engine"
+    let temporary = std.r#test.TempDir.with_prefix("matrix-cell")?
+    defer { temporary.close() ?? () }
+    let db = if job.mode == "database" { std.path.join(temporary.path(), "matrix.sqlite") } else { "" }
+    if db != "" {
+        let _ = sqlite(db, "PRAGMA journal_mode=WAL; CREATE TABLE counter(n INTEGER NOT NULL); INSERT INTO counter VALUES (0);")?
+    }
+    let server = matrix_server(run.build, run.dotnet, engine, job, db)
+    if job.mode == "logged" || job.mode == "traced" {
+        matrix_telemetry(destination, server, job)?
+    }
+    let loadavg = load_average()?
+    {
+        let started = std.sys.Clock.now()
+        let child = matrix_start(server, .Null)?
+        let pid = child.pid()
+        defer { stop_server(move child) }
+        let (first, ready_ms) = matrix_ready(out, server, job, started, mut child)?
+        let first_value = matrix_probe(out, server, job, first)?
+        if run.check {
+            if db != "" {
+                let committed = std.num.parse_u64(sqlite(db, "SELECT n FROM counter;")?)?
+                require(first_value == 1 && committed == 1, "SQLite $engine parity did not persist its increment")?
+            }
+            log("$label parity passed")?
+        } else {
+            let warm = matrix_load(server, job, pid, 2)?
+            let time = matrix_load(server, job, pid, job.seconds)?
+            let after = checked(out, server, job.c)?
+            let after_value = matrix_probe(out, server, job, after)?
+            if db != "" {
+                let final = std.num.parse_u64(sqlite(db, "SELECT n FROM counter;")?)?
+                let expected = time.requests + warm.requests + 2
+                require(first_value == 1 && expected <= final && final <= expected + 16 && after_value <= final, "SQLite $engine expected $expected commits, observed $final")?
+                std.sys.write_text(std.path.join(destination, "commits-$engine-0.txt"), "expected $expected committed $final probes [$first_value, $after_value]\n")?
+            }
+            let record = MatrixCell {
+                engine: engine.clone(), mode: job.mode.clone(), path: job.c.path.clone(), port: job.port, c: job.connections, seconds: job.seconds,
+                r#round: job.trial, loadavg: loadavg.clone(), ready_ms, warm, raw: time.raw, samples: time.samples, requests: time.requests,
+                rate: time.rate, cpu_s_per_million: time.cpu_s_per_million, p99_ms: time.p99_ms, errors: time.errors,
+            }
+            let json = std.json.format_pretty(std.json.encode(record))?
+            std.sys.write_text(std.path.join(destination, "$label.json"), "$json\n")?
+        }
+    }
+    if job.mode == "business" {
+        matrix_workflow(destination, server, job)?
+    }
+}
+
+priv fn matrix_payload(size: u64) -> str fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    bytes.push_str("{\"data\":\"")
+    for index in 0..size - 11 { bytes.push_byte(120) }
+    bytes.push_str("\"}")
+    bytes.to_str()?
+}
+
+priv fn matrix_jobs() -> Vec<MatrixJob> fails { std.Malformed } {
+    let result: Vec<MatrixJob> = []
+    let plain = net_requests(0)
+    let json = net_requests(1)
+    for trial in 0..3 {
+        result.push(MatrixJob { mode: "public", c: Case { path: plain[0].path.clone(), expected: plain[0].expected.clone(), net: true }, port: 18090, trial })
+        result.push(MatrixJob { mode: "public", c: Case { path: json[0].path.clone(), expected: json[0].expected.clone(), net: true }, port: 18090, trial })
+    }
+    for c in [1u64, 8, 128, 512, 1024] {
+        result.push(MatrixJob { mode: "public", c: Case { path: "/users/42", expected: json[0].expected.clone(), net: true }, port: 18090, connections: c })
+    }
+    for count in [10u64, 100, 1000] {
+        result.push(MatrixJob { mode: "$count", c: Case { path: "/catalog/${count - 1}", expected: "ok", net: true }, port: 18481, catalog: count })
+    }
+    for size in [1024u64, 65536, 1048576] {
+        result.push(MatrixJob { mode: "0", c: Case { path: "/payload/$size", expected: matrix_payload(size)?, net: true }, port: 18481, connections: 8 })
+    }
+    result.push(MatrixJob { mode: "business", c: approval_case("seed", 1), port: 18520 })
+    result.push(MatrixJob {
+        mode: "database", c: Case { path: "/increment", comparison: true, skip_body: true, body: .Some(""), load_script: "bench/net11-matrix/transaction.lua" },
+        port: 18481, connections: 8,
+    })
+    for trial in 0..3 {
+        let modes: Vec<str> = ["dx", "logged", "traced"]
+        for offset in 0..modes.len() {
+            result.push(MatrixJob { mode: modes[(offset + trial) % modes.len()].clone(), c: net_requests(2)[0].clone(), port: 18485, trial })
+        }
+    }
+    result.push(MatrixJob { mode: "public", c: Case { path: "/users/42", expected: json[0].expected.clone(), net: true }, port: 18090, seconds: 60 })
+    result
+}

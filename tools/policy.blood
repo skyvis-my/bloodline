@@ -1,0 +1,412 @@
+// Compare Bloodline OpenAPI exposure against a reviewed public allowlist.
+priv const REPORT_SCHEMA: str = "bloodline-policy/1"
+priv const GUARD_KEY: str = "x-bloodline-guarded"
+
+@derive(std.Json)
+priv struct Finding {
+    code: str
+    method: str
+    path: str
+    detail: str
+    @std.Json(omit_empty: true)
+    guarded: Option<bool>
+}
+
+@derive(std.Json)
+priv struct Operation {
+    method: str
+    path: str
+    guarded: Option<bool>
+    reviewed: bool
+    status: str
+}
+
+@derive(std.Json)
+priv struct Counts {
+    paths: u64
+    operations: u64
+    public: u64
+    guarded: u64
+    ambiguous_metadata: u64
+    allowlist_entries: u64
+    by_code: Map<str, u64>
+    total_findings: u64
+}
+
+@derive(std.Json)
+priv struct Sources {
+    openapi: str
+    allowlist: str
+    allowlist_entries: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema: str
+    ok: bool
+    openapi_version: std.json.Value
+    sources: Sources
+    counts: Counts
+    findings: Vec<Finding>
+    operations: Vec<Operation>
+}
+
+priv struct Allowlist {
+    entries: Map<str, u64>
+    findings: Vec<Finding>
+}
+
+priv struct Parsed {
+    operations: Map<str, Option<bool>>
+    findings: Vec<Finding>
+}
+
+priv fn is_method(value: str) -> bool {
+    match value {
+        "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace" | "query" | "connect" => true
+        _ => false
+    }
+}
+
+priv fn is_operation_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    match key {
+        "summary" | "description" | "servers" | "parameters" => { return false }
+        _ => {}
+    }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_lower(key.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn finding(code: str, method: str, path: str, detail: str, guarded: Option<bool>) -> Finding {
+    Finding { code: code.clone(), method: method.clone(), path: path.clone(), detail: detail.clone(), guarded }
+}
+
+priv fn allowlist(text: str) -> Allowlist {
+    let entries: Map<str, u64> = Map.new()
+    let findings: Vec<Finding> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let tokens = std.text.split_whitespace(trimmed)
+        let reason = if tokens.len() != 2 {
+            "expected 'METHOD /path', found ${tokens.len()} field(s)"
+        } else if !is_method(std.text.lower(tokens[0])) {
+            "unknown method '${tokens[0]}'"
+        } else if !tokens[1].starts_with("/") {
+            "path must start with '/'"
+        } else {
+            let entry = "${tokens[1]} ${std.text.upper(tokens[0])}"
+            let previous = entries.lookup(entry)
+            if previous is .Some(number) {
+                "duplicate of line $number"
+            } else {
+                entries.insert(move entry, i + 1)
+                ""
+            }
+        }
+        if !reason.is_empty() {
+            findings.push(finding("allowlist_invalid", "", "", "allowlist line ${i + 1}: $reason: $raw", .None))
+        }
+    }
+    Allowlist { entries: move entries, findings: move findings }
+}
+
+priv fn parse_openapi(document: std.json.Value) -> Parsed {
+    let operations: Map<str, Option<bool>> = Map.new()
+    let findings: Vec<Finding> = []
+    let paths = document.get("paths") ?? .Null
+    let root_problem = if !document.is_object() {
+        "document root is not a JSON object"
+    } else if paths.is_null() {
+        "document has no 'paths' object"
+    } else if !paths.is_object() {
+        "'paths' is not a JSON object"
+    } else {
+        ""
+    }
+    if !root_problem.is_empty() {
+        findings.push(finding("openapi_structure", "*", "", root_problem, .None))
+    }
+    if paths.is_object() {
+        for path in keys(paths) {
+            if !path.starts_with("/") {
+                findings.push(finding("openapi_structure", "*", path, "path key must be a template starting with '/'", .None))
+                continue
+            }
+            let item = field(paths, path)
+            if !item.is_object() {
+                findings.push(finding("openapi_structure", "*", path, "path item is not a JSON object", .None))
+                continue
+            }
+            for key in keys(item) {
+                if !is_operation_key(key) { continue }
+                let method = std.text.ascii_upper_str(key)
+                if !is_method(key) {
+                    findings.push(finding("openapi_structure", method, path, "path item key is not an HTTP method", .None))
+                    continue
+                }
+                let operation = field(item, key)
+                let marked = operation.get_view(GUARD_KEY)
+                let guarded: Option<bool> = if marked is .Some(marker) { marker.as_bool() } else { .None }
+                let problem = if !operation.is_object() {
+                    "operation is not a JSON object"
+                } else if marked.is_none() {
+                    "operation has no $GUARD_KEY marker"
+                } else if guarded.is_none() {
+                    "$GUARD_KEY is not a JSON boolean"
+                } else {
+                    ""
+                }
+                if !problem.is_empty() {
+                    findings.push(finding("access_metadata", method, path, problem, .None))
+                }
+                operations.insert("$path $method", guarded)
+            }
+        }
+    }
+    Parsed { operations: move operations, findings: move findings }
+}
+
+priv fn path_of(key: str) -> str {
+    key[0..last_space(key)].clone()
+}
+
+priv fn last_space(key: str) -> u64 {
+    for distance in 1..=key.len() {
+        let position = key.len() - distance
+        if key.byte(position) == ' ' { return position }
+    }
+    0
+}
+
+priv fn by_finding(a: Finding, b: Finding) -> Ordering {
+    if a.code != b.code { return a.code.cmp(b.code) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    a.method.cmp(b.method)
+}
+
+priv fn report(document: std.json.Value, text: str, label: str, allowlist_label: str) -> Report {
+    let parsed = parse_openapi(document)
+    let reviewed = allowlist(text)
+    let allow_paths: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    for key in reviewed.entries.keys_view() {
+        let _ = keys.insert(key.clone())
+        let _ = allow_paths.insert(path_of(key))
+    }
+    for key in parsed.operations.keys_view() {
+        let _ = keys.insert(key.clone())
+    }
+    let sorted: Vec<str> = []
+    for key in keys.items_view() { sorted.push(key.clone()) }
+    sorted.sort_by(order_keys)
+    let findings: Vec<Finding> = []
+    for entry in parsed.findings { findings.push(entry.clone()) }
+    for entry in reviewed.findings { findings.push(entry.clone()) }
+    let rows: Vec<Operation> = []
+    let paths: Set<str> = Set.new()
+    let public_count: u64 = 0
+    let guarded_count: u64 = 0
+    let ambiguous: u64 = 0
+    for key in sorted {
+        let split = last_space(key)
+        let path = key[0..split].clone()
+        let method = key[split + 1..key.len()].clone()
+        let _ = paths.insert(path.clone())
+        let is_reviewed = reviewed.entries.contains(key)
+        let guard = parsed.operations.lookup(key)
+        let marker = guard ?? .None
+        let status = if guard.is_none() {
+            findings.push(finding("stale_exception", method, path, "allowlist entry has no matching operation (removed, renamed, or drifted)", .None))
+            "stale-exception"
+        } else if marker.is_none() {
+            ambiguous += 1
+            "ambiguous"
+        } else if marker ?? false {
+            guarded_count += 1
+            if is_reviewed {
+                findings.push(finding("stale_exception", method, path, "allowlist marks it public but the marker is guarded", .Some(true)))
+                "guarded-stale"
+            } else {
+                "guarded"
+            }
+        } else {
+            public_count += 1
+            if is_reviewed {
+                "reviewed-public"
+            } else if allow_paths.contains(path) {
+                findings.push(finding("method_drift", method, path, "public method on a path reviewed under another method", .Some(false)))
+                "method-drift"
+            } else {
+                findings.push(finding("public_unlisted", method, path, "public path absent from the allowlist", .Some(false)))
+                "public-unlisted"
+            }
+        }
+        rows.push(Operation { method: method.clone(), path: path.clone(), guarded: marker, reviewed: is_reviewed, status: move status })
+    }
+    findings.sort_by(by_finding)
+    let by_code: Map<str, u64> = Map.new()
+    for entry in findings {
+        let count = by_code.lookup(entry.code) ?? 0
+        by_code.insert(entry.code.clone(), count + 1)
+    }
+    Report {
+        schema: REPORT_SCHEMA.clone(),
+        ok: findings.is_empty(),
+        openapi_version: document.get("openapi") ?? .Null,
+        sources: Sources { openapi: label.clone(), allowlist: allowlist_label.clone(), allowlist_entries: reviewed.entries.len() },
+        counts: Counts { paths: paths.len(), operations: public_count + guarded_count, public: public_count,
+            guarded: guarded_count, ambiguous_metadata: ambiguous, allowlist_entries: reviewed.entries.len(),
+            by_code: move by_code, total_findings: findings.len() },
+        findings: move findings,
+        operations: move rows,
+    }
+}
+
+priv fn order_keys(a: str, b: str) -> Ordering {
+    let a_split = last_space(a)
+    let b_split = last_space(b)
+    let a_path = a[0..a_split]
+    let b_path = b[0..b_split]
+    if a_path != b_path { return a_path.cmp(b_path) }
+    a[a_split + 1..a.len()].cmp(b[b_split + 1..b.len()])
+}
+
+priv fn field(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+
+priv fn keys(value: std.json.Value) -> Vec<str> {
+    let sorted: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if value is .Object { keys: raw, values: _ } {
+        for key in raw.view_of() {
+            if seen.insert(key.clone()) { sorted.push(key.clone()) }
+        }
+    }
+    sorted.sort()
+    sorted
+}
+
+priv fn sorted_value(value: std.json.Value) -> std.json.Value {
+    if value.is_object() {
+        let names: buf<str> = std.buf.new()
+        let contents: buf<std.json.Value> = std.buf.new()
+        for key in keys(value) {
+            names.push(key.clone())
+            contents.push(sorted_value(field(value, key)))
+        }
+        return .Object { keys: move names, values: move contents }
+    }
+    if value is .List { items } {
+        let contents: buf<std.json.Value> = std.buf.new()
+        for item in items.view_of() { contents.push(sorted_value(item)) }
+        return .List { items: move contents }
+    }
+    value.clone()
+}
+
+priv fn render(report: Report) -> str {
+    let verdict = if report.ok { "PASS" } else { "FAIL" }
+    let output = "bloodline-policy: $verdict\n"
+    if report.openapi_version.as_str() is .Some(version) {
+        if !version.is_empty() { output.push("openapi $version  allowlist ${report.sources.allowlist}\n") }
+    }
+    let counts = report.counts
+    output.push("${counts.operations} operations (${counts.public} public, ${counts.guarded} guarded, ${counts.ambiguous_metadata} ambiguous) vs ${counts.allowlist_entries} reviewed entries\n")
+    if report.findings.is_empty() { output.push("no findings\n") }
+    for finding in report.findings {
+        let method = if finding.method.is_empty() { "-" } else { finding.method.clone() }
+        let path = if finding.path.is_empty() { "-" } else { finding.path.clone() }
+        output.push("  [${finding.code}] $method $path - ${finding.detail}\n")
+    }
+    output
+}
+
+@derive(std.Json)
+priv struct UsageDetail { kind: str, detail: str }
+
+@derive(std.Json)
+priv struct UsageFailure { schema: str, ok: bool, error: UsageDetail }
+
+priv fn usage(detail: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let response = UsageFailure { schema: REPORT_SCHEMA.clone(), ok: false, error: UsageDetail { kind: "usage", detail: detail.clone() } }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(response)}\n")?
+    2
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let spec = "-"
+    let reviewed = ""
+    let format = "json"
+    let indent: i64 = 2
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            std.sys.Stdio.write_out("Usage: bloodline-cli policy --allowlist FILE [--openapi FILE|-] [--format json|text] [--indent N]\nCompare Bloodline OpenAPI exposure against a reviewed public allowlist.\nExit codes: 0 clean, 1 findings, 2 could not run.\n")?
+            return 0
+        }
+        let parts = flag.split("=")
+        let option = parts[0]
+        let value = if parts.len() > 1 {
+            flag[option.len() + 1..flag.len()].clone()
+        } else {
+            i += 1
+            if i >= args.len() { return usage("expected a value for '$flag'")? }
+            args[i].clone()
+        }
+        match option {
+            "--openapi" => { spec = value.clone() }
+            "--allowlist" => { reviewed = value.clone() }
+            "--format" => { format = value.clone() }
+            "--indent" => {
+                let parsed: Option<i64> = try std.num.parse_i64(value)
+                let .Some(number) = parsed else { return usage("invalid integer '$value' for --indent")? }
+                indent = number
+            }
+            _ => { return usage("unknown argument '$flag'")? }
+        }
+        i += 1
+    }
+    if reviewed.is_empty() { return usage("--allowlist is required")? }
+    if format != "json" && format != "text" { return usage("invalid format '$format'")? }
+    let input: Option<str> = try std.sys.Fs.read_text(reviewed)
+    let .Some(approved) = input else { return usage("cannot read allowlist $reviewed")? }
+    let label = if spec == "-" { "<stdin>" } else { spec.clone() }
+    let raw = if spec == "-" {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    } else {
+        let input: Option<str> = try std.sys.Fs.read_text(spec)
+        let .Some(content) = input else { return usage("cannot read openapi $spec")? }
+        content
+    }
+    let data = try std.json.Value.parse(raw)
+    let document = match data {
+        .Ok(value) => value
+        .Err(problem) => { return usage("cannot parse $label: ${problem.format_in(raw)}")? }
+    }
+    let result = report(document, approved, label, reviewed)
+    let ok = result.ok
+    if format == "text" {
+        std.sys.Stdio.write_out(render(result))?
+    } else {
+        let raw = std.json.encode(result)
+        let value: Option<std.json.Value> = try std.json.Value.parse(raw)
+        let sorted = sorted_value(value ?? .Null)
+        let encoded = if indent > 0 {
+            std.json.encode_pretty_with(sorted, std.json.PrettyOptions { indent: indent.to_u64(), escape_non_ascii: true })
+        } else {
+            sorted.encode()
+        }
+        std.sys.Stdio.write_out("$encoded\n")?
+    }
+    if ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } { run(std.os.args())? }
+}

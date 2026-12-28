@@ -19,7 +19,7 @@ See the [previous implementation](https://github.com/skyvis-my/bloodline/tree/49
 
 ## Reproduce
 
-Use a disposable checkout of the pinned source. Run from the Bloodline repository root with port 18090 free. Both Bloodline and Blust use Blood 0.0.25. The local toolchains were Rust 1.96.0, Go 1.27.5, Node 25.9.0 and Python 3.13.18. Upstream locks pin Axum 0.8.9, Gin 1.13.0, Fastify 5.12.10, Hono 5.0.6, Express 5.3.0 and FastAPI 0.128.8.
+Use a disposable checkout of the pinned source. Run from the Bloodline repository root with clang, curl, Rust, Go, Node and port 18090 free. Both Bloodline and Blust use Blood 0.0.25. Upstream locks pin Axum 0.8.9, Gin 1.13.0, Fastify 5.12.10, Hono 5.0.6 and Express 5.3.0. The Bloodline DX lock pins Polka 0.5.2.
 
 ```sh
 work=$(mktemp -d)
@@ -33,15 +33,14 @@ blood build --release sample.comparison.main -o "$b/.deps/bin/bloodline"
 (cd "$b/rust" && cargo build --release --locked)
 (cd "$b/go" && go build -trimpath -ldflags='-s -w' -o ../.deps/bin/go-gin ./gin)
 (cd "$b/node" && npm ci --ignore-scripts --no-audit)
-(cd "$b/python" && uv venv -p 3.13 .venv && uv pip sync requirements.txt)
-python3 -I bench/comparison/prepare.py "$work/blust"
-python3 -I "$b/compare.py" 1 1024 64
-python3 -I "$b/compare.py"
-cat "$b/results/RESULTS.md"
+npm ci --prefix bench/dx --ignore-scripts --no-audit
+out="$work/comparison"
+BLUST_DIR="$work/blust" sh bench/run.sh "$out" --comparison
+sh bench/report.sh comparison-detail "$out" > "$out/RESULTS.md"
 ```
 
-[The adapter](prepare.py) checks the upstream harness hash, selects the seven frameworks, adds [Bloodline](../../sample/comparison.blood) and prints progress. The upstream C load generator and request loop are unchanged. The preliminary smoke run checks all servers and primes executable caches. The five measured rounds rotate server order, launching one process at a time. No CPU affinity is imposed. Gin uses GOMAXPROCS=1 and Axum uses a single-thread runtime.
+The Blood runner uses the pinned upstream C load generator with eight fixtures. The current comparison adds Polka. The archived comparison includes FastAPI 0.128.8 on Python 3.13.18. Add `--check` and use a fresh output directory for parity only. The five measured rounds rotate server order and launch one process at a time. No CPU affinity is imposed. Gin uses GOMAXPROCS=1 and Axum uses a single-thread runtime.
 
-Each server returns `Hello, World!` at GET / and parses ID 42 for GET /users/42 before serializing Ada's record. The harness checks bodies before load and counts transport failures and non-2xx statuses during load. Each route gets 5,000 warmup requests followed by 200,000 measured requests per round, or 50,000 for FastAPI. The closed-loop client uses 64 keep-alive connections over IPv4 loopback. These are public routes with logging off. Bloodline retains its normal response protections. Headers and runtime versions differ.
+Each server returns `Hello, World!` at GET / and parses ID 42 for GET /users/42 before serializing Ada's record. The harness checks bodies before load and counts transport failures and non-2xx statuses during load. Each route gets 5,000 warmup requests followed by 200,000 measured requests per round. The archived FastAPI fixture used 50,000 measured requests. The closed-loop client uses 64 keep-alive connections over IPv4 loopback. These are public routes with logging off. Bloodline retains its normal response protections. Headers and runtime versions differ.
 
-Use `python3 bench/comparison/summary.py` to regenerate medians from the saved TSV. JSON p99 is the median of five per-round p99s. Memory is process RSS sampled after JSON load, not peak usage. First response includes process startup and a readiness probe at roughly 5 ms intervals. This cannot resolve small startup differences reliably. No TLS, database, authentication or large bodies are involved.
+Use `sh bench/report.sh comparison bench/comparison` to regenerate medians from the saved TSV. JSON p99 is the median of five per-round p99s. Memory is process RSS sampled after JSON load, not peak usage. First response includes server startup, a readiness probe at roughly 5 ms intervals and curl process startup in the current driver. This cannot resolve small startup differences reliably. No TLS, database, authentication or large bodies are involved.

@@ -26,8 +26,8 @@ The generator targets the starter's projects feature. It adds an invoices module
 
 ```sh
 ./bloodline-cli openapi > bin/sample.json
-python3 tools/policy.py --allowlist tests/public-allowlist.txt --openapi bin/sample.json
-python3 tools/contract_cases.py bin/sample.json --format md
+blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi bin/sample.json
+blood run tools/contract_cases.blood -- bin/sample.json --format md
 ```
 
 The access gate treats a registered verifier as evidence that a guard is present. It cannot establish that the verifier implements your application's authorization rules. Generic middleware alone does not count as an identity verifier. Generated cases are offline test inputs. Supply application-specific values and an authorized fixture for cases that should reach validation.

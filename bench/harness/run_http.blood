@@ -1,0 +1,435 @@
+namespace bench_harness.run
+
+pub enum Failure {
+    Invalid { message: str },
+}
+
+priv struct Server {
+    name: str,
+    port: u16,
+    program: str,
+    args: Vec<str> = [],
+}
+
+priv struct Case {
+    path: str,
+    body: Option<str> = .None,
+    headers: Map<str, str> = Map.new(),
+    status: u64 = 200,
+    net: bool = false,
+    comparison: bool = false,
+    skip_body: bool = false,
+    expected: str = "",
+    load_script: str = "",
+}
+
+priv struct Response {
+    status: u64,
+    body: str,
+    cache: Option<str>,
+    content: str,
+    headers: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Load {
+    name: str,
+    route: u64,
+    trial: u64,
+    seconds: u64,
+    cmd: Vec<str>,
+    rss_kib: Vec<u64>,
+    cpu_pct: Vec<f64>,
+    connections: u64,
+    raw: str,
+}
+
+@derive(std.Json)
+priv struct Startup {
+    name: str,
+    ms: f64,
+}
+
+@derive(std.Json)
+priv struct Allocation {
+    path: str,
+    allocations: u64,
+    bytes: u64,
+}
+
+@derive(Copy)
+priv struct Job {
+    server: u64,
+    route: u64,
+    connections: u64,
+}
+
+priv fn cases() -> Vec<Case> {
+    let draft = "{\"name\":\"Ada\",\"age\":36}"
+    let invalid = "{\"error\":\"invalid\"}"
+    let missing = "{\"error\":\"missing\"}"
+    let denied = "{\"error\":\"denied\"}"
+    let member: Map<str, str> = Map.new()
+    member.insert("x-demo-role", "member")
+    [
+        Case { path: "/", expected: "hello" },
+        Case { path: "/users/42", expected: "{\"id\":42,\"name\":\"Ada\"}" },
+        Case { path: "/users", body: .Some(draft.clone()), status: 201, expected: draft.clone() },
+        Case { path: "/orders/42", headers: member.clone(), expected: "{\"id\":42,\"actor\":\"ada\",\"total_cents\":2599}" },
+        Case { path: "/users/bad", status: 422, expected: invalid.clone() },
+        Case { path: "/users", body: .Some("{}"), status: 422, expected: invalid.clone() },
+        Case { path: "/users", body: .Some("{"), status: 422, expected: invalid.clone() },
+        Case { path: "/users", body: .Some("{\"name\":\"\",\"age\":36}"), status: 422, expected: invalid.clone() },
+        Case { path: "/users", body: .Some("{\"name\":\"Ada\",\"age\":131}"), status: 422, expected: invalid.clone() },
+        Case { path: "/orders/42", status: 403, expected: denied.clone() },
+        Case { path: "/orders/bad", status: 403, expected: denied.clone() },
+        Case { path: "/orders/bad", headers: member.clone(), status: 422, expected: invalid.clone() },
+        Case { path: "/orders/43", headers: member.clone(), status: 404, expected: missing.clone() },
+        Case { path: "/absent", status: 404, expected: missing.clone() },
+    ]
+}
+
+priv fn append(out: str, file: str, row: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(out, file), .Append)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$row\n"))?
+}
+
+priv fn log(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))?
+}
+
+priv fn process(program: str, args: Vec<str>, timeout_ns: u64 = 0) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+priv fn address(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
+}
+
+priv fn occupation(port: u16) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(address(port), .Some(std.os.Timespec { sec: 0, nsec: 100000000 })) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    true
+}
+
+priv fn header(head: Vec<str>, name: str) -> Option<str> {
+    for line in head {
+        if line.starts_with(name) {
+            return .Some(line[name.len()..line.len()].trim())
+        }
+    }
+    .None
+}
+
+priv fn request(out: str, server: Server, c: Case) -> Option<Response> needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let args: Vec<str> = ["--disable", "--silent", "--show-error", "--http1.1", "--noproxy", "*", "--max-time", "2", "--include"]
+    if c.body is .Some(body) {
+        args.push("--header")
+        args.push("Content-Type: application/json")
+        args.push("--data-binary")
+        args.push(body.clone())
+    }
+    for key in c.headers.keys_view() {
+        let value = c.headers.get(key)?
+        args.push("--header")
+        args.push("$key: $value")
+    }
+    args.push("http://127.0.0.1:${server.port}${c.path}")
+    let response = std.sys.Process.run_status(process("curl", args, 3000000000))?
+    if response.status == (std.sys.Exit.Code { code: 7 }) {
+        return .None
+    }
+    if response.status != (std.sys.Exit.Code { code: 0 }) {
+        fail .Invalid { message: "curl ${server.name} ${c.path}: ${response.stderr}" }
+    }
+    let raw = response.stdout
+    let split = raw.find("\r\n\r\n")?
+    let lines = raw[0..split].clone().replace("\r\n", "\n").lines()
+    let parts = lines[0].split(" ")
+    let status = std.num.parse_u64(parts[1])?
+    let body = raw[split + 4..raw.len()]
+    let normalized: Vec<str> = []
+    for line in lines {
+        let colon = line.find(":") catch { NotFound { .. } => { continue } }
+        let key = line[0..colon].lower()
+        normalized.push("$key${line[colon..line.len()]}")
+    }
+    let cache = header(normalized, "cache-control:")
+    let content_header = header(normalized, "content-type:") ?? ""
+    let content = content_header.split(";")
+    let content_type = content[0]
+    let path = c.path
+    let is_text = path == "/" || path == "/hot" || path.starts_with("/catalog/") || path.starts_with("/clone/") || path.starts_with("/write/")
+    let content_expected = if is_text { "text/plain" } else { "application/json" }
+    let private = path.starts_with("/orders/") || (server.port == 18481 && c.status >= 400)
+    let expected_cache: Option<str> = if private { .Some("no-store") } else { .None }
+    let matches = if (c.net || c.comparison) && !is_text { (std.json.format_pretty(body) ?? "") == (std.json.format_pretty(c.expected) ?? "-") } else { body == c.expected }
+    let nosniff = header(normalized, "x-content-type-options:") ?? ""
+    if (c.net && nosniff != "nosniff") || status != c.status || (!c.skip_body && !matches) || (!c.comparison && (!c.net || server.port == 18485) && cache != expected_cache) || (!c.comparison && content_type != content_expected) {
+        fail .Invalid { message: "${server.name} $path: status $status, content type $content_type, cache ${std.json.encode(cache)}, body (${body.len()} bytes) ${body[0..body.floor_char_boundary(std.num.min(200, body.len()))]}" }
+    }
+    if header(normalized, "x-allocs:") is .Some(allocs) {
+        let bytes = header(normalized, "x-bytes:") ?? ""
+        append(out, "allocations.jsonl", std.json.encode(Allocation {
+            path: path.clone(), allocations: std.num.parse_u64(allocs)?, bytes: std.num.parse_u64(bytes)?,
+        }))?
+    }
+    .Some(Response { status, body: body.clone(), cache: cache.clone(), content: content_type.clone(), headers: normalized })
+}
+
+priv fn checked(out: str, server: Server, c: Case) -> Response needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let .Some(response) = request(out, server, c)? else {
+        fail .Invalid { message: "${server.name} stopped responding on ${c.path}" }
+    }
+    response
+}
+
+priv fn parity(out: str, name: str, c: Case, response: Response, payload: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded_name = std.json.encode(name)
+    let encoded_path = std.json.encode(c.path)
+    let content = std.json.encode(response.content)
+    if payload {
+        append(out, "parity.jsonl", "[$encoded_name,$encoded_path,${response.status},${response.body.len()},$content]")?
+    } else {
+        let data = std.json.encode(c.body)
+        let headers = std.json.encode(c.headers)
+        let expect = std.json.encode(c.expected)
+        let body = std.json.encode(response.body)
+        let cache = std.json.encode(response.cache)
+        append(out, "parity.jsonl", "[$encoded_name,[$encoded_path,$data,$headers,${c.status},$expect],[${response.status},$body,$cache,$content]]")?
+    }
+}
+
+priv fn measure(server: Server, c: Case, pid: u32, job: Job, trial: u64, seconds: u64, max_threads: u64 = 4, retain_errors: bool = false, sample_ms: u64 = 250) -> Load needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, NotFound } {
+    let threads = std.num.min(max_threads, job.connections)
+    let args: Vec<str> = ["-t$threads", "-c${job.connections}", "-d${seconds}s", "--latency"]
+    if c.load_script != "" {
+        args.push("-s")
+        args.push(c.load_script.clone())
+    } else if c.body.is_some() {
+        args.push("-s")
+        args.push("bench/post.lua")
+    }
+    if c.load_script == "" {
+        for key in c.headers.keys_view() {
+            let value = c.headers.get(key)?
+            args.push("-H")
+            args.push("$key: $value")
+        }
+    }
+    args.push("http://127.0.0.1:${server.port}${c.path}")
+    let cmd = process("wrk", args, (seconds + 15) * 1000000000)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let runner = std.sys.spawn_io(cmd, options)?
+    let rss_kib: Vec<u64> = []
+    let cpu_pct: Vec<f64> = []
+    let sampling = try {
+        let deadline = std.sys.Clock.now() + (seconds + 15) * 1000000000
+        while std.sys.Clock.now() < deadline && (runner.wait_within(sample_ms * 1000000) ?? .Some(std.sys.Exit.Unknown)).is_none() {
+            let stats = std.sys.Process.run_status(process("ps", ["-o", if retain_errors { "rss=,time=" } else { "rss=,%cpu=" }, "-p", "$pid"], 2000000000)) catch {
+                std.sys.IoError { .. } => { fail Failure.Invalid { message: "Could not sample process" } }
+            }
+            let values = words(stats.stdout)
+            if values.len() != 2 {
+                fail .Invalid { message: "Could not sample ${server.name} pid $pid" }
+            }
+            let rss = std.num.parse_u64(values[0]) catch {
+                std.Malformed { .. } => { fail Failure.Invalid { message: "Invalid RSS sample" } }
+                std.Overflow { .. } => { fail Failure.Invalid { message: "RSS sample exceeds u64" } }
+            }
+            let usage = cpu_text(values[1]) catch {
+                std.Malformed { .. } => { fail Failure.Invalid { message: "Invalid CPU sample" } }
+            }
+            rss_kib.push(rss)
+            cpu_pct.push(usage)
+        }
+    }
+    if sampling is .Err(error) {
+        std.sys.IoChild.abort(move runner)
+        fail error
+    }
+    let result = std.sys.IoChild.close(move runner)?
+    let all_args: Vec<str> = ["wrk"]
+    for arg in args { all_args.push(arg.clone()) }
+    let raw = result.stdout
+    let load = Load {
+        name: server.name.clone(), route: job.route, trial, seconds, cmd: all_args, rss_kib, cpu_pct,
+        connections: job.connections, raw: raw.clone(),
+    }
+    if result.status != (std.sys.Exit.Code { code: 0 }) || (!retain_errors && (raw.contains("Socket errors") || raw.contains("Non-2xx"))) || !raw.contains("99%") {
+        fail .Invalid { message: "wrk ${server.name} ${c.path}:\n$raw" }
+    }
+    let rate = raw[raw.find("Requests/sec:")? + 13..raw.len()].trim().lines()
+    log("${server.name} $trial ${c.path} $seconds ${rate[0]}")?
+    load
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for part in s.trim().split(" ") {
+        if !part.is_empty() { result.push(part.clone()) }
+    }
+    result
+}
+
+priv fn exercise(out: str, server: Server, checks: Vec<Case>, mode: str, trial: u64, measured: Option<Job>, allocations: bool, parity_only: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    if occupation(server.port) {
+        fail .Invalid { message: "Port ${server.port} is busy" }
+    }
+    let stream: std.sys.Stream = if mode == "--telemetry" { .Null } else { .File { path: std.path.join(out, "${server.name}.log"), append: true } }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = stream.clone()
+    options.stderr = .MergeStdout
+    let started = std.sys.Clock.now()
+    let child = std.sys.spawn_io(process(server.program, server.args), options)?
+    let pid = child.pid()
+    defer { stop_server(move child) }
+    let ready_ms = readiness(out, server, checks[0], started, 5000000000, 1, mut child)?
+    append(out, "startup.jsonl", std.json.encode(Startup { name: server.name.clone(), ms: ready_ms }))?
+    if allocations {
+        for i in 0..11 {
+            for j in 1..checks.len() { checked(out, server, checks[j])? }
+        }
+    }
+    if parity_only {
+        for c in checks {
+            let response = checked(out, server, c)?
+            parity(out, server.name, c, response, mode == "--payload")?
+        }
+        log("${server.name} passed ${checks.len()}")?
+    }
+    if measured is .Some(job) {
+        let c = checks[job.route]
+        let _ = checked(out, server, c)?
+        let row = measure(server, c, pid, job, trial, 1)?
+        append(out, "wrk.jsonl", std.json.encode(row))?
+        let seconds: u64 = if mode == "--scale" || mode == "--payload" { 5 } else { 3 }
+        row = measure(server, c, pid, job, trial, seconds)?
+        append(out, "wrk.jsonl", std.json.encode(row))?
+        let _ = checked(out, server, c)?
+    }
+}
+
+priv fn servers(mode: str) -> Vec<Server> {
+    if mode == "--route-counts" {
+        let result: Vec<Server> = []
+        let settings: Vec<str> = ["ten", "hundred", "thousand", "large"]
+        let sizes: Vec<u64> = [10, 100, 1000, 10000]
+        for index in 0..settings.len() {
+            for ver in ["before", "after"] {
+                result.push(Server { name: "$ver-${sizes[index]}", port: 18641, program: "bin/http-suite/$ver-routes", args: [settings[index].clone()] })
+            }
+        }
+        return result
+    }
+    if mode == "--telemetry" {
+        let result: Vec<Server> = []
+        for name in ["bare", "metrics", "tracing"] {
+            result.push(Server { name: name.clone(), port: 18642, program: "bin/http-suite/instrument", args: [name.clone()] })
+        }
+        return result
+    }
+    if mode == "--payload" {
+        return [Server { name: "bloodline", port: 18481, program: "bin/payload" }]
+    }
+    let result: Vec<Server> = [
+        Server { name: "bloodline", port: 18481, program: "bin/bloodline" },
+        Server { name: "plain", port: 18482, program: "bin/plain" },
+        Server { name: "elysia", port: 18483, program: "bun", args: ["bench/elysia/server.ts"] },
+    ]
+    if mode == "--http-suite" {
+        result[0].program = "bin/http-suite/after"
+        result[1].program = "bin/http-suite/plain"
+        result.push(Server { name: "before", port: 18481, program: "bin/http-suite/before" })
+    }
+    if mode == "--scale" {
+        result[0].program = "bin/bloodline-scale"
+        result[1].program = "bin/plain-scale"
+        result[2].args.push("--scale")
+    }
+    result
+}
+
+priv fn requests(mode: str) -> Vec<Case> {
+    if mode == "--route-counts" { return [Case { path: "/hot", expected: "ok" }] }
+    if mode == "--telemetry" { return [Case { path: "/", expected: "hello" }] }
+    if mode == "--payload" {
+        let result: Vec<Case> = [Case { path: "/", expected: "hello" }]
+        for size in [1024u64, 65536] {
+            let bytes = std.bytes.Bytes.with_capacity(size)
+            for i in 0..size { bytes.push_byte(120) }
+            let body = bytes.to_str() ?? ""
+            for name in ["clone", "write"] {
+                result.push(Case { path: "/$name/$size", expected: body.clone() })
+            }
+        }
+        return result
+    }
+    let result = cases()
+    if mode == "--scale" {
+        result.push(Case { path: "/catalog/255", expected: "ok" })
+    }
+    result
+}
+
+priv fn jobs(mode: str, count: u64, trial: u64, mut rng: std.rand.Rng) -> Vec<Job> {
+    let result: Vec<Job> = []
+    if mode == "--route-counts" || mode == "--telemetry" {
+        for server in 0..count { result.push(Job { server, route: 0, connections: 64 }) }
+    } else if mode == "--payload" {
+        for route in 1..5 { result.push(Job { server: 0, route, connections: 64 }) }
+    } else if mode == "--scale" {
+        for connections in [1u64, 16, 64, 256] {
+            for server in 0..count { result.push(Job { server, route: 14, connections }) }
+        }
+    } else {
+        for route in 0..4 {
+            for offset in 0..count {
+                result.push(Job { server: (offset + trial + route) % count, route, connections: 64 })
+            }
+        }
+        return result
+    }
+    rng.shuffle(mut result.items.slice_mut(0, result.len()))
+    result
+}
+
+priv fn metadata(out: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    for cmd in ["sw_vers", "uname -sm", "sysctl machdep.cpu.brand_string hw.ncpu hw.memsize", "blood --version", "bun --version", "wrk -v", "curl --version", "uptime", "date -u"] {
+        let result = std.sys.Process.run_status(process("sh", ["-c", "$cmd 2>&1"], 5000000000))?
+        let row: Vec<str> = [cmd.clone(), result.stdout.trim()]
+        append(out, "env.jsonl", std.json.encode(row))?
+    }
+    let package_path = "bench/elysia/node_modules/elysia/package.json"
+    if std.sys.Fs.exists(package_path)? {
+        let source = std.sys.Fs.read(package_path)?
+        let value = std.json.Cursor.new(source).field("version")?.as_str()?
+        let row: Vec<str> = ["elysia", value]
+        append(out, "env.jsonl", std.json.encode(row))?
+    }
+}
+
+priv fn load_average() -> Vec<f64> needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let uptime = std.sys.Process.run_status(process("uptime", [], 2000000000))?
+    let location = uptime.stdout.find("load average")?
+    let suffix = uptime.stdout[location..uptime.stdout.len()].clone()
+    let values = words(suffix.replace(",", ""))
+    let result: Vec<f64> = []
+    for i in 2..values.len() { result.push(std.num.parse_f64(values[i])?) }
+    result
+}
+
+priv fn stop_server(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (child.try_wait() ?? .None).is_none() {
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? ()
+        let _ = child.wait_within(5000000000) ?? .None
+    }
+    std.sys.IoChild.abort(move child)
+}

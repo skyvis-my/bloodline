@@ -15,52 +15,45 @@ for suite in "$@"; do
         blood build sample.concurrent.main --release -o bin/concurrent
         ;;
     feedback)
-        python3 bench/dx/features/feedback.py "$out/feedback"
-        ;;
-    concurrent)
-        python3 bench/dx/uploads/pool_load.py bin/concurrent "$out/concurrent" --clients 16 --mib 100 --trials 3 --aborts 0 >"$out/concurrent.md"
+        blood run bench/dx/features/edits.blood -- "$out/feedback" --feedback
         ;;
     edit)
-        (cd bench/dx/features
-        ../.venv/bin/python run.py "$out/edit"
-        ../.venv/bin/python report.py "$out/edit" >"$out/edit.md")
+        blood run bench/dx/features/edits.blood -- "$out/edit"
+        blood run bench/dx/features/edits.blood -- --report "$out/edit" >"$out/edit.md"
+        ;;
+    concurrent)
+        sh bench/dx/bench.sh pool "$out/concurrent" bin/concurrent --clients 16 --mib 100 --trials 3 --aborts 0 >"$out/concurrent.md"
         ;;
     guarded)
-        (cd bench/dx
-        .venv/bin/python run.py "$out/guarded"
-        .venv/bin/python run.py "$out/micro" --micro
-        .venv/bin/python run.py "$out/quick" --quick
-        .venv/bin/python report.py "$out/guarded" "$out/micro" "$out/quick" >"$out/guarded.md")
+        sh bench/dx/bench.sh core "$out/guarded"
+        sh bench/dx/bench.sh core "$out/micro" --micro
+        sh bench/dx/bench.sh core "$out/quick" --quick
+        sh bench/dx/bench.sh report core "$out/guarded" "$out/micro" "$out/quick" >"$out/guarded.md"
         ;;
     chains)
-        (cd bench/dx/chains
-        python3 run.py "$out/chains"
-        python3 run.py "$out/edits" --edits
-        python3 report.py "$out/chains" "$out/edits" >"$out/chains.md")
+        sh bench/dx/bench.sh chains "$out/chains"
+        sh bench/dx/bench.sh chains "$out/edits" --edits
+        sh bench/dx/bench.sh report chains "$out/chains" "$out/edits" >"$out/chains.md"
         ;;
     upload)
-        (cd bench/dx/uploads
-        python3 nesting.py ../../../bin/nested ../../../bin/blust-nested "$out/nesting"
-        .venv/bin/python run.py "$out/uploads"
-        .venv/bin/python report.py "$out/uploads" "$out/nesting" >"$out/uploads.md")
+        sh bench/dx/bench.sh nesting "$out/nesting" bin/nested bin/blust-nested
+        sh bench/dx/bench.sh uploads "$out/uploads"
+        sh bench/dx/bench.sh report uploads "$out/uploads" "$out/nesting" >"$out/uploads.md"
         ;;
     comparison)
         peer=${BLUST_DIR:-bin/compare}
         blood build --release sample.comparison.main -o "$peer/bench/.deps/bin/bloodline"
-        python3 -I bench/comparison/prepare.py "$peer"
-        python3 -I "$peer/bench/compare.py" 1 1024 64
-        python3 -I "$peer/bench/compare.py"
-        mkdir "$out/comparison"
-        cp "$peer/bench/results/runs.tsv" "$peer/bench/results/RESULTS.md" "$out/comparison/"
+        BLUST_DIR="$peer" sh bench/run.sh "$out/comparison" --comparison
+        sh bench/report.sh comparison-detail "$out/comparison" >"$out/comparison/RESULTS.md"
         ;;
     scale|payload)
-        python3 bench/run.py "$out/$suite" "--$suite"
-        python3 bench/experiments.py "$out/$suite" >"$out/$suite.md"
+        sh bench/run.sh "$out/$suite" "--$suite"
+        sh bench/report.sh experiments "$out/$suite" >"$out/$suite.md"
         ;;
     core)
         sh bench/build.sh
-        python3 bench/run.py "$out/core"
-        python3 bench/summarize.py "$out/core" >"$out/core.md"
+        sh bench/run.sh "$out/core"
+        sh bench/report.sh core "$out/core" >"$out/core.md"
         ;;
     *) echo "Unknown suite $suite" >&2; exit 2 ;;
     esac

@@ -1,5 +1,7 @@
 # API developer experience and features · 28 December 2026
 
+This is an archived measurement. The [current comparison](bench/dx/features/CONTRACTS.md) uses ten JavaScript peers and a native Blood client.
+
 This historical comparison used commit 895c2c2. See the [0.3 follow-up](ITERATION.md) for the current implementation.
 
 **Bloodline was fastest to recheck an unchanged program and slowest to verify an edit.** Its three-route implementation took 47 nonblank lines. Elysia RC used 20, Hono 22 and the ten peers had a median of 25.5. The clearest opportunities for Bloodline are smaller application wiring, a faster edit loop and a generated API contract.
@@ -46,11 +48,11 @@ The policy, validation and header columns describe code actually executed. **Liv
 | [Express](bench/dx/features/express.mjs) | Prefix middleware | JSON parser and predicate | Middleware | [Annotated schemas](https://github.com/Surnet/swagger-jsdoc) | [Supertest](https://github.com/ladjs/supertest) |
 | [Fastify](bench/dx/features/fastify.mjs) | Scoped onRequest hook | [JSON Schema](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/) | Hook | [Swagger plugin](https://github.com/fastify/fastify-swagger) | [inject](https://fastify.dev/docs/latest/Guides/Testing/) |
 | [Koa](bench/dx/features/koa.mjs) | Router middleware | Node JSON reader and predicate | Middleware | External schema tooling | [Callback](https://koajs.com/) with [Supertest](https://github.com/ladjs/supertest) |
-| [FastAPI](bench/dx/features/app_fastapi.py) | HTTP middleware | Strict Pydantic field | Middleware | [Live 3.1](https://fastapi.tiangolo.com/features/) | [TestClient](https://fastapi.tiangolo.com/tutorial/testing/) |
-| [Litestar](bench/dx/features/app_litestar.py) | Shared before_request callback | Strict Pydantic plugin | Response helper arguments | [Live 3.1](https://docs.litestar.dev/latest/usage/openapi/index.html) | [TestClient](https://docs.litestar.dev/latest/usage/testing.html) |
-| [Django](bench/dx/features/app_django.py) | Shared view decorator | JSON decoder and predicate | Response helper arguments | [Django REST Framework tooling](https://www.django-rest-framework.org/api-guide/schemas/) | [Django client](https://docs.djangoproject.com/en/6.0/topics/testing/tools/) |
-| [Flask](bench/dx/features/app_flask.py) | before_request | get_json and predicate | Response tuples | [Flask-Smorest](https://flask-smorest.readthedocs.io/en/latest/) | [Flask client](https://flask.palletsprojects.com/en/stable/testing/) |
-| [Starlette](bench/dx/features/app_starlette.py) | HTTP middleware | Request JSON and predicate | Response helper arguments | [Docstring schema generator](https://www.starlette.io/schemas/) | [TestClient](https://www.starlette.io/testclient/) |
+| [FastAPI](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/app_fastapi.py) | HTTP middleware | Strict Pydantic field | Middleware | [Live 3.1](https://fastapi.tiangolo.com/features/) | [TestClient](https://fastapi.tiangolo.com/tutorial/testing/) |
+| [Litestar](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/app_litestar.py) | Shared before_request callback | Strict Pydantic plugin | Response helper arguments | [Live 3.1](https://docs.litestar.dev/latest/usage/openapi/index.html) | [TestClient](https://docs.litestar.dev/latest/usage/testing.html) |
+| [Django](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/app_django.py) | Shared view decorator | JSON decoder and predicate | Response helper arguments | [Django REST Framework tooling](https://www.django-rest-framework.org/api-guide/schemas/) | [Django client](https://docs.djangoproject.com/en/6.0/topics/testing/tools/) |
+| [Flask](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/app_flask.py) | before_request | get_json and predicate | Response tuples | [Flask-Smorest](https://flask-smorest.readthedocs.io/en/latest/) | [Flask client](https://flask.palletsprojects.com/en/stable/testing/) |
+| [Starlette](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/app_starlette.py) | HTTP middleware | Request JSON and predicate | Response helper arguments | [Docstring schema generator](https://www.starlette.io/schemas/) | [TestClient](https://www.starlette.io/testclient/) |
 
 ### What made a difference
 
@@ -67,6 +69,6 @@ The policy, validation and header columns describe code actually executed. **Liv
 
 ## Reproduction and limits
 
-[Commands and contract](bench/dx/features/README.md) · [Driver](bench/dx/features/run.py) · [Raw records](bench/dx/features/results/runs.jsonl) · [Environment](bench/dx/features/results/env.jsonl) · [Summary script](bench/dx/features/report.py)
+[Commands and contract](bench/dx/features/README.md) · [Driver](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/run.py) · [Raw records](bench/dx/features/results/runs.jsonl) · [Environment](bench/dx/features/results/env.jsonl) · [Summary script](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/features/report.py)
 
-Apple M4 Pro, macOS 27.3.1, Blood 0.0.23, Node 25.9.0, Bun 1.5.0 and Python 3.13.18. Versions are pinned in the [JS lock](bench/dx/package-lock.json) and [Python requirements](bench/dx/requirements.txt). Elysia is 2.0.0-rc.13. Python used Uvicorn and Flask used a WSGI adapter. Bloodline used its dev build. Nonblank lines and UTF-8 bytes include application code, imports and embedded listeners. They exclude dependency manifests, the shared driver and Python's external server command. Different formatting, static types and error-handling idioms influence size. The comparison measures these particular implementations on one shared machine.
+Apple M4 Pro, macOS 27.3.1, Blood 0.0.23, Node 25.9.0, Bun 1.5.0 and Python 3.13.18. Versions are pinned in the [JS lock](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/package-lock.json) and [Python requirements](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/requirements.txt). Elysia is 2.0.0-rc.13. Python used Uvicorn and Flask used a WSGI adapter. Bloodline used its dev build. Nonblank lines and UTF-8 bytes include application code, imports and embedded listeners. They exclude dependency manifests, the shared driver and Python's external server command. Different formatting, static types and error-handling idioms influence size. The comparison measures these particular implementations on one shared machine.

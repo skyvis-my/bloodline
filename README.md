@@ -41,7 +41,7 @@ let routes = deals.commands("/{id}").versioned()
     .alias("/api", "/v1")
 ```
 
-[Run the example](sample/business.blood) · [Generate a vertical slice](BUSINESS.md#generate-a-vertical-slice) · [See the concurrency tests](tests/business.py)
+[Run the example](sample/business.blood) · [Generate a vertical slice](BUSINESS.md#generate-a-vertical-slice) · [See the concurrency tests](tests/integration/business.blood)
 
 ## Run your first API
 
@@ -49,7 +49,7 @@ See the [development guide](DEVELOPMENT.md) to generate a protected feature, exp
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
 
-**The compiled server runs without Python.** Use Git to clone the repository and Blood to build and run the sample. Install Python 3 for the Bloodline CLI, starter generator, full verification suite, benchmark drivers, documentation build or optional OTLP forwarder. The forwarder runs in a separate process.
+**The CLI, starter and server use Blood.** The launcher uses a POSIX shell. The optional OTLP forwarder uses curl for transport. Building the documentation requires Pandoc 3.
 
 Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
 
@@ -68,10 +68,10 @@ curl -i http://127.0.0.1:18481/users/42   # 200 OK
 curl -i http://127.0.0.1:18481/orders/42  # 403 Forbidden
 ```
 
-Ready to build your own? Generate a standalone workspace with a health check, protected project preview and tests. Run these commands from the repository root with Python 3 installed.
+Ready to build your own? Generate a standalone workspace with a health check, protected project preview and tests. Run these commands from the repository root.
 
 ```sh
-python3 skills/bloodline/scripts/new.py ../my-api
+./bloodline-cli new ../my-api
 cd ../my-api
 blood pkg fetch
 blood test

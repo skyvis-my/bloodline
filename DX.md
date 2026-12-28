@@ -1,12 +1,14 @@
 # Developer experience and secure defaults · 28 December 2026
 
+This is an archived measurement. The [current comparison](bench/dx/features/CONTRACTS.md) uses ten JavaScript peers and a native Blood client.
+
 **A guarded endpoint took 14 nonblank Blood lines with the new shortcut, down from 19.** The median across ten peer implementations was 11. Bloodline had the highest measured median throughput in the main run. The strongest reason to use its guard API is that one policy covers the whole feature, including rejected requests.
 
 ## Task and scope
 
 Implement GET /orders/42 with a synthetic role check, one known order, a JSON denial or miss, and no-store and nosniff on all three outcomes. The runner also checks that denial precedes lookup. Every server passed all four cases before measurement. The role is a fixture, never a verified identity. This task does not measure authentication, persistence, full security coverage or the time real developers need to learn each framework.
 
-The cohort includes middleware, schema-oriented and full-stack frameworks across three runtimes. It is a representative selection without a market-share claim. The [source and commands](bench/dx/README.md) define the comparison. Versions come from the [JS lock](bench/dx/package-lock.json) and [Python pins](bench/dx/requirements.txt).
+The cohort includes middleware, schema-oriented and full-stack frameworks across three runtimes. It is a representative selection without a market-share claim. The [source and commands](bench/dx/README.md) define the comparison. Versions come from the [JS lock](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/package-lock.json) and [Python pins](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/requirements.txt).
 
 - Node 25.9.0 ran Express 5.3.0, Fastify 5.12.10, Hono 5.0.6 and Koa 3.3.1. Bun 1.5.0 ran Elysia 2.0.0-rc.13.
 - Python 3.13.18 and Uvicorn 0.58.0 ran Django 6.1.4, FastAPI 0.169.1, Flask 3.1.3 via a2wsgi, Litestar 2.25.0 and Starlette 1.11.2.
@@ -65,4 +67,4 @@ The [main run](bench/dx/results/wrk.jsonl), [shortcut run](bench/dx/quick/wrk.js
 
 All values are per-trial medians except readiness, which includes the initial verification launch, and RSS, which uses the median of sampled trial maxima. This short, single-machine experiment supports decisions about these fixtures. The [previous core run](RERUN.md) used a different payload, concurrency and role handler. Its numbers are not directly comparable.
 
-[Functional verification](bench/dx/verify.py) checks live log fields, omitted values, default denial, 413 handling, trusted and untrusted trace parents, ID linkage and protobuf decoding of the OTLP JSON after converting hexadecimal IDs to protobuf JSON's base64 representation. It does not connect to a production collector.
+[Functional verification](https://github.com/skyvis-my/bloodline/blob/39a772da5721a04018b82cefc9db8a8acc3833db/bench/dx/verify.py) checks live log fields, omitted values, default denial, 413 handling, trusted and untrusted trace parents, ID linkage and protobuf decoding of the OTLP JSON after converting hexadecimal IDs to protobuf JSON's base64 representation. It does not connect to a production collector.

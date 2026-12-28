@@ -1,3 +1,4 @@
+#!/bin/sh
 set -eu
 clang -O2 -dynamiclib db.c -lsqlite3 -o "$B/libbenchdb.dylib"
 cp db.c database.blood extra.blood "$B/src/sample/"

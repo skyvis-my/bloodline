@@ -1,6 +1,6 @@
 # HTTP execution, scale and telemetry
 
-[See the measured results](RESULTS.md). These are single-machine loopback measurements. Run from a checkout with the history for `352f4ab`, Blood 0.0.25, Bun 1.5.0, Python 3 and wrk 4.2.0. The comparison uses Elysia 2.0.0-rc.13, a release candidate. Check the pinned lockfile under `bench/elysia`.
+[See the measured results](RESULTS.md). These are single-machine loopback measurements. Run from a checkout with the history for `352f4ab`, Blood 0.0.25, Bun 1.5.0, curl and wrk 4.2.0. The comparison uses Elysia 2.0.0-rc.13, a release candidate. Check the pinned lockfile under `bench/elysia`.
 
 ## Reproduce
 
@@ -9,14 +9,13 @@ From the repository root, keep loopback ports 18481–18483 and 18641–18642 fr
 ```sh
 sh bench/http/build.sh
 out=$(mktemp -d)
-python3 -B bench/run.py "$out/core" --http-suite
-python3 -B bench/run.py "$out/counts" --route-counts
-python3 -B bench/run.py "$out/telemetry" --telemetry
-cp bench/http/report.py "$out/"
-python3 -B "$out/report.py" > "$out/RESULTS.md"
+sh bench/run.sh "$out/core" --http-suite
+sh bench/run.sh "$out/counts" --route-counts
+sh bench/run.sh "$out/telemetry" --telemetry
+sh bench/report.sh http "$out" > "$out/RESULTS.md"
 ```
 
-For parity only, append `--check` to a run command and choose an unused output directory. To verify the checked-in data, run `python3 -B bench/http/report.py | diff - bench/http/RESULTS.md`.
+For parity only, append `--check` to a run command and choose an unused output directory. To verify the checked-in data, run `sh bench/report.sh http bench/http | diff - bench/http/RESULTS.md`.
 
 ## How to read the tables
 
@@ -39,3 +38,5 @@ The repeat began under a one-minute host load average of 36.03 on 14 logical CPU
 The final repeat covered 22,509,770 measured requests across 81 trials. Automatic metrics delivered 0.72× bare throughput and logging with sampled tracing delivered 0.89×. Neither was active in the application or route-count matrices. At 10,000 routes the repeat measured 0.61× the prior build, with a wide 31,523–116,263 req/s range. The initial run measured 1.04× at that size. This is insufficient evidence for a scaling claim.
 
 The tested framework snapshot corresponds to `5b24d89`. Separate catalog and sample-handler changes landed in the shared checkout during this work. The harness pins the sample handlers to `352f4ab` for both builds so those edits do not change the measured comparison. To reproduce the exact framework snapshot in a checkout containing this report, extract the library from `5b24d89` into a disposable copy before running the build.
+
+First-response measurements from the current driver include curl process startup.

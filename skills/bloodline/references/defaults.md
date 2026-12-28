@@ -12,6 +12,6 @@ Wrap the outermost application with `bloodline.Observe(bloodline.Telemetry { ser
 - `otlp_stdout: true` reserves stdout for newline-delimited OTLP JSON. Sampling defaults to approximately 1 percent plus all application 5xx. `span_percent: 0` retains 5xx. Sampling leaves access logs unchanged.
 - Verify correlation and omissions with synthetic markers on success, denial and unmatched paths. Account for synchronous writes. File output alone does not establish delivery to a collector.
 
-In the Bloodline checkout consult SECURITY.md and bench/dx/verify.py for the live contract.
+In the Bloodline checkout consult SECURITY.md and `sh bench/dx/bench.sh verify` for the live contract.
 
 With 0.3, a native app can provide std.tasks.PoolTasks and call bloodline.serve_async(port, config) instead of installing Observe and calling http.serve. Use one delivery path. Expect dropped events under pressure and drain on normal listener return only. Review SECURITY.md for limits and the sample.buffered entry point for wiring.
