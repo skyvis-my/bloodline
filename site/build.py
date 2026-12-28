@@ -16,11 +16,13 @@ repo = 'https://github.com/skyvis-my/bloodline'
 base = 'https://skyvis-my.github.io/bloodline/'
 pages = {
     'start': ('Quickstart','site/start.md'),
+    'development': ('CLI and contracts','DEVELOPMENT.md'),
     'routing': ('Routes and services','skills/bloodline/references/development.md'),
     'middleware': ('Route middleware','MIDDLEWARE.md'),
     'files': ('Uploads and sessions','FILES.md'),
     'security': ('Security and telemetry','SECURITY.md'),
     'comparison': ('HTTP benchmarks','bench/comparison/README.md'),
+    'results': ('Integration results','bench/next/RESULTS.md'),
     'uploads': ('Upload benchmarks','bench/dx/uploads/README.md'),
     'contributing': ('Contributing','CONTRIBUTING.md'),
 }

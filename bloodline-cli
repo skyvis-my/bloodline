@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Bloodline workspace command line.
+
+Run it from a Bloodline checkout or from a workspace generated with `bloodline-cli new`.
+Every verb wraps a command that already exists in the repository or the Blood toolchain,
+so the wrapper never invents behaviour. Arguments reach the underlying command as a plain
+argv list: nothing is run through a shell, and no verb commits, pushes, publishes or deploys.
+
+The workspace decides which entry points are used.
+
+    repository  workspace.blood lists "sample"  -> sample.inventory.main, sample.contract.main
+    starter     any other application member    -> api.inventory.main, api.contract.main
+
+Flags the wrapper does not know are forwarded. Put them after `--` to keep them out of the
+wrapper's own parsing, for example `bloodline-cli test -- --release` or `bloodline-cli dev -- --help`.
+"""
+import argparse
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+PROG = 'bloodline-cli'
+ROOT = Path(__file__).resolve().parent
+SCRIPTS = ROOT / 'skills' / 'bloodline' / 'scripts'
+FRAMEWORK = 'bloodline'
+NOT_APP = {'sample', 'plain', 'bench'}
+ENTRY = {'routes': ('inventory', 'prints the registered method, path, owner, policy and hooks'),
+         'openapi': ('contract', 'prints the generated OpenAPI document')}
+BENCH_PORTS = (18481, 18482, 18483)
+
+
+class Usage(Exception):
+    """The requested command line does not match the wrapper's surface."""
+
+
+class Blocked(Exception):
+    """A prerequisite is missing, so nothing was run."""
+
+    def __init__(self, message, remedy=''):
+        Exception.__init__(self, message)
+        self.remedy = remedy
+
+
+def rel(path):
+    path = Path(path)
+    try:
+        return str(path.resolve().relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
+def interpreter():
+    return sys.executable or shutil.which('python3') or 'python3'
+
+
+def shell():
+    return shutil.which('sh') or '/bin/sh'
+
+
+def blood():
+    found = shutil.which('blood')
+    if not found:
+        raise Blocked('`blood` is not on PATH.',
+                      'Install Blood 0.0.25, or run `blood toolchain install 0.0.25` inside an existing install.')
+    return found
+
+
+def busy(port):
+    with socket.socket() as sock:
+        sock.settimeout(.25)
+        return sock.connect_ex(('127.0.0.1', port)) == 0
+
+
+def probe(argv, cwd):
+    try:
+        done = subprocess.run([str(a) for a in argv], cwd=str(cwd), capture_output=True, text=True)
+    except OSError as error:
+        return 127, str(error)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def need_script(name, verb):
+    path = SCRIPTS / (name + '.py')
+    if not path.is_file():
+        raise Blocked(f'{rel(path)} is not present yet.',
+                      f'It backs `{PROG} {verb}`. Update the checkout this CLI came from, or add '
+                      f'skills/bloodline/scripts/{name}.py.')
+    return str(path)
+
+
+def members_of(text):
+    block = re.search(r'members:\s*\[(.*?)\]', text, re.S)
+    return re.findall(r'"([^"]+)"', block.group(1)) if block else []
+
+
+def pinned_toolchain(text):
+    found = re.search(r'toolchain:\s*"([^"]+)"', text)
+    return found.group(1) if found else ''
+
+
+def app_port(folder, app):
+    main = folder / app / 'main.blood'
+    if main.is_file():
+        found = re.search(r'serve\(\s*(\d+)', main.read_text())
+        if found:
+            return int(found.group(1))
+    return 0
+
+
+def discover(start):
+    folder = None
+    for candidate in [start, *start.parents]:
+        if (candidate / 'workspace.blood').is_file():
+            folder = candidate
+            break
+    if folder is None:
+        raise Blocked(f'No workspace.blood above {start}.',
+                      f'Run `{PROG}` from a Bloodline checkout or from a workspace created with `{PROG} new`.')
+    text = (folder / 'workspace.blood').read_text()
+    members = members_of(text)
+    if 'sample' in members or (folder / 'sample' / 'package.blood').is_file():
+        app, kind = 'sample', 'repository'
+    else:
+        apps = [m for m in members if m not in NOT_APP and m != FRAMEWORK and (folder / m / 'package.blood').is_file()]
+        if not apps:
+            raise Blocked(f'{rel(folder / "workspace.blood")} declares no Bloodline application member.',
+                          'Expected "sample" in a checkout, or the application package in a generated workspace.')
+        app = next((m for m in apps if (folder / m / 'main.blood').is_file()), apps[0])
+        kind = 'starter'
+    return SimpleNamespace(root=folder, app=app, kind=kind, members=members,
+                           toolchain=pinned_toolchain(text), port=app_port(folder, app))
+
+
+def entry_target(ws, verb):
+    name, purpose = ENTRY[verb]
+    path = ws.root / ws.app / (name + '.blood')
+    if not path.is_file():
+        raise Blocked(f'{rel(path)} is missing, so `{PROG} {verb}` has no entry point.',
+                      f'{ws.app}/{name}.blood must define a main that {purpose}. Regenerate the workspace with '
+                      f'`{PROG} new` from a checkout that ships it, or add the file.')
+    return f'{ws.app}.{name}.main'
+
+
+def plan_run(ws, verb, forward):
+    if any(not part.startswith('-') for part in forward):
+        raise Usage(f'{verb} takes no arguments. Flags are passed to `blood run`, such as --dev or --release.')
+    target = entry_target(ws, verb)
+    return [([blood(), 'run'] + forward + [target], str(ws.root))]
+
+
+def plan_routes(ns, ws, forward, dry):
+    return plan_run(ws, 'routes', forward)
+
+
+def plan_openapi(ns, ws, forward, dry):
+    return plan_run(ws, 'openapi', forward)
+
+
+def plan_test(ns, ws, forward, dry):
+    argv = [blood(), 'test']
+    for pattern in ns.filter:
+        argv += ['-k', pattern]
+    return [(argv + forward, str(ws.root))]
+
+
+def plan_dev(ns, ws, forward, dry):
+    return [([interpreter(), need_script('dev', 'dev')] + forward, str(ws.root))]
+
+
+def plan_add(ns, ws, forward, dry):
+    if ns.kind == 'feature':
+        if len(ns.names) != 1:
+            raise Usage(f'add feature takes one name: {PROG} add feature projects')
+        head = ['feature'] + ns.names
+    else:
+        if len(ns.names) != 2:
+            raise Usage(f'add route takes a feature and a name: {PROG} add route projects create')
+        head = ['route'] + ns.names
+    # add.py reads --root before its subcommand, and the wrapper already runs it in the workspace.
+    return [([interpreter(), need_script('add', 'add')] + forward + head, str(ws.root))]
+
+
+def bench_fixtures(forward):
+    if '--payload' in forward:
+        return ['bin/allocations', 'bin/payload'], [BENCH_PORTS[0]]
+    if '--scale' in forward:
+        return ['bin/bloodline-scale', 'bin/plain-scale'], list(BENCH_PORTS)
+    return ['bin/bloodline', 'bin/plain'], list(BENCH_PORTS)
+
+
+def bench_blockers(root, forward, build):
+    fixtures, ports = bench_fixtures(forward)
+    blocked = []
+    if not build:
+        blocked += [f'{f} is not built' for f in fixtures if not (root / f).is_file()]
+        if not (root / 'bench/elysia/node_modules/elysia/package.json').is_file():
+            blocked.append('the Elysia peer lane has no installed packages')
+    if not shutil.which('bun'):
+        blocked.append('bun is not on PATH')
+    if '--check' not in forward and not shutil.which('wrk'):
+        blocked.append('wrk is not on PATH')
+    blocked += [f'loopback port {p} is busy' for p in ports if busy(p)]
+    return blocked
+
+
+def plan_bench(ns, ws, forward, dry):
+    if ws.kind != 'repository':
+        raise Blocked(f'{rel(ws.root)} is a generated workspace; it has no bench harness.',
+                      f'Run `{PROG} bench` inside the Bloodline checkout. For in-workspace microbenchmarks use '
+                      '`blood bench`.')
+    root = ws.root
+    out = Path(ns.out) if ns.out else Path('bench/local') / time.strftime('%Y%m%d-%H%M%S')
+    target = out if out.is_absolute() else root / out
+    if target.exists():
+        raise Blocked(f'{rel(target)} already exists.',
+                      'The harness keeps one directory per run. Choose a new one with --out.')
+    if '--payload' in forward and '--scale' in forward:
+        raise Usage('bench runs one experiment at a time; choose --scale or --payload')
+    if ns.summary and '--check' in forward:
+        raise Usage('--summary needs a load run; --check records no timings')
+    blocked = [] if dry else bench_blockers(root, forward, bool(ns.build))
+    if blocked:
+        raise Blocked('bench is not ready: ' + '; '.join(blocked) + '.',
+                      f'Run `{PROG} bench --build` to compile the fixtures and install the pinned peer packages, '
+                      'then free the loopback ports and install any missing tools. '
+                      f'Use `{PROG} bench --check` to skip wrk.')
+    plan = []
+    if ns.build:
+        plan.append(([shell(), str(root / 'bench/build.sh')], str(root)))
+    shown = os_relpath(target, root)
+    plan.append(([interpreter(), str(root / 'bench/run.py'), shown] + forward, str(root)))
+    if ns.summary:
+        plan.append(([interpreter(), str(root / 'bench/summarize.py'), shown], str(root)))
+    return plan
+
+
+def os_relpath(target, root):
+    try:
+        return str(target.relative_to(root))
+    except ValueError:
+        return str(target)
+
+
+def plan_new(ns, ws, forward, dry):
+    argv = [interpreter(), need_script('new', 'new'), str(ns.destination)]
+    if ns.source:
+        argv += ['--source', str(ns.source)]
+    return [(argv + forward, Path.cwd())]
+
+
+def doctor(ws, dry, full):
+    rows = []
+
+    def add(state, label, detail='', remedy=''):
+        rows.append((state, label, detail, remedy))
+
+    add('pass' if sys.version_info[:2] >= (3, 9) else 'fail', 'python',
+        f'{sys.version.split()[0]} at {interpreter()}',
+        'Use Python 3.9 or newer.')
+    found = shutil.which('blood')
+    if not found:
+        add('fail', 'blood', 'not on PATH', 'Install Blood 0.0.25, then rerun this check.')
+    else:
+        code, text = probe([found, '--version'], ws.root)
+        version = re.search(r'\d+\.\d+\.\d+', text)
+        version = version.group(0) if version and code == 0 else ''
+        add('pass' if version else 'fail', 'blood', text.splitlines()[0] if text else f'{found} gave no version',
+            'Run `blood --version` to inspect the install.')
+        if ws.toolchain:
+            if not version:
+                add('warn', 'toolchain', f'this workspace pins {ws.toolchain}', '')
+            elif version == ws.toolchain:
+                add('pass', 'toolchain', f'active compiler matches the pinned {ws.toolchain}')
+            else:
+                add('warn', 'toolchain', f'the workspace pins {ws.toolchain}, {version} is active',
+                    f'Run `blood toolchain install {ws.toolchain}` and let the workspace select it.')
+    add('pass', 'workspace', f'{rel(ws.root)} · {ws.kind} · {ws.app} · members ' + (', '.join(ws.members) or 'none'))
+    missing = [m for m in ws.members if not (ws.root / m / 'package.blood').is_file()]
+    add('pass' if not missing else 'fail', 'members',
+        'every member has package.blood' if not missing else 'no package.blood for ' + ', '.join(missing),
+        'Restore the listed directories, or fix the members list in workspace.blood.')
+    locked = ws.root / 'package.lock'
+    names = re.findall(r'name:\s*"([^"]+)"', locked.read_text()) if locked.is_file() else []
+    if not names:
+        add('fail', 'dependencies', 'package.lock is missing or empty',
+            'Restore package.lock from the checkout, then run `blood pkg fetch`.')
+    else:
+        unresolved = [n for n in names if not found or probe([found, 'pkg', 'info', n], ws.root)[0] != 0]
+        add('pass' if not unresolved else 'warn', 'dependencies',
+            f'{len(names)} locked packages resolve' if not unresolved else 'not locked: ' + ', '.join(unresolved),
+            'Run `blood pkg fetch`.')
+    for verb, (name, _) in ENTRY.items():
+        path = ws.root / ws.app / (name + '.blood')
+        add('pass' if path.is_file() else 'warn', verb,
+            f'{ws.app}/{name}.blood found' if path.is_file() else f'{ws.app}/{name}.blood is missing',
+            f'`{PROG} {verb}` needs a main that prints the document. Regenerate with `{PROG} new`.')
+    for script, verb in [('new.py', 'new'), ('dev.py', 'dev'), ('add.py', 'add')]:
+        present = (SCRIPTS / script).is_file()
+        add('pass' if present else 'warn', script,
+            rel(SCRIPTS / script) if present else 'not present yet',
+            '' if present else f'Update the checkout, then `{PROG} {verb}` will work.')
+    if ws.kind == 'repository':
+        harness = [p for p in ['bench/build.sh', 'bench/run.py', 'bench/summarize.py', 'tests/verify.sh']
+                   if not (ws.root / p).is_file()]
+        add('pass' if not harness else 'fail', 'harness',
+            'bench and verification scripts are present' if not harness else 'missing ' + ', '.join(harness),
+            'Restore the listed files from the checkout.')
+    elif not (ws.root / FRAMEWORK / 'main.blood').is_file():
+        add('fail', 'snapshot', f'{FRAMEWORK}/ was not vendored into this workspace',
+            'Regenerate with `bloodline-cli new`, or copy a matching Bloodline library in.')
+    else:
+        add('pass', 'snapshot', f'{FRAMEWORK}/ is vendored with '
+            f'{len(list((ws.root / FRAMEWORK).glob("*.blood")))} files')
+    if ws.port:
+        add('pass' if not busy(ws.port) else 'warn', 'loopback',
+            f'port {ws.port} is free' if not busy(ws.port) else f'port {ws.port} already has a listener',
+            '' if not busy(ws.port) else 'Stop the running server before `dev` or a benchmark.')
+    else:
+        add('warn', 'loopback', f'no serve() port found in {ws.app}/main.blood', '')
+    if full:
+        for check in ['check', 'lint']:
+            if dry:
+                print('+ ' + shlex.quote(found or 'blood') + ' ' + check + f'    # in {ws.root}')
+                continue
+            code, text = probe([blood(), check], ws.root)
+            add('pass' if code == 0 else 'fail', f'blood {check}',
+                'clean' if code == 0 else (text.splitlines() or ['failed'])[-1],
+                f'Run `blood {check}` for the full report.')
+    width = max(len(label) for _, label, _, _ in rows)
+    for state, label, detail, remedy in rows:
+        print(f'{state.upper():<5} {label:<{width}}  {detail}')
+        if remedy and state != 'pass':
+            print(f'      -> {remedy}')
+    counts = {state: sum(1 for row in rows if row[0] == state) for state in ['pass', 'warn', 'fail']}
+    print(f'doctor: {counts["pass"]} pass, {counts["warn"]} warn, {counts["fail"]} fail')
+    return 1 if counts['fail'] else 0
+
+
+def execute(plan, dry):
+    for argv, cwd in plan:
+        # A real run must not pollute redirected output, so the trace goes to its own stream.
+        trace = '+ ' + ' '.join(shlex.quote(str(part)) for part in argv) + f'    # in {cwd}'
+        print(trace, file=sys.stdout if dry else sys.stderr, flush=True)
+        if dry:
+            continue
+        try:
+            done = subprocess.run([str(part) for part in argv], cwd=str(cwd))
+        except FileNotFoundError:
+            raise Blocked(f'{argv[0]} is not installed.', 'Install it, then rerun the command.')
+        if done.returncode:
+            return done.returncode
+    return 0
+
+
+def parser():
+    top = argparse.ArgumentParser(prog=PROG, description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter,
+                                  epilog='Exit codes: 0 ran, 2 bad usage, 3 a prerequisite is missing, otherwise the '
+                                         'status of the command that ran.')
+    top.add_argument('--dry-run', action='store_true',
+                     help='print each command and exit without running anything')
+    sub = top.add_subparsers(dest='command', metavar='COMMAND', required=True)
+
+    p = sub.add_parser('new', help='create a standalone workspace from this checkout',
+                       description='Copy the Bloodline snapshot, lockfile and starter into a new directory.')
+    p.add_argument('destination', help='unused directory inside an existing parent')
+    p.add_argument('--source', type=Path, help='Bloodline checkout, when this skill is installed separately')
+    p.set_defaults(handler=plan_new)
+
+    p = sub.add_parser('dev', help='run the development loop from the skill script',
+                       description='Runs skills/bloodline/scripts/dev.py inside the current workspace.')
+    p.set_defaults(handler=plan_dev)
+
+    p = sub.add_parser('add', help='scaffold a feature or a route',
+                       description='Runs skills/bloodline/scripts/add.py inside the current workspace. Names come '
+                                   'first: `add route projects create --method post` passes --method ahead of the '
+                                   'subcommand, where add.py reads it.')
+    p.add_argument('kind', choices=['feature', 'route'], help='feature NAME, or route FEATURE NAME')
+    p.add_argument('names', nargs='*', help=argparse.SUPPRESS)
+    p.set_defaults(handler=plan_add)
+
+    p = sub.add_parser('doctor', help='check the compiler, workspace, entry points and ports',
+                       description='Reads the workspace and the toolchain. Fetches, builds and writes nothing.')
+    p.add_argument('--full', action='store_true', help='also run `blood check` and `blood lint`')
+    p.set_defaults(handler=None)
+
+    p = sub.add_parser('routes', help='print the registered route inventory',
+                       description='Runs the workspace inventory entry point with `blood run`.')
+    p.set_defaults(handler=plan_routes)
+
+    p = sub.add_parser('openapi', help='print the generated OpenAPI document',
+                       description='Runs the workspace contract entry point with `blood run`.')
+    p.set_defaults(handler=plan_openapi)
+
+    p = sub.add_parser('test', help='run workspace tests, optionally filtered',
+                       description='Runs `blood test`, passing each filter through -k.')
+    p.add_argument('filter', nargs='*', help='substring filter passed to `blood test -k`')
+    p.set_defaults(handler=plan_test)
+
+    p = sub.add_parser('bench', help='build and run the repository benchmark harness',
+                       description='Runs bench/build.sh, bench/run.py and optionally bench/summarize.py in the '
+                                   'checkout. A results directory is always new. --dry-run prints the plan and '
+                                   'skips the preflight, so it works before the fixtures are built.')
+    p.add_argument('--out', type=Path, help='new results directory, default bench/local/<timestamp>')
+    p.add_argument('--build', action='store_true', help='run sh bench/build.sh first')
+    p.add_argument('--summary', action='store_true', help='run bench/summarize.py after a load run')
+    p.set_defaults(handler=plan_bench)
+    return top
+
+
+def main(argv):
+    managed, passthrough = [], []
+    if '--' in argv:
+        cut = argv.index('--')
+        managed, passthrough = argv[:cut], argv[cut + 1:]
+    else:
+        managed = list(argv)
+    top = parser()
+    ns, extras = top.parse_known_args(managed)
+    dry = ns.dry_run or '--dry-run' in extras
+    forward = [part for part in extras if part != '--dry-run'] + passthrough
+    if ns.command == 'doctor' and forward:
+        raise Usage('doctor takes no extra arguments, only --full and --dry-run')
+    here = Path.cwd()
+    ws = None if ns.command == 'new' else discover(here)
+    if ns.command == 'doctor':
+        return doctor(ws, dry, ns.full)
+    return execute(ns.handler(ns, ws, forward, dry), dry)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Usage as error:
+        print(f'{PROG}: {error}', file=sys.stderr)
+        sys.exit(2)
+    except Blocked as error:
+        print(f'{PROG}: {error}', file=sys.stderr)
+        if error.remedy:
+            print(f'  -> {error.remedy}', file=sys.stderr)
+        sys.exit(3)
+    except KeyboardInterrupt:
+        sys.exit(130)

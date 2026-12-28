@@ -22,6 +22,12 @@ If dependencies are missing, run `blood pkg fetch` from the workspace root. If `
 - **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
 - **Nested routes, cookies or uploads** — Read `FILES.md` in the framework checkout. Follow `sample/nested.blood` and `sample/files.blood`. Check inherited limits, denial before parsing, no-store headers and sibling isolation. Keep storage authorization explicit on the separate streaming listener. Use `Sessions.authorize` or the `Guarded` layer for session cookies. Verify CSRF and expiry with the injected clock.
 
+## Generate and verify changes
+
+Use the checkout's `bloodline-cli` from the target workspace. Run `doctor` to verify the toolchain, `routes` for ownership and `openapi` for machine-readable contracts. In an unmodified starter use `add feature invoices` then `add route invoices deliver`. Inspect the generated tests and rerun `test invoices`. Use `dev -- --once` for quick feedback. Do not treat a cached local check as release qualification.
+
+The [development guide](../../DEVELOPMENT.md) explains locked, typed composition, request and response contracts, and the in-process client. Use `tools/policy.py` with a reviewed allowlist in CI. Generic middleware alone does not count as a verifier. Review new public paths and the implementation of each guard separately.
+
 ## Preserve the feature contract
 
 Choose explicit public exposure with `public_group` only for intended public operations. For one policy-only GET use `guarded_get` and `permit`. For user or tenant data use `guarded<C>` with a verified context and authorize the requested resource. Keep unknown identities denied. The peer benchmark's role header is a test fixture.

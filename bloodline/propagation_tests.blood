@@ -1,0 +1,235 @@
+namespace bloodline
+
+priv const INBOUND_FIELD: str = "00-0123456789abcdef0123456789abcdef-fedcba9876543210-01"
+
+// A Random that moves on between draws, so hops can be shown to mint a new span every time.
+priv layer Flowing: std.sys.Random {
+    let step: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = std.sync.Shared.with_mutex(step, { mut k => { k += 1; k } })
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+// An entropy source that only ever answers with zero bytes: W3C reserves the all-zero ids.
+priv layer Zeroed: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out = Vec.new<u8>()
+        for _ in 0..n { out.push(0) }
+        move out
+    }
+}
+
+/// The field one hop would carry, or "" when the hop sends nothing.
+priv fn hop_header(trace: Trace, url: str, scope: Trust) -> Result<str, TraceFault>
+    needs { std.sys.Random } {
+    match trace.hop(url, scope)? {
+        .Some(ctx) => .Ok(ctx.to_traceparent()),
+        .None => .Ok(""),
+    }
+}
+
+/// What bloodline sends for a hop taken from a raw inbound field. "" means nothing was sent.
+priv fn rejoined(raw: str, url: str, scope: Trust) -> Result<str, TraceFault> needs { std.sys.Random } {
+    match std.log.SpanContext.parse_traceparent(raw) {
+        .Some(inbound) => hop_header(Trace.adopt(inbound), url, scope),
+        .None => .Ok(""),
+    }
+}
+
+test "a minted trace renders a version-00 traceparent of local ids" {
+    provide { std.sys.Random.Fixed } {
+        let trace = Trace.begin(true)?
+        assert !trace.ctx.is_remote
+        assert trace.ctx.is_sampled()
+        let parts = trace.ctx.to_traceparent().split("-")
+        assert parts.len() == 4
+        assert parts[0] == "00"
+        assert parts[1].len() == 32 && std.enc.is_lower_hex(parts[1])
+        assert parts[2].len() == 16 && std.enc.is_lower_hex(parts[2])
+        assert parts[3] == "01"
+        assert parts[1] == trace.ctx.trace_id.to_hex()
+        assert parts[2] == trace.ctx.span_id.to_hex()
+        assert parts[1] != "00000000000000000000000000000000"
+        assert parts[2] != "0000000000000000"
+    }
+}
+
+test "only the sampled bit survives a join" {
+    provide { std.sys.Random.Fixed } {
+        let open = Trace.begin(false)?
+        assert open.ctx.to_traceparent().ends_with("-00")
+        let noisy = std.log.SpanContext { trace_id: open.ctx.trace_id, span_id: open.ctx.span_id,
+            flags: 11, is_remote: true }
+        let joined = Trace.adopt(noisy)
+        assert !joined.ctx.is_remote
+        assert joined.ctx.to_traceparent().ends_with("-01")
+        let quiet = std.log.SpanContext { trace_id: open.ctx.trace_id, span_id: open.ctx.span_id,
+            flags: 10, is_remote: true }
+        assert Trace.adopt(quiet).ctx.to_traceparent().ends_with("-00")
+    }
+}
+
+test "nothing is sent to a target nobody named" {
+    provide { std.sys.Random.Fixed } {
+        let trace = Trace.begin(true)?
+        let scope = Trust.none()
+        assert scope.count() == 0
+        assert hop_header(trace, "http://api.example/jobs", scope)? == ""
+        let req = http.ClientRequest.get("http://api.example/jobs")
+        req.headers.set("traceparent", INBOUND_FIELD)?
+        assert trace.stamp(mut req, scope)? == .None
+        assert req.headers.get("traceparent") == .None
+        assert req.headers.get_all("traceparent").len() == 0
+    }
+}
+
+test "trust names one exact origin" {
+    let scope = Trust.none()
+    scope.allow("http://api.example")?
+    assert scope.count() == 1
+    scope.allow("http://API.EXAMPLE:80/")?
+    assert scope.count() == 1
+    assert scope.offers("http://api.example/v1/jobs")
+    assert scope.offers("http://api.example:80/")
+    assert scope.offers("http://api.example/")
+    assert !scope.offers("https://api.example/v1/jobs")
+    assert !scope.offers("http://api.example:8080/v1/jobs")
+    assert !scope.offers("http://api.example.evil.test/v1")
+    assert !scope.offers("http://api.examplex/v1")
+    assert !scope.offers("http://evil.test/?next=http://api.example/")
+    assert !scope.offers("http://user@api.example/v1")
+    assert !scope.offers("http://api.example:0/v1")
+    assert !scope.offers("/v1/jobs")
+    assert !scope.offers("")
+}
+
+test "an allowlist entry cannot name more than an origin" {
+    let scope = Trust.none()
+    let narrow: Option<TraceFault> = try { scope.allow("http://api.example/v1")?; .None } catch { e => .Some(e) }
+    assert narrow is .Some(.NotOrigin { .. })
+    let query: Option<TraceFault> = try { scope.allow("http://api.example?debug=1")?; .None } catch { e => .Some(e) }
+    assert query is .Some(.NotOrigin { .. })
+    let hash: Option<TraceFault> = try { scope.allow("http://api.example#top")?; .None } catch { e => .Some(e) }
+    assert hash is .Some(.NotOrigin { .. })
+    let bare: Option<TraceFault> = try { scope.allow("api.example")?; .None } catch { e => .Some(e) }
+    assert bare is .Some(.Malformed { .. })
+    let creds: Option<TraceFault> = try { scope.allow("http://user@api.example")?; .None } catch { e => .Some(e) }
+    assert creds is .Some(.Malformed { .. })
+    assert scope.count() == 0
+
+    let grouped = Trust.of(["http://a.example", "https://b.example:4318"])?
+    assert grouped.count() == 2
+    assert grouped.offers("http://a.example/x") && grouped.offers("https://b.example:4318/y")
+    assert !grouped.offers("https://a.example/x")
+    let refused = try Trust.of(["http://ok.example", "nope"])
+    assert refused is .Err(.Malformed { .. })
+}
+
+test "every hop to a trusted origin mints a fresh span id" {
+    provide { Flowing } {
+        let trace = Trace.begin(true)?
+        let scope = Trust.of(["http://api.example"])?
+        let first = hop_header(trace, "http://api.example/a", scope)?
+        let again = hop_header(trace, "http://api.example/b", scope)?
+        assert first.len() == 55 && again.len() == 55
+        assert first[0..35] == again[0..35]
+        assert first[36..52] != again[36..52]
+        assert first[36..52] != trace.ctx.span_id.to_hex()
+        assert first.ends_with("-01")
+    }
+}
+
+test "a hop can parent the next hop" {
+    provide { Flowing } {
+        let trace = Trace.begin(false)?
+        let scope = Trust.of(["http://api.example", "http://db.example"])?
+        match trace.hop("http://api.example/a", scope)? {
+            .Some(via) => {
+                let deeper = hop_header(Trace.adopt(via), "http://db.example/q", scope)?
+                assert deeper.starts_with("00-${trace.ctx.trace_id.to_hex()}-")
+                assert !deeper.contains(via.span_id.to_hex())
+                assert deeper.ends_with("-00")
+                assert hop_header(trace, "http://db.example/q", scope)? != deeper
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "a joined trace never forwards the field it joined" {
+    provide { std.sys.Random.Fixed } {
+        let raw = "01-0123456789abcdef0123456789abcdef-fedcba9876543210-03-carrier-field"
+        let scope = Trust.of(["http://api.example"])?
+        let sent = rejoined(raw, "http://api.example/x", scope)?
+        assert sent.len() == 55
+        assert sent != raw
+        assert sent.starts_with("00-0123456789abcdef0123456789abcdef-")
+        assert !sent.contains("carrier-field")
+        assert !sent.contains("fedcba9876543210")
+        assert sent.ends_with("-01")
+        assert rejoined(raw, "http://other.example/x", scope)? == ""
+        assert rejoined("00-garbage", "http://api.example/x", scope)? == ""
+    }
+}
+
+test "a stamped request reaches the transport with exactly one traceparent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_post("/v1/jobs", 200u16, "queued")
+        let trace = Trace.begin(true)?
+        let scope = Trust.of(["http://api.example"])?
+        let want = hop_header(trace, "http://api.example:80/v1/jobs", scope)?
+        assert want.len() == 55
+        let req = trace.request(.Post, "http://api.example:80/v1/jobs", scope)?
+        assert req.headers.get("traceparent") == .Some(want.clone())
+        http.Client.execute(req)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "http://api.example:80/v1/jobs"
+        assert sent[0].headers.get("traceparent") == .Some(want)
+        assert sent[0].headers.get_all("traceparent").len() == 1
+        assert sent[0].headers.get("tracestate") == .None
+    }
+}
+
+test "an untrusted target keeps no traceparent even through the transport" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Random.Fixed } {
+        http.ClientStubCtrl.on_get("/leak", 200u16, "ok")
+        let trace = Trace.begin(true)?
+        let scope = Trust.of(["http://api.example"])?
+        let req = http.ClientRequest.get("http://thirdparty.example/leak")
+        req.headers.set("traceparent", INBOUND_FIELD)?
+        req.headers.set("tracestate", "vendor=keepme")?
+        assert trace.stamp(mut req, scope)? == .None
+        http.Client.execute(req)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("traceparent") == .None
+        assert sent[0].headers.get_all("traceparent").len() == 0
+        assert sent[0].headers.get("tracestate") == .None
+    }
+}
+
+test "strip clears every copied traceparent line" {
+    let req = http.ClientRequest.get("http://thirdparty.example/x")
+    req.headers.append("Traceparent", "00-one")?
+    req.headers.append("traceparent", INBOUND_FIELD)?
+    assert req.headers.get_all("traceparent").len() == 2
+    strip_traceparent(mut req)
+    assert req.headers.get_all("Traceparent").len() == 0
+    assert req.headers.get("traceparent") == .None
+}
+
+test "an all-zero draw is refused instead of sent as an id" {
+    provide { Zeroed } {
+        assert Trace.begin(true).is_err()
+        let attempt = Trace.begin(false)
+        assert attempt is .Err(.Entropy)
+        let scope = Trust.of(["http://api.example"])?
+        assert scope.offers("http://api.example/x")
+        let req = http.ClientRequest.get("http://api.example/x")
+        req.headers.set("traceparent", INBOUND_FIELD)?
+        strip_traceparent(mut req)
+        assert req.headers.get("traceparent") == .None
+    }
+}

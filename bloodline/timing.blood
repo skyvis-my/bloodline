@@ -1,0 +1,174 @@
+namespace bloodline
+
+// A Timeline holds one row per tracked boundary, and the ceilings below bound that table: a 17th name
+// is refused, and so is any `track` after a `Timing` layer borrowed the Timeline, because Blood stops a
+// `mut` call while a view is live. Labels are author text only; nothing here reads a request, so an
+// untrusted value can neither widen the table nor create a row.
+priv const MAX_BOUNDARIES: u64 = 16
+priv const MAX_LABEL: u64 = 32
+// Chain-level cells, held in a Vec like the per-boundary counters: index 0 counts records that
+// arrived with an unusable handle and index 1 is the revision every snapshot compares around its read.
+priv const CHAIN_SKEW: u64 = 0
+priv const CHAIN_REVISION: u64 = 1
+
+/// Rejects a boundary the aggregate cannot hold. Wiring-time only: the request path never fails.
+@derive(Copy, Show)
+pub enum Timeline.Error {
+    EmptyLabel,
+    LongLabel { limit: u64 },
+    BadLabel { at: u64 },
+    Duplicate,
+    Full { limit: u64 },
+}
+
+/// One measured middleware boundary. Copy the handle `track` returned; it carries no claim on the
+/// Timeline that produced it, so keep it beside that Timeline.
+@derive(Copy)
+pub struct Timeline.Slot {
+    priv at: u64,
+}
+
+/// One boundary's aggregates as of a snapshot read. Durations are inclusive: a boundary that wraps
+/// another counts the time the inner boundary also counts, so read nested rows together.
+@derive(std.Json)
+pub struct Timeline.Snapshot {
+    pub label: str,
+    pub calls: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
+}
+
+/// A whole-Timeline read, plus the metadata a reader needs to judge it. `stable` is false when a
+/// request recorded between the two revision reads, so the rows came from different instants.
+@derive(std.Json)
+pub struct Timeline.Report {
+    pub boundaries: Vec<Timeline.Snapshot>,
+    pub revision: u64,
+    pub stable: bool,
+    pub skew: u64,
+}
+
+/// Shared aggregates for every boundary in one middleware chain. Nested `Timing` layers write the same
+/// cells, so a single snapshot covers the whole chain. Every counter is a `Vec` cell: a layer may
+/// borrow the Timeline for as long as the application runs, but not alias an inline atomic.
+pub struct Timeline {
+    priv labels: Vec<str>,
+    priv totals: Vec<std.sync.Atomic<u64>>,
+    priv calls: Vec<std.sync.Atomic<u64>>,
+    priv peaks: Vec<std.sync.Atomic<u64>>,
+    priv chain: Vec<std.sync.Atomic<u64>>,
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline { labels: [], totals: [], calls: [], peaks: [],
+        chain: [std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)] }
+}
+
+/// Names a boundary and returns its handle. Track boundaries in the order their `Timing` layers appear
+/// in `provide`: the first layer listed sits closest to the application and each later one wraps it.
+pub fn Timeline.track(mut timeline: Timeline, label: str) -> Timeline.Slot fails { Timeline.Error } {
+    plausible(label)?
+    let at = timeline.labels.len()
+    if at >= MAX_BOUNDARIES { return fail .Full { limit: MAX_BOUNDARIES } }
+    for seen in timeline.labels {
+        if seen == label { return fail .Duplicate }
+    }
+    timeline.labels.push(label.clone())
+    timeline.totals.push(std.sync.Atomic.new<u64>(0))
+    timeline.calls.push(std.sync.Atomic.new<u64>(0))
+    timeline.peaks.push(std.sync.Atomic.new<u64>(0))
+    Timeline.Slot { at }
+}
+
+// Labels reach reports and, in most deployments, logs. Keep to a framing-safe subset so a wiring
+// mistake cannot smuggle a newline or a quote into either.
+priv fn plausible(label: str) fails { Timeline.Error } {
+    if label.is_empty() { return fail .EmptyLabel }
+    if label.len() > MAX_LABEL { return fail .LongLabel { limit: MAX_LABEL } }
+    for at in 0..label.len() {
+        if !label_carries(label.byte(at)) { return fail .BadLabel { at } }
+    }
+}
+
+priv fn label_carries(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' || byte == '.'
+}
+
+/// Adds one inclusive duration. A handle past this boundary table's rows is dropped and counted, so a
+/// mis-wired boundary cannot corrupt a row or trap inside a live request.
+priv fn record_boundary(timeline: Timeline, at: u64, ns: u64) {
+    if at >= timeline.calls.len() {
+        let _ = timeline.chain[CHAIN_SKEW].fetch_add(1, .Relaxed)
+        return
+    }
+    let _ = timeline.totals[at].fetch_add(ns, .Relaxed)
+    raise_peak(timeline.peaks, at, ns)
+    let _ = timeline.calls[at].fetch_add(1, .Relaxed)
+    let _ = timeline.chain[CHAIN_REVISION].fetch_add(1, .Release)
+}
+
+// No fetch_max exists, so widen one step at a time and stop when another writer wins the race.
+priv fn raise_peak(peaks: Vec<std.sync.Atomic<u64>>, at: u64, ns: u64) {
+    loop {
+        let seen = peaks[at].load(.Relaxed)
+        if seen >= ns { return }
+        let (_, won) = peaks[at].compare_exchange(seen, ns, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+/// Reads every boundary in track order. Rows are consistent with each other only when `stable` holds.
+pub fn Timeline.snapshot(timeline: Timeline) -> Timeline.Report {
+    let before = timeline.chain[CHAIN_REVISION].load(.Acquire)
+    let rows: Vec<Timeline.Snapshot> = []
+    for at in 0..timeline.labels.len() {
+        rows.push(Timeline.Snapshot { label: timeline.labels[at].clone(),
+            calls: timeline.calls[at].load(.Acquire), total_ns: timeline.totals[at].load(.Acquire),
+            max_ns: timeline.peaks[at].load(.Acquire) })
+    }
+    let after = timeline.chain[CHAIN_REVISION].load(.Acquire)
+    Timeline.Report { boundaries: rows, revision: after, stable: before == after,
+        skew: timeline.chain[CHAIN_SKEW].load(.Relaxed) }
+}
+
+/// Renders a report as one `label calls=… total_us=… max_us=…` line per boundary, for a health or
+/// admin handler the author registers. Nothing here writes from a request path.
+pub fn Timeline.summary(timeline: Timeline) -> str {
+    let report = timeline.snapshot()
+    let text = ""
+    for bound in report.boundaries {
+        text.push("${bound.label} calls=${bound.calls} total_us=${bound.total_ns / 1_000} max_us=${bound.max_ns / 1_000}\n")
+    }
+    text.push("revision=${report.revision} stable=${report.stable} skew=${report.skew}\n")
+    move text
+}
+
+/// Clears the counters so the next snapshot covers a fresh window, keeping the labels. Cells are
+/// zeroed one at a time, so a request finishing mid-clear can land in either window.
+pub fn Timeline.reset(timeline: Timeline) {
+    for at in 0..timeline.calls.len() {
+        timeline.calls[at].store(0, .Relaxed)
+        timeline.totals[at].store(0, .Relaxed)
+        timeline.peaks[at].store(0, .Relaxed)
+    }
+    timeline.chain[CHAIN_SKEW].store(0, .Relaxed)
+    let _ = timeline.chain[CHAIN_REVISION].fetch_add(1, .Release)
+}
+
+/// How many boundaries this aggregate holds.
+pub fn Timeline.tracked(timeline: Timeline) -> u64 { timeline.labels.len() }
+
+/// Measure one middleware boundary. Opt in by wrapping `http.App` once per boundary; with no `Timing`
+/// layer in `provide` nothing here runs. Records stay aggregate: no per-request line, header, span or
+/// label leaves this module, and the reply passes through untouched.
+pub layer Timing(timeline: Timeline, at: Timeline.Slot): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        // A clock that moved backwards would otherwise post a wrapped duration near u64::MAX.
+        let elapsed = std.sys.Clock.now()
+        record_boundary(timeline, at.at, if elapsed >= start { elapsed - start } else { 0 })
+        move res
+    }
+}

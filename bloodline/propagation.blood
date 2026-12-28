@@ -1,0 +1,147 @@
+namespace bloodline
+
+/// The field this module owns. `tracestate` is never written or forwarded: a
+/// `std.log.SpanContext` carries no vendor data, so there is nothing beside the ids to hand over.
+pub const TRACEPARENT: str = "traceparent"
+
+/// A trace this service holds. `ctx` is always local: every `Trace` comes from [[Trace.begin]] or
+/// [[Trace.adopt]] and both clear `is_remote`, so a value bloodline sends is a value bloodline made.
+@derive(Copy)
+pub struct Trace {
+    pub ctx: std.log.SpanContext,
+}
+
+/// Why a hop carries no trace, or why an entry was refused when the allowlist was written.
+pub enum TraceFault {
+    /// The entropy source refused to answer, so no id could be minted.
+    Entropy,
+    /// Not an absolute http or https origin: no scheme, a bad host or port, or userinfo.
+    Malformed { input: str },
+    /// Names more than an origin. Trust is granted per host and port, never per route.
+    NotOrigin { input: str },
+    /// The header validator refused the minted field, so no traceparent is on the request.
+    Refused,
+}
+
+/// Mint a trace from one 24-byte draw: 16 bytes of trace id, 8 of span id. A half that comes back
+/// all zero is an entropy failure, not an id, because W3C reserves the zero ids.
+pub fn Trace.begin(sampled: bool) -> Result<Trace, TraceFault> needs { std.sys.Random } {
+    let draw = std.sys.Random.bytes(24) ?? { return .Err(.Entropy) }
+    let hi = std.bytes.load_u64_be(draw, 0)
+    let lo = std.bytes.load_u64_be(draw, 8)
+    let .Some(trace_id) = std.log.TraceId.from_u64s(hi, lo) else { return .Err(.Entropy) }
+    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(draw, 16)) else { return .Err(.Entropy) }
+    .Ok(Trace { ctx: std.log.SpanContext { trace_id, span_id, flags: if sampled { 1 } else { 0 },
+        is_remote: false } })
+}
+
+/// Join a context the caller had already decided to trust, such as the `meta.trace` the server
+/// parses from one clean inbound `traceparent`. Only the trace id carries on: reserved flag bits are
+/// dropped, the context becomes local, and every hop below mints its own span id.
+pub fn Trace.adopt(parent: std.log.SpanContext) -> Trace {
+    Trace { ctx: std.log.SpanContext { trace_id: parent.trace_id, span_id: parent.span_id,
+        flags: parent.flags & 1, is_remote: false } }
+}
+
+/// The downstreams allowed to learn this trace id. An empty `Trust` names none, so a hop sends
+/// nothing until the operator opts a target in.
+pub struct Trust {
+    priv origins: Vec<str>,
+}
+
+/// Name no downstream.
+pub fn Trust.none() -> Trust { Trust { origins: [] } }
+
+/// Name each origin in `origins`, refusing the whole set when one entry is not an origin.
+pub fn Trust.of(origins: [str]) -> Trust fails { TraceFault } {
+    let scope = Trust.none()
+    for origin in origins { scope.allow(origin)? }
+    scope
+}
+
+/// How many origins are named.
+pub fn Trust.count(scope: Trust) -> u64 { scope.origins.len() }
+
+/// Add one origin, such as `http://api.example` or `https://tracing.internal:4318`. Scheme and host
+/// are read case-insensitively and a default port names the same origin as an explicit one, so an
+/// entry and a request agree without string tricks. Anything past the authority is refused: it
+/// would read as a route scope this header cannot honour. Re-naming an origin already held is a
+/// no-op.
+pub fn Trust.allow(mut scope: Trust, origin: str) fails { TraceFault } {
+    let key = origin_of(origin)?
+    if !scope.origins.contains(key) { scope.origins.push(key) }
+}
+
+/// Whether `url` names a trusted origin. An unparsable URL is not trusted, and neither is a
+/// relative target: bloodline cannot know where the transport will send it.
+pub fn Trust.offers(scope: Trust, url: str) -> bool {
+    let .Some(key) = target_origin(url) else { return false }
+    scope.origins.contains(key)
+}
+
+/// The context for the next hop to `url`: this trace's id, a span id minted now, and only the
+/// sampled flag. `.None` when `url` is out of scope, which means nothing is sent at all.
+pub fn Trace.hop(trace: Trace, url: str, scope: Trust)
+    -> Result<Option<std.log.SpanContext>, TraceFault> needs { std.sys.Random } {
+    let .Some(key) = target_origin(url) else { return .Ok(.None) }
+    if !scope.origins.contains(key) { return .Ok(.None) }
+    let draw = std.sys.Random.bytes(8) ?? { return .Err(.Entropy) }
+    let .Some(span_id) = std.log.SpanId.from_u64(std.bytes.load_u64_be(draw, 0)) else { return .Err(.Entropy) }
+    .Ok(.Some(trace.ctx.child(span_id)))
+}
+
+/// Put this trace on an outbound request, judged against the URL the request already names. In
+/// scope, the minted field replaces every `traceparent` line present. Out of scope, they are
+/// dropped, so a value copied off an inbound request cannot reach a downstream nobody named.
+pub fn Trace.stamp(trace: Trace, mut req: http.ClientRequest, scope: Trust)
+    -> Result<Option<std.log.SpanContext>, TraceFault> needs { std.sys.Random } {
+    req.headers.remove(TRACEPARENT)
+    req.headers.remove("tracestate")
+    let .Some(ctx) = trace.hop(req.url, scope)? else {
+        return .Ok(.None)
+    }
+    req.headers.set(TRACEPARENT, ctx.to_traceparent()) ?? {
+        req.headers.remove(TRACEPARENT)
+        return .Err(.Refused)
+    }
+    .Ok(.Some(ctx))
+}
+
+/// A request to `url` carrying this trace when the target is trusted. Prefer it to stamping a
+/// request built elsewhere: the URL judged here is the URL handed to the transport, and a layer
+/// such as [[http.Client.BaseUrl]] cannot move it afterwards.
+pub fn Trace.request(trace: Trace, method: http.Method, url: str, scope: Trust)
+    -> Result<http.ClientRequest, TraceFault> needs { std.sys.Random } {
+    let req = http.ClientRequest.new(method, url)
+    trace.stamp(mut req, scope)?
+    .Ok(move req)
+}
+
+/// Drop every `traceparent` line from an outbound request. For a request bloodline did not build
+/// and a target it must not trace to.
+pub fn strip_traceparent(mut req: http.ClientRequest) { req.headers.remove(TRACEPARENT) }
+
+/// Canonical origin text: lowercase scheme, the lowercased host `parse_url` leaves, and a port that
+/// is always written out.
+priv fn origin_text(u: http.Url) -> str {
+    let scheme = match u.scheme { .Https => "https", .Http => "http" }
+    "${scheme}://${u.host}:${u.port}"
+}
+
+/// The origin an allowlist entry names, or why it names none.
+priv fn origin_of(origin: str) -> Result<str, TraceFault> {
+    if origin.contains("?") || origin.contains("#") {
+        return .Err(.NotOrigin { input: origin.clone() })
+    }
+    let u = try { http.parse_url(origin)? } catch {
+        http.BadUrl { .. } => return .Err(.Malformed { input: origin.clone() })
+    }
+    if u.target != "/" { return .Err(.NotOrigin { input: origin.clone() }) }
+    .Ok(origin_text(u))
+}
+
+/// The origin `url` will be sent to, or `.None` when it cannot be read as an absolute http(s) URL.
+priv fn target_origin(url: str) -> Option<str> {
+    let u = try { http.parse_url(url)? } catch { http.BadUrl { .. } => return .None }
+    .Some(origin_text(u))
+}

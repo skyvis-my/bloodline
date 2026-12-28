@@ -1,0 +1,220 @@
+namespace bloodline
+
+// A clock the test drives: every reading hands back the current tick and then advances it, so each
+// duration is a whole number of tick units and no wall-clock jitter reaches an assertion. The counter
+// is layer state, like std.sys.Clock.Test, so a fresh provide starts at zero again.
+priv layer Metronome(each: u64): std.sys.Clock {
+    let dial: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn now() -> u64 { std.sync.Shared.with_mutex(dial, { mut k => { let at = k; k += each; at } }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex(dial, { mut k => k }).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn timed_ok(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("timed"))
+}
+
+priv fn timing_site() -> Single {
+    let feature = public_group("timing", "")
+    feature.add(.Get, "/", timed_ok)
+    feature.add(.Post, "/write", timed_ok)
+    single(move feature)
+}
+
+priv fn timing_refusal(mut plan: Timeline, label: str) -> Option<Timeline.Error> {
+    try { let _ = plan.track(label)?; .None } catch { e => .Some(move e) }
+}
+
+test "timing is opt in and never changes the reply" {
+    let plan = Timeline.new()
+    let guard = plan.track("guard")?
+    let unwrapped = ""
+    provide { Unconfigured, Serve(timing_site()) } {
+        let res = http.call_req(http.TestReq.get("/"))
+        assert res.status == 200
+        assert res.body_text()? == "timed"
+        unwrapped = "${res.status}|${res.headers}"
+    }
+    assert plan.tracked() == 1
+    assert plan.snapshot().boundaries[0].calls == 0
+    let wrapped = ""
+    provide { Unconfigured, std.sys.Clock = Metronome(1_000), Timing(plan, guard), Serve(timing_site()) } {
+        let res = http.call_req(http.TestReq.get("/"))
+        assert res.status == 200
+        assert res.body_text()? == "timed"
+        wrapped = "${res.status}|${res.headers}"
+    }
+    assert wrapped == unwrapped
+    assert plan.snapshot().boundaries[0].calls == 1
+    assert plan.snapshot().boundaries[0].label == "guard"
+}
+
+test "nested boundaries share one aggregate and one snapshot" {
+    let plan = Timeline.new()
+    let inner = plan.track("inner")?
+    let middle = plan.track("middle")?
+    let outer = plan.track("outer")?
+    provide { Unconfigured, std.sys.Clock = Metronome(1_000),
+        Timing(plan, inner), Timing(plan, middle), Timing(plan, outer), Serve(timing_site()) } {
+        assert http.call_req(http.TestReq.get("/")).body_text()? == "timed"
+        let _ = http.compile_app()?
+    }
+    let report = plan.snapshot()
+    assert report.stable
+    assert report.skew == 0
+    assert report.revision == 3
+    assert report.boundaries.len() == 3
+    assert report.boundaries[0].label == "inner"
+    assert report.boundaries[1].label == "middle"
+    assert report.boundaries[2].label == "outer"
+    for at in 0..3 {
+        assert report.boundaries[at].calls == 1
+    }
+    // Each boundary covers the whole chain inside it: its own step in, one step out, plus every step
+    // a wrapped boundary spends, so the inclusive totals widen by two steps per layer outward.
+    assert report.boundaries[0].total_ns == 1_000
+    assert report.boundaries[1].total_ns == 3_000
+    assert report.boundaries[2].total_ns == 5_000
+    assert report.boundaries[2].max_ns == 5_000
+}
+
+test "durations aggregate across requests and reset opens a fresh window" {
+    let plan = Timeline.new()
+    let guard = plan.track("guard")?
+    provide { Unconfigured, std.sys.Clock = Metronome(1_000), Timing(plan, guard), Serve(timing_site()) } {
+        for _ in 0..3 {
+            assert http.call_req(http.TestReq.get("/")).status == 200
+        }
+        assert http.call_req(http.TestReq.post("/write")).status == 200
+    }
+    let window = plan.snapshot()
+    assert window.boundaries[0].calls == 4
+    assert window.boundaries[0].total_ns == 4_000
+    assert window.boundaries[0].max_ns == 1_000
+    assert plan.summary() == "guard calls=4 total_us=4 max_us=1\nrevision=4 stable=true skew=0\n"
+    plan.reset()
+    let cleared = plan.snapshot()
+    assert cleared.revision == 5
+    assert cleared.boundaries.len() == 1
+    assert cleared.boundaries[0].label == "guard"
+    assert cleared.boundaries[0].calls == 0
+    assert cleared.boundaries[0].total_ns == 0
+    assert cleared.boundaries[0].max_ns == 0
+    provide { Unconfigured, std.sys.Clock = Metronome(1_000), Timing(plan, guard), Serve(timing_site()) } {
+        assert http.call_req(http.TestReq.get("/")).status == 200
+    }
+    let next = plan.snapshot()
+    assert next.boundaries[0].calls == 1
+    assert next.boundaries[0].total_ns == 1_000
+    assert next.boundaries[0].max_ns == 1_000
+}
+
+test "unmatched and rejected requests still fall inside the boundary" {
+    let plan = Timeline.new()
+    let edge = plan.track("edge")?
+    provide { Unconfigured, std.sys.Clock = Metronome(1_000), Timing(plan, edge), Serve(timing_site()) } {
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert http.call_req(http.TestReq.post("/")).status == 405
+        assert http.call_req(http.TestReq.get("/")).status == 200
+    }
+    let window = plan.snapshot()
+    assert window.boundaries[0].calls == 3
+    assert window.boundaries[0].total_ns == 3_000
+}
+
+test "a clock that never moves records no duration but still counts" {
+    let plan = Timeline.new()
+    let still = plan.track("still")?
+    provide { Unconfigured, std.sys.Clock = std.sys.Clock.Fixed, Timing(plan, still), Serve(timing_site()) } {
+        assert http.call_req(http.TestReq.get("/")).status == 200
+    }
+    let window = plan.snapshot()
+    assert window.boundaries[0].calls == 1
+    assert window.boundaries[0].total_ns == 0
+    assert window.boundaries[0].max_ns == 0
+    assert window.revision == 1
+}
+
+test "the peak keeps the widest duration rather than the last one" {
+    let plan = Timeline.new()
+    let burst = plan.track("burst")?
+    record_boundary(plan, burst.at, 400)
+    record_boundary(plan, burst.at, 9_000)
+    record_boundary(plan, burst.at, 300)
+    record_boundary(plan, burst.at, 9_000)
+    let window = plan.snapshot()
+    assert window.boundaries[0].calls == 4
+    assert window.boundaries[0].total_ns == 18_700
+    assert window.boundaries[0].max_ns == 9_000
+    assert window.boundaries[0].label == "burst"
+}
+
+test "labels are author text and unusable shapes never create a row" {
+    let plan = Timeline.new()
+    assert timing_refusal(mut plan, "") is .Some(Timeline.Error.EmptyLabel)
+    assert timing_refusal(mut plan, "bad label") is .Some(Timeline.Error.BadLabel { at: 3 })
+    assert timing_refusal(mut plan, "line\nfeed") is .Some(Timeline.Error.BadLabel { at: 4 })
+    assert timing_refusal(mut plan, "path/segment") is .Some(Timeline.Error.BadLabel { at: 4 })
+    assert timing_refusal(mut plan, "quote\"d") is .Some(Timeline.Error.BadLabel { at: 5 })
+    assert timing_refusal(mut plan, "🙂") is .Some(Timeline.Error.BadLabel { at: 0 })
+    assert timing_refusal(mut plan, "abcdefghijklmnopqrstuvwxyz0123456") is .Some(Timeline.Error.LongLabel { limit: MAX_LABEL })
+    assert timing_refusal(mut plan, "abcdefghijklmnopqrstuvwxyz012345") is .None
+    assert timing_refusal(mut plan, "abcdefghijklmnopqrstuvwxyz012345") is .Some(Timeline.Error.Duplicate)
+    assert timing_refusal(mut plan, "guard-v2.final") is .None
+    assert plan.tracked() == 2
+    assert plan.snapshot().boundaries[0].label == "abcdefghijklmnopqrstuvwxyz012345"
+    assert plan.snapshot().boundaries[1].label == "guard-v2.final"
+    assert plan.snapshot().revision == 0
+}
+
+test "the aggregate holds a fixed number of boundaries" {
+    let plan = Timeline.new()
+    for step in 0..MAX_BOUNDARIES {
+        assert timing_refusal(mut plan, "step-${step}") is .None
+    }
+    assert plan.tracked() == MAX_BOUNDARIES
+    assert timing_refusal(mut plan, "one-too-many") is .Some(Timeline.Error.Full { limit: MAX_BOUNDARIES })
+    assert plan.tracked() == MAX_BOUNDARIES
+    assert plan.snapshot().boundaries.len() == MAX_BOUNDARIES
+}
+
+test "a handle past the end of the table is dropped and counted as skew" {
+    let plan = Timeline.new()
+    plan.track("a")?
+    let second = plan.track("b")?
+    let other = Timeline.new()
+    provide { Unconfigured, std.sys.Clock = std.sys.Clock.Fixed, Timing(other, second), Serve(timing_site()) } {
+        assert http.call_req(http.TestReq.get("/")).status == 200
+    }
+    let window = other.snapshot()
+    assert window.boundaries.is_empty()
+    assert window.skew == 1
+    assert window.revision == 0
+    assert plan.snapshot().boundaries[1].calls == 0
+}
+
+test "concurrent records keep the aggregate exact" {
+    let plan = Timeline.new()
+    let busy = plan.track("busy")?
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let left = fork {
+                for _ in 0..500 { record_boundary(plan, busy.at, 2) }
+                0u64
+            }
+            let right = fork {
+                for _ in 0..500 { record_boundary(plan, busy.at, 3) }
+                0u64
+            }
+            let _ = std.tasks.Task.join_ok(move left)
+            let _ = std.tasks.Task.join_ok(move right)
+        }
+    }
+    let window = plan.snapshot()
+    assert window.boundaries[0].calls == 1_000
+    assert window.boundaries[0].total_ns == 2_500
+    assert window.boundaries[0].max_ns == 3
+    assert window.revision == 1_000
+    assert window.stable
+}

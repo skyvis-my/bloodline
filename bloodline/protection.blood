@@ -1,0 +1,234 @@
+namespace bloodline
+
+// Bounded, explicit rate limiting. Nothing here reads a clock on its own or trusts request
+// metadata: the caller hands in an already-verified subject and the current instant, so every
+// decision is reproducible and no ambient global state grows. A misconfigured limiter refuses
+// at construction instead of tracking an unbounded table.
+
+/// The monotonic millisecond clock this module reasons in, clamped so a denial always
+/// reports a finite retry window. Shared with the injected `now_ms` argument of [[Ledger]].
+priv const QUOTA_NANOS_PER_MS: u64 = 1_000_000
+priv const MIN_SUBJECT_BYTES: u64 = 1
+priv const MAX_SUBJECT_BYTES: u64 = 256
+priv const MAX_WINDOW_MS: u64 = 86_400_000
+priv const MAX_CAPACITY: u64 = 1_000_000
+priv const MAX_TRACKED: u64 = 1_000_000
+
+/// How a limiter is configured. All four bounds are validated at construction so a caller
+/// cannot accidentally build one that tracks unbounded state or divides by zero.
+@derive(Eq, Copy)
+pub struct Limits {
+    /// Fixed-window length in milliseconds. Non-zero and at most 24 hours.
+    priv window_ms: u64,
+    /// Requests admitted per subject per window. Non-zero.
+    priv capacity: u64,
+    /// Hard ceiling on simultaneously tracked subjects. Non-zero. The ledger never grows past it.
+    priv max_subjects: u64,
+    /// Longest subject id accepted by [[Subject.verify]]. Bounds the key stored per subject.
+    priv max_subject_bytes: u64,
+}
+
+/// Validate a configuration. Fails closed on zero, oversized, or unusable bounds.
+pub fn Limits.new(window_ms: u64, capacity: u64, max_subjects: u64, max_subject_bytes: u64 = 256) -> Result<Limits, ProtectionFault> {
+    if window_ms == 0 || window_ms > MAX_WINDOW_MS { return .Err(.Unconfigured) }
+    if capacity == 0 || capacity > MAX_CAPACITY { return .Err(.Unconfigured) }
+    if max_subjects == 0 || max_subjects > MAX_TRACKED { return .Err(.Unconfigured) }
+    if max_subject_bytes < MIN_SUBJECT_BYTES || max_subject_bytes > MAX_SUBJECT_BYTES { return .Err(.Unconfigured) }
+    .Ok(Limits { window_ms, capacity, max_subjects, max_subject_bytes })
+}
+
+/// A common 60-requests-per-minute, 10 000-subject limiter with 128-byte ids. Bounds are
+/// checked here too, so this stays correct if the defaults are ever widened.
+pub fn Limits.default() -> Result<Limits, ProtectionFault> { Limits.new(60_000, 60, 10_000, 128) }
+
+/// A caller-verified identity the limiter keys on. Build one only from a subject the
+/// application already authenticated; the limiter never derives it from a request, header,
+/// or IP, so an attacker cannot widen the table by rotating unverified keys.
+@derive(Eq)
+pub struct Subject { priv id: str }
+
+/// Accept a verified subject id, refusing an empty or over-long one, and any byte that is
+/// not printable ASCII, so keys stay bounded and unambiguous inside the ledger.
+pub fn Subject.verify(id: str, max_bytes: u64) -> Result<Subject, ProtectionFault> {
+    if max_bytes > MAX_SUBJECT_BYTES || id.is_empty() || id.len() > max_bytes { return .Err(.Subject) }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b <= ' ' || b >= 127 { return .Err(.Subject) }
+    }
+    .Ok(Subject { id: id.clone() })
+}
+
+/// The subject id as owned text, for logging or keying by the caller.
+pub fn Subject.as_str(s: Subject) -> str { s.id.clone() }
+
+/// The outcome of one limiting decision at the injected instant. `reset_at_ms` is the
+/// deadline (on the caller's `now_ms` clock) when the active window closes.
+@derive(Eq, Copy, Show)
+pub struct Verdict {
+    pub allowed: bool,
+    /// Requests left in the active window after this decision. Zero when denied.
+    pub remaining: u64,
+    /// 0 when allowed, else milliseconds until the window resets. Saturates, never negative.
+    pub retry_after_ms: u64,
+    /// Absolute window-reset deadline on the same clock as the injected `now_ms`.
+    pub reset_at_ms: u64,
+    /// Subjects retained after this decision; always within `max_subjects`.
+    pub tracked: u64,
+}
+
+/// An absolute deadline on the caller's monotonic millisecond clock.
+@derive(Eq, Copy, Show)
+pub struct Deadline { pub at_ms: u64 }
+
+/// A deadline `budget_ms` after `now_ms`, saturating instead of wrapping.
+pub fn Deadline.after(now_ms: u64, budget_ms: u64) -> Deadline { Deadline { at_ms: std.u64.saturating_add(now_ms, budget_ms) } }
+
+/// Milliseconds of budget left at `now_ms`; zero once past the deadline.
+pub fn Deadline.remaining(d: Deadline, now_ms: u64) -> u64 { std.u64.saturating_sub(d.at_ms, now_ms) }
+
+/// Whether `now_ms` has reached or passed the deadline.
+pub fn Deadline.expired(d: Deadline, now_ms: u64) -> bool { now_ms >= d.at_ms }
+
+/// Each window owns one bounded table. Never evict an active subject to
+/// accommodate a new one. Late timestamps cannot reset another caller's quota.
+pub struct Ledger {
+    priv limits: Limits,
+    priv window: u64 = 0,
+    priv cells: std.Map<str, u64>,
+}
+
+pub fn Ledger.new(move limits: Limits) -> Ledger { Ledger { limits: move limits, cells: std.Map.new<str, u64>() } }
+
+pub fn Ledger.tracked(ledger: Ledger) -> u64 { ledger.cells.len() }
+
+pub fn Ledger.check(mut ledger: Ledger, subject: Subject, now_ms: u64) -> Verdict {
+    let limits = ledger.limits
+    let window = now_ms / limits.window_ms
+    if window > ledger.window {
+        ledger.cells = std.Map.new<str, u64>()
+        ledger.window = window
+    }
+    let reset = std.u64.saturating_add(std.u64.saturating_mul(ledger.window, limits.window_ms), limits.window_ms)
+    let count = ledger.cells.get_cloned_str(subject.id) ?? 0
+    if window != ledger.window || subject.id.len() > limits.max_subject_bytes ||
+        count >= limits.capacity || (count == 0 && ledger.cells.len() >= limits.max_subjects) {
+        return Verdict { allowed: false, remaining: 0, retry_after_ms: std.u64.saturating_sub(reset, now_ms),
+            reset_at_ms: reset, tracked: ledger.cells.len() }
+    }
+    ledger.cells.insert_str_view(subject.id, count + 1)
+    Verdict { allowed: true, remaining: limits.capacity - count - 1, retry_after_ms: 0,
+        reset_at_ms: reset, tracked: ledger.cells.len() }
+}
+
+/// Decide with a deadline: an expired deadline refuses with [[.Deadline]] and consumes no
+/// quota. A live deadline still applies the window limit.
+pub fn Ledger.enforce(mut ledger: Ledger, subject: Subject, now_ms: u64, limit: Deadline) -> Result<Verdict, ProtectionFault> {
+    if limit.expired(now_ms) { return .Err(.Deadline) }
+    let verdict = ledger.check(subject, now_ms)
+    if !verdict.allowed { return .Err(.Throttled) }
+    .Ok(verdict)
+}
+
+/// Why a protection decision refused. Every arm fails closed and maps to a safe reply.
+@derive(Eq, Show, Copy)
+pub enum ProtectionFault {
+    /// The subject's window is spent; answer 429 with a bounded Retry-After.
+    Throttled,
+    /// The caller's deadline has passed; answer 408 without consuming quota.
+    Deadline,
+    /// The supplied subject was empty, oversized, or not printable ASCII; answer 422.
+    Subject,
+    /// A limiter the application cannot build a decision from; answer 500.
+    Unconfigured,
+}
+
+/// The HTTP status a refusal answers with.
+pub fn ProtectionFault.status(fault: ProtectionFault) -> u16 {
+    match fault { .Throttled => 429, .Deadline => 408, .Subject => 422, .Unconfigured => 500 }
+}
+
+/// A stable machine-readable reason for a refusal body.
+pub fn ProtectionFault.code(fault: ProtectionFault) -> str {
+    match fault { .Throttled => "rate_limited", .Deadline => "deadline", .Subject => "invalid_subject", .Unconfigured => "unconfigured" }
+}
+
+/// The same refusal as a pipeline [[Fault]]. There is no 429 pipeline fault, so a throttle
+/// or a passed deadline surfaces as [[.Denied]] to a guard; use [[blocked]] for the exact
+/// reply and [[Verdict.retry_after_ms]] for the window.
+pub fn ProtectionFault.to_fault(fault: ProtectionFault) -> Fault {
+    match fault { .Throttled | .Deadline => .Denied, .Subject => .Invalid, .Unconfigured => .Internal }
+}
+
+@derive(std.Json)
+priv struct ProtectionBody { error: str }
+
+/// Whole seconds to advertise for a `ms` wait: rounded up, and never below one, so a
+/// sub-second window still tells a client to back off rather than hammer immediately.
+priv fn retry_seconds(ms: u64) -> u64 {
+    if ms == 0 { return 1 }
+    let whole = ms / 1000
+    if ms % 1000 == 0 { whole } else { whole + 1 }
+}
+
+/// The safe refusal for a protection decision. A throttle carries a bounded Retry-After, and
+/// every reply is uncacheable, media-sniffing-off, and carries only the machine code: never
+/// the subject, the counters, or the reset deadline.
+pub fn blocked(fault: ProtectionFault, retry_after_ms: u64) -> http.Response {
+    let reply = http.Response.json(fault.status(), ProtectionBody { error: fault.code() })
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    if fault == .Throttled { header(mut reply, "Retry-After", "${retry_seconds(retry_after_ms)}") }
+    move reply
+}
+
+/// The 429 reply for a denied [[Verdict]], carrying its retry window.
+pub fn throttled(verdict: Verdict) -> http.Response { blocked(.Throttled, verdict.retry_after_ms) }
+
+/// The 408 reply for a passed [[Deadline]]. No Retry-After: the caller, not the server, owns
+/// when to try again.
+pub fn timed_out() -> http.Response { blocked(.Deadline, 0) }
+
+/// Attach the caller-visible quota to an allowed reply. Informational only; the header
+/// values come from the injected clock and never leak the subject identity.
+pub fn stamp(mut res: http.Response, limits: Limits, verdict: Verdict) {
+    header(mut res, "X-RateLimit-Limit", "${limits.capacity}")
+    header(mut res, "X-RateLimit-Remaining", "${verdict.remaining}")
+    header(mut res, "X-RateLimit-Reset", "${verdict.reset_at_ms}")
+}
+
+/// Current monotonic time in whole milliseconds, for callers that hold the clock capability
+/// instead of injecting `now_ms`. Saturates at zero before the epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let tick = std.sys.Clock.now()
+    if tick == 0 { return 0 }
+    tick / QUOTA_NANOS_PER_MS
+}
+
+/// A shareable, bounded handle over a [[Ledger]] for a concurrent server. The ledger lives
+/// behind a mutex and is still capped by `max_subjects`, so sharing it adds no unbounded
+/// global state. Decisions take injected time; [[authorize]] reads the injected clock.
+pub struct Throttle {
+    priv limits: Limits,
+    priv shared: std.sync.Shared<std.sync.Mutex<Ledger>>,
+}
+
+pub fn Throttle.new(move limits: Limits) -> Throttle {
+    let ledger = Ledger.new(limits)
+    Throttle { limits: move limits, shared: std.sync.Shared.new_mutex<Ledger>(move ledger) }
+}
+
+/// One request for `subject` at `now_ms`, serialized against other callers of this handle.
+pub fn Throttle.check(t: Throttle, subject: Subject, now_ms: u64) -> Verdict {
+    std.sync.Shared.with_mutex(t.shared, { mut ledger => ledger.check(subject, now_ms) })
+}
+
+/// [[check]] against the injected `std.sys.Clock`.
+pub fn Throttle.authorize(t: Throttle, subject: Subject) -> Verdict needs { std.sys.Clock } {
+    t.check(subject, now_ms())
+}
+
+/// A second handle to the same bounded ledger, for sharing across tasks.
+pub fn Throttle.share(t: Throttle) -> Throttle { Throttle { limits: t.limits, shared: t.shared.share() } }
+
+/// Release the shared ledger. Call once per handle when the limiter is retired.
+pub fn Throttle.release(move t: Throttle) { std.sync.Shared.release_mutex(move t.shared) }

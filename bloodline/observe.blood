@@ -53,35 +53,58 @@ priv fn sample_span(draw: u64, percent: u8, status: u16) -> bool {
 
 priv struct Record { event: AccessEvent, parent: str, sampled: bool }
 
-priv fn capture(cfg: Telemetry, req: http.Request, mut res: http.Response, start: i64, duration: u64) -> Option<Record>
-    needs { std.sys.Random, std.sys.Stdio } {
-    let bytes = std.sys.Random.bytes(24) ?? {
+/// When an application needs to make downstream calls, start this span in its
+/// HTTP adapter and use trace.request for trusted origins before finishing it.
+pub struct RequestSpan {
+    pub trace: Trace,
+    priv parent: str,
+    priv start: i64,
+    priv tick: u64,
+}
+
+pub fn begin_span(cfg: Telemetry, req: http.Request) -> Option<RequestSpan>
+    needs { std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let start = std.time.wall_ns()
+    let tick = std.sys.Clock.now()
+    let .Ok(local) = Trace.begin(false) else {
         std.sys.Stdio.eprintln(r#"{"event":"bloodline.random_unavailable"}"#)
         return .None
     }
-    let trace = std.enc.hex_str(bytes[0..16])
-    let span = std.enc.hex_str(bytes[16..24])
-    if trace == "00000000000000000000000000000000" || span == "0000000000000000" {
-        std.sys.Stdio.eprintln(r#"{"event":"bloodline.invalid_id"}"#)
-        return .None
-    }
+    let trace_id = local.ctx.trace_id
     let parent = ""
     if cfg.trust_parent {
-        if req.header("traceparent") is .Some(raw) {
+        if unique_header(req, "traceparent") is .Some(raw) {
             if std.log.SpanContext.parse_traceparent(std.bytes.of_str(raw)) is .Some(ctx) {
-                trace = ctx.trace_id.to_hex()
+                trace_id = ctx.trace_id
                 parent = ctx.span_id.to_hex()
             }
         }
     }
-    header(mut res, "X-Request-Id", span)
+    let draw = local.ctx.trace_id.to_bytes()
+    let n = draw[0].to_u64() * 256 + draw[1].to_u64()
+    let sampled = cfg.otlp_stdout && sample_span(n, cfg.span_percent, 200)
+    let ctx = std.log.SpanContext { trace_id, span_id: local.ctx.span_id,
+        flags: if sampled { 1 } else { 0 }, is_remote: false }
+    .Some(RequestSpan { trace: Trace { ctx }, parent: move parent, start, tick })
+}
+
+priv fn capture(cfg: Telemetry, req: http.Request, mut res: http.Response, span: RequestSpan) -> Record
+    needs { std.sys.Clock } {
+    let duration = std.sys.Clock.now() - span.tick
+    let ctx = span.trace.ctx
+    let id = ctx.span_id.to_hex()
+    header(mut res, "X-Request-Id", id)
     let route = if req.match_status == 200 { req.pattern.clone() } else { "" }
-    let event = AccessEvent { start_unix_ns: start, duration_ns: duration,
+    let event = AccessEvent { start_unix_ns: span.start, duration_ns: duration,
         method: http.method_name(req.method()), route: move route, status: res.status,
-        trace_id: move trace, span_id: move span }
-    let draw = bytes[0].to_u64() * 256 + bytes[1].to_u64()
-    let sampled = cfg.otlp_stdout && sample_span(draw, cfg.span_percent, event.status)
-    .Some(Record { event: move event, parent: move parent, sampled })
+        trace_id: ctx.trace_id.to_hex(), span_id: move id }
+    let sampled = cfg.otlp_stdout && (ctx.is_sampled() || event.status >= 500)
+    Record { event: move event, parent: span.parent.clone(), sampled }
+}
+
+pub fn RequestSpan.finish(move span: RequestSpan, cfg: Telemetry, req: http.Request, mut res: http.Response)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    write_record(cfg, capture(cfg, req, mut res, span))
 }
 
 priv fn write_record(cfg: Telemetry, record: Record) needs { std.sys.Stdio } {
@@ -96,10 +119,10 @@ priv fn write_record(cfg: Telemetry, record: Record) needs { std.sys.Stdio } {
 pub layer Observe(move cfg: Telemetry): http.App needs { http.App, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        let start = std.time.wall_ns()
-        let tick = std.sys.Clock.now()
+        let active = begin_span(cfg, req)
         let res = http.App.handle(mut req)
-        if capture(cfg, req, mut res, start, std.sys.Clock.now() - tick) is .Some(record) {
+        if active is .Some(span) {
+            let record = capture(cfg, req, mut res, span)
             write_record(cfg, record)
         }
         move res
@@ -114,10 +137,10 @@ priv layer Buffered(cfg: Telemetry, queue: std.sync.Channel<Record>, dropped: st
     http.App needs { http.App, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
-        let start = std.time.wall_ns()
-        let tick = std.sys.Clock.now()
+        let active = begin_span(cfg, req)
         let res = http.App.handle(mut req)
-        if capture(cfg, req, mut res, start, std.sys.Clock.now() - tick) is .Some(record) {
+        if active is .Some(span) {
+            let record = capture(cfg, req, mut res, span)
             enqueue(queue, dropped, move record)
         }
         move res
@@ -142,8 +165,14 @@ priv fn listen(port: u16, cfg: Telemetry, queue: std.sync.Channel<Record>, dropp
 pub fn serve_async(port: u16, cfg: Telemetry)
     needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
     fails { std.sys.IoError, http.RouteConflict } {
+    serve_async_counted(port, cfg, std.sync.Atomic.new<u64>(0))?
+}
+
+/// Supply a shared counter so an operator can read queue losses while serving.
+pub fn serve_async_counted(port: u16, cfg: Telemetry, dropped: std.sync.Atomic<u64>)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
     let queue = std.sync.Channel.new<Record>(1024)
-    let dropped = std.sync.Atomic.new<u64>(0)
     defer std.sync.Channel.release(move queue)
     scope {
         let worker = fork { drain(cfg, queue) }

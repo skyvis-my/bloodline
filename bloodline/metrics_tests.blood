@@ -1,0 +1,298 @@
+namespace bloodline
+
+priv fn meter_pong(req: http.Request, ctx: Public) -> Result<http.Response, Fault> { .Ok(http.Response.ok("meter_pong")) }
+
+priv fn metered_site() -> Single {
+    let group = public_group("metered", "")
+    group.add(.Get, "/u/{id}", meter_pong)
+    group.add(.Post, "/echo", meter_pong)
+    single(move group)
+}
+
+priv layer Metered(move m: Metrics): http.App needs { Backend, http.App } {
+    defer Metrics.release(move m)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        let _ = Metrics.record(m, req, res, 1500)
+        res
+    }
+}
+
+priv fn meter_builder() -> MetricsBuilder {
+    let b = MetricsBuilder.new(MetricsOptions {})
+    let _ = b.declare("/x")
+    let _ = b.declare("/u/{id}")
+    b
+}
+
+test "declared patterns are idempotent and bounded" {
+    let b = meter_builder()
+    assert b.declare("/x")? == 1
+    assert b.declare("/u/{id}")? == 2
+    let m = b.finish()
+    assert m.slots() == 3
+    let tight = MetricsBuilder.new(MetricsOptions { max_routes: 2 })
+    let a = if tight.declare("/a") is .Ok(v) { v } else { 0 }
+    let b = if tight.declare("/b") is .Ok(v) { v } else { 0 }
+    assert a == 1
+    assert b == 2
+    assert tight.declare("/c") is .Err(_)
+    Metrics.release(move m)
+}
+
+test "route labels reject anything that could break quoting" {
+    let b = MetricsBuilder.new(MetricsOptions {})
+    assert b.declare("") is .Err(MetricsError.Empty)
+    assert b.declare("/a\"b") is .Err(MetricsError.Invalid)
+    assert b.declare("/a\\b") is .Err(MetricsError.Invalid)
+    assert b.declare("/a\nb") is .Err(MetricsError.Invalid)
+    assert b.declare("/a\tb") is .Err(MetricsError.Invalid)
+    assert b.declare("/a b") is .Err(MetricsError.Invalid)
+    assert b.declare("/deep/path?x=1#y") is .Err(MetricsError.Invalid)
+    assert b.declare("/users/{id}/posts/{post}")? == 1
+    let long = ""
+    for _ in 0..200 { long.push("a") }
+    assert b.declare(long) is .Err(MetricsError.TooLong)
+}
+
+test "counters split by method and status class" {
+    let m = meter_builder().finish()
+    assert m.observe(.Get, "/x", 200, 10)
+    assert m.observe(.Get, "/x", 201, 10)
+    assert m.observe(.Get, "/x", 404, 10)
+    assert m.observe(.Post, "/x", 500, 10)
+    assert m.observe(.Post, "/x", 600, 10)
+    assert m.counter(.Get, "/x", 200) == 2
+    assert m.counter(.Get, "/x", 301) == 0
+    assert m.counter(.Get, "/x", 404) == 1
+    assert m.counter(.Post, "/x", 500) == 1
+    assert m.counter(.Post, "/x", 600) == 1
+    assert m.counter(.Put, "/x", 200) == 0
+    assert m.dropped("unregistered") == 0
+    Metrics.release(move m)
+}
+
+test "histogram buckets are cumulative and +Inf equals the total" {
+    let m = meter_builder().finish()
+    for ns in [1000000u64, 5000000u64, 50000000u64, 9999000000u64] {
+        assert m.observe(.Get, "/x", 200, ns)
+    }
+    let edges = m.bucket_edges_ms()
+    assert edges.len() == 12
+    assert m.bucket(.Get, "/x", 0) == 1
+    assert m.bucket(.Get, "/x", 1) == 2
+    assert m.bucket(.Get, "/x", 4) == 3
+    assert m.bucket(.Get, "/x", 11) == 4
+    assert m.bucket(.Get, "/x", 99) == 4
+    assert m.observations(.Get, "/x") == 4
+    assert m.elapsed_ns(.Get, "/x") == 10055000000
+    assert m.bucket(.Post, "/x", 3) == 0
+    Metrics.release(move m)
+}
+
+test "undeclared routes land in the reserved slot and are counted as drops" {
+    let m = meter_builder().finish()
+    assert !m.observe(.Get, "/secret/1", 200, 5)
+    assert m.counter(.Get, "", 200) == 1
+    assert m.dropped("unregistered") == 1
+    assert m.observations(.Get, "/secret/1") == 1
+    let bare = metrics(MetricsOptions {})
+    assert !bare.observe(.Get, "/anything", 200, 5)
+    assert bare.slots() == 1
+    assert bare.counter(.Get, "", 200) == 1
+    Metrics.release(move m)
+    Metrics.release(move bare)
+}
+
+test "observe_slot refuses the reserved slot and unknown ids" {
+    let b = meter_builder()
+    let slot = b.declare("/y")?
+    let m = b.finish()
+    assert m.observe_slot(slot, .Get, 200, 7)
+    assert m.counter(.Get, "/y", 200) == 1
+    assert !m.observe_slot(0, .Get, 200, 7)
+    assert !m.observe_slot(9000, .Get, 200, 7)
+    assert m.counter(.Get, "/y", 200) == 1
+    assert m.counter(.Get, "", 200) == 0
+    assert m.dropped("capacity") == 2
+    Metrics.release(move m)
+}
+
+test "active counts in-flight requests and unmatched ends are reported" {
+    let m = meter_builder().finish()
+    assert m.active() == 0
+    m.begin()
+    m.begin()
+    m.begin()
+    assert m.active() == 3
+    m.end()
+    m.end()
+    assert m.active() == 1
+    m.end()
+    assert m.active() == 0
+    m.end()
+    assert m.active() == 0
+    assert m.dropped("underflow") == 1
+    Metrics.release(move m)
+}
+
+test "exposition renders complete families" {
+    let m = meter_builder().finish()
+    for ns in [1000000u64, 50000000u64] {
+        let _ = m.observe(.Get, "/x", 200, ns)
+    }
+    let _ = m.observe(.Post, "/x", 500, 2000000)
+    m.begin()
+    let body = m.expose()
+    assert body.starts_with("# HELP bloodline_http_requests_total ")
+    assert body.ends_with("bloodline_metrics_dropped_total{reason=\"exposition\"} 0\n")
+    assert body.contains("# TYPE bloodline_http_requests_total counter")
+    assert body.contains("bloodline_http_requests_total{method=\"GET\",route=\"/x\",status=\"2xx\"} 2")
+    assert body.contains("bloodline_http_requests_total{method=\"POST\",route=\"/x\",status=\"5xx\"} 1")
+    assert !body.contains("status=\"1xx\"} 0")
+    assert body.contains("# TYPE bloodline_http_request_duration_seconds histogram")
+    assert body.contains("bloodline_http_request_duration_seconds_bucket{le=\"0.001\",method=\"GET\",route=\"/x\"} 1")
+    assert body.contains("bloodline_http_request_duration_seconds_bucket{le=\"0.050\",method=\"GET\",route=\"/x\"} 2")
+    assert body.contains("bloodline_http_request_duration_seconds_bucket{le=\"+Inf\",method=\"GET\",route=\"/x\"} 2")
+    assert body.contains("bloodline_http_request_duration_seconds_sum{method=\"GET\",route=\"/x\"} 0.051000000")
+    assert body.contains("bloodline_http_request_duration_seconds_count{method=\"GET\",route=\"/x\"} 2")
+    assert body.contains("bloodline_http_active 1")
+    assert body.contains("bloodline_metrics_dropped_total{reason=\"unregistered\"} 0")
+    m.end()
+    Metrics.release(move m)
+}
+
+test "exposition truncates at the byte budget and says so" {
+    let b = MetricsBuilder.new(MetricsOptions { max_output: 1 })
+    loop (i: u64 = 0) {
+        if i >= 40 { break }
+        let _ = b.declare("/resource/collection/$i/children")
+        continue (i + 1)
+    }
+    let m = b.finish()
+    loop (i: u64 = 0) {
+        if i >= 40 { break }
+        let _ = m.observe(.Get, "/resource/collection/$i/children", 200, 1000000)
+        continue (i + 1)
+    }
+    let body = m.expose()
+    assert body.len() <= 2048
+    assert m.dropped("exposition") == 1
+    assert body.contains("# TYPE bloodline_http_requests_total counter")
+    assert body.contains("bloodline_metrics_dropped_total{reason=\"exposition\"} 1")
+    let again = m.expose()
+    assert again.contains("bloodline_metrics_dropped_total{reason=\"exposition\"} 2")
+    assert m.dropped("exposition") == 2
+    assert again.len() <= 2048
+    Metrics.release(move m)
+}
+
+test "metric prefix is validated" {
+    let ok = MetricsBuilder.new(MetricsOptions { prefix: "acme" })
+    let _ = ok.declare("/x")
+    let a = ok.finish()
+    let _ = a.observe(.Get, "/x", 200, 5)
+    assert a.expose().contains("acme_http_requests_total{")
+    let bad = MetricsBuilder.new(MetricsOptions { prefix: "9bad-name" })
+    let _ = bad.declare("/x")
+    let c = bad.finish()
+    let _ = c.observe(.Get, "/x", 200, 5)
+    assert c.expose().contains("bloodline_http_requests_total{")
+    Metrics.release(move a)
+    Metrics.release(move c)
+}
+
+test "reset clears counts and keeps the declared table" {
+    let m = meter_builder().finish()
+    let _ = m.observe(.Get, "/x", 200, 5)
+    m.begin()
+    m.end()
+    m.reset()
+    assert m.counter(.Get, "/x", 200) == 0
+    assert m.observations(.Get, "/x") == 0
+    assert m.elapsed_ns(.Get, "/x") == 0
+    assert m.active() == 0
+    assert m.dropped("underflow") == 0
+    assert m.slots() == 3
+    assert m.expose().contains("bloodline_http_active 0")
+    Metrics.release(move m)
+}
+
+test "record labels a matched route by pattern and never by target" {
+    let m = meter_builder().finish()
+    provide { Unconfigured, Serve(metered_site()), Metered(move m.share()) } {
+        assert http.call_req(http.TestReq.get("/u/42")).status == 200
+        assert http.call_req(http.TestReq.get("/u/7?secret=abc")).status == 200
+        assert http.call_req(http.TestReq.post("/echo")).status == 200
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert http.call_req(http.TestReq.delete("/u/1")).status == 405
+    }
+    assert m.counter(.Get, "/u/{id}", 200) == 2
+    assert m.counter(.Post, "/echo", 200) == 1
+    assert m.counter(.Post, "", 200) == 1
+    assert m.counter(.Get, "", 404) == 1
+    assert m.counter(.Delete, "", 405) == 1
+    assert m.observations(.Get, "/u/{id}") == 2
+    assert m.elapsed_ns(.Get, "/u/{id}") == 3000
+    assert m.dropped("unregistered") == 1
+    let body = m.expose()
+    assert !body.contains("/u/42")
+    assert !body.contains("/u/7")
+    assert !body.contains("secret")
+    assert !body.contains("abc")
+    assert body.contains("route=\"/u/{id}\"")
+    assert body.contains("route=\"\"")
+    assert !body.contains("echo")
+    assert m.slots() == 3
+    Metrics.release(move m)
+}
+
+test "handles share one registry across pool tasks" {
+    let b = meter_builder()
+    let slot = b.declare("/y")?
+    let m = b.finish()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let fast = fork {
+                let h = m.share()
+                for _ in 0..300 {
+                    h.begin()
+                    let _ = Metrics.observe_slot(h, slot, .Get, 200, 100)
+                    h.end()
+                }
+                Metrics.release(move h)
+                300u64
+            }
+            let slow = fork {
+                let h = m.share()
+                for _ in 0..300 {
+                    h.begin()
+                    let _ = Metrics.observe_slot(h, slot, .Get, 500, 2000000)
+                    h.end()
+                }
+                Metrics.release(move h)
+                300u64
+            }
+            let a = std.tasks.Task.join_ok(move fast)
+            let c = std.tasks.Task.join_ok(move slow)
+            assert a + c == 600
+            assert m.counter(.Get, "/y", 200) == 300
+            assert m.counter(.Get, "/y", 500) == 300
+            assert m.observations(.Get, "/y") == 600
+            assert m.elapsed_ns(.Get, "/y") == 600030000
+            assert m.active() == 0
+        }
+    }
+    assert m.expose().contains("bloodline_http_requests_total{method=\"GET\",route=\"/y\",status=\"2xx\"} 300")
+    Metrics.release(move m)
+}
+
+test "response carries the exposition content type" {
+    let m = metrics(MetricsOptions {})
+    let _ = m.observe(.Get, "/x", 200, 5)
+    let res = m.response()
+    assert res.status == 200
+    assert res.content_type == METRICS_CONTENT_TYPE
+    Metrics.release(move m)
+}

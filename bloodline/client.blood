@@ -1,0 +1,663 @@
+namespace bloodline
+
+priv const JSON_TYPE: str = "application/json"
+priv const FORM_TYPE: str = "application/x-www-form-urlencoded"
+priv const COOKIE_LINE: str = "Cookie"
+priv const SET_COOKIE_LINE: str = "Set-Cookie"
+priv const HEX: str = "0123456789ABCDEF"
+
+/// One cookie a reply offered, after the attributes the test client reads.
+///
+/// The client is host- and path-agnostic: every jar entry is sent on every request, so `path` and
+/// `domain` are recorded for assertions and never applied. `max_age` of `0` is the only expiry the
+/// client acts on, because the in-memory testkit answers at one fixed instant.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub path: str = "/",
+    pub domain: str = "",
+    pub secure: bool = false,
+    pub http_only: bool = false,
+    pub same_site: str = "",
+    pub max_age: Option<u64> = .None,
+}
+
+/// The attributes one `Set-Cookie` line is expected to carry. The defaults are the cookies
+/// [[set_cookie]] issues.
+pub struct CookieAttrs {
+    pub secure: bool = true,
+    pub http_only: bool = true,
+    pub path: str = "/",
+    pub same_site: str = "Lax",
+    pub max_age: Option<u64> = .None,
+}
+
+/// A reusable in-process caller: default headers plus a cookie jar.
+///
+/// Each request is serialized to HTTP/1.1 wire bytes and driven through the real [[http.Conn]], the
+/// compiled router and the mounted feature by [[http.call_req]]. No socket is bound and no clock is
+/// needed. Dispatch still needs the application the test supplied, so calls sit inside
+/// `provide { Backend, Serve(site) } { .. }`.
+pub struct Client {
+    priv jar: Vec<Cookie>,
+    priv headers: Vec<(str, str)>,
+}
+
+/// An empty client. The builder supplies `Host: localhost` unless [[Draft.host]] replaces it.
+pub fn Client.new() -> Client { Client { jar: [], headers: [] } }
+
+/// Send `name: value` on every request from this client, replacing any earlier default for `name`.
+pub fn Client.header(mut site: Client, name: str, value: str) {
+    replace_pair(mut site.headers, name, value)
+}
+
+/// Keep `name=value` in the jar, replacing any earlier value for `name`.
+pub fn Client.cookie(mut site: Client, name: str, value: str) {
+    keep(mut site.jar, Cookie { name: name.clone(), value: value.clone() })
+}
+
+/// Drop one jar entry.
+pub fn Client.forget(mut site: Client, name: str) { release(mut site.jar, name) }
+
+/// Empty the jar, leaving default headers in place.
+pub fn Client.clear(mut site: Client) { site.jar = [] }
+
+/// Store every cookie `reply` set: an entry offering `Max-Age=0` is dropped, any other replaces or
+/// joins under its name. The reply is unchanged, so accept after asserting on it.
+pub fn Client.accept(mut site: Client, reply: Reply) {
+    for held in reply.held {
+        if held.max_age is .Some(0) { release(mut site.jar, held.name) } else { keep(mut site.jar, held.clone()) }
+    }
+}
+
+/// The jar entry named `name`, with its recorded attributes.
+pub fn Client.held(site: Client, name: str) -> Option<Cookie> {
+    held_named(site.jar.view_of(), name)
+}
+
+/// The `Cookie` header this client would send, or `None` for an empty jar.
+pub fn Client.cookie_header(site: Client) -> Option<str> {
+    if site.jar.is_empty() { return .None }
+    .Some(joined(site.jar.view_of()))
+}
+
+/// How many cookies the jar holds.
+pub fn Client.count(site: Client) -> u64 { site.jar.len() }
+
+pub fn Client.get(site: Client, path: str) -> Draft { Draft.begin(site, .Get, path) }
+pub fn Client.post(site: Client, path: str) -> Draft { Draft.begin(site, .Post, path) }
+pub fn Client.put(site: Client, path: str) -> Draft { Draft.begin(site, .Put, path) }
+pub fn Client.patch(site: Client, path: str) -> Draft { Draft.begin(site, .Patch, path) }
+pub fn Client.delete(site: Client, path: str) -> Draft { Draft.begin(site, .Delete, path) }
+pub fn Client.head(site: Client, path: str) -> Draft { Draft.begin(site, .Head, path) }
+pub fn Client.options(site: Client, path: str) -> Draft { Draft.begin(site, .Options, path) }
+
+/// Start a request with any method. An unrecognized method is refused by the server, not here.
+pub fn Client.request(site: Client, method: http.Method, path: str) -> Draft {
+    Draft.begin(site, method, path)
+}
+
+/// A request being assembled. Target, fields and body are held as intent and serialized only by
+/// [[Draft.build]], so a draft stays a plain value the whole way through.
+pub struct Draft {
+    priv method: http.Method,
+    priv path: str,
+    priv headers: Vec<(str, str)>,
+    priv jar: Vec<Cookie>,
+    priv anonymous: bool,
+    priv body: Vec<u8>,
+    priv fields: Vec<(str, str)>,
+    priv host: Option<str>,
+    priv sni: Option<str>,
+    priv cont: bool,
+}
+
+priv fn Draft.begin(site: Client, method: http.Method, path: str) -> Draft {
+    let pairs: Vec<(str, str)> = []
+    for pair in site.headers { replace_pair(mut pairs, pair.0, pair.1) }
+    Draft {
+        method, path: path.clone(), headers: move pairs, jar: site.jar.clone(), anonymous: false,
+        body: [], fields: [], host: .None, sni: .None, cont: false,
+    }
+}
+
+/// Set a single-value field, replacing any earlier value the draft holds for the same name.
+pub fn Draft.header(move draft: Draft, name: str, value: str) -> Draft {
+    replace_pair(mut draft.headers, name, value)
+    move draft
+}
+
+/// Append a second line for a field that legitimately repeats, such as `Accept`. Repeating
+/// `Cookie` here is how a test reaches the duplicate-name refusal.
+pub fn Draft.extra(move draft: Draft, name: str, value: str) -> Draft {
+    draft.headers.push((name.clone(), value.clone()))
+    move draft
+}
+
+/// Replace the jar's value for `name` for this request, or add it. Other jar cookies still travel.
+pub fn Draft.cookie(move draft: Draft, name: str, value: str) -> Draft {
+    keep(mut draft.jar, Cookie { name: name.clone(), value: value.clone() })
+    move draft
+}
+
+/// Send no jar cookies on this request, leaving the client itself untouched.
+pub fn Draft.anonymous(move draft: Draft) -> Draft {
+    draft.anonymous = true
+    draft.jar = []
+    move draft
+}
+
+/// Append `name=value` to the target, escaping both, keeping any query already present.
+pub fn Draft.query(move draft: Draft, name: str, value: str) -> Draft {
+    let mark = if draft.path.contains("?") { "&" } else { "?" }
+    let next = "${draft.path}$mark${escaped(name)}=${escaped(value)}"
+    draft.path = next
+    move draft
+}
+
+/// Set `Authorization: Bearer <token>`, replacing any earlier one.
+pub fn Draft.bearer(move draft: Draft, token: str) -> Draft {
+    replace_pair(mut draft.headers, "Authorization", "Bearer ${token}")
+    move draft
+}
+
+/// Replace the `Host` field, validated by the builder, instead of the default `localhost`.
+pub fn Draft.host(move draft: Draft, name: str) -> Draft {
+    draft.host = .Some(name.clone())
+    move draft
+}
+
+/// Record a TLS server name. Not emitted as a header.
+pub fn Draft.sni(move draft: Draft, name: str) -> Draft {
+    draft.sni = .Some(name.clone())
+    move draft
+}
+
+/// Ask for a `100 Continue` handshake before the body goes out.
+pub fn Draft.expect_continue(move draft: Draft) -> Draft {
+    draft.cont = true
+    move draft
+}
+
+/// Set the body to the UTF-8 bytes of `text`, dropping any accumulated form fields and leaving the
+/// content type to whatever [[Draft.header]] set.
+pub fn Draft.body(move draft: Draft, text: str) -> Draft {
+    draft.body = std.bytes.of_str(text)
+    draft.fields = []
+    move draft
+}
+
+/// Set the body to `raw`, dropping any accumulated form fields.
+pub fn Draft.bytes(move draft: Draft, raw: [u8]) -> Draft {
+    let made = std.bytes.Bytes.with_capacity(raw.len)
+    made.push_bytes(raw)
+    draft.body = move made.into_vec()
+    draft.fields = []
+    move draft
+}
+
+/// Send `text` verbatim with `Content-Type: application/json`, replacing any earlier body or
+/// content type. Use this to feed payloads a decoder must reject.
+pub fn Draft.json(move draft: Draft, text: str) -> Draft {
+    draft.body = std.bytes.of_str(text)
+    draft.fields = []
+    replace_pair(mut draft.headers, "Content-Type", JSON_TYPE)
+    move draft
+}
+
+/// Encode `value` and send it as [[Draft.json]] does.
+pub fn Draft.value<T: std.Json>(move draft: Draft, value: T) -> Draft {
+    draft.json(std.json.encode(value))
+}
+
+/// Add one `application/x-www-form-urlencoded` field. The first call discards any body set earlier;
+/// fields accumulate, and `%`, `+` and every other unsafe byte is escaped.
+pub fn Draft.form(move draft: Draft, name: str, value: str) -> Draft {
+    if draft.fields.is_empty() { draft.body = [] }
+    draft.fields.push((name.clone(), value.clone()))
+    replace_pair(mut draft.headers, "Content-Type", FORM_TYPE)
+    move draft
+}
+
+/// The request as the wire sees it: fields in the order they were set, then the jar `Cookie` line.
+pub fn Draft.build(move draft: Draft) -> http.TestReq {
+    let made = http.TestReq.new(draft.method, draft.path)
+    for pair in draft.headers { made = made.header(pair.0, pair.1) }
+    if draft.host is .Some(name) { made = made.host(name) }
+    if draft.sni is .Some(name) { made = made.sni(name) }
+    if draft.fields.len() > 0 { made = made.body_text(encoded(draft.fields.view_of())) } else {
+        made = made.body_bytes(draft.body.view_of())
+    }
+    if draft.cont { made = made.expect_continue() }
+    if !draft.anonymous && draft.jar.len() > 0 { made = made.header(COOKIE_LINE, joined(draft.jar.view_of())) }
+    move made
+}
+
+/// Dispatch through the compiled router and capture the answer. `config` sets the transport limits,
+/// so a body over `config.max_body` is refused before any handler runs.
+pub fn Draft.send(move draft: Draft, config: http.Config = http.Config {}) -> Reply needs { http.App } {
+    let res = http.call_req(draft.build(), config)
+    Reply { res: move res, held: gathered(res.headers.view_of()) }
+}
+
+/// A captured answer, with its `Set-Cookie` lines parsed once.
+pub struct Reply {
+    priv res: http.TestRes,
+    priv held: Vec<Cookie>,
+}
+
+pub fn Reply.status(reply: Reply) -> u16 { reply.res.status }
+
+/// Whether an HTTP answer arrived with a `2xx` status and no framing failure.
+pub fn Reply.ok(reply: Reply) -> bool { reply.res.is_ok() }
+
+/// The body decoded as UTF-8.
+pub fn Reply.text(reply: Reply) -> str fails { std.Malformed } { reply.res.body_text()? }
+
+/// The raw body bytes.
+pub fn Reply.bytes(reply: Reply) -> [u8] from { reply } { reply.res.body.view_of() }
+
+/// The first value for `name`, ASCII case-insensitive.
+pub fn Reply.header(reply: Reply, name: str) -> Option<str> {
+    let .Some(value) = reply.res.header(name) else { return .None }
+    .Some(value.to_owned())
+}
+
+/// Every value for `name`, in wire order.
+pub fn Reply.headers(reply: Reply, name: str) -> Vec<str> { reply.res.headers_all(name) }
+
+/// The `Content-Type` value, if the answer carries one.
+pub fn Reply.content_type(reply: Reply) -> Option<str> { reply.header("Content-Type") }
+
+/// The `Location` value.
+pub fn Reply.location(reply: Reply) -> Option<str> { reply.header("Location") }
+
+/// The methods a `405` listed.
+pub fn Reply.allowed(reply: Reply) -> Vec<str> {
+    let .Some(list) = reply.header("Allow") else { return [] }
+    let names: Vec<str> = []
+    for name in list.split(",") {
+        let trimmed = name.trim()
+        if trimmed.len() > 0 { names.push(trimmed.clone()) }
+    }
+    names
+}
+
+/// The value of the cookie `name` in a `Set-Cookie` line.
+pub fn Reply.cookie(reply: Reply, name: str) -> Option<str> {
+    let .Some(held) = held_named(reply.held.view_of(), name) else { return .None }
+    .Some(held.value)
+}
+
+/// Every cookie the answer set, with attributes, in header order.
+pub fn Reply.cookies(reply: Reply) -> Vec<Cookie> { reply.held.clone() }
+
+/// Whether a `100 Continue` preceded the final answer.
+pub fn Reply.continued(reply: Reply) -> bool { reply.res.saw_continue }
+
+/// Whether the server marked the connection closed.
+pub fn Reply.closed(reply: Reply) -> bool { reply.res.closed }
+
+/// Why no HTTP answer arrived, as text, or `None` when one did. `Some` means the request never
+/// reached a handler: the head was refused, the route table clashed, or the reply could not frame.
+pub fn Reply.call_error(reply: Reply) -> Option<str> {
+    let .Some(err) = reply.res.error else { return .None }
+    .Some(std.text.show(err))
+}
+
+/// The body decoded as UTF-8 into `T`.
+pub fn Reply.json<T: std.Json>(reply: Reply) -> T fails { std.Malformed, std.json.Bad } {
+    std.json.decode<T>(reply.res.body_text()?)?
+}
+
+/// The scalar at `path` as text: a string without its quotes, a number or `null` exactly as
+/// written, a boolean as `true` or `false`. `None` covers an absent path, an object or an array,
+/// and a body that is not JSON.
+///
+/// `path` is dot-separated and a token of only digits indexes an array.
+pub fn Reply.field(reply: Reply, path: str) -> Option<str> {
+    let .Some(node) = seen(reply, path) else { return .None }
+    scalar(node)
+}
+
+/// The JSON source at `path` verbatim, for an object or array fragment such as `[1,2]`.
+pub fn Reply.raw(reply: Reply, path: str) -> Option<str> {
+    let .Some(node) = seen(reply, path) else { return .None }
+    .Some(node.encode())
+}
+
+/// How many members the node at `path` has: elements of an array, keys of an object, bytes of a
+/// string, and `0` when `path` is absent.
+pub fn Reply.count(reply: Reply, path: str) -> u64 {
+    let .Some(node) = seen(reply, path) else { return 0 }
+    node.len()
+}
+
+/// Whether `path` names a node, including `null`.
+pub fn Reply.has(reply: Reply, path: str) -> bool { seen(reply, path).is_some() }
+
+/// Hand back the captured wire response for assertions this client does not offer.
+pub fn Reply.take(move reply: Reply) -> http.TestRes { move reply.res }
+
+pub fn Reply.expect_status(reply: Reply, want: u16) needs { std.test.Asserts } {
+    std.test.assert_msg(reply.res.status == want, "status got ${reply.res.status} want $want")
+}
+
+/// Assert a `2xx` answer arrived whole.
+pub fn Reply.expect_ok(reply: Reply) needs { std.test.Asserts } {
+    std.test.assert_msg(reply.res.is_ok(), "status got ${reply.res.status} want 2xx")
+}
+
+/// Assert the whole body byte-for-byte, without requiring UTF-8.
+pub fn Reply.expect_body(reply: Reply, want: str) needs { std.test.Asserts } {
+    let raw: [u8] = want
+    std.test.assert_msg(std.bytes.eq(reply.res.body.view_of(), raw),
+        "body got ${shown(reply)} want $want")
+}
+
+/// Assert the body holds `needle`.
+pub fn Reply.expect_contains(reply: Reply, needle: str) needs { std.test.Asserts } {
+    let got = reply.res.body_text() ?? ""
+    std.test.assert_msg(got.contains(needle), "body got ${shown(reply)} want a part holding $needle")
+}
+
+/// Assert `name` holds exactly `value`.
+pub fn Reply.expect_header(reply: Reply, name: str, value: str) needs { std.test.Asserts } {
+    let got = reply.header(name) ?? "(absent)"
+    std.test.assert_msg(got == value, "header $name got $got want $value")
+}
+
+/// Assert `name` is on the answer at all.
+pub fn Reply.expect_no_header(reply: Reply, name: str) needs { std.test.Asserts } {
+    let got = reply.header(name) ?? "(absent)"
+    std.test.assert_msg(reply.header(name).is_none(), "header $name got $got want absent")
+}
+
+/// Assert `Allow` lists `want`.
+pub fn Reply.expect_allowed(reply: Reply, want: str) needs { std.test.Asserts } {
+    let listed = joined_names(reply.allowed())
+    std.test.assert_msg(reply.allowed().contains(want), "allow got $listed want $want")
+}
+
+/// Assert the media type, ignoring any parameters after `;`.
+pub fn Reply.expect_content_type(reply: Reply, want: str) needs { std.test.Asserts } {
+    let got = reply.header("Content-Type") ?? "(absent)"
+    let end = got.find(";") ?? got.len()
+    let base = got[0..end].trim()
+    std.test.assert_msg(base.eq_ignore_ascii_case(want), "content type got $got want $want")
+}
+
+/// Assert `Location` is exactly `to` under a `status` redirect.
+pub fn Reply.expect_redirect(reply: Reply, to: str, status: u16 = 302) needs { std.test.Asserts } {
+    std.test.assert_msg(reply.res.status == status, "status got ${reply.res.status} want $status")
+    let got = reply.location() ?? "(absent)"
+    std.test.assert_msg(got == to, "location got $got want $to")
+}
+
+/// Assert the cookie `name` was offered with value `value`.
+pub fn Reply.expect_cookie(reply: Reply, name: str, value: str) needs { std.test.Asserts } {
+    let got = reply.cookie(name) ?? "(absent)"
+    std.test.assert_msg(got == value, "cookie $name got $got want $value")
+}
+
+/// Assert no `Set-Cookie` names `name`.
+pub fn Reply.expect_no_cookie(reply: Reply, name: str) needs { std.test.Asserts } {
+    let got = reply.cookie(name) ?? "(absent)"
+    std.test.assert_msg(reply.cookie(name).is_none(), "cookie $name got $got want absent")
+}
+
+/// Assert the `Set-Cookie` line for `name` carries each attribute in `want`. Defaults match what
+/// [[set_cookie]] issues, so `CookieAttrs {}` checks the ordinary case and a deletion adds
+/// `max_age: .Some(0)`.
+pub fn Reply.expect_cookie_held(reply: Reply, name: str, want: CookieAttrs) needs { std.test.Asserts } {
+    let held = held_named(reply.held.view_of(), name)
+    std.test.assert_msg(held is .Some(_), "cookie $name got absent want attributes")
+    if held is .Some(entry) {
+        std.test.assert_msg(entry.secure == want.secure, "cookie $name secure got ${entry.secure} want ${want.secure}")
+        std.test.assert_msg(entry.http_only == want.http_only,
+            "cookie $name httponly got ${entry.http_only} want ${want.http_only}")
+        std.test.assert_msg(entry.path == want.path, "cookie $name path got ${entry.path} want ${want.path}")
+        std.test.assert_msg(entry.same_site == want.same_site,
+            "cookie $name samesite got ${entry.same_site} want ${want.same_site}")
+        std.test.assert_msg(entry.max_age == want.max_age,
+            "cookie $name max-age got ${entry.max_age} want ${want.max_age}")
+    }
+}
+
+/// Assert the scalar at `path` equals `want`.
+pub fn Reply.expect_json(reply: Reply, path: str, want: str) needs { std.test.Asserts } {
+    match Reply.field(reply, path) {
+        .Some(got) => std.test.assert_msg(got == want, "json $path got $got want $want"),
+        .None => std.test.assert_msg(false, "json $path got absent-or-not-scalar want $want"),
+    }
+}
+
+/// Assert the JSON source at `path` equals `want` exactly.
+pub fn Reply.expect_raw(reply: Reply, path: str, want: str) needs { std.test.Asserts } {
+    let got = Reply.raw(reply, path) ?? "(absent)"
+    std.test.assert_msg(got == want, "json $path got $got want $want")
+}
+
+/// Assert the array or object at `path` holds `want` members.
+pub fn Reply.expect_count(reply: Reply, path: str, want: u64) needs { std.test.Asserts } {
+    let got = Reply.count(reply, path)
+    std.test.assert_msg(got == want, "json $path got $got members want $want")
+}
+
+/// Assert `path` names no node, or the body is not JSON.
+pub fn Reply.expect_absent(reply: Reply, path: str) needs { std.test.Asserts } {
+    let got = Reply.raw(reply, path) ?? "(absent)"
+    std.test.assert_msg(!Reply.has(reply, path), "json $path got $got want absent")
+}
+
+/// Assert the body is a JSON object carrying `{"error": code}`, the answer [[error]] maps every
+/// [[Fault]] to, without pinning the status the mapper chose for it.
+pub fn Reply.expect_fault(reply: Reply, code: str) needs { std.test.Asserts } {
+    Reply.expect_json(reply, "error", code)
+}
+
+/// Assert the body decodes into `T`.
+pub fn Reply.expect_valid<T: std.Json>(reply: Reply) needs { std.test.Asserts } {
+    let verdict: Option<T> = try { .Some(std.json.decode<T>(reply.res.body_text()?)?) }
+        catch { std.json.Bad { .. } => .None, std.Malformed { .. } => .None }
+    std.test.assert_msg(verdict is .Some(_), "body ${shown(reply)} is not the expected JSON shape")
+}
+
+/// Assert no answer arrived and why: a refused request head, a route-table clash, or a reply that
+/// could not be framed. Nothing reached a handler.
+pub fn Reply.expect_refused(reply: Reply, want: str) needs { std.test.Asserts } {
+    let got = reply.call_error() ?? "(answered ${reply.res.status})"
+    std.test.assert_msg(got.contains(want), "dispatch got $got want a refusal holding $want")
+}
+
+priv fn shown(reply: Reply) -> str { reply.res.body_text() ?? "(not utf-8)" }
+
+priv fn joined_names(names: [str]) -> str {
+    let out = ""
+    for name in names {
+        if out.len() > 0 { out.push(",") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn held_named(held: [Cookie], name: str) -> Option<Cookie> {
+    for entry in held {
+        if entry.name == name { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn replace_pair(mut pairs: Vec<(str, str)>, name: str, value: str) {
+    let old: Vec<(str, str)> = std.mem.take(mut pairs)
+    for pair in move old {
+        if !pair.0.eq_ignore_ascii_case(name) { pairs.push(move pair) }
+    }
+    pairs.push((name.clone(), value.clone()))
+}
+
+priv fn keep(mut jar: Vec<Cookie>, move fresh: Cookie) {
+    let old: Vec<Cookie> = std.mem.take(mut jar)
+    for held in move old {
+        if held.name != fresh.name { jar.push(move held) }
+    }
+    jar.push(move fresh)
+}
+
+priv fn release(mut jar: Vec<Cookie>, name: str) {
+    let old: Vec<Cookie> = std.mem.take(mut jar)
+    for held in move old {
+        if held.name != name { jar.push(move held) }
+    }
+}
+
+priv fn joined(cookies: [Cookie]) -> str {
+    let out = ""
+    for held in cookies {
+        if out.len() > 0 { out.push("; ") }
+        out.push(held.name)
+        out.push("=")
+        out.push(held.value)
+    }
+    out
+}
+
+priv fn gathered(headers: [(str, str)]) -> Vec<Cookie> {
+    let held: Vec<Cookie> = []
+    for pair in headers {
+        if !pair.0.eq_ignore_ascii_case(SET_COOKIE_LINE) { continue }
+        let offered: Option<Cookie> = parsed(pair.1)
+        if offered is .Some(cookie) { held.push(cookie.clone()) }
+    }
+    held
+}
+
+/// Read one `Set-Cookie` value. A line with no `=`, an empty name, or a name that is not a cookie
+/// token is dropped rather than guessed at.
+priv fn parsed(line: str) -> Option<Cookie> {
+    let parts = line.split(";")
+    let pair = parts[0].trim()
+    let eq = pair.find("=") ?? return .None
+    let name = pair[0..eq].trim()
+    if name.len() == 0 || !cookie_token(name) { return .None }
+    let held = Cookie { name: name.clone(), value: quoted(pair[eq + 1..].trim()) }
+    for at in 1..parts.len() {
+        let part = parts[at].trim()
+        let stop = part.find("=") ?? part.len()
+        if stop >= part.len() && !part.ends_with("=") {
+            if part.eq_ignore_ascii_case("secure") { held.secure = true }
+            if part.eq_ignore_ascii_case("httponly") { held.http_only = true }
+            continue
+        }
+        let key = part[0..stop].trim()
+        let text = quoted(part[stop + 1..].trim())
+        if key.eq_ignore_ascii_case("path") { held.path = text.clone() }
+        if key.eq_ignore_ascii_case("domain") { held.domain = text.clone() }
+        if key.eq_ignore_ascii_case("samesite") { held.same_site = text.clone() }
+        if key.eq_ignore_ascii_case("max-age") { held.max_age = counted(text) }
+    }
+    .Some(move held)
+}
+
+priv fn cookie_token(name: str) -> bool {
+    let raw: [u8] = name
+    for at in 0..raw.len {
+        let b = raw[at]
+        if b <= ' ' || b == 0x7f || b == '(' || b == ')' || b == '<' || b == '>' || b == '@'
+            || b == ',' || b == ';' || b == ':' || b == '\\' || b == '"' || b == '/'
+            || b == '[' || b == ']' || b == '?' || b == '=' || b == '{' || b == '}' { return false }
+    }
+    true
+}
+
+priv fn quoted(text: str) -> str {
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") {
+        let inner = text[1..text.len() - 1]
+        return inner.clone()
+    }
+    text.clone()
+}
+
+/// Read an unsigned decimal without failing: 18 digits bound `u64`, and anything else, including a
+/// sign, a space or a stray byte, is not a number.
+priv fn counted(text: str) -> Option<u64> {
+    let raw: [u8] = text
+    if raw.len == 0 || raw.len > 18 { return .None }
+    for at in 0..raw.len {
+        if raw[at] < '0' || raw[at] > '9' { return .None }
+    }
+    let made: u64 = 0
+    for at in 0..raw.len { made = made * 10 + (raw[at] - '0').to_u64() }
+    .Some(made)
+}
+
+priv fn encoded(fields: [(str, str)]) -> str {
+    let out = ""
+    for pair in fields {
+        if out.len() > 0 { out.push("&") }
+        out.push(escaped(pair.0))
+        out.push("=")
+        out.push(escaped(pair.1))
+    }
+    out
+}
+
+/// Percent-escape every byte outside the RFC 3986 unreserved set, so a value cannot split a field.
+priv fn escaped(text: str) -> str {
+    let raw: [u8] = text
+    let out = ""
+    let start: u64 = 0
+    for at in 0..raw.len {
+        let b = raw[at]
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if safe { continue }
+        out.push(text[start..at])
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push("%")
+        out.push(HEX[hi..hi + 1])
+        out.push(HEX[lo..lo + 1])
+        start = at + 1
+    }
+    out.push(text[start..raw.len])
+    out
+}
+
+/// The body as an owned JSON tree, or `None` when it does not parse.
+priv fn tree(reply: Reply) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse_bytes(reply.res.body.view_of())?) }
+        catch { std.json.Bad { .. } => .None }
+}
+
+priv fn seen(reply: Reply, path: str) -> Option<std.json.Value> {
+    let .Some(root) = tree(reply) else { return .None }
+    walked(root, path)
+}
+
+/// Follow dot-separated tokens. A token of only digits indexes an array, anything else keys an
+/// object, and an empty token steps nowhere.
+priv fn walked(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let node = root.clone()
+    for token in path.split(".") {
+        if token.len() == 0 { continue }
+        let next: std.json.Value = match counted(token) {
+            .Some(at) if node.is_array() => node.at(at) ?? return .None,
+            _ => node.get(token) ?? return .None,
+        }
+        node = move next
+    }
+    .Some(node)
+}
+
+priv fn scalar(node: std.json.Value) -> Option<str> {
+    if node.is_str() { return node.as_str() }
+    if node.is_null() { return .Some("null") }
+    if node.is_bool() {
+        let .Some(marked) = node.as_bool() else { return .None }
+        return .Some(if marked { "true" } else { "false" })
+    }
+    if node.is_number() { return .Some(node.encode()) }
+    .None
+}

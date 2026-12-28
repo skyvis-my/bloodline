@@ -9,7 +9,7 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**189,284 JSON requests/s** · **2.4 MiB RSS** · **9 ms to first response** in our [five-round loopback benchmark](#performance).
+**206,694 JSON requests/s** · **2.4 MiB RSS** · **10 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
@@ -30,6 +30,8 @@ bloodline.guard("/projects", guard)
 The guard supplies a typed `Member`. The ownership check runs before the handler decodes the draft. Requests over 4 KiB can be rejected with 413 before authentication. The [starter denies access](skills/bloodline/assets/starter/api/main.blood) until you connect your own verifier.
 
 ## Run your first API
+
+See the [development guide](DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
 
@@ -77,13 +79,13 @@ Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a s
 
 ## Performance
 
-Bloodline served **2.54× Express**, **1.87× Fastify** and **1.23× Axum** JSON throughput on the same machine. Blust led throughput, and Axum had the lowest JSON p99.
+Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine.
 
-[![JSON requests per second on an M4 Pro. Blust 190,893, Bloodline 189,284, Axum 154,366, Gin 118,307, Fastify 101,013, Hono 99,023, Express 74,499 and FastAPI 22,994.](assets/json-throughput.svg)](bench/comparison/README.md)
+[![JSON requests per second on an M4 Pro. Blust 214,417, Bloodline 206,694, Axum 179,248, Gin 141,714, Fastify 114,679, Hono 111,379, Express 78,778, FastAPI 24,308.](assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.55 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. Bloodline and Blust’s trial ranges overlap.
+The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.47 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
-[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Guarded routes](DX.md) · [Middleware chains](bench/dx/chains/README.md) · [Uploads and cookies](bench/dx/uploads/README.md)
+[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
 
 ## Developer guide
 
@@ -150,7 +152,7 @@ A handler requiring `Member` cannot register on a public group. `sh tests/verify
 
 Copy `bloodline/` into your workspace, add it to `members`, and merge the grants from [workspace.blood](workspace.blood). Add both dependencies from [sample/package.blood](sample/package.blood) to your program's manifest. Keep your program's own name and entry point. Run `blood pkg lock` then `blood test`.
 
-For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For several feature types, follow [Site and Live](sample/main.blood). Mount each feature once, keep its typed mount alongside the app, register the app's routes, and dispatch a matching request to that mount. Always keep mounts with the app that created them. Blood 0.0.25 requires concrete layer types, so adding a new context type requires explicit wiring. A scope's prefix and route suffix concatenate literally.
+For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For up to four independent contexts, use [typed composition](bloodline/compose.blood) and follow the [sample HTTP layer](sample/main.blood). For manual dispatch keep each mount paired with the app that created it. A scope's prefix and route suffix concatenate literally.
 
 ### Migrating from v0.1.0
 
@@ -179,6 +181,8 @@ Callbacks are synchronous and noncapturing. Responses are buffered. The ordinary
 The [feature and edit-loop benchmark](FEATURES.md) compares Bloodline with ten API frameworks on a three-route application. It includes validation, guard composition, generated OpenAPI checks, source size and time from an edit to a passing HTTP contract.
 
 The [eleven-server comparison](DX.md) covers a guarded endpoint, code size, startup, throughput and observability overhead. The [reproduction guide](bench/dx/README.md) includes the raw logs and commands.
+
+See the [Blood 0.0.25 rerun](bench/next/core.md) for the current core results, including plain Blood and Elysia.
 
 ## Earlier four-route loopback benchmarks
 

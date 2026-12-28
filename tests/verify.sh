@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 # A stable path reuses Blood's incremental store. Always regenerate files.
 # A concurrent checkout verification must never share a scratch directory.
 mkdir -p bin
+root=$PWD
 tmp="$PWD/bin/.verify"
 if ! mkdir "$tmp" 2>/dev/null; then tmp=$(mktemp -d); fi
 trap 'rm -rf "$tmp"' EXIT
@@ -19,6 +20,9 @@ root_checks() {
     blood build sample.inventory.main -o "$tmp/routes"
     "$tmp/routes" > "$tmp/actual"
     diff -u tests/routes.txt "$tmp/actual"
+    blood build sample.contract.main -o "$tmp/contract"
+    "$tmp/contract" >"$tmp/sample.json"
+    python3 -B tools/policy.py --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
     blood build sample.buffered.main --dev -o "$tmp/buffered"
     python3 tests/buffered.py "$tmp/buffered"
     blood build sample.files.main --dev -o "$tmp/files"
@@ -26,6 +30,8 @@ root_checks() {
     blood build sample.store_files.main --dev -o "$tmp/store-files"
     python3 -B tests/files.py "$tmp/files" "$tmp/stream-files"
     python3 -B tests/store.py "$tmp/store-files"
+    blood build sample.concurrent.main --dev -o "$tmp/concurrent"
+    python3 -B tests/parallel_uploads.py "$tmp/concurrent"
 }
 
 negative() {
@@ -55,6 +61,9 @@ starter() {
     blood test
     blood check
     blood lint
+    blood build api.contract.main -o "$tmp/starter-contract"
+    "$tmp/starter-contract" >"$tmp/starter.json"
+    python3 -B "$root/tools/policy.py" --allowlist "$root/tests/starter-public.txt" --openapi "$tmp/starter.json"
     blood build api.main --release -o "$tmp/starter-server"
 }
 

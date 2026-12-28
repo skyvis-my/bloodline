@@ -24,9 +24,11 @@ A single Feature<Public> can use `bloodline.single(move feature)` and `bloodline
 
 If the compiler reports an escaping view from a stored callback, inspect its signature and ownership boundary first. Keep borrowed contexts request-local. A mutable response writer can avoid the return-path clone. Do not weaken typed guards to satisfy a callback mismatch.
 
-## Bloodline 0.3
+## Application builders
 
-For a public health check plus one typed feature, use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
+For a single guarded feature use `bloodline.locked(move feature)` and the [starter layer](../assets/starter/api/main.blood). The builder refuses additional public routes at registration. For multiple contexts use `compose2`, `compose3` or `compose4` and an application layer calling `site.register(mut b)?` and `site.handle(req)`. Call `inventory()` or `openapi()` on these sites for offline inspection. Only the secure builder and locked starter enforce the public allowlist automatically.
+
+For a strict JSON contract use `.contract(spec)` before `.handle` or `.write`. The [project example](../assets/starter/api/projects.blood) declares a closed request and response schema once. Use a typed guard and ownership check before validation. For an explicit public feature and a typed feature without automatic public allowlist checks use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
 
 For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument instead of parsing the body again. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive. For multiple fields keep a derived input type and `bloodline.json`.
 

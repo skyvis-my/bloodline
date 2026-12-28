@@ -24,7 +24,7 @@ if '--quick' in sys.argv:
     apps = {'quick': (['../../bin/quick'], '../../sample/quick.blood')}
 if '--micro' in sys.argv:
     apps = {name: (['../../bin/'+name], '../../sample/dx.blood')
-            for name in ['dx','setters','logged','sampled','traced']}
+            for name in ['dx','setters','logged','sampled','traced','queued']}
 
 def record(file, **fields):
     with (out/file).open('a') as f:
@@ -51,7 +51,7 @@ def serve(name,trial):
             raise RuntimeError('Port busy')
     cmd,source = apps[name]
     with (out/(name+'.log')).open('a') as log:
-        target = sp.DEVNULL if name in ('logged','sampled','traced') else log
+        target = sp.DEVNULL if name in ('logged','sampled','traced','queued') else log
         start = time.perf_counter()
         p = sp.Popen(cmd, stdout=target, stderr=target)
         try:

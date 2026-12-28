@@ -1,5 +1,7 @@
 # Multipart, cookies and nested routing
 
+See the [latest rerun](../../next/uploads.md) and the [concurrent streaming test](../../next/concurrent.md). The following measurements describe the earlier implementation.
+
 [All measurements](RESULTS.md) · [Upload samples](results/uploads.jsonl) · [Cookie output](results/cookies.jsonl) · [Route output](nesting-results/wrk.jsonl) · [Environment](results/env.jsonl)
 
 On 28 December 2026, three shuffled loopback rounds ran on an Apple M4 Pro with 24 GiB of memory and macOS 27.3.1. Use the results to choose a local implementation. The ten existing comparison apps are a fixed sample of frameworks, without a market-share ranking.

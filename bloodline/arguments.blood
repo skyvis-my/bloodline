@@ -1,0 +1,157 @@
+namespace bloodline
+
+/// Where the client supplies one request argument.
+@derive(Eq, Show, Copy)
+pub enum Location {
+    /// A `{name}` capture in the registered route pattern. The value stays percent-encoded, unlike
+    /// a query value, which arrives decoded.
+    Path,
+    /// One key in the `?query`.
+    Query,
+    /// One header field.
+    Header,
+}
+
+/// Limits applied to a supplied value. A `max_len` of zero leaves text length uncapped and a
+/// `maximum` of `std.u64.MAX` leaves the integer uncapped. Reversed limits accept nothing.
+@derive(Eq, Show, Copy)
+pub enum Bound {
+    /// Character count within `min_len..=max_len`, counted as OpenAPI counts it.
+    Text { min_len: u64, max_len: u64 },
+    /// Base-ten unsigned integer within `minimum..=maximum`, inclusive.
+    Integer { minimum: u64, maximum: u64 },
+}
+
+/// One declared argument of a route. Route wiring reads `name` and `location`; `validate` guards
+/// the request and `schema` documents the same rule.
+pub struct Argument {
+    /// `{name}` for a path capture, the query key, or the header field name.
+    pub name: str,
+    pub location: Location,
+    /// Whether the request must supply the argument. A path capture is always required.
+    pub required: bool = true,
+    pub bound: Bound = .Text { min_len: 1, max_len: 0 },
+}
+
+/// Start a required non-empty text argument. Narrow it with `text`, `integer` or `optional`.
+pub fn argument(name: str, location: Location) -> Argument {
+    Argument { name: name.clone(), location }
+}
+
+/// Require the value to hold `min_len..=max_len` characters. Pass zero for `max_len` to leave
+/// the upper end open.
+pub fn Argument.text(move arg: Argument, min_len: u64, max_len: u64) -> Argument {
+    arg.bound = .Text { min_len, max_len }
+    move arg
+}
+
+/// Require the value to be an unsigned integer within `minimum..=maximum`. Pass `std.u64.MAX`
+/// for `maximum` to leave the upper end open.
+pub fn Argument.integer(move arg: Argument, minimum: u64, maximum: u64) -> Argument {
+    arg.bound = .Integer { minimum, maximum }
+    move arg
+}
+
+/// Let the argument be absent. A value that is present is still bound-checked.
+pub fn Argument.optional(move arg: Argument) -> Argument {
+    arg.required = false
+    move arg
+}
+
+/// Check one request against this argument's presence and limits. Absence reports `Fault.Field`
+/// with the argument name, so a custom mapper can name the field, and both it and a refused value
+/// reach 422 through the default mapper. Content policy beyond the declared limits stays with the
+/// handler, and a target the transport already refused never reaches either.
+pub fn Argument.validate(arg: Argument, req: http.Request) -> Result<(), Fault> {
+    let given = supplied(arg, req)?
+    let .Some(value) = given else {
+        if arg.required { return .Err(.Field { field: arg.name.clone() }) }
+        return .Ok(())
+    }
+    match arg.bound {
+        .Text { min_len, max_len } => {
+            if text_fits(value, min_len, max_len) { .Ok(()) } else { .Err(.Invalid) }
+        },
+        .Integer { minimum, maximum } => {
+            let n = std.num.parse_u64(value) ?? return .Err(.Invalid)
+            if n < minimum || n > maximum { .Err(.Invalid) } else { .Ok(()) }
+        },
+    }
+}
+
+/// Emit one OpenAPI 3.1 Parameter object, comma and array bracket free, for embedding in a
+/// `parameters` list. OpenAPI requires path parameters to be declared required.
+pub fn Argument.schema(arg: Argument) -> str {
+    let text = "{\"name\":${std.json.encode(arg.name)},\"in\":\""
+    text.push(wire_in(arg.location))
+    text.push("\",\"required\":${arg.required || arg.location == .Path},\"schema\":{\"type\":")
+    match arg.bound {
+        .Text { min_len, max_len } => {
+            text.push(r#""string""#)
+            if min_len > 0 { text.push(",\"minLength\":${min_len}") }
+            if max_len > 0 { text.push(",\"maxLength\":${max_len}") }
+        },
+        .Integer { minimum, maximum } => {
+            text.push(r#""integer""#)
+            if minimum > 0 { text.push(",\"minimum\":${minimum}") }
+            if maximum < std.u64.MAX { text.push(",\"maximum\":${maximum}") }
+        },
+    }
+    text.push("}}")
+    move text
+}
+
+priv fn wire_in(location: Location) -> str {
+    match location {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+    }
+}
+
+/// The one value the request supplied, or `None` when it supplied none. Repeated supply is
+/// ambiguous and refused, as the cookie, header and form helpers already refuse it.
+priv fn supplied(arg: Argument, req: http.Request) -> Result<Option<str>, Fault> {
+    match arg.location {
+        .Path => match param(req, arg.name) {
+            .Ok(raw) => .Ok(.Some(move raw)),
+            .Err(_) => .Err(.Field { field: arg.name.clone() }),
+        },
+        .Query => {
+            let raw = std.text.from_utf8_slice(req.query()) ?? return .Err(.Invalid)
+            let pairs = try {
+                http.parse_query_pairs(raw)?
+            } catch { _ => return .Err(.Invalid) }
+            let found: Option<str> = .None
+            for pair in pairs {
+                if pair.0 != arg.name { continue }
+                if found is .Some(_) { return .Err(.Invalid) }
+                found = .Some(pair.1.clone())
+            }
+            .Ok(found)
+        },
+        .Header => {
+            let single = unique_wire_header(req.head, req.rx.view_of(), arg.name)
+            if single is .None && req.header(arg.name).is_some() { return .Err(.Invalid) }
+            .Ok(single)
+        },
+    }
+}
+
+/// `min_len <= count <= max_len` in characters, not bytes. The byte length settles the short side
+/// for free because a character never spans fewer bytes than one.
+priv fn text_fits(value: str, min_len: u64, max_len: u64) -> bool {
+    if value.len() < min_len { return false }
+    let cap = if max_len == 0 { std.u64.MAX } else { max_len }
+    let count = argument_length(value, cap)
+    count >= min_len && count <= cap
+}
+
+priv fn argument_length(value: str, past: u64) -> u64 {
+    let n: u64 = 0
+    for _ in value.chars() {
+        n += 1
+        if n > past { return n }
+    }
+    n
+}

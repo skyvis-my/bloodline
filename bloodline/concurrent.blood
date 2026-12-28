@@ -1,0 +1,117 @@
+namespace bloodline
+
+/// A worker-safe receiver. Existing single-threaded implementations may
+/// continue to use UploadHandler with non-shareable application state.
+pub shareable service PooledUploadHandler {
+    fn receive(request: http.WireRequest, head: [u8], first: [u8],
+        fd: std.os.Fd, mut reader: UploadReader) -> Result<str, Fault>
+}
+
+priv layer PoolReceiver: UploadHandler needs { PooledUploadHandler } {
+    fn receive(request: http.WireRequest, head: [u8], first: [u8],
+        fd: std.os.Fd, mut reader: UploadReader) -> Result<str, Fault> {
+        PooledUploadHandler.receive(request, head, first, fd, mut reader)
+    }
+}
+
+/// `std.tasks` gives each worker index its own run only while the index count fits one pool word,
+/// and indices that share a run execute one after another. The acceptor takes index 0, so a pool
+/// larger than this would put a worker behind the acceptor and stall the queue.
+priv const MAX_WORKERS: u64 = 63u64
+priv const MAX_QUEUE: u64 = 4096u64
+priv const MIN_BACKLOG: u64 = 128u64
+priv const MAX_BACKLOG: u64 = 4096u64
+
+/// Tuning for the bounded concurrent upload listener. Every limit is server configuration, never
+/// request input. Sizes outside the supported range are refused before the socket is opened.
+@derive(Copy)
+pub struct PoolOptions {
+    /// Uploads read, parsed, answered and closed at once. One worker owns one connection end to end.
+    pub workers: u64 = 4,
+    /// Accepted connections permitted to wait for a free worker. Must be at least 1: capacity 0 would
+    /// make the hand-off queue unbounded.
+    pub queue: u64 = 4,
+}
+
+/// One pool worker. Takes the next connection, serves it to the reply, and always closes it. Exits
+/// once the queue is closed and drained, releasing its consumer handle.
+priv fn upload_worker(move recv: std.sync.Receiver<std.os.Fd>, limit: u64)
+    -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PooledUploadHandler } {
+    loop {
+        let fd = recv.recv() ?? break
+        defer { std.sys.Net.close(move fd) ?? () }
+        provide { PoolReceiver } { upload_exchange(fd, limit) }
+    }
+    std.sync.Receiver.release(move recv)
+    .Ok(())
+}
+
+/// Accept until the listener fails or the queue closes. A full queue blocks in `send`, and that is
+/// the backpressure: no further connection is admitted until a worker takes one, so waiting clients
+/// stay in the kernel backlog instead of holding a socket, a buffer and a task in this process.
+/// Returns the failure instead of raising it so the caller can still wake and join every worker.
+priv fn feed_uploads(listener: std.os.Fd, jobs: std.sync.Sink<std.os.Fd>)
+    -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    loop {
+        let fd = try { std.sys.Net.accept(listener)? } catch { err => return .Err(err) }
+        match jobs.send(move fd) {
+            .Ok(_) => (),
+            .Err(err) => {
+                let owned = match move err { .Full { item } | .Closed { item } => move item }
+                std.sys.Net.close_quiet(move owned)
+                return .Ok(())
+            },
+        }
+    }
+}
+
+/// Dedicated loopback ingress with a fixed worker pool: `opts.workers` concurrent uploads and at
+/// most `opts.queue` more waiting. Framing, the connection limit, head cap, chunk size, idle
+/// timeout, read deadline and reply status mapping are the ones [[serve_uploads]] uses, and the
+/// serial entry point is untouched.
+///
+/// A worker may only call a shareable service, so the pool dispatches [[PooledUploadHandler]]
+/// instead of [[UploadHandler]]. Consequence: layers that guard the serial seam, `AdmitUploads`
+/// above all, are not reached here, and a pooled receiver must authorize the head itself before it
+/// reads a body byte. Switching a listener from [[serve_uploads]] to this one means restating that
+/// policy on [[PooledUploadHandler]]; leaving it out admits every connection that reaches the port.
+///
+/// Backpressure is bounded where it is expensive: `workers + queue` connections hold a task, a
+/// buffer and a read at once, and any burst beyond that waits as a completed handshake in the listen
+/// backlog, which never drops below [[MIN_BACKLOG]] so a surge is delayed rather than reset. A
+/// listener failure ends admission, closes the queue, joins the workers, closes every connection the
+/// queue still holds and then propagates.
+pub fn serve_uploads_pool(port: u16, limit: u64, opts: PoolOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PooledUploadHandler, std.tasks.Tasks }
+    fails { std.sys.IoError, Fault } {
+    if opts.workers == 0 || opts.workers > MAX_WORKERS || opts.queue == 0 || opts.queue > MAX_QUEUE {
+        fail .Invalid
+    }
+    let waiting = std.num.max(MIN_BACKLOG, std.num.min(MAX_BACKLOG, opts.workers + opts.queue)).to_i32()
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: waiting })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let jobs = std.sync.Channel.new<std.os.Fd>(opts.queue)
+    let admitted = jobs.sink()
+    defer {
+        std.sync.Sink.release(move admitted)
+        std.sync.Channel.close_drain(move jobs) { move fd => std.sys.Net.close_quiet(move fd) }
+    }
+    let stopped = std.sync.Channel.with_receiver(jobs) { base =>
+        std.tasks.run_workers(opts.workers + 1) { slot =>
+            if slot == 0 {
+                defer { std.sync.Sink.close(admitted) }
+                try { feed_uploads(listener, admitted)? }
+            } else {
+                upload_worker(base.share(), limit)
+            }
+        }
+    }
+    while stopped.len() > 0 {
+        let outcome = stopped.pop_linear() ?? break
+        match move outcome {
+            .Err(err) => fail err,
+            .Ok(_) => (),
+        }
+    }
+}

@@ -1,0 +1,219 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct Ticket { pub id: u64 = 1 }
+
+priv fn ticketed(req: http.Request) -> Result<Ticket, Fault> {
+    if req.header("x-ticket") != .Some("1") { return .Err(.Denied) }
+    .Ok(Ticket { id: 1 })
+}
+
+priv fn admitted(req: http.Request) -> Result<Public, Fault> { .Ok(Public {}) }
+priv fn policy_only(req: http.Request) -> Result<Public, Fault> { permit(req.header("x-open") == .Some("yes")) }
+
+priv fn identity(req: http.Request, ctx: Ticket) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200, "${ctx.id}"))
+}
+
+priv fn saved(req: http.Request, ctx: Ticket) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("saved"))
+}
+
+priv fn lobby(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("ready"))
+}
+
+priv fn harmless(req: http.Request, ctx: Public) -> Result<(), Fault> { .Ok(()) }
+
+priv fn gated(req: http.Request) -> Result<(), Fault> {
+    if req.header("x-gate") == .Some("no") { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn flagged(mut res: http.Response) { header(mut res, "X-App", "yes") }
+
+priv layer SealedTicket(move site: Locked<Ticket>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn exposure_of<C>(site: Locked<C>) -> str {
+    match site.exposure() {
+        .Ok(_) => "ok",
+        .Err(fault) => fault.reason(),
+    }
+}
+
+priv fn refusal_path<C>(site: Locked<C>) -> str {
+    match site.exposure() { .Ok(_) => "", .Err(fault) => fault.path() }
+}
+
+priv fn refusal_reason() -> str needs { http.App } fails { http.RouteConflict } {
+    try {
+        let _ = http.compile_app()?
+        "registered"
+    } catch { http.RouteConflict.InvalidPattern { reason, .. } => reason.clone(), _ => ? }
+}
+
+test "a public route nobody declared stops the router before it can be built" {
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).mount_public("", health()).seal()
+    assert exposure_of(sealed) == "undeclared public route GET /health"
+    assert refusal_path(sealed) == "/health"
+    assert sealed.report().contains("GET /health open public hooks=0")
+    assert sealed.report().contains("allowlist refused: undeclared public route GET /health")
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert refusal_reason()? == "undeclared public route GET /health"
+    }
+}
+
+test "an unused declaration stops the router the same way" {
+    let sealed = secure<Ticket>("/api", ticketed).public(.Get, "/lobby", lobby).allow(.Get, "/healthz").seal()
+    assert exposure_of(sealed) == "unused public declaration GET /healthz"
+    assert refusal_path(sealed) == "/healthz"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert refusal_reason()? == "unused public declaration GET /healthz"
+    }
+}
+
+test "a declaration for another method does not open the path" {
+    let sealed = secure<Ticket>("/api", ticketed).mount_public("", health()).allow(.Post, "/health").seal()
+    assert exposure_of(sealed) == "undeclared public route GET /health"
+}
+
+test "a declared route serves while every other route stays verified" {
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).mount_public("", health())
+        .allow(.Get, "/health").seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        let open = http.call_req(http.TestReq.get("/health"))
+        assert open.status == 200
+        assert open.body_text()? == "ready"
+        assert open.header("Cache-Control") == .None
+        assert open.header("X-Content-Type-Options") == .Some("nosniff")
+        let anonymous = http.call_req(http.TestReq.get("/api/identity"))
+        assert anonymous.status == 403
+        assert anonymous.body_text()? == r#"{"error":"denied"}"#
+        assert anonymous.header("Cache-Control") == .Some("no-store")
+        let member = http.call_req(http.TestReq.get("/api/identity").header("x-ticket", "1"))
+        assert member.status == 200
+        assert member.body_text()? == "1"
+        assert member.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(http.TestReq.delete("/api/identity")).status == 405
+    }
+}
+
+test "an undeclared route with only middleware is refused" {
+    let legacy = public_group("legacy", "").get("/status").require(harmless).handle(lobby)
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).mount_public("", move legacy).seal()
+    assert exposure_of(sealed) == "undeclared public route GET /status"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert refusal_reason()? == "undeclared public route GET /status"
+    }
+}
+
+test "a mounted group that verifies needs no declaration" {
+    let gate = guard("/status", admitted).get("/live").handle(lobby)
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).mount_public("", move gate).seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        let live = http.call_req(http.TestReq.get("/status/live"))
+        assert live.status == 200
+        assert live.body_text()? == "ready"
+        assert live.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "middleware alone still requires a public declaration" {
+    let legacy = public_group("legacy", "").get("/status").require(harmless).handle(lobby)
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).mount_public("", move legacy).allow(.Get, "/status").seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        let status = http.call_req(http.TestReq.get("/status"))
+        assert status.status == 200
+        assert status.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(http.TestReq.get("/api/identity")).status == 403
+    }
+}
+
+test "the open prefix joins both the registered path and the declaration" {
+    let sealed = secure<Ticket>("/api", ticketed, "/public").public(.Get, "/lobby", lobby).seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert http.call_req(http.TestReq.get("/public/lobby")).status == 200
+        assert http.call_req(http.TestReq.get("/lobby")).status == 404
+    }
+}
+
+test "each side keeps the body cap it was given" {
+    let sealed = secure<Ticket>("/api", ticketed).post("/save", saved).limit_body(4)
+        .public(.Post, "/drop", lobby).limit_open(2).seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert http.call_req(http.TestReq.post("/api/save").header("x-ticket", "1").body_text("1234")).status == 200
+        let over = http.call_req(http.TestReq.post("/api/save").header("x-ticket", "1").body_text("12345"))
+        // The router enforces the cap, so the refusal carries the transport body, not the
+        // application fault or its headers.
+        assert over.status == 413
+        assert http.call_req(http.TestReq.post("/drop").body_text("12")).status == 200
+        assert http.call_req(http.TestReq.post("/drop").body_text("123")).status == 413
+    }
+}
+
+test "a mounted typed child stays protected without a declaration" {
+    let child = guard("/v1", ticketed).get("/secret").handle(identity)
+    let sealed = secure<Ticket>("/api", ticketed).mount("/inner", move child).seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        let target = "/api/inner/v1/secret"
+        assert http.call_req(http.TestReq.get(target)).status == 403
+        assert http.call_req(http.TestReq.get(target).header("x-ticket", "1")).body_text()? == "1"
+    }
+}
+
+test "an application check gates both sides and its hook runs on the refusal" {
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).public(.Get, "/lobby", lobby)
+        .before(gated).after(flagged).seal()
+    assert exposure_of(sealed) == "ok"
+    provide { Unconfigured, SealedTicket(move sealed) } {
+        assert http.call_req(http.TestReq.get("/lobby")).header("X-App") == .Some("yes")
+        let blocked = http.call_req(http.TestReq.get("/lobby").header("x-gate", "no"))
+        assert blocked.status == 403
+        assert blocked.header("X-App") == .Some("yes")
+        assert http.call_req(http.TestReq.get("/api/identity").header("x-ticket", "1")).status == 200
+    }
+}
+
+test "audit reads a registered inventory without the builder" {
+    let home = App.new()
+    let front = public_group("home", "")
+    front.add(.Get, "/", lobby)
+    let _ = home.mount(move front)
+    assert audit(home, []) is .Err(_)
+    assert audit(home, [Open { method: .Get, path: "/" }]).is_ok()
+    let api = App.new()
+    let members = guarded<Public>("members", "/members", admitted)
+    members.add(.Get, "/me", lobby)
+    let _ = api.mount(move members)
+    assert audit(api, []).is_ok()
+    assert audit(api, [Open { method: .Get, path: "/members/me" }]) is .Err(_)
+}
+
+test "the report lists every route from the inventory" {
+    let sealed = secure<Ticket>("/api", ticketed).get("/identity", identity).public(.Get, "/lobby", lobby).seal()
+    let text = sealed.report()
+    assert text.contains("GET /lobby open public hooks=0")
+    assert text.contains("GET /api/identity api guarded hooks=0")
+    assert text.contains("allowlist 1 declared")
+    assert text.contains("allowlist ok")
+}
+
+test "the sealed layer serves a policy-only application" {
+    let sealed = secure<Public>("/gate", policy_only).get("/check", lobby).public(.Get, "/lobby", lobby).seal()
+    provide { Unconfigured, Secured(move sealed) } {
+        assert http.call_req(http.TestReq.get("/gate/check")).status == 403
+        assert http.call_req(http.TestReq.get("/gate/check").header("x-open", "yes")).status == 200
+        let open = http.call_req(http.TestReq.get("/lobby"))
+        assert open.status == 200
+        assert open.body_text()? == "ready"
+    }
+}

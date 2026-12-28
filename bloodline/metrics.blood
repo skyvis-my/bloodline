@@ -1,0 +1,536 @@
+namespace bloodline
+
+/// Budgets for bounded request metrics. Every value is clamped or rejected at construction,
+/// so no caller can grow the label space past these limits.
+pub struct MetricsOptions {
+    /// Metric name prefix. Must be [A-Za-z_][A-Za-z0-9_]*, otherwise "bloodline".
+    pub prefix: str = "bloodline",
+    /// Declared route patterns, excluding the reserved unregistered slot. Clamped to 1..256.
+    pub max_routes: u64 = 64,
+    /// Longest accepted pattern in bytes. Clamped to 1..256.
+    pub max_pattern: u64 = 128,
+    /// Histogram upper bounds in milliseconds. Sorted, deduped, clamped to 16 usable edges.
+    pub buckets_ms: Vec<u64> = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000],
+    /// Exposition byte budget, covering the whole body. Clamped to 2048..262144.
+    pub max_output: u64 = 65536,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetricsError { Empty, TooLong, Invalid, Capacity }
+
+/// Serve the exposition from a loopback or guarded route. The body carries no request data,
+/// but it does disclose route shapes and traffic volume.
+pub const METRICS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+priv const METRICS_METHODS: u64 = 10
+priv const METRICS_CLASSES: u64 = 6
+priv const METRICS_DROP_UNREGISTERED: u64 = 0
+priv const METRICS_DROP_CAPACITY: u64 = 1
+priv const METRICS_DROP_UNDERFLOW: u64 = 2
+priv const METRICS_DROP_EXPOSITION: u64 = 3
+priv const METRICS_MAX_ROUTES: u64 = 256
+priv const METRICS_MAX_PATTERN: u64 = 256
+priv const METRICS_MAX_BUCKETS: u64 = 16
+priv const METRICS_MIN_OUTPUT: u64 = 2048
+priv const METRICS_MAX_OUTPUT: u64 = 262144
+priv const METRICS_MAX_BUCKET_MS: u64 = 3600000
+priv const METRICS_TAIL_BUDGET: u64 = 512
+priv const METRICS_BAD_SLOT: u64 = 18446744073709551615
+priv const METRICS_NANOS_PER_MS: u64 = 1000000
+priv const METRICS_NANOS_PER_SEC: u64 = 1000000000
+
+priv fn metrics_method_slot(m: http.Method) -> u64 {
+    match m {
+        .Get => 0,
+        .Head => 1,
+        .Post => 2,
+        .Put => 3,
+        .Delete => 4,
+        .Patch => 5,
+        .Options => 6,
+        .Connect => 7,
+        .Trace => 8,
+        .Query => 9,
+    }
+}
+
+priv fn metrics_method_label(at: u64) -> str {
+    if at == 0 { "GET" } else if at == 1 { "HEAD" } else if at == 2 { "POST" } else if at == 3 { "PUT" }
+    else if at == 4 { "DELETE" } else if at == 5 { "PATCH" } else if at == 6 { "OPTIONS" } else if at == 7 { "CONNECT" }
+    else if at == 8 { "TRACE" } else { "QUERY" }
+}
+
+/// Six fixed classes, so a malformed status cannot mint a seventh label value.
+priv fn metrics_class_slot(status: u16) -> u64 {
+    if status < 100 || status > 599 { return 5 }
+    (status / 100).to_u64() - 1
+}
+
+priv fn metrics_class_label(at: u64) -> str {
+    if at == 0 { "1xx" } else if at == 1 { "2xx" } else if at == 2 { "3xx" } else if at == 3 { "4xx" }
+    else if at == 4 { "5xx" } else { "other" }
+}
+
+priv fn metrics_drop_label(at: u64) -> str {
+    if at == METRICS_DROP_UNREGISTERED { "unregistered" } else if at == METRICS_DROP_CAPACITY { "capacity" }
+    else if at == METRICS_DROP_UNDERFLOW { "underflow" } else { "exposition" }
+}
+
+priv fn metrics_prefix(move name: str) -> str {
+    if name.is_empty() { return "bloodline" }
+    let first = name.byte(0)
+    if !(first == 95 || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return "bloodline" }
+    for at in 1..name.len() {
+        let ch = name.byte(at)
+        if ch == 95 || (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) { continue }
+        return "bloodline"
+    }
+    move name
+}
+
+priv fn metrics_normalize_buckets(values: Vec<u64>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for ms in values {
+        if ms > 0 && ms <= METRICS_MAX_BUCKET_MS { kept.push(ms) }
+    }
+    kept.sort()
+    let edges: Vec<u64> = []
+    for ms in kept {
+        if edges.contains(ms) { continue }
+        if edges.len() >= METRICS_MAX_BUCKETS { break }
+        edges.push(ms)
+    }
+    move edges
+}
+
+priv struct MetricsMethods {
+    classes: Vec<u64>,
+    buckets: Vec<u64>,
+    sum_ns: u64,
+}
+
+priv struct MetricsSeries {
+    pattern: str,
+    methods: Vec<MetricsMethods>,
+}
+
+priv fn metrics_zeros(count: u64) -> Vec<u64> {
+    let cells: Vec<u64> = []
+    for _ in 0..count { cells.push(0) }
+    move cells
+}
+
+priv struct MetricsTable {
+    prefix: str,
+    bucket_ms: Vec<u64>,
+    bucket_ns: Vec<u64>,
+    slots: Vec<MetricsSeries>,
+    max_routes: u64,
+    max_pattern: u64,
+    max_output: u64,
+}
+
+/// Build phase. Declares the only route labels that will ever exist, then hands over a table
+/// that cannot grow again, which is what keeps every exposed label set bounded.
+pub struct MetricsBuilder {
+    priv st: MetricsTable,
+}
+
+pub fn MetricsBuilder.new(opts: MetricsOptions) -> MetricsBuilder {
+    let edges = metrics_normalize_buckets(opts.buckets_ms)
+    let bucket_ns: Vec<u64> = []
+    for ms in edges { bucket_ns.push(ms * METRICS_NANOS_PER_MS) }
+    let slots: Vec<MetricsSeries> = []
+    slots.push(MetricsSeries { pattern: "", methods: metrics_blank_methods(edges.len() + 1) })
+    MetricsBuilder { st: MetricsTable {
+        prefix: metrics_prefix(opts.prefix.clone()),
+        bucket_ms: move edges, bucket_ns: move bucket_ns, slots: move slots,
+        max_routes: std.num.clamp(opts.max_routes, 1, METRICS_MAX_ROUTES),
+        max_pattern: std.num.clamp(opts.max_pattern, 1, METRICS_MAX_PATTERN),
+        max_output: std.num.clamp(opts.max_output, METRICS_MIN_OUTPUT, METRICS_MAX_OUTPUT),
+    } }
+}
+
+priv fn metrics_blank_methods(cells: u64) -> Vec<MetricsMethods> {
+    let methods: Vec<MetricsMethods> = []
+    for _ in 0..METRICS_METHODS {
+        methods.push(MetricsMethods { classes: metrics_zeros(METRICS_CLASSES), buckets: metrics_zeros(cells), sum_ns: 0 })
+    }
+    move methods
+}
+
+/// Register a router pattern. Idempotent, so one path across several features shares a series.
+/// Accepted patterns are printable ASCII minus quoting and target syntax, so a label can never
+/// break out of its quoting and a request target cannot be mistaken for a route.
+pub fn MetricsBuilder.declare(mut b: MetricsBuilder, pattern: str) -> Result<u64, MetricsError> {
+    let owned = pattern.clone()
+    if owned.is_empty() { return .Err(.Empty) }
+    if owned.len() > b.st.max_pattern { return .Err(.TooLong) }
+    for at in 0..owned.len() {
+        let ch = owned.byte(at)
+        if ch < 33 || ch > 126 || ch == 34 || ch == 35 || ch == 37 || ch == 63 || ch == 92 { return .Err(.Invalid) }
+    }
+    let used = b.st.slots.len()
+    loop (i: u64 = 1) {
+        if i >= used { break }
+        if b.st.slots[i].pattern == owned { return .Ok(i) }
+        continue (i + 1)
+    }
+    if used > b.st.max_routes { return .Err(.Capacity) }
+    b.st.slots.push(MetricsSeries { pattern: move owned, methods: metrics_blank_methods(b.st.bucket_ms.len() + 1) })
+    .Ok(used)
+}
+
+/// Freeze the label table. Every later record lands in a declared slot or the reserved one.
+pub fn MetricsBuilder.finish(move b: MetricsBuilder) -> Metrics {
+    Metrics {
+        state: std.sync.Shared.new_mutex(move b.st),
+        running: std.sync.Shared.new_atomic<u64>(0),
+        lost_unregistered: std.sync.Shared.new_atomic<u64>(0),
+        lost_capacity: std.sync.Shared.new_atomic<u64>(0),
+        lost_underflow: std.sync.Shared.new_atomic<u64>(0),
+        lost_exposition: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+/// Metrics with no declared routes. Everything lands in the reserved unregistered slot.
+pub fn metrics(opts: MetricsOptions) -> Metrics { MetricsBuilder.new(opts).finish() }
+
+/// Handle over one shared registry. Give each task its own handle, then release them all.
+pub struct Metrics {
+    priv state: std.sync.Shared<std.sync.Mutex<MetricsTable>>,
+    priv running: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv lost_unregistered: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv lost_capacity: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv lost_underflow: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv lost_exposition: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn metrics_bump(cell: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let _ = std.sync.Shared.with(cell, { a => a.fetch_add(1, .Relaxed) })
+}
+
+priv fn metrics_read(cell: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(cell, { a => a.load(.Relaxed) })
+}
+
+pub fn Metrics.share(m: Metrics) -> Metrics {
+    Metrics {
+        state: m.state.share(), running: m.running.share(), lost_unregistered: m.lost_unregistered.share(),
+        lost_capacity: m.lost_capacity.share(), lost_underflow: m.lost_underflow.share(),
+        lost_exposition: m.lost_exposition.share(),
+    }
+}
+
+/// Release one handle. Do it after every sharing task has finished recording.
+pub fn Metrics.release(move m: Metrics) {
+    std.sync.Shared.release_mutex(move m.state)
+    std.sync.Shared.release_atomic(move m.running)
+    std.sync.Shared.release_atomic(move m.lost_unregistered)
+    std.sync.Shared.release_atomic(move m.lost_capacity)
+    std.sync.Shared.release_atomic(move m.lost_underflow)
+    std.sync.Shared.release_atomic(move m.lost_exposition)
+}
+
+/// Mark a request in flight. Pair with end(), including on fault, denial and fallback paths.
+pub fn Metrics.begin(m: Metrics) { metrics_bump(m.running) }
+
+/// Counterpart to begin(). An unmatched call is counted as a drop rather than wrapping negative.
+pub fn Metrics.end(m: Metrics) {
+    loop {
+        let now = metrics_read(m.running)
+        if now == 0 {
+            metrics_bump(m.lost_underflow)
+            break
+        }
+        let won = std.sync.Shared.with(m.running, { a => a.compare_exchange(now, now - 1, .AcqRel, .Acquire).1 })
+        if won { break }
+    }
+}
+
+pub fn Metrics.active(m: Metrics) -> u64 { metrics_read(m.running) }
+
+/// Slot a route label resolves to. 0 is the reserved unregistered slot.
+priv fn metrics_slot_of(st: MetricsTable, pattern: str) -> u64 {
+    if pattern.is_empty() { return 0 }
+    for i in 1..st.slots.len() {
+        if st.slots[i].pattern == pattern { return i }
+    }
+    0
+}
+
+priv fn metrics_bucket_cell(st: MetricsTable, ns: u64) -> u64 {
+    for i in 0..st.bucket_ns.len() {
+        if ns <= st.bucket_ns[i] { return i }
+    }
+    st.bucket_ns.len()
+}
+
+/// Index paths only: a binding would clone the series and throw the increment away.
+priv fn metrics_add(mut st: MetricsTable, slot: u64, method: http.Method, status: u16, duration_ns: u64) {
+    let meth = metrics_method_slot(method)
+    let cls = metrics_class_slot(status)
+    let cell = metrics_bucket_cell(st, duration_ns)
+    st.slots[slot].methods[meth].classes[cls] += 1
+    st.slots[slot].methods[meth].buckets[cell] += 1
+    st.slots[slot].methods[meth].sum_ns += duration_ns
+}
+
+priv fn metrics_tally(mut st: MetricsTable, slot: u64, method: http.Method, status: u16, duration_ns: u64) -> u64 {
+    if slot >= st.slots.len() { return 0 }
+    metrics_add(mut st, slot, method, status, duration_ns)
+    slot
+}
+
+/// Account one completed response by route label. False when the route had no declared slot;
+/// the response is still counted in the reserved slot, so nothing goes invisible.
+pub fn Metrics.observe(m: Metrics, method: http.Method, route: str, status: u16, duration_ns: u64) -> bool {
+    let used = std.sync.Shared.with_mutex(m.state, { mut st => metrics_tally(mut st, metrics_slot_of(st, route), method, status, duration_ns) })
+    if used == 0 && !route.is_empty() { metrics_bump(m.lost_unregistered) }
+    used != 0
+}
+
+/// Record into an already resolved slot, so a handler that cached its declare skips the scan.
+/// The reserved slot is refused here: an unmatched id means the cache and the table disagree.
+pub fn Metrics.observe_slot(m: Metrics, slot: u64, method: http.Method, status: u16, duration_ns: u64) -> bool {
+    let used = std.sync.Shared.with_mutex(m.state, { mut st =>
+        if slot == 0 || slot >= st.slots.len() { return METRICS_BAD_SLOT }
+        metrics_add(mut st, slot, method, status, duration_ns)
+        slot
+    })
+    if used == METRICS_BAD_SLOT {
+        metrics_bump(m.lost_capacity)
+        return false
+    }
+    true
+}
+
+/// Route-aware accounting. Only a matched router pattern reaches the route label, so the
+/// request target, its query string and its path parameters stay out of the metric.
+pub fn Metrics.record(m: Metrics, req: http.Request, res: http.Response, duration_ns: u64) -> bool {
+    let route = if req.match_status == 200 { req.pattern } else { "" }
+    observe(m, req.method(), route, res.status, duration_ns)
+}
+
+pub fn Metrics.counter(m: Metrics, method: http.Method, route: str, status: u16) -> u64 {
+    std.sync.Shared.with_mutex(m.state, { mut st =>
+        st.slots[metrics_slot_of(st, route)].methods[metrics_method_slot(method)].classes[metrics_class_slot(status)]
+    })
+}
+
+/// Cumulative bucket count, matching the exposition. at == bucket_edges_ms().len() is +Inf.
+pub fn Metrics.bucket(m: Metrics, method: http.Method, route: str, at: u64) -> u64 {
+    std.sync.Shared.with_mutex(m.state, { mut st =>
+        let slot = metrics_slot_of(st, route)
+        let meth = metrics_method_slot(method)
+        let last = std.num.min(at, st.slots[slot].methods[meth].buckets.len() - 1)
+        let total: u64 = 0
+        loop (i: u64 = 0) {
+            if i > last { break }
+            total += st.slots[slot].methods[meth].buckets[i]
+            continue (i + 1)
+        }
+        total
+    })
+}
+
+pub fn Metrics.observations(m: Metrics, method: http.Method, route: str) -> u64 {
+    std.sync.Shared.with_mutex(m.state, { mut st =>
+        let slot = metrics_slot_of(st, route)
+        let meth = metrics_method_slot(method)
+        let total: u64 = 0
+        for i in 0..st.slots[slot].methods[meth].buckets.len() { total += st.slots[slot].methods[meth].buckets[i] }
+        total
+    })
+}
+
+pub fn Metrics.elapsed_ns(m: Metrics, method: http.Method, route: str) -> u64 {
+    std.sync.Shared.with_mutex(m.state, { mut st =>
+        st.slots[metrics_slot_of(st, route)].methods[metrics_method_slot(method)].sum_ns
+    })
+}
+
+pub fn Metrics.dropped(m: Metrics, reason: str) -> u64 {
+    if reason == "unregistered" { metrics_read(m.lost_unregistered) }
+    else if reason == "capacity" { metrics_read(m.lost_capacity) }
+    else if reason == "underflow" { metrics_read(m.lost_underflow) }
+    else { metrics_read(m.lost_exposition) }
+}
+
+/// Declared slots including the reserved one.
+pub fn Metrics.slots(m: Metrics) -> u64 { std.sync.Shared.with_mutex(m.state, { mut st => st.slots.len() }) }
+
+pub fn Metrics.bucket_edges_ms(m: Metrics) -> Vec<u64> {
+    std.sync.Shared.with_mutex(m.state, { mut st => st.bucket_ms.clone() })
+}
+
+/// Zero the counters and keep the declared table. For tests and controlled restarts.
+pub fn Metrics.reset(m: Metrics) {
+    std.sync.Shared.with_mutex(m.state, { mut st =>
+        for s in 0..st.slots.len() {
+            for meth in 0..METRICS_METHODS {
+                for c in 0..METRICS_CLASSES { st.slots[s].methods[meth].classes[c] = 0 }
+                for b in 0..st.slots[s].methods[meth].buckets.len() { st.slots[s].methods[meth].buckets[b] = 0 }
+                st.slots[s].methods[meth].sum_ns = 0
+            }
+        }
+    })
+    let _ = std.sync.Shared.with(m.running, { a => a.store(0, .Relaxed) })
+    let _ = std.sync.Shared.with(m.lost_unregistered, { a => a.store(0, .Relaxed) })
+    let _ = std.sync.Shared.with(m.lost_capacity, { a => a.store(0, .Relaxed) })
+    let _ = std.sync.Shared.with(m.lost_underflow, { a => a.store(0, .Relaxed) })
+    let _ = std.sync.Shared.with(m.lost_exposition, { a => a.store(0, .Relaxed) })
+}
+
+priv fn metrics_push_digits(mut out: str, value: u64, digits: u64) {
+    let width: u64 = 1
+    let rest = value / 10
+    loop {
+        if rest == 0 { break }
+        width += 1
+        rest = rest / 10
+    }
+    loop (pad: u64 = width) {
+        if pad >= digits { break }
+        out.push("0")
+        continue (pad + 1)
+    }
+    std.text.push_u64(mut out, value)
+}
+
+priv fn metrics_push_seconds(mut out: str, ns: u64) {
+    std.text.push_u64(mut out, ns / METRICS_NANOS_PER_SEC)
+    out.push(".")
+    metrics_push_digits(mut out, ns % METRICS_NANOS_PER_SEC, 9)
+}
+
+priv fn metrics_push_millis(mut out: str, ms: u64) {
+    std.text.push_u64(mut out, ms / 1000)
+    out.push(".")
+    metrics_push_digits(mut out, ms % 1000, 3)
+}
+
+/// A row carries the prefix, one method, one declared pattern and a count, so a fixed slack over
+/// the pattern length bounds it without formatting first. The tail stays free for the always-present
+/// gauge and drop counters, which is what makes the whole body fit max_output.
+priv fn metrics_fits_row(st: MetricsTable, out: str, pattern: str, slack: u64) -> bool {
+    out.len() + pattern.len() + slack + METRICS_TAIL_BUDGET <= st.max_output
+}
+
+priv fn metrics_fits_block(st: MetricsTable, out: str, need: u64) -> bool { out.len() + need + METRICS_TAIL_BUDGET <= st.max_output }
+
+priv fn metrics_render_requests(st: MetricsTable, mut out: str, name: str) -> bool {
+    for s in 0..st.slots.len() {
+        let pattern = st.slots[s].pattern
+        for meth in 0..METRICS_METHODS {
+            for c in 0..METRICS_CLASSES {
+                let n = st.slots[s].methods[meth].classes[c]
+                if n == 0 { continue }
+                if !metrics_fits_row(st, out, pattern, 160) { return false }
+                out.push("${name}{method=\"${metrics_method_label(meth)}\",route=\"")
+                out.push(pattern)
+                out.push("\",status=\"${metrics_class_label(c)}\"} ")
+                std.text.push_u64(mut out, n)
+                out.push("\n")
+            }
+        }
+    }
+    true
+}
+
+priv fn metrics_render_duration(st: MetricsTable, mut out: str, name: str) -> bool {
+    for s in 0..st.slots.len() {
+        let pattern = st.slots[s].pattern
+        for meth in 0..METRICS_METHODS {
+            let total: u64 = 0
+            for b in 0..st.slots[s].methods[meth].buckets.len() { total += st.slots[s].methods[meth].buckets[b] }
+            if total == 0 { continue }
+            let sum = st.slots[s].methods[meth].sum_ns
+            let cumulative: u64 = 0
+            for b in 0..st.bucket_ms.len() {
+                cumulative += st.slots[s].methods[meth].buckets[b]
+                if !metrics_fits_row(st, out, pattern, 176) { return false }
+                out.push("${name}_bucket{le=\"")
+                metrics_push_millis(mut out, st.bucket_ms[b])
+                out.push("\",method=\"${metrics_method_label(meth)}\",route=\"")
+                out.push(pattern)
+                out.push("\"} ")
+                std.text.push_u64(mut out, cumulative)
+                out.push("\n")
+            }
+            if !metrics_fits_row(st, out, pattern, 176) { return false }
+            out.push("${name}_bucket{le=\"+Inf\",method=\"${metrics_method_label(meth)}\",route=\"")
+            out.push(pattern)
+            out.push("\"} ")
+            std.text.push_u64(mut out, total)
+            out.push("\n")
+            if !metrics_fits_row(st, out, pattern, 168) { return false }
+            out.push("${name}_sum{method=\"${metrics_method_label(meth)}\",route=\"")
+            out.push(pattern)
+            out.push("\"} ")
+            metrics_push_seconds(mut out, sum)
+            out.push("\n")
+            if !metrics_fits_row(st, out, pattern, 168) { return false }
+            out.push("${name}_count{method=\"${metrics_method_label(meth)}\",route=\"")
+            out.push(pattern)
+            out.push("\"} ")
+            std.text.push_u64(mut out, total)
+            out.push("\n")
+        }
+    }
+    true
+}
+
+priv struct MetricsRendered {
+    text: str,
+    truncated: bool,
+}
+
+priv fn metrics_render(st: MetricsTable, running: u64, mut drops: Vec<u64>) -> MetricsRendered {
+    let requests = "${st.prefix}_http_requests_total"
+    let duration = "${st.prefix}_http_request_duration_seconds"
+    let active = "${st.prefix}_http_active"
+    let dropped = "${st.prefix}_metrics_dropped_total"
+    let truncated = false
+    let out = ""
+    out.push("# HELP $requests HTTP responses by method, declared route and status class.\n")
+    out.push("# TYPE $requests counter\n")
+    if !metrics_render_requests(st, mut out, requests) { truncated = true }
+    if !truncated {
+        if metrics_fits_block(st, out, 288) {
+            out.push("# HELP $duration Request duration in seconds by method and declared route.\n")
+            out.push("# TYPE $duration histogram\n")
+            if !metrics_render_duration(st, mut out, duration) { truncated = true }
+        } else { truncated = true }
+    }
+    if truncated { drops[METRICS_DROP_EXPOSITION] += 1 }
+    out.push("# HELP $active Requests received and not yet finished.\n")
+    out.push("# TYPE $active gauge\n")
+    out.push("$active ")
+    std.text.push_u64(mut out, running)
+    out.push("\n")
+    out.push("# HELP $dropped Samples discarded by the bounded label and output budgets.\n")
+    out.push("# TYPE $dropped counter\n")
+    for i in 0..drops.len() {
+        out.push("${dropped}{reason=\"${metrics_drop_label(i)}\"} ")
+        std.text.push_u64(mut out, drops[i])
+        out.push("\n")
+    }
+    MetricsRendered { text: move out, truncated }
+}
+
+/// Prometheus text exposition 0.0.4. Only observed series are listed; the active gauge and the
+/// drop counters are always present. Cutting a body over its budget counts as a drop, so a
+/// truncated scrape is never silent, and the body never exceeds the configured byte budget.
+pub fn Metrics.expose(m: Metrics) -> str {
+    let drops: Vec<u64> = [metrics_read(m.lost_unregistered), metrics_read(m.lost_capacity),
+        metrics_read(m.lost_underflow), metrics_read(m.lost_exposition)]
+    let done = std.sync.Shared.with_mutex(m.state, { mut st => metrics_render(st, metrics_read(m.running), mut drops) })
+    if done.truncated { metrics_bump(m.lost_exposition) }
+    move done.text
+}
+
+/// Complete scrape reply, ready to return from a route handler.
+pub fn Metrics.response(m: Metrics) -> http.Response {
+    http.Response.text(200, expose(m)).with_header("Content-Type", METRICS_CONTENT_TYPE)
+}

@@ -116,6 +116,9 @@ def spec(name,limit):
                 or not post['x-bloodline-guarded'] or schema['required']!=['quantity']
                 or not {'403','404','422'} <= post['responses'].keys()):
             raise RuntimeError(('incorrect API description',doc))
+        if args.contracts:
+            from generated import exercise
+            exercise(doc, record)
     return {'openapi':doc['openapi'],'quantity':qty}
 
 @contextmanager
@@ -162,8 +165,9 @@ def setup(name,base):
     if name=='bloodline':
         sp.run([sys.executable,root/'skills/bloodline/scripts/new.py',folder/'workspace'],check=True)
         folder /= 'workspace'
-        (folder/'api/tests.blood').unlink()
-        (folder/'api/projects.blood').unlink()
+        for src in (folder/'api').glob('*.blood'):
+            if src.name not in ('main.blood', 'package.blood'):
+                src.unlink()
         sp.run(['blood','pkg','fetch'],cwd=folder,check=True)
         source = here/'bloodline.blood'
         target = folder/'api/main.blood'

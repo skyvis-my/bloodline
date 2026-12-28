@@ -31,12 +31,12 @@ def summarize(folder, count):
         tails = ' | '.join(f'{median(metric(s,p) for s in raw):,.0f}' for p in [50,99])
         rss = median(max(r['rss']) for r in measured)/1024
         ms = median(r['ms'] for r in times)
-        size = f"{times[0]['lines']} | {times[0]['size']}" if count!=5 else '— | —'
+        size = f"{times[0]['lines']} | {times[0]['size']}" if count not in (5,6) else '— | —'
         print(f'| {name} | {size} | {ms:.1f} | {median(rates):,.0f} | {min(rates):,.0f}–{max(rates):,.0f} | {tails} | {rss:.2f} |')
     print(f'\n{total:,} measured requests.\n')
 
 if __name__ == '__main__':
     core, micro, quick = sys.argv[1:] or ['results', 'micro', 'quick']
     summarize(core, 11)
-    summarize(micro, 5)
+    summarize(micro, 6 if '"queued"' in (Path(micro)/'startup.jsonl').read_text() else 5)
     summarize(quick, 1)

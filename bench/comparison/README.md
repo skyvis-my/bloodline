@@ -4,18 +4,18 @@ See [per-route ranges and percentiles](RESULTS.md) and [all five rounds](runs.ts
 
 | Framework | Language | Plaintext req/s | JSON req/s | JSON p99 ms | RSS MiB | First response ms |
 |---|---|---:|---:|---:|---:|---:|
-| Blust | Blood | 201,566 | 190,893 | 0.66 | 2.3 | 8 |
-| Bloodline | Blood | 187,855 | 189,284 | 0.55 | 2.4 | 9 |
-| Axum | Rust | 157,219 | 154,366 | 0.50 | 4.0 | 8 |
-| Gin | Go | 121,695 | 118,307 | 1.11 | 17.0 | 9 |
-| Fastify | Node | 105,196 | 101,013 | 0.97 | 100.8 | 76 |
-| Hono | Node | 101,399 | 99,023 | 1.04 | 97.9 | 50 |
-| Express | Node | 81,064 | 74,499 | 1.54 | 100.8 | 62 |
-| FastAPI | Python | 33,232 | 22,994 | 5.29 | 49.1 | 185 |
+| Blust | Blood | 215,538 | 214,417 | 0.50 | 2.3 | 9 |
+| Bloodline | Blood | 212,428 | 206,694 | 0.47 | 2.4 | 10 |
+| Axum | Rust | 173,136 | 179,248 | 0.45 | 3.9 | 8 |
+| Gin | Go | 152,098 | 141,714 | 0.95 | 17.0 | 9 |
+| Fastify | Node | 119,955 | 114,679 | 1.05 | 100.9 | 68 |
+| Hono | Node | 118,693 | 111,379 | 1.08 | 97.6 | 47 |
+| Express | Node | 84,834 | 78,778 | 1.55 | 100.5 | 58 |
+| FastAPI | Python | 34,231 | 24,308 | 5.13 | 48.6 | 168 |
 
-Bloodline ranked second for both throughput medians. Its JSON throughput was 0.8% below Blust and 22.6% above Axum. Bloodline and Blust had overlapping trial ranges on both routes. Axum recorded the lowest JSON p99. All 14.5 million measured requests completed without reported transport or status errors.
+Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine. Blust led both throughput medians. Bloodline’s JSON p99 was 0.47 ms versus 0.50 ms for Blust. Across 14.5 million measured requests the load generator recorded zero transport failures and zero non-2xx responses. The [Bloodline fixture](../../sample/comparison.blood) uses chained response writers and a positional ID capture.
 
-The [previous run](https://github.com/skyvis-my/bloodline/tree/39c457d/bench/comparison) used Blood 0.0.23 for Bloodline. Host load and code changed between runs, so the difference does not isolate compiler performance.
+See the [previous implementation](https://github.com/skyvis-my/bloodline/tree/49188dd/bench/comparison) and the [integration experiments](../next/RESULTS.md). Host load changed between runs. These measurements cannot isolate the contribution of any one optimization.
 
 ## Reproduce
 
