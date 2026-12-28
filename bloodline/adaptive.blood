@@ -1,0 +1,101 @@
+namespace bloodline
+
+priv struct Window {
+    open: std.Map<i32, bool> = std.Map.new<i32, bool>(),
+    ceiling: u64,
+    limit: u64,
+    sampled: Option<u64> = .None,
+}
+
+pub struct ConnectionGate {
+    priv listener: i32,
+    priv memory: u64,
+    priv groups: Vec<MemoryGroup>,
+    priv enabled: bool,
+    priv state: std.sync.Shared<std.sync.Mutex<Window>>,
+}
+
+pub fn ConnectionGate.new(listener: std.os.Fd, settings: http.ServeOptions, budget: ConnectionBudget)
+    -> ConnectionGate needs { std.sys.Fs } {
+    let mib = std.num.min(budget.memory_mib ?? 512, 512)
+    let groups: Vec<MemoryGroup> = []
+    let fallback = if budget.memory_mib.is_some() { mib } else { 32 }
+    let memory = std.num.min(mib * MIB, discover(mut groups) ?? (fallback * MIB))
+    let limit = settings.max_conns
+    ConnectionGate { listener: listener.borrow().raw_fd(), memory, groups: move groups, enabled: budget.adaptive,
+        state: std.sync.Shared.new_mutex<Window>(Window { ceiling: limit, limit }) }
+}
+
+pub fn ConnectionGate.release(move gate: ConnectionGate) { std.sync.Shared.release_mutex(move gate.state) }
+
+pub fn ConnectionGate.limit(gate: ConnectionGate) -> u64 {
+    std.sync.Shared.with_mutex(gate.state, { mut s => s.limit })
+}
+
+// Every sample can cut immediately. Leave a dead band and recover in
+// sixteenths of the original limit so a brief dip cannot reopen all slots.
+priv fn adjust(mut s: Window, pressure: u64) {
+    if pressure >= 90 { s.limit = 0 }
+    else if pressure >= 75 { s.limit = std.num.min(s.limit, s.ceiling / 2) }
+    else if pressure < 65 && s.limit < s.ceiling {
+        s.limit += std.num.min(s.ceiling - s.limit, std.num.max(1, s.ceiling / 16))
+    }
+}
+
+priv fn percentage(used: u64, limit: u64) -> u64 {
+    if used >= limit || limit < 100 { return 100 }
+    std.num.min(100, used / (limit / 100))
+}
+
+pub fn ConnectionGate.refresh(gate: ConnectionGate, now: u64) needs { std.sys.Fs } {
+    if !gate.enabled { return }
+    let sample = std.sync.Shared.with_mutex(gate.state, { mut s =>
+        if s.sampled is .Some(last) && now >= last && now - last < 250 { return false }
+        s.sampled = .Some(now)
+        true
+    })
+    if !sample { return }
+    let pressure: u64 = 0
+    let sampled = false
+    if std.perf.rss_bytes() is .Some(n) {
+        pressure = percentage(n, gate.memory)
+        sampled = true
+    }
+    for group in gate.groups {
+        let current = std.num.parse_u64(accounting(group.file).trim()) ?? continue
+        sampled = true
+        pressure = std.num.max(pressure, percentage(current, group.limit))
+    }
+    if sampled { std.sync.Shared.with_mutex(gate.state, { mut s => adjust(mut s, pressure) }) }
+}
+
+priv fn admit_socket(gate: ConnectionGate, fd: i32) -> bool {
+    std.sync.Shared.with_mutex(gate.state, { mut s =>
+        if s.open.len() >= s.limit { return false }
+        s.open.insert(fd, true)
+        true
+    })
+}
+
+/// Wrap only the selected listener. Keep its accepts on the poll reactor so
+/// a native io_uring accept cannot bypass the dynamic budget.
+pub layer AdaptiveNet(gate: ConnectionGate): std.sys.Net needs { std.sys.Net } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if gate.enabled && fd.borrow().raw_fd() == gate.listener { return .None }
+        std.sys.Net.native_fd(fd)
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        if gate.enabled && listener.borrow().raw_fd() == gate.listener && !admit_socket(gate, fd.borrow().raw_fd()) {
+            std.sys.Net.close(move fd) ?? ()
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "memory admission")
+        }
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(gate.state, { mut s => let _ = s.open.remove(raw) })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
