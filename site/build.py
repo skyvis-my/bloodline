@@ -17,6 +17,7 @@ base = 'https://skyvis-my.github.io/bloodline/'
 pages = {
     'start': ('Quickstart','site/start.md'),
     'development': ('CLI and contracts','DEVELOPMENT.md'),
+    'operations': ('Reference application','OPERATIONS.md'),
     'business': ('Business APIs','BUSINESS.md'),
     'routing': ('Routes and services','skills/bloodline/references/development.md'),
     'middleware': ('Route middleware','MIDDLEWARE.md'),
@@ -97,10 +98,34 @@ flow = re.search(r'<svg class="flow".*?</svg>',home)[0]
 (out/'wave.svg').write_text(flow.replace('class="flow"', 'xmlns="http://www.w3.org/2000/svg"')+'\n')
 home = home.replace(flow,'')
 page('index','Native HTTP APIs in Blood',home,'Build native HTTP APIs with typed guards, scoped middleware and request validation in Blood.')
-search = []
+# Generate a searchable, local index of public declarations and source anchors.
+symbols = []
+for source in sorted(Path('bloodline').glob('*.blood')):
+    if source.stem.endswith('_tests') or source.stem in ('tests', 'package'):
+        continue
+    lines = source.read_text().splitlines()
+    for line, text in enumerate(lines, 1):
+        if re.match(r'^pub (?:linear )?(?:fn|layer|trait|struct|enum|service|const) ', text):
+            signature = text
+            for continuation in lines[line:line+12]:
+                if signature.count('(') <= signature.count(')'):
+                    break
+                signature += ' ' + continuation.strip()
+            symbols.append((signature.split(' {')[0], f'{source.name}#L{line}'))
+def inline_data(data):
+    return json.dumps(data, separators=(',', ':')).replace('<', r'\u003c')
+spec = Path('site/catalog.json').read_text()
+(out/'catalog.json').write_text(spec)
+explorer = Path('site/explorer.html').read_text().replace('CATALOG_DATA', inline_data(json.loads(spec)))
+page('explorer','OpenAPI explorer',explorer.replace('API_DATA', inline_data(symbols)),
+     'Inspect a local OpenAPI contract and search Bloodline public declarations.')
+search = [['Performance','Catalog history','history.html','compare performance logs latency throughput RSS'],
+          ['Reference','API explorer','explorer.html','openapi api explorer search declarations reference']]
 for key,(title,source) in pages.items():
     def link(m):
         url = m[1]
+        if url in (base+'explorer.html', base+'history.html'):
+            return f'href="{url[len(base):]}"'
         if url.startswith(('https:', 'http:','#','mailto:')): return m[0]
         path,sep,fragment = url.partition('#')
         path = posixpath.normpath(posixpath.join(posixpath.dirname(source),path))
@@ -123,3 +148,8 @@ for key,(title,source) in pages.items():
 <nav class="toc" aria-label="On this page"><strong>On this page</strong>{toc}</nav></main><script src="search.js" defer></script>'''
     page(key,title,body,'Bloodline documentation for '+title.lower()+'. '+re.sub('<[^>]*>',' ',html).strip()[:118])
 (out/'search.js').write_text('window.sections='+json.dumps(search,separators=(',',':'))+';\n')
+history = [{'name': f'M4 Pro · 28 Dec 2026 · run {i}',
+            'rows': [json.loads(line) for line in Path('bench/catalog', filename).read_text().splitlines()]}
+           for i, filename in enumerate(['m4-pro.jsonl', 'm4-pro-2.jsonl'], 1)]
+page('history','Catalog performance',Path('site/history.html').read_text().replace('HISTORY_DATA',inline_data(history)),
+     'Compare local qualification logs for throughput, p99 latency and memory.')

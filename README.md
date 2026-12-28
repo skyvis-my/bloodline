@@ -13,6 +13,8 @@
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
+[Run the catalog](OPERATIONS.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
+
 ## One route, one access policy
 
 A project preview should only accept a small draft from someone who owns the project. Here’s the registration from the [starter](skills/bloodline/assets/starter/api/projects.blood).
