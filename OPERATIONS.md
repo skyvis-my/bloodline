@@ -109,7 +109,22 @@ The [multi-stage build](deploy/Catalog.Dockerfile) verifies Blood, caches locked
 
 ### Sizing connections
 
-Compose passes the same memory budget to Docker and the catalog. The sample budgets 64 KiB per connection for request buffers, socket state and working space. Set `CATALOG_MEMORY_MIB` from 32 to 512 to choose the budget. The default `auto` limit is 16 connections per MiB. Set `CATALOG_MAX_CONNECTIONS` to a positive integer for a lower cap. The worker refuses configurations above the budget. These settings apply only to the catalog sample. Other Bloodline apps supply their own `http.ServeOptions`.
+Bloodline's [ConnectionBudget](bloodline/capacity.blood) sizes the listener once at startup. The generated starter, `serve_pair`, `serve_pair_draining`, `serve_managed`, `serve_async` and `serve_async_counted` use this automatically. These listeners now need `std.sys.Fs`, supplied by `std.sys.Host`. Restart after changing resource limits. Direct calls to `http.serve` retain the HTTP package defaults.
+
+For an installed `http.App`, call `bloodline.serve_auto(port)?`. For a custom listener, apply the budget to your own settings before binding.
+
+```blood
+let budget = bloodline.ConnectionBudget { memory_mib: .Some(64) }
+let options = budget.apply(http.ServeOptions {
+    config: http.Config { max_head: 16384, max_body: 1024 },
+})?
+```
+
+On Linux, `bloodline.detected_memory()` returns the smallest visible host and cgroup ceiling in bytes. Bloodline checks MemAvailable and MemTotal, cgroup v2 memory.max and memory.high, and v1 memory.limit_in_bytes under the standard mounts. It checks visible parent groups too. The calculation does not subtract other processes' usage in a shared cgroup. Give each worker its own smaller `memory_mib` budget when sharing a limit. Without readable accounting, including on macOS, it uses the explicit budget or 32 MiB.
+
+Automatic sizing uses up to 512 MiB and requires at least 8 MiB. Each connection costs at least 64 KiB in the calculation, increasing to fit the configured head and body limits plus 32 KiB. Raise `bytes_per_connection` for larger route overrides, response buffers or application state. A smaller `http.ServeOptions.max_conns` is preserved. When Linux exposes the soft open-file limit, Bloodline leaves 32 descriptors for other work. The budget limits admission and cannot guarantee a hard process memory ceiling.
+
+Compose sets the container limit with `CATALOG_MEMORY_MIB` (32 to 512). The catalog reads that limit directly from Linux. Its small buffers allow 16 connections per MiB. Set `CATALOG_MAX_CONNECTIONS` for a lower cap. A zero cap or one above the memory budget prevents startup.
 
 ```sh
 # Allow 1,024 simultaneous connections with 64 MiB.
@@ -119,15 +134,15 @@ CATALOG_MEMORY_MIB=64 docker compose -f deploy/compose.yaml up -d --build
 CATALOG_MEMORY_MIB=64 sh tests/catalog_container.sh
 ```
 
-An ARM64 Linux Docker run on December 28, 2026 measured the following cgroup v2 memory peaks. The client ran in a separate container. Each partial request held about 15 KB of headers. The test measures simultaneous connections. It does not measure throughput.
+An ARM64 Linux Docker run on December 28, 2026 measured the following cgroup v2 memory peaks. The worker detected each memory limit at startup. The client ran in a separate container. Each partial request held about 15 KB of headers. The test measures simultaneous connections. It does not measure throughput.
 
 | Memory limit | Connections | Peak memory |
 |---:|---:|---:|
-| 32 MiB | 512 | 12.7 MiB |
-| 64 MiB | 1,024 | 24.8 MiB |
-| 128 MiB | 2,048 | 47.7 MiB |
-| 256 MiB | 4,096 | 87.8 MiB |
-| 512 MiB | 8,192 | 168.6 MiB |
+| 32 MiB | 512 | 15.2 MiB |
+| 64 MiB | 1,024 | 22.8 MiB |
+| 128 MiB | 2,048 | 44.6 MiB |
+| 256 MiB | 4,096 | 84.9 MiB |
+| 512 MiB | 8,192 | 167.1 MiB |
 
 The [recovery test](tests/catalog_limits.py) fills all but one slot with partial requests, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
 
