@@ -4,7 +4,7 @@
 
 A small native Blood library for HTTP APIs. A feature owns its paths, input types, handlers and policy. The application mounts features in one place. Blood's first-party `http` package compiles the routes and serves the requests.
 
-Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The demo role header is caller-controlled and grants no real identity assurance.
+Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The default sample denies protected requests until you supply a verifier. Only test and benchmark fixtures accept a simulated role.
 
 ## Run the sample
 
@@ -26,7 +26,13 @@ curl -i http://127.0.0.1:18481/orders/42
 curl -i -H 'x-demo-role: member' http://127.0.0.1:18481/orders/42
 ```
 
-Expect `hello`, a user, a 201 echo, a 403 denial, and an order. The last two responses carry `Cache-Control: no-store`. Data is synthetic and nothing is persisted. Stop with Ctrl-C. Bun is needed only for the [benchmark](REPORT.md).
+Expect `hello`, a user, a 201 echo and two 403 denials. A caller cannot acquire a member identity by setting the demo header on the default sample. The last two responses carry `Cache-Control: no-store`. Data is synthetic and nothing is persisted. Stop with Ctrl-C. Bun is needed only for the [benchmark](REPORT.md).
+
+## Security and observability
+
+Routes require an explicit `public_group` or `guarded` decision. For a single policy-only GET use [guarded_get](sample/quick.blood). For member data use a typed guard. Every feature starts with a 64 KiB request body cap. Set `feature.limit_body(8192)` before mounting to lower it. Application responses receive nosniff. Guarded responses and application errors receive no-store, even if a hook sets a conflicting header.
+
+The sample writes structured access logs to stderr and returns a generated request ID. Trace export is off by default. See [security and telemetry](SECURITY.md) for the trust boundary, OpenTelemetry configuration, exclusions and operational limits.
 
 ## Add a route
 
@@ -38,12 +44,11 @@ priv fn health(req: http.Request, ctx: bloodline.Public) -> Result<http.Response
 }
 ```
 
-For a protected feature, the guard supplies the context type for every route. The [orders slice](sample/orders.blood) keeps the member type, guard, hook and handler together.
+For a protected feature, the guard supplies the context type for every route. The [orders slice](sample/orders.blood) keeps the member type, guard and handler together. Replace its deny function with your own verified identity and authorization decision.
 
 ```blood
 pub fn routes() -> bloodline.Feature<Member> {
-    let orders = bloodline.guarded<Member>("orders", "/orders", member)
-    orders.after(private_cache)
+    let orders = bloodline.guarded<Member>("orders", "/orders", deny)
     orders.add(.Get, "/{id}", read)
     move orders
 }
@@ -59,7 +64,7 @@ For a single public feature, use `bloodline.single(move feature)` and the built-
 
 ### Migrating from v0.1.0
 
-- Replace per-route `Scope` values with `group` or `guarded` and register callbacks on the returned feature. The shared actor string is gone. Guard contexts must be cloneable.
+- Replace per-route `Scope` values with `public_group` or `guarded` and register callbacks on the returned feature. The shared actor string is gone. Guard contexts must be cloneable.
 - Replace positional `number(req, 0)` with `number(req, "id")`. Use `param` for raw UTF-8 strings. These helpers scan ordinary `{name}` captures in the matched pattern. Missing values, invalid unsigned integers and overflow map to 422.
 - Replace `body<Draft>` with `json<Draft>(req, validate)`. The [users slice](sample/users.blood) accepts application/json with optional parameters and checks domain rules after decoding. The default derived decoder ignores extra keys. Only declared fields are echoed.
 - Replace `bloodline.Live` with `Serve` or your application's layer. Provide a `Backend` implementation or `bloodline.Unconfigured` when no service routes are used.
@@ -68,12 +73,16 @@ For a single public feature, use `bloodline.single(move feature)` and the built-
 
 1. Blood's first-party router compiles the table before listening. The selected feature's guard runs before the handler. A rejected guard skips all handler work.
 2. Use `add` for a callback returning a response, `write` to assign a response directly into the provided mutable slot, or `service_route` to prepare a key for a service. The [repository tests](bloodline/tests.blood) show how one route uses interchangeable stateful and failing layers. The service receives the key and native request. It can declare dependencies through its layer.
-3. The [default mapper](bloodline/input.blood) returns a JSON error code. Invalid and Field map to 422, Denied to 403, Missing to 404, Method to 405 and Internal to 500. Use `app.map_errors` to expose selected field names. The [custom mapper test](sample/tests.blood) keeps submitted values private. Allow survives 405 mapping.
+3. The [default mapper](bloodline/input.blood) returns a JSON error code. TooLarge maps to 413, Invalid and Field map to 422, Denied to 403, Missing to 404, Method to 405 and Internal to 500. Use `app.map_errors` to expose selected field names. The [custom mapper test](sample/tests.blood) keeps submitted values private. Allow survives 405 mapping.
 4. Feature hooks run in registration order on success, handler failure and guard denial. Use `bloodline.header(mut res, name, value)` to replace a header. Unmatched paths and wrong methods have no matched hooks. Transport errors and process traps are outside this lifecycle.
 
 Callbacks are synchronous and noncapturing. Responses are buffered. The ordinary return path clones the response for ownership. For larger payloads the [write example](sample/payload.blood) avoids that copy. Run `blood map --sig 'bloodline.*'` for signatures.
 
-## Loopback benchmarks
+## Developer experience and performance
+
+The [eleven-server comparison](DX.md) covers a guarded endpoint, code size, startup, throughput and observability overhead. The [reproduction guide](bench/dx/README.md) includes the raw logs and commands.
+
+## Earlier four-route loopback benchmarks
 
 Median requests per second on one Apple M4 Pro, with Blood 0.0.23 and Elysia 2.0.0-rc.13 on Bun 1.5.0.
 

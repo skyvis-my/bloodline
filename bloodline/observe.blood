@@ -1,0 +1,99 @@
+namespace bloodline
+
+/// Allowlist only. Neither the request target nor arbitrary request metadata enters this record.
+@derive(std.Json)
+priv struct AccessEvent {
+    start_unix_ns: i64,
+    duration_ns: u64,
+    method: str,
+    route: str,
+    status: u16,
+    trace_id: str,
+    span_id: str,
+}
+
+pub struct Telemetry {
+    pub service: str,
+    pub otlp_stdout: bool = false,
+    pub span_percent: u8 = 1,
+    pub trust_parent: bool = false,
+}
+
+priv fn attribute(key: str, value: str) -> str {
+    "{\"key\":${std.json.encode(key)},\"value\":{\"stringValue\":${std.json.encode(value)}}}"
+}
+
+// One OTLP/JSON ExportTraceServiceRequest per line. JSON-encode all text from the app.
+priv fn export_span(service: str, event: AccessEvent, parent: str) -> str {
+    let name = event.method.clone()
+    let attrs = attribute("http.request.method", event.method)
+    attrs.push(",${attribute("url.scheme", "http")}")
+    if !event.route.is_empty() {
+        name.push(" ${event.route}")
+        attrs.push(",${attribute("http.route", event.route)}")
+    }
+    let status: u8 = if event.status >= 500 { 2 } else { 0 }
+    if event.status >= 500 { attrs.push(",${attribute("error.type", "${event.status}")}") }
+    attrs.push(",{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"${event.status}\"}}")
+    let resource = attribute("service.name", service)
+    let stop = event.start_unix_ns + event.duration_ns.to_i64()
+    let line = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[$resource]},"
+    line.push("\"scopeSpans\":[{\"scope\":{\"name\":\"bloodline.http\"},\"spans\":[{")
+    line.push("\"traceId\":\"${event.trace_id}\",\"spanId\":\"${event.span_id}\",")
+    if !parent.is_empty() { line.push("\"parentSpanId\":\"$parent\",") }
+    line.push("\"name\":${std.json.encode(name)},\"kind\":2,\"flags\":1,")
+    line.push("\"startTimeUnixNano\":\"${event.start_unix_ns}\",\"endTimeUnixNano\":\"$stop\",")
+    line.push("\"attributes\":[$attrs],\"status\":{\"code\":$status}}]}]}]}\n")
+    move line
+}
+
+priv fn sample_span(draw: u64, percent: u8, status: u16) -> bool {
+    status >= 500 || draw * 100 < percent.to_u64() * 65536
+}
+
+priv fn emit(cfg: Telemetry, req: http.Request, mut res: http.Response, start: i64, duration: u64)
+    needs { std.sys.Random, std.sys.Stdio } {
+    let bytes = std.sys.Random.bytes(24) ?? {
+        std.sys.Stdio.eprintln(r#"{"event":"bloodline.random_unavailable"}"#)
+        return
+    }
+    let trace = std.enc.hex_str(bytes[0..16])
+    let span = std.enc.hex_str(bytes[16..24])
+    if trace == "00000000000000000000000000000000" || span == "0000000000000000" {
+        std.sys.Stdio.eprintln(r#"{"event":"bloodline.invalid_id"}"#)
+        return
+    }
+    let parent = ""
+    if cfg.trust_parent {
+        if req.header("traceparent") is .Some(raw) {
+            if http.TraceContext.parse(raw) is .Some(ctx) {
+                trace = std.enc.hex_str(ctx.trace_id)
+                parent = std.enc.hex_str(ctx.parent_id)
+            }
+        }
+    }
+    header(mut res, "X-Request-Id", span)
+    let route = if req.match_status == 200 { req.pattern.clone() } else { "" }
+    let event = AccessEvent { start_unix_ns: start, duration_ns: duration,
+        method: http.method_name(req.method()), route: move route, status: res.status,
+        trace_id: move trace, span_id: move span }
+    std.sys.Stdio.eprintln(std.json.encode(event))
+    // Use local entropy even when an upstream trace ID is trusted.
+    let draw = bytes[0].to_u64() * 256 + bytes[1].to_u64()
+    if cfg.otlp_stdout && sample_span(draw, cfg.span_percent, event.status) {
+        try { std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(export_span(cfg.service, event, parent)))? }
+        catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(r#"{"event":"bloodline.span_dropped"}"#) }
+    }
+}
+
+/// Wrap the complete application so denials, validation failures and router misses are observed.
+pub layer Observe(move cfg: Telemetry): http.App needs { http.App, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.time.wall_ns()
+        let tick = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        emit(cfg, req, mut res, start, std.sys.Clock.now() - tick)
+        move res
+    }
+}

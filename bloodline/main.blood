@@ -8,6 +8,7 @@ pub struct Feature<C> {
     priv owner: str,
     priv prefix: str,
     priv guarded: bool,
+    priv max_body: u64 = 65536,
     priv guard: fn(http.Request) -> Result<C, Fault>,
     priv hooks: Vec<fn(mut http.Response) -> ()> = [],
     priv routes: Vec<Route<C>> = [],
@@ -27,7 +28,7 @@ priv enum Action<C> {
 }
 
 /// Create a public feature. The prefix joins each path literally.
-pub fn group(owner: str, prefix: str) -> Feature<Public> {
+pub fn public_group(owner: str, prefix: str) -> Feature<Public> {
     Feature<Public> { owner: owner.clone(), prefix: prefix.clone(), guarded: false, guard: open_access }
 }
 
@@ -64,7 +65,10 @@ pub fn header(mut res: http.Response, name: str, value: str) {
     res = original.with_header(name, value)
 }
 
-priv struct Entry { method: http.Method, path: str, owner: str, guarded: bool, hooks: u64 }
+/// Limit buffered request bodies for this feature, in bytes.
+pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) { feature.max_body = bytes }
+
+priv struct Entry { max_body: u64, method: http.Method, path: str, owner: str, guarded: bool, hooks: u64 }
 pub struct App {
     priv entries: Vec<Entry> = [],
     priv mapper: fn(Fault) -> http.Response,
@@ -81,7 +85,7 @@ pub struct Mounted<C> {
 pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
     let start = app.entries.len()
     for r in feature.routes {
-        app.entries.push(Entry { method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
+        app.entries.push(Entry { max_body: feature.max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
             guarded: feature.guarded, hooks: feature.hooks.len() })
     }
     Mounted<C> { start, feature: move feature }
@@ -100,15 +104,30 @@ pub fn App.inventory(app: App) -> str {
 pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for i in 0..app.entries.len() {
         let r = app.entries[i]
-        b.add(r.method, r.path, i.to_u32())?
+        b.add(r.method, r.path, i.to_u32(), http.RoutePolicy { max_body: .Some(r.max_body) })?
     }
+}
+
+// The common empty-header case needs a single allocation. Existing headers
+// go through http's replacing setter to prevent conflicting duplicates.
+priv fn protect(move response: http.Response, guarded: bool) -> http.Response {
+    let private_reply = guarded || response.status >= 400
+    if response.headers.is_empty() {
+        response.headers = if private_reply {
+            "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+        } else { "X-Content-Type-Options: nosniff\r\n" }
+    } else {
+        header(mut response, "X-Content-Type-Options", "nosniff")
+        if private_reply { header(mut response, "Cache-Control", "no-store") }
+    }
+    move response
 }
 
 pub fn App.fallback(app: App, req: http.Request) -> http.Response {
     let map = app.mapper
-    if req.match_status == 405 { return map(.Method).clone().with_header("Allow", req.allow) }
-    if req.match_status == 200 { return map(.Internal).clone() }
-    map(.Missing).clone()
+    if req.match_status == 405 { return protect(map(.Method).clone().with_header("Allow", req.allow), true) }
+    if req.match_status == 200 { return protect(map(.Internal).clone(), true) }
+    protect(map(.Missing).clone(), true)
 }
 
 pub fn Mounted.matches<C>(m: Mounted<C>, req: http.Request) -> bool {
@@ -150,9 +169,19 @@ priv fn call_handler<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http
 pub fn Mounted.run<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> http.Response needs { Backend } {
     if !m.matches(req) { return app.fallback(req) }
     let map = app.mapper
-    let response = invoke(m, req).unwrap_or_else { move fault => map(fault).clone() }
+    let id = req.route_id.to_u64()
+    let route = m.feature.routes[id - m.start]
+    if id >= app.entries.len() || req.pattern != route.path || app.entries[id].guarded != m.feature.guarded ||
+        app.entries[id].owner != m.feature.owner || app.entries[id].method != route.method {
+        return app.fallback(req)
+    }
+    let response = if req.body_bytes().len > m.feature.max_body {
+        map(.TooLarge).clone()
+    } else {
+        invoke(m, req).unwrap_or_else { move fault => map(fault).clone() }
+    }
     for hook in m.feature.hooks { hook(mut response) }
-    move response
+    protect(move response, m.feature.guarded)
 }
 
 pub struct Single {
@@ -170,4 +199,18 @@ pub fn single(move feature: Feature<Public>) -> Single {
 pub layer Serve(move site: Single): http.App needs { Backend } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.app.register(mut b)? }
     fn handle(mut req: http.Request) -> http.Response { site.routes.run(site.app, req) }
+}
+
+/// Adapt a policy decision into a guard with no per-member data.
+pub fn permit(allowed: bool) -> Result<Public, Fault> {
+    if !allowed { return .Err(.Denied) }
+    .Ok(Public {})
+}
+
+/// A single guarded GET with an explicit guard. Use guarded<C> for a typed identity.
+pub fn guarded_get(path: str, guard: fn(http.Request) -> Result<Public, Fault>,
+    handler: fn(http.Request, Public) -> Result<http.Response, Fault>) -> Single {
+    let feature = guarded<Public>("single", "", guard)
+    feature.add(.Get, path, handler)
+    single(move feature)
 }

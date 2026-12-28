@@ -53,7 +53,9 @@ def request(port, case):
     if res.getheader('X-Allocs') is not None:
         record('allocations.jsonl', dict(path=path, allocations=int(res.getheader('X-Allocs')),
                                           bytes=int(res.getheader('X-Bytes'))))
-    expected = (status, body, 'no-store' if path.startswith('/orders/') else None,
+    # Bloodline additionally disables caching for all application errors.
+    private = path.startswith('/orders/') or (port == 18481 and status >= 400)
+    expected = (status, body, 'no-store' if private else None,
                 'text/plain' if path == '/' or path.startswith(('/catalog/', '/clone/', '/write/')) else 'application/json')
     if actual != expected:
         raise RuntimeError((port, case, actual))
