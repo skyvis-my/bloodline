@@ -2,6 +2,8 @@
 
 # Bloodline
 
+[Website](https://skyvis-my.github.io/bloodline/) · [Quickstart](https://skyvis-my.github.io/bloodline/start.html) · [Benchmarks](https://skyvis-my.github.io/bloodline/comparison.html)
+
 A small native Blood library for HTTP APIs. A feature owns its paths, input types, handlers and policy. The application mounts features in one place. Blood's first-party `http` package compiles the routes and serves the requests.
 
 Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The default sample denies protected requests until you supply a verifier. Only test and benchmark fixtures accept a simulated role.

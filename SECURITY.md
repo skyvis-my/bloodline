@@ -1,6 +1,6 @@
 # Security and observability defaults
 
-Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination, rate limiter, CSRF defense or durable audit store.
+Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination, rate limiter or durable audit store. The optional [session guard](FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
 
 ## Decide who can call the feature
 

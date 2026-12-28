@@ -1,0 +1,104 @@
+"""Run with uv run --no-project --with markdown==3.9 python site/build.py."""
+import csv
+from html import escape
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+from statistics import median
+
+import markdown
+
+os.chdir(Path(__file__).resolve().parent.parent)
+out = Path('docs')
+repo = 'https://github.com/skyvis-my/bloodline'
+base = 'https://skyvis-my.github.io/bloodline/'
+pages = {
+    'start': ('Quickstart','site/start.md'),
+    'routing': ('Routes and services','skills/bloodline/references/development.md'),
+    'middleware': ('Route middleware','MIDDLEWARE.md'),
+    'files': ('Uploads and sessions','FILES.md'),
+    'security': ('Security and telemetry','SECURITY.md'),
+    'comparison': ('HTTP benchmarks','bench/comparison/README.md'),
+    'uploads': ('Upload benchmarks','bench/dx/uploads/README.md'),
+    'contributing': ('Contributing','CONTRIBUTING.md'),
+}
+github = '<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.7 22.6c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.3 1.8 1.3 1 1.8 2.8 1.3 3.5 1 .1-.7.4-1.2.8-1.5-2.7-.3-5.4-1.3-5.4-5.8 0-1.3.4-2.3 1.2-3.2-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.5 5 18.5 5.4 18.5 5.4c.6 1.6.2 2.8.1 3.1a4.7 4.7 0 0 1 1.3 3.2c0 4.5-2.8 5.5-5.5 5.8.5.4.9 1.1.9 2.2v3c0 .3.2.7.8.6A11.6 11.6 0 0 0 12 .7Z"/></svg>'
+copy = '<svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H4v13h1"/></svg>'
+brand = '<a class="brand" href="index.html"><img width="34" height="34" src="mark.svg" alt="">Bloodline</a>'
+def page(key,title,body,description):
+    description = ' '.join(description.split())
+    slug = key+'.html'
+    canonical = base+('' if key=='index' else slug)
+    text = f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · Bloodline</title><meta name="description" content="{escape(description)}">
+<link rel="canonical" href="{canonical}"><meta property="og:title" content="{title} · Bloodline"><meta property="og:description" content="{escape(description)}"><meta property="og:url" content="{canonical}">
+<link rel="icon" href="mark.svg"><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<body><a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap nav">{brand}<nav aria-label="Main"><a href="start.html">Docs</a><a href="index.html#benchmarks">Benchmarks</a><a class="git" href="{repo}" aria-label="GitHub">{github}<span>GitHub</span></a></nav></div></header>
+{body}
+<footer><div class="wrap">{brand}<span>Experimental · Blood 0.0.23</span><a href="{repo}/blob/main/LICENSE">MIT License</a><a href="contributing.html">Contribute</a></div></footer></body></html>'''
+    (out/slug).write_text(text+'\n')
+
+def highlight(src):
+    pattern = r'("[^"]*"|\b(?:let|move|fn|pub|priv|mut)\b|\b\w+(?=\()|\b\d+\b)'
+    def color(m):
+        word = m[0]
+        kind = 'string' if word.startswith('"') else 'fn' if src[m.end():].startswith('(') else 'keyword'
+        return f'<span class="{kind}">{escape(word)}</span>'
+    return re.sub(pattern,color,src)
+
+examples = ['''let projects = bloodline
+    .guard("/projects", verify)
+    .post("/{id}/preview")
+    .require(owns_project)
+    .limit_body(4096)
+    .handle(preview)''','''let assets = bloodline
+    .public_group("assets", "")
+    .post("/upload").multipart()
+    .file("photo").accept(["image/png"])
+    .max_size(2097152)
+    .handle(save)''','''let home = bloodline
+    .public_group("home", "")
+    .get("/")
+    .handle(hello)
+    .get("/health")
+    .handle(health)''']
+snippets = ''.join('<pre'+(' hidden' if i else '')+'><code>'+highlight(src)+'</code></pre>' for i,src in enumerate(examples))
+rows = list(csv.DictReader(open('bench/comparison/runs.tsv'),delimiter='\t'))
+def rates(name,route):
+    return int(median(float(r['rps']) for r in rows if r['route']==route and r['server']==name))
+data = sorted([(rates(n,'json'),rates(n,'plaintext'),n) for n in {r['server'] for r in rows}],reverse=True)
+bars = ''.join(f'<div class="bar {"ours" if n=="Bloodline" else ""}" data-json="{j}" data-plain="{t}"><span>{n}</span><i><b style="width:{j/data[0][0]*100:.2f}%"></b></i><strong>{j:,}</strong><small>{rates("Bloodline","json")/j:.2f}×</small></div>' for j,t,n in data)
+waves = ''.join(f'<path opacity="{.22+i/120:.2f}" d="M270 {650+i*2} C690 {640-i*4} 701 {480+i*3} 966 {202+i*4} S1300 {60+i*6} 1520 {130-i*4}"/>' for i in range(0,74,2))
+home = Path('site/home.html').read_text().replace('GITHUB',github).replace('COPY',copy).replace('EXAMPLES',snippets).replace('WAVES',waves).replace('BARS',bars)
+flow = re.search(r'<svg class="flow".*?</svg>',home)[0]
+(out/'wave.svg').write_text(flow.replace('class="flow"', 'xmlns="http://www.w3.org/2000/svg"')+'\n')
+home = home.replace(flow,'')
+page('index','Native HTTP APIs in Blood',home,'Build native HTTP APIs with typed guards, scoped middleware and request validation in Blood.')
+search = []
+for key,(title,source) in pages.items():
+    def link(m):
+        url = m[1]
+        if url.startswith(('https:', 'http:','#','mailto:')): return m[0]
+        path,sep,fragment = url.partition('#')
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(source),path))
+        if not Path(path).exists(): raise ValueError((source,path))
+        target = next((k+'.html' for k,(_,p) in pages.items() if p==path),repo+'/blob/main/'+path)
+        return f'href="{target}{sep}{fragment}"'
+    md = markdown.Markdown(extensions=['tables','fenced_code','toc','sane_lists'])
+    html = re.sub(r'href="([^"]+)"',link,md.convert(Path(source).read_text()))
+    html = html.replace('<table>','<div class="scroll"><table>').replace('</table>','</table></div>')
+    nav = ''.join(f'<a href="{k}.html"'+(' aria-current="page"' if key==k else '')+f'>{label}</a>' for k,(label,_) in pages.items())
+    toc = ''.join(f'<a href="#{anchor}">{label}</a>' for anchor,label in re.findall(r'<h2 id="([^"]+)">(.*?)</h2>',html))
+    for section in re.split('(?=<h[12] )',html):
+        h = re.match(r'<h[12] id="([^"]+)">(.*?)</h[12]>',section)
+        if h: search.append([title,h[2],key+'.html#'+h[1],re.sub('<[^>]*>',' ',section).lower()])
+    body = f'''<main id="main" class="wrap layout"><aside><label for="query">Search docs</label>
+<input id="query" type="search" placeholder="Search docs…" autocomplete="off"><div id="matches" aria-live="polite"></div>
+<nav aria-label="Documentation">{nav}</nav></aside><article>{html}<a class="source" href="{repo}/blob/main/{source}">View source on GitHub ↗</a></article>
+<nav class="toc" aria-label="On this page"><strong>On this page</strong>{toc}</nav></main><script src="search.js" defer></script>'''
+    page(key,title,body,'Bloodline documentation for '+title.lower()+'. '+re.sub('<[^>]*>',' ',html).strip()[:118])
+(out/'search.js').write_text('window.sections='+json.dumps(search,separators=(',',':'))+';\n')
