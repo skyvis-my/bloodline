@@ -63,6 +63,17 @@ if (query) {
     const words = query.value.trim().toLowerCase().split(/\s+/);
     if (!words[0]) return;
     const matches = window.sections.filter(s => words.every(w => (s[0].toLowerCase()+' '+s[3]).includes(w)));
+    const phrase = words.join(' ');
+    const score = ([page, title]) => {
+      const name = page.toLowerCase();
+      const heading = title.toLowerCase();
+      if (name === phrase && heading === phrase) return 5;
+      if (heading === phrase) return 4;
+      if (name === phrase) return 3;
+      if (heading.includes(phrase)) return 2;
+      return words.filter(word => heading.includes(word) || name.includes(word)).length / words.length;
+    };
+    matches.sort((a, b) => score(b) - score(a));
     for (const [page, title, href] of matches.slice(0, 6)) {
       const link = document.createElement('a');
       const label = document.createElement('small');
@@ -85,4 +96,26 @@ if (guides) {
   const updateGuides = () => { guides.open = !compact.matches; };
   updateGuides();
   compact.addEventListener('change', updateGuides);
+}
+
+if (navigator.clipboard && window.isSecureContext) {
+  for (const block of document.querySelectorAll('article pre')) {
+    const code = block.querySelector('code');
+    if (!code) continue;
+    const button = document.createElement('button');
+    button.className = 'copy-snippet';
+    button.type = 'button';
+    button.textContent = 'Copy';
+    button.setAttribute('aria-label', 'Copy code');
+    button.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        button.textContent = 'Copied';
+      } catch {
+        button.textContent = 'Select text to copy';
+      }
+      setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+    };
+    block.prepend(button);
+  }
 }
