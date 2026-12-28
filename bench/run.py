@@ -15,6 +15,15 @@ out.mkdir(parents=True)
 host = '127.0.0.1'
 servers = {'bloodline': (18481, ['bin/bloodline']), 'plain': (18482, ['bin/plain']),
            'elysia': (18483, ['bun', 'bench/elysia/server.ts'])}
+matrix = '--http-suite' in sys.argv
+counts = '--route-counts' in sys.argv
+watch = '--telemetry' in sys.argv
+if sum([matrix, counts, watch, '--payload' in sys.argv, '--scale' in sys.argv]) > 1:
+    sys.exit('Choose one experiment')
+if matrix:
+    servers['before'] = (18481, ['bin/http-suite/before'])
+    servers['bloodline'] = (18481, ['bin/http-suite/after'])
+    servers['plain'] = (18482, ['bin/http-suite/plain'])
 member = {'x-demo-role': 'member'}
 draft = '{"name":"Ada","age":36}'
 invalid = '{"error":"invalid"}'
@@ -36,6 +45,15 @@ cases = [
     ('/absent', None, {}, 404, missing),
 ]
 
+if counts:
+    servers = {f'{version}-{n}': (18641, [f'bin/http-suite/{version}-routes', mode])
+               for n, mode in zip((10, 100, 1000, 10000), ('ten','hundred','thousand','large'))
+               for version in ('before', 'after')}
+    cases = [('/hot', None, {}, 200, 'ok')]
+if watch:
+    servers = {name: (18642, ['bin/http-suite/instrument', name]) for name in ('bare', 'metrics', 'tracing')}
+    cases = cases[:1]
+
 def record(file, row):
     with (out / file).open('a') as f:
         print(json.dumps(row), file=f)
@@ -56,7 +74,7 @@ def request(port, case):
     # Bloodline additionally disables caching for all application errors.
     private = path.startswith('/orders/') or (port == 18481 and status >= 400)
     expected = (status, body, 'no-store' if private else None,
-                'text/plain' if path == '/' or path.startswith(('/catalog/', '/clone/', '/write/')) else 'application/json')
+                'text/plain' if path in ('/', '/hot') or path.startswith(('/catalog/', '/clone/', '/write/')) else 'application/json')
     if actual != expected:
         raise RuntimeError((port, case, actual))
     return actual
@@ -67,7 +85,10 @@ def server(name):
     with socket.socket() as sock:
         if sock.connect_ex((host, port)) == 0:
             raise RuntimeError(f'port {port} busy')
-    with (out / (name+'.log')).open('a') as log:
+    # Tracing emits allowlisted access events at request rate. Discard bytes
+    # after serialization, rather than measuring disk write performance.
+    destination = Path('/dev/null') if watch else out / (name+'.log')
+    with destination.open('a') as log:
         start = time.perf_counter()
         proc = sp.Popen(cmd, stdout=log, stderr=log)
         try:
@@ -147,7 +168,10 @@ if '--check' in sys.argv:
 
 rng = random.Random(20261228)
 for trial in range(3):
-    if payload:
+    if counts or watch:
+        jobs = [(name, 0, 64) for name in servers]
+        rng.shuffle(jobs)
+    elif payload:
         jobs = [('bloodline',i,64) for i in range(1,5)]
         rng.shuffle(jobs)
     elif scale:
@@ -155,8 +179,8 @@ for trial in range(3):
         rng.shuffle(jobs)
     else:
         names = list(servers)
-        jobs = [(names[(offset+trial+route)%3],route,64)
-                for route in range(4) for offset in range(3)]
+        jobs = [(names[(offset+trial+route)%len(names)],route,64)
+                for route in range(4) for offset in range(len(names))]
     for name, route, connections in jobs:
         with server(name) as (port, proc):
             request(port,cases[route])

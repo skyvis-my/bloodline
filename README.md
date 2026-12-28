@@ -80,7 +80,7 @@ Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a s
 
 ## Optional add-ons
 
-Sensitive values, weighted quotas, audited receipts and webhooks are **off by default**. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](BUSINESS.md#optional-add-ons).
+Proxy trust, conditional caching, compression, route metrics, sensitive values, weighted quotas, audited receipts and webhooks are **off by default**. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](BUSINESS.md#optional-add-ons).
 
 ```sh
 ./bloodline-cli new ../release-api --with weighted-quota --with sensitive
@@ -90,6 +90,8 @@ Sensitive values, weighted quotas, audited receipts and webhooks are **off by de
 
 | What you need | How Bloodline handles it |
 | --- | --- |
+| [Service lifecycle](DEVELOPMENT.md#running-a-managed-service) | Check exposure before binding, set route deadlines and drain connections on SIGTERM. |
+| [Inspect a request](DEVELOPMENT.md#reviewing-a-change) | Resolve a path to its owner, guard, hooks, declared limits and contract offline. |
 | [Nested routes](FILES.md#compose-a-feature) | Mount features under a prefix. Child routes inherit outer checks and can tighten body limits. |
 | [Middleware per route](MIDDLEWARE.md) | Chain checks in order and run response hooks on success or denial. |
 | [Validated JSON](sample/users.blood) | Decode a typed draft, apply domain rules and map failures to consistent JSON errors. |
@@ -100,6 +102,8 @@ Sensitive values, weighted quotas, audited receipts and webhooks are **off by de
 **Security defaults.** Each feature starts with a 64 KiB body limit. Bloodline adds `nosniff` to application responses and `no-store` to protected responses and errors. Your application supplies identity and authorization. See [security boundaries](SECURITY.md) for transport limits and operational requirements.
 
 ## Performance
+
+[HTTP benchmark results](bench/http/RESULTS.md) cover four request types, 10 to 10,000 static routes and the cost of opt-in instrumentation.
 
 [Jump to the .NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
