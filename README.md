@@ -76,6 +76,14 @@ blood run api.main
 
 Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
 
+## Optional add-ons
+
+Approvals, workflow transitions, sensitive values, weighted quotas, audited receipts and webhooks are **off by default**. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](BUSINESS.md#optional-add-ons).
+
+```sh
+./bloodline-cli new ../release-api --with approvals --with sensitive
+```
+
 ## Build beyond the first route
 
 | What you need | How Bloodline handles it |

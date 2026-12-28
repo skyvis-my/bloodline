@@ -39,6 +39,7 @@ root_checks() {
 negative() {
     mkdir "$tmp/negative"
     cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
+    (cd "$tmp/negative" && "$root/bloodline-cli" addons enable sensitive)
     for fixture in no_guard wrong_context unfinished sensitive_json sensitive_display; do
         cp "tests/$fixture.blood.invalid" "$tmp/negative/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
@@ -71,12 +72,14 @@ starter() {
     blood build api.main --release -o "$tmp/starter-server"
 }
 
+addons() { python3 -B tests/addons_test.py; }
+
 contract() {
     python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --contracts --scratch "$tmp"
 }
 
 pids=""
-for lane in starter root_checks negative contract; do
+for lane in starter root_checks negative contract addons; do
     (set -e; "$lane") >"$tmp/$lane.log" 2>&1 &
     pids="$pids $!"
 done
@@ -84,7 +87,7 @@ status=0
 for pid in $pids; do
     wait "$pid" || status=1
 done
-for lane in starter root_checks negative contract; do
+for lane in starter root_checks negative contract addons; do
     echo "--- $lane"
     cat "$tmp/$lane.log"
 done

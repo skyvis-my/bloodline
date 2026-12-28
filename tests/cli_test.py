@@ -49,7 +49,7 @@ def fixture(root, kind):
         write(root / app / f'{name}.blood', f'namespace {app}\n')
     write(root / app / 'package.blood', f'Package {{ name: "{app}" entry: "{app}.main" }}\n')
     write(root / app / 'main.blood', f'namespace {app}\npub fn main() {{ http.serve({port})? }}\n')
-    for name in ['new', 'dev', 'add', 'slice', 'inspect_slices']:
+    for name in ['new', 'dev', 'add', 'slice', 'inspect_slices', 'addons']:
         write(root / SCRIPTS / f'{name}.py', RECORDER, exe=True)
     if kind == 'repository':
         write(root / 'plain' / 'package.blood', 'Package { name: "plain" }\n')
@@ -116,7 +116,7 @@ def test_launcher_is_executable(home):
 
 def test_help_lists_every_verb(home):
     text = call(CLI, ['--help'], home, dict(os.environ)).stdout
-    for verb in ['new', 'dev', 'add', 'doctor', 'routes', 'test', 'openapi', 'bench', 'inspect']:
+    for verb in ['new', 'dev', 'add', 'doctor', 'routes', 'test', 'openapi', 'bench', 'inspect', 'addons']:
         assert verb in text, verb
 
 
@@ -342,6 +342,11 @@ def test_bench_runs_the_harness(home):
 def test_doctor_reads_the_workspace(home):
     checkout, home, env = setup(home)
     cli = checkout / 'bloodline-cli'
+    # Use an ephemeral fixture port so a running benchmark does not affect this check.
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    write(checkout / 'sample/main.blood', f'namespace sample\npub fn main() {{ http.serve({port})? }}\n')
     done = call(cli, ['doctor'], checkout, env)
     assert 'repository · sample' in done.stdout and done.stdout.rstrip().endswith('0 fail'), done.stdout
     assert 'WARN' not in done.stdout and 'FAIL' not in done.stdout, done.stdout

@@ -108,6 +108,37 @@ Form, query, path and header values are strings. Convert numeric fields explicit
 
 Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON errors. `problem(status, code, message)` supports `.json()`, `.details()` and `.html()`. Use public messages, never raw internal error text. Use `.with_request_id(id)` and `.with_retry_after(seconds)` when appropriate.
 
+## Optional add-ons
+
+The core and generated starter exclude all six add-ons by default. Select only what the application uses. From the framework checkout, create a workspace with two modules or enable them later from an existing workspace.
+
+```sh
+cli="$PWD/bloodline-cli"
+"$cli" new ../release-api --with approvals --with sensitive
+cd ../release-api
+"$cli" addons list
+"$cli" addons enable receipts webhooks
+blood pkg fetch
+blood test
+"$cli" addons disable webhooks receipts
+blood check
+```
+
+| Add-on | APIs | Requires |
+|---|---|---|
+| `approvals` | `Intent`, `Reviews` | Core |
+| `transitions` | `transition` | Core |
+| `sensitive` | `Sensitive<T>`, `sensitive` | Core |
+| `weighted-quota` | `Ledger.charge`, `Throttle.charge` | Core |
+| `receipts` | `Receipts`, `AuditSink`, `audited_once`, `audited_service` | Core |
+| `webhooks` | `DeliveryVerifier`, `receive_once` | Core and explicitly enabled `receipts` |
+
+The CLI copies each selected source and test pair from `addons/` into the workspace’s `bloodline/` directory. Commit those files with the application. Keep the CLI checkout and vendored framework on the same revision. The API stays under `bloodline.*`. No runtime switch, startup registration or automatic middleware is involved. A fresh starter never inherits the checkout’s enabled modules.
+
+Remove application references before disabling a module. The CLI refuses to remove edited files or leave webhooks without receipts. For a manual installation, copy both files from each selected directory into the vendored library. Older snapshots with these APIs built in should refresh the core before enabling add-ons.
+
+Run `python3 -B tests/addons_test.py` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises redaction. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
+
 ## Protect a change that needs approval
 
 A release, account change or document publication can require multiple independent reviewers. Use verified identities from the same tenant. Check the reviewer’s role and resource access before each approval. Bind the original maker, resource, action, revision and every significant input to the intent.
@@ -123,7 +154,7 @@ reviews.consume(intent, 130)?
 
 The example uses a single clock and two verified `Subject` values. Use a consistent time unit. Rebuild the current intent from trusted state before adding each review and before consumption. A changed payload, expired review, duplicate reviewer or self-approval fails. The window includes its start and excludes its end. Keep one authoritative instance and serialize updates. A copied instance, separate replica or restarted process cannot enforce global single use.
 
-Use `transition(mut state, next, allowed)` with an application enum and a list of directed pairs to reject skipped steps. Authorization and persistent conditional writes belong to the application. See the [approval and transition tests](bloodline/approval_tests.blood).
+Use `transition(mut state, next, allowed)` with an application enum and a list of directed pairs to reject skipped steps. Authorization and persistent conditional writes belong to the application. See the [approval tests](addons/approvals/addon_approvals_tests.blood).
 
 ## Audit work and reconcile an uncertain result
 
@@ -137,7 +168,7 @@ Use `audited_once(scope, action, req, ctx, apply)` for a typed callback. Use `au
 
 The audit sink must acknowledge `Started` before execution. A failure saving the reply or recording success retains the claim for investigation. The `Applied` event describes the handler’s result. A subsequent `Uncertain` means settlement could not be confirmed. Correlate attempts using `operation_id`. This digest is pseudonymous and needs access controls. Fresh attempts receive a nonzero ticket. Replay, busy and conflict records use ticket zero. Checks before admission need separate logging.
 
-For local work, provide `LocalReceipts(store)` with a `ReplayStore`. For shared storage, implement atomic claim, complete and abort operations with unique tickets that fence settlements. Keep pending claims until an authorized reconciler verifies the outcome against the system of record. Complete the original ticket with the confirmed reply, or abort only after confirming no effect occurred. A timeout alone cannot establish failure. A local restart loses claims. The audit sink and the effect are separate writes. See the [service, audit and interrupted storage examples](bloodline/receipts_tests.blood).
+For local work, provide `LocalReceipts(store)` with a `ReplayStore`. For shared storage, implement atomic claim, complete and abort operations with unique tickets that fence settlements. Keep pending claims until an authorized reconciler verifies the outcome against the system of record. Complete the original ticket with the confirmed reply, or abort only after confirming no effect occurred. A timeout alone cannot establish failure. A local restart loses claims. The audit sink and the effect are separate writes. See the [service, audit and interrupted storage examples](addons/receipts/addon_receipts_tests.blood).
 
 ## Receive a webhook
 
