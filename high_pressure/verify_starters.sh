@@ -16,6 +16,15 @@ trap 'exit 1' INT TERM
 [ ! -e "$work/dry" ]
 if "$cli" new "$work/dry" --profile high-pressure --db sqlite; then exit 1; fi
 [ ! -e "$work/dry" ]
+if [ "$mode" = --borm ]; then
+    (
+        cd "$root/high_pressure/contract_check"
+        blood pkg fetch
+        blood build hp_contract.main --release -o "$work/verify-contract"
+        blood build hp_contract.main --dev -o "$work/verify-contract-dev"
+        blood build hp_contract.contract_tests.main --release -o "$work/verify-contract-tests"
+    )
+fi
 for kind in high-pressure critical borm; do
     case "$kind" in
         borm) set -- --with borm ;;
@@ -52,8 +61,10 @@ for kind in high-pressure critical borm; do
         "$cli" openapi >openapi.json
         "$cli" routes >routes.txt
         "$cli" policy check >policy.json
-        python3 "$root/high_pressure/verify_contract.py" "$kind"
-        if [ "$kind" = critical ]; then python3 "$root/high_pressure/verify_contract_tests.py"; fi
+        "$work/verify-contract" "$kind" "$root/high_pressure/critical"
+        if [ "$kind" = critical ]; then
+            "$work/verify-contract-tests" "$work/verify-contract-dev" "$work/verify-contract" "$root/high_pressure/critical"
+        fi
         continue
     fi
     database="example_$(echo "$kind" | tr - _)"
@@ -66,19 +77,27 @@ for kind in high-pressure critical borm; do
     echo "Verified migrations for $kind"
     if [ "$kind" = critical ]; then
         path=/projects/i/status
-        psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
+        grants='GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
+        # Fleet quota is opt-in provisioning, so the durable ledger is only opened to the API role
+        # when the profile ships it.
+        if [ -f sql/05_quota.sql ]; then
+            grants="$grants GRANT SELECT, INSERT, UPDATE ON hp.quota TO hp_api;"
+        fi
+        psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c "$grants"
     else
         path=/projects/1
         psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.projects TO hp_api;'
     fi
     export HP_DATABASE_URL="postgresql://hp_app:$PGPASSWORD@127.0.0.1:$PGPORT/$database?sslmode=disable"
+    HP_PORT=$(blood run "$root/tests/free_port.blood")
+    export HP_PORT
     ./server >server.log 2>&1 &
     pid=$!
-    if ! curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 "http://127.0.0.1:18526/health" >health; then
+    if ! curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 "http://127.0.0.1:${HP_PORT}/health" >health; then
         cat server.log; exit 1
     fi
     kill -0 "$pid"
-    test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18526$path")" = 403
+    test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${HP_PORT}$path")" = 403
     stop
     echo "$kind startup, migration replay, health and default denial verified"
 done

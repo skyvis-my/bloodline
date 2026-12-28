@@ -51,7 +51,7 @@ Track phase only when supported by Borm. Never infer rollback from an error name
 
 ## C10 · P0 · Enforce safe output and verifiable policy
 
-**After C7.** Edit [responses](critical/command.in), [contract](starter/critical_contract.in), [contract checker](verify_contract.py) and [profile gate](verify_starters.sh).
+**After C7.** Edit [responses](critical/command.in), [contract](starter/critical_contract.in), [contract checker](contract_check/verify_contract.blood) and [profile gate](verify_starters.sh).
 
 Generate allowed status/body pairs from closed per-action results, including early denials, capacity refusals and unknown outcomes. Apply no-store and the same security headers before every protected response leaves the framework. Keep independent expected contract fixtures. Reject duplicate JSON keys in both policy and OpenAPI. Replace Python assertions with explicit nonzero failures or reject optimized execution before reading inputs.
 
@@ -85,7 +85,7 @@ Read the trusted epoch clock again after candidate selection and before publishi
 
 ## C14 · P0 · Verify compatibility before accepting writes
 
-**Independent.** Edit [schema probe](critical/archive.in), [startup](starter/critical.in), [generator](new.sh) and [migration checker](verify_contract.py).
+**Independent.** Edit [schema probe](critical/archive.in), [startup](starter/critical.in), [generator](new.sh) and [migration checker](contract_check/verify_contract.blood).
 
 Require a reviewed schema capability version covering the receipt constraints and delivery migration. Prefer migration-owner evidence exposed via a narrow read-only capability record. Bind that evidence to the target schema and expected migration set. Keep the API role without audit/outbox read access. Do not write a fake command at startup or auto-apply migrations. Emit a stable diagnostic and refuse readiness if required evidence is missing, incompatible or unavailable.
 

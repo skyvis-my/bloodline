@@ -20,6 +20,7 @@ WORK
 blood pkg lock
 blood pkg fetch
 blood build flow_export.main --release -o export
+blood build flow_export.probe.main --release -o probe
 blood check
 blood lint
-"$flow/tools/with-postgres" --tcp python3 bloodflow/probe.py "$@"
+"$flow/tools/with-postgres" --tcp ./probe "$@"

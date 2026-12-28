@@ -67,20 +67,7 @@ done
 
 # Terminate the disposable server after a third debit has executed but before
 # its transaction can commit. Keep the client alive until the server goes down.
-python3 - "$work" <<'PY'
-import subprocess, sys
-with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1"],
-                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
-    client.stdin.write("""BEGIN; SET LOCAL ROLE hp_api;
-SELECT hp.post_verified('t','interrupted','fixture','subject-1','key-interrupted');
-""")
-    client.stdin.flush()
-    if client.stdout.readline().strip() != "posted":
-        raise RuntimeError("could not stage uncommitted posting")
-    subprocess.run(["pg_ctl", "-D", sys.argv[1]+"/db", "-m", "immediate", "-w", "stop"],
-                   check=True, timeout=30, stdout=subprocess.DEVNULL)
-    client.communicate(timeout=5)
-PY
+blood run interrupt_post.blood -- "$work"
 pg_ctl -D "$work/db" -l "$work/log" -o "-h 127.0.0.1 -p $PGPORT -k $work" -w start >/dev/null
 [ "$(status interrupted)" = unresolved ]
 [ "$(post later)" = replayed ]
@@ -90,7 +77,7 @@ echo 'Immediate shutdown retained two committed postings and discarded the in-fl
 
 # Restore only the verified base and its archive. This branch must never write
 # into the source archive or use the primary as a streaming fallback.
-point_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+point_port=$(blood run ../../tests/free_port.blood)
 cat >> "$work/point/postgresql.auto.conf" <<CONF
 archive_mode = off
 restore_command = 'cp "$work/archive/%f" "%p"'

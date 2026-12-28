@@ -62,7 +62,7 @@ if [ "$#" = 0 ] || [ "$1" = --bench ] || [ "$1" = --pool ]; then
     fi
     blood build hp.main --release -o "$work/run"
 fi
-port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+port=$(blood run "$base/../tests/free_port.blood")
 password=$(openssl rand -hex 24)
 printf '%s\n' "$password" > "$work/password"
 initdb -D "$work/db" -U hp_test -A scram-sha-256 --pwfile="$work/password" --locale=C -E UTF8 >/dev/null
@@ -111,19 +111,7 @@ else
         "$borm" migrate --directory sql --dry-run --json > "$work/preview.json" || {
             [ "$?" = 5 ] || { cat "$work/preview.json"; exit 1; }
         }
-        python3 - "$work/preview.json" <<'REVIEW'
-import json, sys
-with open(sys.argv[1]) as stream:
-    report = json.load(stream)
-expected = sorted(("34_quorum.sql", "truncate",
-    f"CREATE TRIGGER immutable_{name} BEFORE UPDATE OR DELETE OR TRUNCATE ON hp.approval_{name} "
-    "FOR EACH STATEMENT EXECUTE FUNCTION hp.reject_approval_change()")
-    for name in ("policies", "votes", "decisions"))
-actual = sorted((risk["file"], risk["kind"], " ".join(risk["statement"].split()))
-                for risk in report["risks"]["destructive"])
-if actual != expected or not report["risks"]["transactional"]:
-    raise SystemExit("Unreviewed migration risk in disposable upgrade")
-REVIEW
+        blood run verify_migrations.blood -- preview "$work"
         migrate upgrade --directory sql --allow-destructive
         db -f identity_seed.sql
         [ "$(db -c "SET ROLE hp_api; SELECT hp.post_verified('t','i','fixture','subject-1','previous')")" = replayed ]
@@ -134,16 +122,7 @@ REVIEW
         migrate first --directory sql --allow-destructive
     fi
     migrate repeat --directory sql
-    python3 - "$work" <<'PYTHON'
-import json, pathlib, sys
-total = len(list(pathlib.Path('sql').glob('*.sql')))
-runs = [('previous', 31), ('upgrade', total - 31)] if (pathlib.Path(sys.argv[1])/'previous.json').exists() else [('first', total)]
-for name, count in runs + [('repeat', 0)]:
-    result=json.loads((pathlib.Path(sys.argv[1])/(name+'.json')).read_text())
-    if not result['ok'] or result['remaining'] or result['result']['count'] != count:
-        raise SystemExit('unexpected migration result for '+name)
-    print(name, count, 'migrations applied')
-PYTHON
+    blood run verify_migrations.blood -- results "$work"
 fi
 if [ "${1:-}" = --migrations ]; then
     # Keep the upgrade evidence intact. Run cases on an empty, freshly migrated DB.
@@ -159,7 +138,7 @@ ALTER SYSTEM SET log_lock_waits = on;
 ALTER SYSTEM SET deadlock_timeout = '5ms';
 SELECT pg_reload_conf();
 SQL
-    python3 bench/run.py "$work" >&3
+    blood run bench/run.blood -- "$work" >&3
     exit 0
 fi
 if [ "${1:-}" = --pool ]; then
@@ -171,7 +150,7 @@ INSERT INTO hp.instructions (tenant,id,maker,src,dst,currency,amount)
 VALUES ('t','other','maker','a','b','MYR',100);
 SELECT hp.approve('t','i','checker'), hp.approve('t','other','checker');
 SQL
-    python3 verify_pool.py "$work/run"
+    blood run verify_pool.blood -- "$work/run"
     exit 0
 fi
 if [ "$#" = 0 ] || [ "$1" = --recovery ]; then
@@ -186,17 +165,17 @@ done
 db -f seed.sql
 db -f identity_seed.sql
 createdb -T postgres quorum_test
-python3 verify_quorum.py
+blood run verify_quorum.blood
 dropdb quorum_test
 createdb -T postgres key_race
-python3 verify_conflict.py
+blood run verify_conflict.blood
 dropdb key_race
 sh verify_delivery.sh
 # Use independent database copies so both cuts start with the same approved intent.
 for phase in before after; do
     createdb -T postgres "cut_$phase"
     [ "$(db -d "cut_$phase" -c "SELECT hp.approve('t','i','checker')")" = approved ]
-    python3 verify_commit.py "$work/run" "$phase"
+    blood run verify_commit.blood -- "$work/run" "$phase"
     evidence=$(db -d "cut_$phase" -c "SELECT
         (SELECT balance FROM hp.accounts WHERE id='a'),
         (SELECT balance FROM hp.accounts WHERE id='b'),
@@ -274,7 +253,7 @@ echo 'Logical restore matched quorum decisions, votes, balances, journal, audit,
 
 # A loopback standby must see a new committed posting before planned promotion.
 # The original primary stays offline after promotion.
-standby_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+standby_port=$(blood run "$base/../tests/free_port.blood")
 pg_basebackup -D "$work/standby" -R -X stream -c fast
 pg_ctl -D "$work/standby" -l "$work/standby.log" -o "-c archive_mode=off -h 127.0.0.1 -p $standby_port -k $work" -w start >/dev/null
 db <<'SQL'

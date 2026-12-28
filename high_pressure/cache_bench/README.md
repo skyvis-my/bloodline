@@ -1,6 +1,6 @@
 # High Pressure project lookup benchmark
 
-From the repository root, run `python3 high_pressure/cache_bench/run.py bin/cache-trial-01` with a fresh output path. Requires the High Pressure starter prerequisites, Python 3, wrk, curl, redis-server, redis-cli and PostgreSQL tools. Set PG_BIN to override the default Homebrew PostgreSQL 18 directory.
+From the repository root, run `high_pressure/cache_bench/bench.sh run bin/cache-trial-01` with a fresh output path. Requires the High Pressure starter prerequisites, Blood 0.0.25, wrk, curl, redis-server, redis-cli and PostgreSQL tools. Set PG_BIN to override the default Homebrew PostgreSQL 18 directory.
 
 The runner generates a disposable High Pressure app and changes the verifier only in that copy to use the starter's fixed harbour test member. It builds one release executable, creates an isolated PostgreSQL cluster and a SELECT-only runtime login, and starts a loopback Redis server without persistence. The same GET /projects/{id} endpoint runs with HP_REDIS_URL absent or configured. Each cached run has a fresh namespace. The server restarts between trials. The database and Redis process stay up across trials.
 
@@ -25,7 +25,7 @@ Throughput increased 9.56× for the hot set and 2.83× for the larger set. Redis
 
 ## Sustained reads, writes and invalidations
 
-Run `python3 -B high_pressure/cache_bench/run.py bin/mixed-trial-01 --mixed` from the checkout. Use a new output directory. The default is 75 measured seconds per combination after a three-second mixed warmup. Set MIX_SECONDS for shorter smoke tests. The runner applies [benchmark-only changes](mixed.py) to a temporary generated application. The starter and its default verifier remain unchanged.
+Run `high_pressure/cache_bench/bench.sh run bin/mixed-trial-01 --mixed` from the checkout. Use a new output directory. The default is 75 measured seconds per combination after a three-second mixed warmup. Set MIX_SECONDS for shorter smoke tests. The runner applies [benchmark-only changes](fixtures.blood) to a temporary generated application. The starter and its default verifier remain unchanged.
 
 The [load script](mixed.lua) draws uniformly from 64 project IDs with 10% or 30% POST requests and the remainder GET. Four threads maintain 128 connections. Each POST increments a PostgreSQL row's numeric title in a transaction, then calls the normal typed invalidation method when caching is enabled. The response acknowledges the version only after the operation completes. GET uses the generated project service. Both modes use the same binary, four HTTP workers and a pool of ten database connections. Run order is PostgreSQL then cached at 10% writes, reversed at 30%. Each run starts a fresh server and cache namespace against the same database.
 
@@ -48,7 +48,7 @@ At 10% writes cached goodput rose 13.2%. At 30% it fell 14.1%. Redis script call
 
 Of 3,603,348 measured requests, 2,851,412 reads and 749,982 writes succeeded. Both cached runs returned HTTP 503s (0.019% and 0.199%). No other unexpected responses or socket errors were recorded. All 5,492 immediate probe reads matched, including 2,980 with caching. All 1,040 final reads matched PostgreSQL.
 
-A separate [15-second diagnostic per mix](mixed-results/diagnostic/mixed.csv) labeled superseded reads in the HTTP 503 body. All 96 and 233 errors respectively were superseded fills. A mutation revoked a loader's lease before it could commit. The cache rejected the obsolete result and the project adapter returned 503. The original runs did not label these errors individually. The pre-retry diagnostic used `MIX_DIAG=1 MIX_SECONDS=15 python3 -B high_pressure/cache_bench/run.py bin/mixed-diagnostic-01 --mixed`. The updated adapter handles superseded reads before the diagnostic HTTP mapping.
+A separate [15-second diagnostic per mix](mixed-results/diagnostic/mixed.csv) labeled superseded reads in the HTTP 503 body. All 96 and 233 errors respectively were superseded fills. A mutation revoked a loader's lease before it could commit. The cache rejected the obsolete result and the project adapter returned 503. The original runs did not label these errors individually. The pre-retry diagnostic ran in mixed mode with `MIX_DIAG=1` and `MIX_SECONDS=15`. The updated adapter handles superseded reads before the diagnostic HTTP mapping.
 
 ### Bounded retry rerun on 2026-12-29
 
@@ -70,8 +70,8 @@ Within the rerun, caching increased goodput 35.0% at 10% writes and reduced it 5
 Run from a clean checkout with the same prerequisites as the mixed benchmark. Choose a new output directory.
 
 ```sh
-MIX_SECONDS=25 MIX_ROUNDS=3 python3 -B high_pressure/cache_bench/run.py bin/cache-matrix --matrix
-python3 -B high_pressure/cache_bench/summarize.py bin/cache-matrix
+MIX_SECONDS=25 MIX_ROUNDS=3 high_pressure/cache_bench/bench.sh run bin/cache-matrix --matrix
+high_pressure/cache_bench/bench.sh summarize bin/cache-matrix
 ```
 
 Each round exercises 10% and 30% writes with four HTTP workers and 128 connections. Mode order reverses between mixes and between rounds. Each trial starts a fresh server, warms it for three seconds and measures one continuous interval. The runner waits up to 60 seconds when the one-minute host load exceeds MIX_MAX_LOAD (default logical CPU count), then records load before and after. This does not isolate the machine. Use MIX_SECONDS=75 for uninterrupted trials longer than the L2 TTL.

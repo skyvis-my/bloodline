@@ -19,7 +19,7 @@ Minimal stays HTTP-only. The Borm option demonstrates a typed tenant-scoped read
 | Detect stale updates | [Example mutation](critical/archive.in) uses Borm bump_version | Require a scoped predicate and one affected row. Roll back a miss or unexpected row count. |
 | Persist evidence | [Transaction tests](critical/atomic_tests.in) | Receipt, change, audit and outbox share one commit. A failed audit or outbox insert rolls everything back. Persist only the defined command fields. |
 | Resolve uncertainty | Fresh receipt read after ambiguous failures | Report replay only when a matching receipt is visible. Missing evidence stays unknown. Do not retry the mutation automatically. |
-| Verify the public surface | [HTTP tests](critical/http_tests.in) and [CLI checks](verify_contract.py) | Compare generated operations, body limits, headers, response codes and access metadata. Only health is public. |
+| Verify the public surface | [HTTP tests](critical/http_tests.in) and [CLI checks](contract_check/verify_contract.blood) | Compare generated operations, body limits, headers, response codes and access metadata. Only health is public. |
 
 Run `sh high_pressure/verify.sh --borm` for these framework checks. The recorder tests check calls and error handling. They cannot establish server durability or concurrency behavior.
 

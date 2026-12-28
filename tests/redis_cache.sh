@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 pid=
 trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi; rm -rf "$tmp"' EXIT
 blood build sample.redis_cache.main -o "$tmp/worker"
-port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+port=$(blood run tests/free_port.blood)
 redis-server --bind 127.0.0.1 --port "$port" --save '' --appendonly no --dir "$tmp" >"$tmp/log" 2>&1 &
 pid=$!
 await_line() {
@@ -48,7 +48,7 @@ test "$(redis-cli -p "$port" info commandstats | sed -n 's/^cmdstat_script|load:
 test "$(redis-cli -p "$port" set bl:4:test:d:probe incompatible)" = OK
 touch "$tmp/reconnect"
 wait "$probe"
-python3 tests/redis_silence.py "$tmp/worker" "$port" "$tmp"
+blood run tests/redis_silence.blood -- "$tmp/worker" "$port" "$tmp"
 "$tmp/worker" "$url" basic
 workers=""
 for i in 1 2 3 4 5 6; do

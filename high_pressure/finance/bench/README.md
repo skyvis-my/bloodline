@@ -4,7 +4,7 @@ From the Bloodline checkout, capture one complete JSONL stream and validate it b
 
 ```sh
 HP_WORKERS=4 HP_TRIALS=3 sh high_pressure/verify.sh --bench > posting.jsonl &&
-python3 high_pressure/finance/bench/report.py < posting.jsonl
+blood run high_pressure/finance/bench/run.blood -- report < posting.jsonl
 ```
 
 The harness starts a disposable PostgreSQL cluster and applies the same migrations as the recovery suite. It compiles a separate release client. Each trial gets a fresh database cloned from the migrated schema, a restricted hp_api login, and one process and connection pool per client. Each process completes 12 warm-up postings and waits for a start signal before 100 measured requests. Mode order rotates across trials. Use 1–16 clients and 1–30 trials. Even trial counts balance the mode order.

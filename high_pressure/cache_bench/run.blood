@@ -1,0 +1,266 @@
+namespace cachebench
+
+pub struct Run {
+    here: str,
+    out: str,
+    app: str,
+    pg_bin: str,
+    pg: u16,
+    redis: u16,
+    password: str,
+    env: Vec<str>,
+}
+
+pub fn capture(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    move cmd
+}
+
+pub fn checked(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let result = std.sys.Process.run_status(cmd)?
+    require(result.status == .Code { code: 0 }, "${cmd.program} failed:\n${result.stdout}\n${result.stderr}")?
+    result.stdout.trim()
+}
+
+pub fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+pub fn start(cmd: std.sys.Command, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: path.clone() }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    })?
+}
+
+pub fn pause(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+pub fn row(fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$text\n"))?
+}
+
+pub fn report_row(fd: std.os.Fd, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    row(fd, text)?
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    for item in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !item.is_empty() { fields.push(item.clone()) }
+    }
+    move fields
+}
+
+pub fn integer(text: str, context: str) -> u64 fails { Failure } {
+    std.num.parse_u64(text) ?? fail Failure { message: "$context: invalid integer $text" }
+}
+
+pub fn number(text: str, context: str) -> f64 fails { Failure } {
+    std.num.parse_f64(text) ?? fail Failure { message: "$context: invalid number $text" }
+}
+
+pub fn result(text: str, field_count: u64, context: str) -> Vec<u64> fails { Failure } {
+    let at = text.find("RESULT ") ?? fail Failure { message: "$context: wrk RESULT missing" }
+    let fields = words(text[at + 7..text.len()].clone())
+    require(fields.len() == field_count, "$context: unexpected wrk RESULT field count")?
+    let values: Vec<u64> = []
+    for field in fields { values.push(integer(field, context)?) }
+    require(values[1] > 0, "$context: wrk duration was zero")?
+    move values
+}
+
+pub fn rate(count: u64, micros: u64) -> u64 {
+    std.f64.round_ties_even(count.to_f64() * 1_000_000.0 / micros.to_f64()).to_u64()
+}
+
+pub fn inherited_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let keys: Vec<str> = []
+    for value in extra {
+        let end = value.find("=") ?? value.len()
+        keys.push(value[0..end].clone())
+    }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (key, value) = pair
+        if key != "HP_REDIS_URL" && !keys.contains(key) { env.push("$key=$value") }
+    }
+    for value in extra { env.push(value.clone()) }
+    move env
+}
+
+priv fn pg_tool(bin: str, name: str) -> str needs { std.sys.Fs } {
+    let path = "$bin/$name"
+    if (std.sys.Fs.exists(path) ?? false) { path } else { name.clone() }
+}
+
+priv fn pg_command(run: Run, argv: Vec<str>) -> std.sys.Command needs { std.sys.Fs } {
+    let cmd = std.sys.command(pg_tool(run.pg_bin, argv[0]))
+    cmd.args = argv.slice(1, argv.len())
+    cmd.env = .Some(run.env.clone())
+    cmd
+}
+
+pub fn sql(run: Run, query: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let cmd = pg_command(run, ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "${run.pg}",
+        "-U", "bench", "postgres", "-c", query.clone()])
+    cmd.env = .Some(inherited_env(["PGPASSWORD=${run.password}"]))
+    checked(cmd)?
+}
+
+pub fn evals(run: Run) -> u64 needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let stats = checked(capture(["redis-cli", "-p", "${run.redis}", "info", "commandstats"]))?
+    for line in stats.lines() {
+        if line.starts_with("cmdstat_evalsha:calls=") {
+            return integer(line.split(",")[0].split("=")[1], "Redis EVALSHA count")?
+        }
+    }
+    0
+}
+
+pub fn server(run: Run, name: str, mode: str, port: u16, mixed: bool) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = ["HP_PORT=$port", "HP_HTTP_WORKERS=4", "HP_POOL_SIZE=10",
+        "HP_DATABASE_URL=postgresql://reader:${run.password}@127.0.0.1:${run.pg}/postgres?sslmode=disable"]
+    if mixed { env.push("HP_CACHE_MODE=$mode") }
+    if mode == "redis" || mode == "tiered" || mode == "adaptive" {
+        env.push("HP_REDIS_URL=redis://127.0.0.1:${run.redis}/0")
+        env.push("HP_CACHE_PREFIX=$name")
+    }
+    let cmd = std.sys.command("${run.app}/server")
+    cmd.env = .Some(inherited_env(env))
+    start(cmd, "${run.out}/$name.server")?
+}
+
+pub fn ready(mut child: std.sys.IoChild, url: str, name: str, mixed: bool)
+    needs { std.sys.Process, std.sys.Clock } fails { Failure, std.sys.IoError } {
+    let attempts: u64 = if mixed { 120 } else { 100 }
+    let last = ""
+    for _ in 0..attempts {
+        require(child.try_wait()?.is_none(), "$name server exited during startup")?
+        let cmd = capture(["curl", "-qfs", "--noproxy", "*", "--max-time", "1", "$url/projects/1"])
+        let response = std.sys.Process.run_status(cmd)?
+        last = "${response.status}: ${response.stdout}${response.stderr}"
+        if response.status == (.Code { code: 0 }) {
+            if mixed {
+                let numeric: Option<u64> = try std.num.parse_u64(response.stdout)
+                if numeric.is_some() { return }
+            } else if response.stdout == "benchmark-title" { return }
+        }
+        pause(50)
+    }
+    fail Failure { message: "$name server failed readiness check at $url: $last" }
+}
+
+pub fn load(run: Run, script: str, url: str, parameter: u64, seconds: u64) -> std.sys.Command {
+    capture(["wrk", "-t4", "-c128", "-d${seconds}s", "--latency", "-s",
+        "${run.here}/$script.lua", url.clone(), "--", "$parameter"])
+}
+
+priv fn lookup_trial(run: Run, keys: u64, round: u64, mode: str, csv: std.os.Fd)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let name = "$keys-$round-$mode"
+    let port = free_port()?
+    let url = "http://127.0.0.1:$port"
+    let child = server(run, name, mode, port, false)?
+    defer child.abort()
+    ready(mut child, url, name, false)?
+    let _ = checked(load(run, "load", url, keys, 2))?
+    let before = evals(run)?
+    let raw = checked(load(run, "load", url, keys, 6))?
+    let after = evals(run)?
+    require(after >= before, "$name: Redis counters reset during load")?
+    let delta = after - before
+    std.sys.write_text("${run.out}/$name.txt", "$raw\n")?
+    let v = result(raw, 7, name)?
+    report_row(csv, "$keys,$round,$mode,${rate(v[0], v[1])},${v[2]},${v[3]},${v[4]},${v[5]},${v[6]},$delta,${v[0]}")?
+    require(v[0] > 0 && v[5] == 0 && v[6] == 0 && (mode == "redis" || delta == 0), "$name: invalid benchmark results")?
+}
+
+priv fn lookup(run: Run) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let csv = std.sys.Fs.open("${run.out}/results.csv", .Append)?
+    defer { let _ = try std.sys.Fs.close(move csv) }
+    row(csv, "keys,round,mode,rps,p50_us,p95_us,p99_us,bad,socket_errors,evals,requests")?
+    let key_counts: Vec<u64> = [64, 1024]
+    for keys in key_counts {
+        for round in 1..=3 {
+            let modes: Vec<str> = if (round + keys / 1024) % 2 == 0 { ["redis", "pg"] } else { ["pg", "redis"] }
+            for mode in modes { lookup_trial(run, keys, round, mode, csv)? }
+        }
+    }
+}
+
+priv fn make_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let hex = "0123456789abcdef"
+    let key = ""
+    for byte in std.sys.Random.bytes(20)? {
+        let high = (byte / 16).to_u64()
+        let low = (byte % 16).to_u64()
+        key.push(hex[high..high + 1])
+        key.push(hex[low..low + 1])
+    }
+    move key
+}
+
+priv fn benchmark(root: str, out: str, mixed: bool, matrix: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    std.sys.Fs.create_dir_mode(out, 0o755)?
+    let scratch = std.r#test.TempDir.with_prefix("bloodline-cache")?
+    defer { let _ = try std.r#test.TempDir.close(move scratch) }
+    let work = scratch.path().clone()
+    let app = "$work/app"
+    let here = "$root/high_pressure/cache_bench"
+    let pg_bin = std.sys.Env.var("PG_BIN") ?? "/opt/homebrew/opt/postgresql@18/bin"
+    let path = std.sys.Env.var("PATH") ?? ""
+    let env = inherited_env(["PATH=$pg_bin:$path"])
+    let create = capture(["$root/bloodline-cli", "new", app.clone(), "--profile", "high-pressure", "--db", "postgres"])
+    create.cwd = root.clone()
+    create.env = .Some(env.clone())
+    let _ = checked(create)?
+    let diagnose = std.sys.Env.var("MIX_DIAG") == .Some("1")
+    patch_verifier(app)?
+    if mixed || matrix { patch_mixed(app, diagnose)? }
+    if matrix { patch_matrix(app, here)? }
+    let fetch = capture(["blood", "pkg", "fetch"])
+    fetch.cwd = app.clone()
+    fetch.env = .Some(env.clone())
+    let _ = checked(fetch)?
+    let build = capture(["blood", "build", "hp.main", "--release", "-o", "server"])
+    build.cwd = app.clone()
+    build.env = .Some(env.clone())
+    let _ = checked(build)?
+    let cfg = Run { here, out: out.clone(), app, pg_bin, pg: free_port()?, redis: free_port()?, password: make_password()?, env }
+    let db = "$work/pg"
+    let pw = "$work/pw"
+    std.sys.write_text(pw, cfg.password)?
+    let _ = checked(pg_command(cfg, ["initdb", "-D", db.clone(), "-U", "bench", "-A", "scram-sha-256",
+        "--pwfile", pw, "--locale=C", "-E", "UTF8"]))?
+    let _ = checked(pg_command(cfg, ["pg_ctl", "-D", db.clone(), "-l", "$out/postgres.log",
+        "-o", "-p ${cfg.pg} -h 127.0.0.1 -c unix_socket_directories=", "-w", "start"]))?
+    defer { let _ = checked(pg_command(cfg, ["pg_ctl", "-D", db.clone(), "-m", "fast", "-w", "stop"])) ?? "" }
+    let schema = std.sys.Fs.read_text("${cfg.app}/sql/01_projects.sql")?
+    let _ = sql(cfg, "$schema
+    INSERT INTO hp.projects SELECT 'harbour', i::text, 'benchmark-title' FROM generate_series(1,1024) i;
+    CREATE ROLE reader LOGIN PASSWORD '${cfg.password}';
+    GRANT USAGE ON SCHEMA hp TO reader;
+    GRANT SELECT ON hp.projects TO reader;
+    ANALYZE hp.projects;")?
+    let redis = start(capture(["redis-server", "--bind", "127.0.0.1", "--port", "${cfg.redis}",
+        "--dir", work, "--save", "", "--appendonly", "no"]), "$out/redis.log")?
+    defer redis.abort()
+    pause(300)
+    if mixed || matrix {
+        let _ = sql(cfg, MIXED_SCHEMA)?
+        measure(cfg, matrix, diagnose)?
+    } else {
+        lookup(cfg)?
+    }
+}

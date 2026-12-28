@@ -8,7 +8,7 @@ The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use 
 
 | Area | Shipped in the generator | Remaining scope |
 |---|---|---|
-| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](verify_contract.py) | Archive and state pairs ship by default. Restore is a fixture. |
+| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](contract_check/verify_contract.blood) | Archive and state pairs ship by default. Restore is a fixture. |
 | C2 | [Identity and policy hooks](starter/critical.in) and private resource grants | Application identity verification and issuer mapping. |
 | C3 | [Private coordinator](critical/atomic.in) and [tenant-scoped update](critical/archive.in) | New mutation types and state-dependent ACL policies require reviewed mappings. |
 | C4 | [Bodyless input and closed results](critical/command.in) and no-store tests | Only the state write accepts a payload. Applications supply the observer sink. |
@@ -17,7 +17,7 @@ The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use 
 | C7 | [Matched actions](critical/registry.in) bind exact grants, receipt namespaces and status lanes | Review each new resource mapping and operation pair. |
 | C8 | [Credential checks and issuer scoping](critical/command.in) before command preparation | Applications verify identities and evaluate claims. State also requires live grants. |
 | C9 | [Transaction phase checks](critical/atomic.in) and one fresh read after an uncertain commit | Qualify connection failures against the deployment. |
-| C10 | [Closed decisions and observer](critical/outcome.in), [wire schemas](starter/critical_contract.in) and [negative checks](verify_contract_tests.py) | Keep the expected contract independent. |
+| C10 | [Closed decisions and observer](critical/outcome.in), [wire schemas](starter/critical_contract.in) and [negative checks](contract_check/test_contract.blood) | Keep the expected contract independent. |
 | C11 | [Tenant and principal quotas](critical/admission.in), separate probes and reserved status capacity | Process scope only. |
 | C12 | Bodyless archive and versioned state payload | Review new input formats separately. |
 | C13 | [Lease-aware publication](critical/delivery.in) with a bounded timeout | Publisher must enforce the timeout and consumers must deduplicate. |
@@ -36,7 +36,7 @@ The generated [application](starter/critical.in) selects reviewed pairs with `cr
 | C19 Semantic replay | [Records](critical/records.in) store a versioned descriptor with the receipt, audit and outbox. | Equivalent JSON replays. Changed intent returns 409. |
 | C20 Atomic execution | [Private coordinator](critical/atomic.in) owns the Borm scope and all four writes. | Failed evidence rolls back. A consumer compilation probe rejects private symbols. |
 | C21 Response projection | [Success enum](critical/command.in) permits only applied, replayed and confirmed results on their declared actions. | Exact public bodies and closed response schemas exclude storage fields. |
-| C22 Startup and contract checks | [Startup](starter/critical.in) validates the mount, both version markers and a locking probe. [Contract gate](verify_contract.py) checks the generated surface. | An incompatible marker or unsupported lock fails. Mutated contracts fail under optimized Python too. |
+| C22 Startup and contract checks | [Startup](starter/critical.in) validates the mount, both version markers and a locking probe. [Contract gate](contract_check/verify_contract.blood) checks the generated surface. | An incompatible marker or unsupported lock fails. Mutated contracts fail under optimized Python too. |
 
 ### Adding a command
 
@@ -69,7 +69,7 @@ Move shared enforcement out of the generated hp namespace into an optional Criti
 
 ## C1 · P0 · Validate the complete route set
 
-**Own** [archive.in](critical/archive.in), [critical.in](starter/critical.in), [inventory.in](starter/inventory.in), [contract.in](starter/contract.in) and [verify_contract.py](verify_contract.py). Add the optional package and a validated operation registry.
+**Own** [archive.in](critical/archive.in), [critical.in](starter/critical.in), [inventory.in](starter/inventory.in), [contract.in](starter/contract.in) and [contract_check/verify_contract.blood](contract_check/verify_contract.blood). Add the optional package and a validated operation registry.
 
 1. Bind each method and canonical route pattern to one operation, action, permission, resource mapping, input bound and result set. Reject duplicate identifiers, ambiguous patterns and missing declarations. Permit only reviewed GET /health as public. Account explicitly for router-generated methods such as HEAD if enabled.
 2. Finalize after all mounts. Compare both ways with the effective router. Never start a listener with an unclassified route. If the router cannot enumerate final routes, add a narrow inspection hook or restrict construction to a closed registry. Never claim coverage based only on generated JSON.
@@ -99,7 +99,7 @@ Apply state-dependent authorization as part of the same scoped operation or a su
 
 ## C4 · P1 · Bound inputs and outputs
 
-**Requires C1–C3. Own** [command.in](critical/command.in), [contract.in](starter/contract.in), [http_tests.in](critical/http_tests.in) and [verify_contract.py](verify_contract.py).
+**Requires C1–C3. Own** [command.in](critical/command.in), [contract.in](starter/contract.in), [http_tests.in](critical/http_tests.in) and [contract_check/verify_contract.blood](contract_check/verify_contract.blood).
 
 Preserve the zero-byte body, unique headers and checked version for v1. Define a closed per-action response set including failures before dispatch. Verify no-store for protected responses. Keep status read-only. Redact credentials, keys, principal data, raw paths, payloads and driver errors from logs, traces and metrics. Use operation IDs and bounded outcome codes as labels. Keep durable restricted audit evidence separate.
 

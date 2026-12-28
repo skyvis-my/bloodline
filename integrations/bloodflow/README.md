@@ -1,8 +1,8 @@
 # Streaming PostgreSQL exports over HTTP/1.1
 
-Run from Bloodline with Blood 0.0.25, PostgreSQL tools and Python 3 on PATH.
-The script builds both local packages in a temporary workspace and starts
-a disposable database and an ephemeral loopback listener.
+Run from Bloodline with Blood 0.0.25 and PostgreSQL tools on PATH.
+The script builds the export server and Blood probe in a temporary workspace
+and starts a disposable database and an ephemeral loopback listener.
 
 ```sh
 BLOODFLOW_ROOT=/path/to/bloodflow ./integrations/bloodflow/verify.sh --bench

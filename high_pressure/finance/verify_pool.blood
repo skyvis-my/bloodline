@@ -1,0 +1,341 @@
+// Exercise a single shared pool through the loopback HTTP fixture.
+priv struct Failure {
+    message: str,
+}
+
+priv struct Reply {
+    status: u64,
+    body: str,
+}
+
+priv const POST: str = "/transfers/i/post"
+priv const STATUS: str = "/transfers/i/status"
+priv const LOCK_COUNT: str = "SELECT count(*) FROM pg_stat_activity WHERE usename='hp_load' AND wait_event_type='Lock'"
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn psql() -> std.sys.Command {
+    let command = std.sys.command("psql")
+    command.args = ["-XqAt", "-v", "ON_ERROR_STOP=1"]
+    command.stderr = .Inherit
+    command.timeout_ns = 5_000_000_000
+    move command
+}
+
+priv fn query(sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let command = psql()
+    command.args.push("-c")
+    command.args.push(sql.clone())
+    let output = std.sys.Process.run_status(command)?
+    require(output.status == (.Code { code: 0 }), "psql query failed")?
+    output.stdout.trim()
+}
+
+priv fn transaction(sql: str, row: str, problem: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed, Failure } {
+    let child = std.sys.spawn_io(psql(), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    errdefer { std.sys.IoChild.abort(move child) }
+    child.write_all("BEGIN; $sql;\n")?
+    let output = std.bytes.Bytes.new()
+    while output.is_empty() || output.byte(output.len() - 1) != '\n' {
+        let read = child.read_stdout_within(mut output, 5_000_000_000)?
+        require(read > 0 && output.len() < 4096, problem)?
+    }
+    require(output.to_str()?.trim() == row, problem)?
+    move child
+}
+
+priv fn finish(mut child: std.sys.IoChild, sql: str) needs { std.sys.Process } fails { Failure } {
+    try {
+        child.write_all("$sql;\n")?
+        child.close_stdin()
+        require(child.wait_within(5_000_000_000)? == .Some(.Code { code: 0 }), "$sql failed")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "$sql: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+priv fn call(port: u16, path: str, method: str = "POST", fixture: str = "yes", timeout: u64 = 6_000_000_000) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, Failure } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 }))?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 0\r\nX-Fixture: $fixture\r\nIdempotency-Key: pool\r\n\r\n")?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout
+    loop {
+        let remaining = deadline - std.num.min(deadline, std.sys.Clock.now())
+        require(remaining > 0, "timed out reading $path")?
+        if std.sys.Poll.wait(mut poll, mut events, .Some(remaining))? == 0 { continue }
+        if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        require(bytes.len() <= 65536, "oversized response at $path")?
+    }
+    let raw = bytes.to_str() ?? fail Failure { message: "invalid UTF-8 response at $path" }
+    let split = raw.find("\r\n\r\n") ?? fail Failure { message: "missing HTTP headers at $path" }
+    let lines = raw[0..split].clone().split("\r\n")
+    let status_line = lines[0].split(" ")
+    require(status_line.len() >= 2 && status_line[0].starts_with("HTTP/1."), "invalid HTTP status line at $path")?
+    let status = std.num.parse_u64(status_line[1]) ?? fail Failure { message: "invalid HTTP status code at $path" }
+    let body = raw[split + 4..raw.len()].clone()
+    for line in lines {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[0..colon].clone()) == "content-length" {
+            let length = std.num.parse_u64(line[colon + 1..line.len()].trim()) ??
+                fail Failure { message: "invalid HTTP content length at $path" }
+            require(body.len() == length, "incomplete HTTP response at $path")?
+        }
+    }
+    Reply { status, body: move body }
+}
+
+priv fn worker(port: u16, path: str, timeout: u64) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Failure } {
+    call(port, path, "POST", "yes", timeout) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "$path: ${kind.message()}" },
+        _ => ?,
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn server(binary: str, url: str, port: u16, wait: u64) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let environment: Vec<str> = ["HP_POOL_SIZE=1", "HP_POOL_WAIT_MS=$wait", "HP_DATABASE_URL=$url",
+        "HP_PORT=$port", "HP_HTTP_WORKERS=6"]
+    for entry in std.sys.Env.vars() {
+        let (key, value) = entry
+        if key == "HP_POOL_SIZE" || key == "HP_POOL_WAIT_MS" || key == "HP_DATABASE_URL"
+            || key == "HP_PORT" || key == "HP_HTTP_WORKERS" { continue }
+        environment.push("$key=$value")
+    }
+    let command = std.sys.command(binary)
+    command.env = .Some(move environment)
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+}
+
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (child.try_wait() ?? .None).is_none() {
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? ()
+        if (child.wait_within(3_000_000_000) ?? .None).is_none() {
+            std.sys.IoChild.abort(move child)
+            return
+        }
+    }
+    let _ = std.sys.IoChild.close_exit(move child) ?? .Unknown
+}
+
+priv fn ready(mut child: std.sys.IoChild, port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    for _ in 0..100 {
+        require(child.try_wait()?.is_none(), "server exited during startup")?
+        let reply: Option<Reply> = try call(port, "/health", "GET", "yes", 500_000_000)
+        if reply is .Some(response) {
+            if response.status == 200 { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    fail Failure { message: "health check failed" }
+}
+
+priv fn await_pool_lock(problem: str, completed: std.sync.Atomic<bool>)
+    needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Failure } {
+    for _ in 0..80 {
+        if query(LOCK_COUNT)? == "1" { return }
+        require(!completed.load(.Acquire), "request returned before PostgreSQL reported a lock wait")?
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Failure { message: problem.clone() }
+}
+
+priv fn expect(reply: Reply, code: u64, body: Option<str>, label: str) fails { Failure } {
+    require(reply.status == code && (body.is_none() || body == .Some(reply.body.clone())),
+        "$label expected HTTP $code, got ${reply.status} ${reply.body}")?
+}
+
+priv fn overload(port: u16, wait: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, Failure } {
+    let start = std.sys.Clock.now()
+    scope {
+        let pending = Vec.new_linear<std.tasks.Task<Reply, Failure>>()
+        for _ in 0..4 {
+            pending.push_linear(fork { worker(port, "/transfers/other/post", 3_000_000_000)? })
+        }
+        let fault: Option<Failure> = .None
+        pending.drain_with { move job =>
+            match move std.tasks.Task.join(move job) {
+                .Err(problem) => { fault = .Some(move problem) },
+                .Ok(reply) => {
+                    if reply.status != 503 || reply.body != "outcome_unknown" {
+                        fault = .Some(Failure { message: "unexpected overload response ${reply.status} ${reply.body}" })
+                    }
+                },
+            }
+        }
+        if fault is .Some(problem) { fail problem }
+    }
+    let elapsed = std.sys.Clock.now() - start
+    require(elapsed >= wait * 1_000_000 && elapsed < 2_000_000_000, "unexpected pool wait ${elapsed / 1_000_000}ms")?
+    require(query("SELECT count(*) FROM pg_stat_activity WHERE usename='hp_load'")? == "1", "pool exceeded its connection budget")?
+    expect(call(port, "/health", "GET")?, 200, .None, "health under pool exhaustion")?
+    elapsed
+}
+
+priv fn drill(binary: str, url: str, wait: u64, expected: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, Failure } {
+    let port = free_port()?
+    let child = server(binary, url, port, wait)?
+    defer { stop(move child) }
+    ready(mut child, port)?
+    let elapsed = scope {
+        let lock = transaction("SELECT id FROM hp.instructions WHERE id='i' FOR UPDATE", "i", "failed to hold instruction lock")?
+        defer { std.sys.IoChild.abort(move lock) }
+        let done = std.sync.Atomic.new(false)
+        let first = fork {
+            defer { done.store(true, .Release) }
+            worker(port, POST, 6_000_000_000)?
+        }
+        let check = try {
+            try {
+                await_pool_lock("first request did not hold a pool lease", done)?
+                overload(port, wait)?
+            } catch {
+                std.sys.IoError { kind, path } => fail Failure { message: "${kind.message()} $path" },
+                _ => ?,
+            }
+        }
+        let released = try finish(mut lock, "ROLLBACK")
+        let initial = std.tasks.Task.join(move first)
+        released?
+        let elapsed = check?
+        expect(initial?, 200, .Some(expected.clone()), "pool recovery")?
+        elapsed
+    }
+    expect(call(port, STATUS, "GET")?, 200, .Some("confirmed"), "status after recovery")?
+    let tenths = (elapsed + 50_000) / 100_000
+    std.sys.Stdio.write_out("Pool size 1, wait ${wait}ms: four refusals in ${tenths / 10}.${tenths % 10}ms, recovered $expected\n")?
+}
+
+priv fn expect_transfer(port: u16, fixture: str, operation: str, code: u64, body: Option<str> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let method = if operation == "status" { "GET" } else { "POST" }
+    expect(call(port, "/transfers/i/$operation", method, fixture)?, code, body, "$fixture/$operation")?
+}
+
+priv fn revoke(port: u16)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Failure } {
+    scope {
+        // Take the row lock first so an accepted request waits for the commit.
+        let binding = transaction("UPDATE hp.identity_bindings SET active=false WHERE tenant='t' RETURNING tenant",
+            "t", "missing binding to revoke")?
+        defer { std.sys.IoChild.abort(move binding) }
+        let done = std.sync.Atomic.new(false)
+        let in_flight = fork {
+            defer { done.store(true, .Release) }
+            worker(port, POST, 6_000_000_000)?
+        }
+        let check = try {
+            await_pool_lock("replay never waited on the binding", done) catch {
+                std.sys.IoError { kind, path } => fail Failure { message: "${kind.message()} $path" },
+                _ => ?,
+            }
+        }
+        let committed = try finish(mut binding, "COMMIT")
+        let reply = std.tasks.Task.join(move in_flight)
+        committed?
+        check?
+        expect(reply?, 403, .None, "in-flight replay after revocation")?
+    }
+}
+
+priv fn tenants(binary: str, url: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, Failure } {
+    // Both tenants use the same subject, request key and local instruction ID.
+    let _ = query("""
+        INSERT INTO hp.accounts VALUES ('u','a','MYR',700,0),('u','b','MYR',0,0);
+        INSERT INTO hp.instructions VALUES ('u','i','maker','a','b','MYR',200,null,false);
+        SELECT hp.approve('u','i','checker');
+        """)?
+    let port = free_port()?
+    let child = server(binary, url, port, 100)?
+    defer { stop(move child) }
+    ready(mut child, port)?
+    let denied: Vec<str> = ["wrong-issuer", "read-only", "second"]
+    for fixture in denied {
+        expect_transfer(port, fixture, "post", 403)?
+        expect_transfer(port, fixture, "status", 403)?
+    }
+    expect_transfer(port, "yes", "status", 200, .Some("confirmed"))?
+    let _ = query("""
+        INSERT INTO hp.identity_bindings (tenant,issuer,subject,actor,principal)
+        VALUES ('u','fixture','subject-1','maker','m')
+        """)?
+    expect_transfer(port, "second", "status", 503, .Some("outcome_unknown"))?
+    expect_transfer(port, "second", "post", 200, .Some("posted"))?
+    expect_transfer(port, "yes", "post", 200, .Some("replayed"))?
+    revoke(port)?
+    expect_transfer(port, "yes", "post", 403)?
+    expect_transfer(port, "yes", "status", 403)?
+    expect_transfer(port, "second", "status", 200, .Some("confirmed"))?
+    expect_transfer(port, "second", "post", 200, .Some("replayed"))?
+    let _ = query("UPDATE hp.members SET can_post=false WHERE tenant='u' AND actor='maker'")?
+    expect_transfer(port, "second", "post", 403)?
+    expect_transfer(port, "second", "status", 403)?
+    let state = query("""
+        SELECT (SELECT string_agg(balance::text,',' ORDER BY tenant,id) FROM hp.accounts),
+            (SELECT count(*) FROM hp.receipts WHERE request_id='pool'),
+            (SELECT count(*) FROM hp.journal), (SELECT count(*) FROM hp.outbox),
+            (SELECT count(*) FROM hp.reconciliation)
+        """)?
+    require(state == "600,400,500,200|2|4|2|0", "unexpected ledger after tenant switch $state")?
+    std.sys.Stdio.write_out("Two tenants, one pooled connection, independent receipts and live revocation verified\n")?
+}
+
+priv fn verify(binary: str, url: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, Failure } {
+    drill(binary, url, 0, "posted")?
+    drill(binary, url, 40, "replayed")?
+    let state = query("""
+        SELECT (SELECT count(*) FROM hp.receipts), (SELECT count(*) FROM hp.journal),
+            (SELECT count(*) FROM hp.outbox), (SELECT balance FROM hp.accounts WHERE id='a'),
+            (SELECT posted FROM hp.instructions WHERE id='other'), (SELECT count(*) FROM hp.reconciliation)
+        """)?
+    require(state == "1|2|1|600|f|0", "unexpected ledger after saturation $state")?
+    tenants(binary, url)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: blood run verify_pool.blood -- SERVER")
+            return 2
+        }
+        let .Some(url) = std.sys.Env.var("HP_TEST_URL") else {
+            std.sys.Stdio.eprintln("HP_TEST_URL is required")
+            return 2
+        }
+        verify(args[0], url.replace("hp_test:", "hp_load:")) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("${kind.message()} $path"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid psql output"); return 1 },
+        }
+    }
+    0
+}

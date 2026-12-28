@@ -1,0 +1,109 @@
+namespace cachebench
+
+pub fn replace_once(source: str, old: str, replacement: str) -> str fails { Failure } {
+    let at = source.find(old) ?? fail Failure { message: "generated fixture anchor missing: $old" }
+    "${source[0..at]}$replacement${source[at + old.len()..source.len()]}"
+}
+
+priv fn edit(path: str, old: str, replacement: str)
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(path)?
+    std.sys.write_text(path, replace_once(source, old, replacement)?)?
+}
+
+pub fn patch_verifier(app: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    edit("$app/hp/main.blood", "verify(req: http.Request) -> Result<Member, bloodline.Fault> { .Err(.Denied) }",
+        "verify(req: http.Request) -> Result<Member, bloodline.Fault> { project_member(req) }")?
+}
+
+pub fn patch_mixed(app: str, diagnose: bool) needs { std.sys.Fs }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    edit("$app/hp/main.blood", "pub fn application()", r#"priv fn bump(req: http.Request, who: Member) -> Result<str, bloodline.Fault> {
+    let key = prepare(req, who)?
+    .Ok("!$key")
+}
+
+pub fn application()"#)?
+    edit("$app/hp/main.blood", "    bloodline.locked(move feature)", r#"    feature.service_route(.Post, "/{id}/bump", bump)
+    bloodline.locked(move feature)"#)?
+    edit("$app/hp/main.blood", "pub service ProjectStore {", r#"pub service ProjectStore {
+    fn bump(tenant: str, id: str) -> Result<str, ProjectFault>"#)?
+    edit("$app/hp/main.blood", "priv layer ProjectFixture: ProjectStore {", r#"priv layer ProjectFixture: ProjectStore {
+    fn bump(tenant: str, id: str) -> Result<str, ProjectFault> { .Err(.Internal) }"#)?
+    edit("$app/hp/main.blood", "        let lookup = std.json", r#"        if key.starts_with("!") {
+            let input = std.json.decode<Lookup>(key[1..key.len()]) ?? return .Err(.Internal)
+            let value = ProjectStore.bump(input.tenant, input.id).ok() ?? return .Err(.Internal)
+            return .Ok(http.Response.text(200, "W$value"))
+        }
+        let lookup = std.json"#)?
+    edit("$app/hp/project_store.blood", "    fn title(", r#"    fn bump(tenant: str, id: str) -> Result<str, ProjectFault> {
+        let value: str = bf_transactions.transaction(|mut tx| {
+            let t = bf_expressions.bind(tenant)
+            let k = bf_expressions.bind(id)
+            let stmt: bf_expressions.Expr = bf_expressions"SELECT hp.bump(${t}, ${k})"
+            let q = bloodline_borm.routine(stmt)?
+            tx.scope().scalar<str>(move q)?
+        }) ?? return .Err(.Internal)
+        .Ok(move value)
+    }
+    fn title("#)?
+    edit("$app/hp/project_cache.blood", "    fn title(", r#"    fn bump(tenant: str, id: str) -> Result<str, ProjectFault> {
+        let value = ProjectStore.bump(tenant, id)?
+        let input = Lookup { tenant: tenant.clone(), id: id.clone() }
+        let ok = std.sync.Mutex.with(cache, { mut c => (try project_title_key().invalidate(mut c, input)).is_ok() })
+        if !ok { return .Err(.Unavailable) }
+        .Ok(move value)
+    }
+    fn title("#)?
+    if diagnose {
+        edit("$app/hp/main.blood", "ProjectFault { Unavailable, Internal }", "ProjectFault { Unavailable, Internal, Superseded }")?
+        edit("$app/hp/main.blood", "            .Err(.Unavailable) =>", r#"            .Err(.Superseded) => .Ok(http.Response.text(503, "superseded")),
+            .Err(.Unavailable) =>"#)?
+        edit("$app/hp/project_cache.blood", "                    .Err(.Unavailable) =>", r#"                    .Err(.Superseded) => .Err(.Superseded),
+                    .Err(.Unavailable) =>"#)?
+        edit("$app/hp/project_cache.blood", "            .Err(_) =>", r#"            .Err(.Superseded) => .Err(.Superseded),
+            .Err(_) =>"#)?
+    }
+}
+
+pub const MIXED_SCHEMA: str = r#"
+GRANT UPDATE(title) ON hp.projects TO reader;
+CREATE FUNCTION hp.bump(t text, k text) RETURNS text LANGUAGE SQL AS $$
+UPDATE hp.projects SET title=(title::bigint+1)::text WHERE tenant=t AND id=k RETURNING title
+$$;
+UPDATE hp.projects SET title='0';
+"#
+
+
+pub fn patch_matrix(app: str, here: str) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    edit("$app/hp/package.blood", "deps: [", r#"deps: [
+        Dep { name: "cache", source: .Blood, caps: [] }"#)?
+    let source = std.sys.Fs.read_text("$app/hp/main.blood")?
+    let begin = source.find("priv layer ProjectWorkers") ?? fail Failure { message: "generated worker layer missing" }
+    let end = source.find_from("pub fn main()", begin) ?? fail Failure { message: "generated main missing" }
+    let worker = source[begin..end].clone()
+    worker = replace_once(worker, "ProjectWorkers(pool: bloodline_borm.Pool)", "LocalWorkers(pool: bloodline_borm.Pool, state: std.sync.Mutex<LocalTitles>)")?
+    worker = replace_once(worker, "BormProjects, ProjectBackend", "BormProjects, LocalProjects(state), ProjectBackend")?
+    let local = std.sys.Fs.read_text("$here/local.in")?
+    std.sys.write_text("$app/hp/local.blood", "$local\n$worker")?
+    edit("$app/hp/main.blood", r#"        if std.sys.Env.var("HP_REDIS_URL")"#, r#"        if (std.os.env("HP_CACHE_MODE") ?? "") == "local" {
+            let hot = cache.Cache.new<str, str>(cache.Config { max_entries: 128, ttl_ns: 5000000000 }) catch { _ => fail sql.Error.Usage }
+            let state = std.sync.Mutex.new(LocalTitles { hot: move hot })
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            start_local(pool, state, runtime_port()?, runtime_workers()?)?
+            return
+        }
+        if std.sys.Env.var("HP_REDIS_URL")"#)?
+    edit("$app/hp/project_cache.blood", "CachedProjects(cache: std.sync.Mutex<bloodline.RedisCache<str>>)", "CachedProjects(cache: std.sync.Mutex<bloodline.RedisCache<str>>, all: Vec<std.sync.Mutex<bloodline.RedisCache<str>>>)")?
+    edit("$app/hp/project_cache.blood", "        if std.sync.Mutex.with(cache, { mut c => c.should_bypass", r#"        if id == "bench_stats" {
+            let rows: Vec<bloodline.CacheProfile> = []
+            for i in 0..all.len_linear() {
+                rows.push(std.sync.Mutex.with(all[i], { mut c => c.profile() }))
+            }
+            return .Ok(.Some(std.json.encode(rows)))
+        }
+        if std.sync.Mutex.with(cache, { mut c => c.should_bypass"#)?
+    edit("$app/hp/project_cache.blood", "serve_cached(pool, stores[slot],", "serve_cached(pool, stores, stores[slot],")?
+    edit("$app/hp/project_cache.blood", "serve_cached(pool: bloodline_borm.Pool, cache:", "serve_cached(pool: bloodline_borm.Pool, all: Vec<std.sync.Mutex<bloodline.RedisCache<str>>>, cache:")?
+    edit("$app/hp/project_cache.blood", "CachedProjects(cache),", "CachedProjects(cache, all),")?
+}

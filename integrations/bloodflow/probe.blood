@@ -1,0 +1,278 @@
+namespace flow_export.probe
+
+priv const WAIT_NS: u64 = 8_000_000_000
+priv const LABEL: str = "a,\"b\"\n雪"
+priv const SEED_SQL: str = r#"
+CREATE ROLE bf_reader;
+CREATE TABLE bf_export (id int primary key, tenant text, label text);
+INSERT INTO bf_export SELECT i, 'alpha', E'a,"b"\n雪' FROM generate_series(1, 257) i;
+INSERT INTO bf_export VALUES (258, 'beta', 'excluded');
+ALTER TABLE bf_export ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON bf_export USING (tenant = current_setting('bf.tenant'));
+GRANT SELECT ON bf_export TO bf_reader;
+"#
+
+priv struct Failure {
+    priv message: str,
+}
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn seed() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let data = std.sys.Env.var("PGDATA") ?? ""
+    let host = std.sys.Env.var("PGHOST") ?? ""
+    require(host.starts_with("/tmp/borm-pg.") && data == "$host/data", "requires a disposable PostgreSQL cluster")?
+    let command = std.sys.argv_command(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-c", SEED_SQL])
+    command.stderr = .Inherit
+    command.timeout_ns = WAIT_NS
+    let result = std.sys.Process.run_status(command)?
+    require(result.status == (std.sys.Exit.Code { code: 0 }), "psql failed to seed the export fixture")?
+}
+
+priv fn launch(token: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        if name != "BF_EXPORT_TOKEN" { env.push("$name=$value") }
+    }
+    env.push("BF_EXPORT_TOKEN=$token")
+    let command = std.sys.command("./export")
+    command.env = .Some(move env)
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+}
+
+priv struct Lines {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv offset: u64 = 0,
+}
+
+// Includes the delimiter for counting exact wire payload bytes in the benchmark.
+priv fn Lines.take(mut lines: Lines, mut out: std.bytes.Bytes) -> bool {
+    let bytes = lines.buffer.view_of()
+    let end = std.bytes.find(bytes, lines.offset, bytes.len(), "\n")
+    let found = end < bytes.len()
+    let stop = if found { end + 1 } else { end }
+    out.push_bytes(bytes[lines.offset..stop])
+    lines.offset = stop
+    if lines.offset == lines.buffer.len() {
+        lines.buffer.clear()
+        lines.offset = 0
+    }
+    found
+}
+
+priv fn report_line(mut child: std.sys.IoChild, mut lines: Lines) -> str
+    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, Failure } {
+    let line = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + WAIT_NS
+    while !lines.take(mut line) {
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        require(remaining > 0 && line.len() < 4096, "timed out or overlong export server report")?
+        require(child.read_stdout_within(mut lines.buffer, remaining)? > 0, "export server exited before reporting")?
+    }
+    (line.to_str()?).trim()
+}
+
+priv fn request(port: u16, token: str, method: http.Method, path: str, status: u16) -> http.HttpStream
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.new(method, "http://127.0.0.1:$port$path").with_timeout(
+        http.ClientTimeout { connect_ms: 8000, headers_ms: 8000, idle_ms: 8000, total_ms: 0 },
+    )
+    let req = if token.is_empty() { move req } else { req.with_bearer(token)? }
+    let response = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+    if response.status() != status {
+        let actual = response.status()
+        http.HttpStream.close(move response)
+        fail Failure { message: "$path expected HTTP $status, got $actual" }
+    }
+    move response
+}
+
+priv fn next_line(mut response: http.HttpStream, mut lines: Lines) -> Option<str>
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { http.ClientError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while !lines.take(mut line) {
+        let .Some(chunk) = response.next_chunk()? else { break }
+        lines.buffer.push_bytes(chunk)
+    }
+    if line.is_empty() { .None } else { .Some(line.to_str()?) }
+}
+
+priv fn json_line(mut response: http.HttpStream, mut lines: Lines) -> std.json.Value
+    needs { http.Tls, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, std.Malformed, std.json.Bad } {
+    let text = next_line(mut response, mut lines)? ?? fail Failure { message: "missing NDJSON row" }
+    std.json.Value.parse(text)?
+}
+
+priv fn empty(port: u16, token: str, path: str, status: u16, chunked: bool)
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader } {
+    let response = request(port, token, .Get, path, status)?
+    defer http.HttpStream.close(move response)
+    require(!chunked || response.framing() is .Chunked, "$path must be chunked")?
+    require((response.next_chunk()?).is_none(), "$path returned an unexpected body")?
+}
+
+priv fn rows(port: u16, token: str)
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let response = request(port, token, .Get, "/rows", 200)?
+    defer http.HttpStream.close(move response)
+    require(response.framing() is .Chunked && response.header("content-type") == .Some("application/x-ndjson"), "wrong NDJSON response headers")?
+    let lines = Lines {}
+    for id in 1..=257 {
+        let row = json_line(mut response, mut lines)?
+        require(row.len() == 2 && (row.get("id") ?? .Null).as_u64() == .Some(id) &&
+            (row.get("label") ?? .Null).as_str() == .Some(LABEL), "wrong NDJSON row $id")?
+    }
+    require((next_line(mut response, mut lines)?).is_none(), "unexpected extra NDJSON row")?
+}
+
+priv fn csv_rows(port: u16, token: str)
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader, csv.Error } {
+    let response = request(port, token, .Get, "/csv", 200)?
+    defer http.HttpStream.close(move response)
+    require(response.framing() is .Chunked && (response.header("content-type") ?? "").starts_with("text/csv"), "wrong CSV response headers")?
+    let body = response.read_all_bytes()?
+    let cursor = csv.Cursor.new(0, 1)
+    let record = csv.OwnedRecord.new()
+    let options = csv.Options.rfc4180()
+    require((cursor.next_record(body, options, mut record)?).is_some() && record.len() == 2 &&
+        std.bytes.eq(record.field(0), "id") && std.bytes.eq(record.field(1), "label"), "wrong CSV header")?
+    for id in 1..=257 {
+        require((cursor.next_record(body, options, mut record)?).is_some() && record.len() == 2 &&
+            std.bytes.eq(record.field(0), "$id") && std.bytes.eq(record.field(1), LABEL), "wrong CSV row $id")?
+    }
+    require((cursor.next_record(body, options, mut record)?).is_none(), "unexpected extra CSV row")?
+}
+
+priv fn late_failure(port: u16, token: str)
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let response = request(port, token, .Get, "/late", 200)?
+    defer http.HttpStream.close(move response)
+    let lines = Lines {}
+    let row = json_line(mut response, mut lines)?
+    require(row.len() == 1 && (row.get("v") ?? .Null).as_u64() == .Some(0), "wrong first row before late SQL error")?
+    let truncated = try {
+        while (response.next_chunk()?).is_some() {}
+        false
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.BodyRead { detail }, .. } => detail == "response body truncated before chunked terminator",
+        err => fail err,
+    }
+    require(truncated, "late SQL error advertised as complete")?
+}
+
+priv fn disconnect(port: u16, token: str) -> u64
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { Failure, http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad } {
+    let start = std.sys.Clock.now()
+    let response = request(port, token, .Get, "/large", 200)?
+    defer http.HttpStream.close(move response)
+    let lines = Lines {}
+    let first = json_line(mut response, mut lines)?
+    require(((first.get("label") ?? .Null).as_str_view() ?? "").len() == 32768, "wrong first large row")?
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Clock.sleep(std.time.millis(150))
+    let second = json_line(mut response, mut lines)?
+    require((second.get("n") ?? .Null).as_u64() == .Some(2), "wrong second large row")?
+    elapsed
+}
+
+priv fn milliseconds(ns: u64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, decimals)
+}
+
+priv fn benchmark(port: u16, token: str)
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { Failure, http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let response = request(port, token, .Get, "/large", 200)?
+    defer http.HttpStream.close(move response)
+    require(response.framing() is .Chunked, "large response must be chunked")?
+    let lines = Lines {}
+    let total: u64 = 0
+    let count: u64 = 0
+    let first: u64 = 0
+    while (next_line(mut response, mut lines)?) is .Some(line) {
+        if count == 0 { first = std.sys.Clock.now() - start }
+        count += 1
+        total += line.len()
+        let row = std.json.Value.parse(line)?
+        require((row.get("n") ?? .Null).as_u64() == .Some(count) &&
+            ((row.get("label") ?? .Null).as_str_view() ?? "").len() == 32768, "wrong benchmark row $count")?
+    }
+    let elapsed = std.sys.Clock.now() - start
+    require(count == 4096, "expected 4096 benchmark rows, got $count")?
+    std.sys.Stdio.write_out("rows=$count bytes=$total first_ms=${milliseconds(first, 2)} elapsed_ms=${milliseconds(elapsed, 2)}\n")?
+}
+
+priv fn verify()
+    needs { http.Tls, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Failure, http.ClientError, http.InvalidHeader, std.Malformed, std.json.Bad, std.sys.IoError, std.os.Errno, csv.Error } {
+    seed()?
+    let token = std.enc.hex_str(std.sys.Random.bytes(24)?)
+    let child = launch(token)?
+    defer std.sys.IoChild.abort(move child)
+    let reports = Lines {}
+    let port = std.num.parse_u64(report_line(mut child, mut reports)?) ?? 0
+    require(port > 0 && port <= 65535, "export server did not announce a valid port")?
+    let port = port.to_u16()
+    {
+        let denied = request(port, "", .Get, "/rows", 403)?
+        http.HttpStream.close(move denied)
+        let missing = request(port, token, .Get, "/other", 404)?
+        http.HttpStream.close(move missing)
+        let method = request(port, token, .Post, "/rows", 405)?
+        http.HttpStream.close(move method)
+    }
+    empty(port, token, "/empty", 200, true)?
+    rows(port, token)?
+    csv_rows(port, token)?
+    let start = std.sys.Clock.now()
+    empty(port, token, "/timeout", 500, false)?
+    require(std.sys.Clock.now() - start < 1_500_000_000, "statement timeout response took over 1.5 seconds")?
+    late_failure(port, token)?
+    let first = disconnect(port, token)?
+    // The serial listener must release the abandoned download before serving again.
+    empty(port, token, "/empty", 200, false)?
+    if std.os.args().contains("--bench") { benchmark(port, token)? }
+    for i in 0..10 {
+        let report = report_line(mut child, mut reports)?
+        if i == 3 { require(report.starts_with("complete bytes=0 "), "wrong empty export report: $report")? }
+        if i == 8 { require(report.starts_with("failed cancelled=true "), "wrong cancelled export report: $report")? }
+    }
+    std.sys.Stdio.write_out("HTTP export passed; first 32 KiB row in ${milliseconds(first, 1)} ms; slow reader and disconnect recovered\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.TlsNone, http.LiteralLookup } {
+        let message = try {
+            verify()?
+            return 0
+        } catch {
+            Failure { message } => move message,
+            std.sys.IoError { path, .. } => "I/O failure for $path",
+            http.ClientError.Request { url, kind, .. } => "$url $kind",
+            http.ClientError.Response { url, status, kind, .. } => "$url HTTP $status $kind",
+            std.json.Bad { at, expected, .. } => "invalid NDJSON at byte $at, expected $expected",
+            std.Malformed { at } => "invalid UTF-8 at byte $at",
+            std.os.Errno { code } => "failed to read random bytes, errno $code",
+            http.InvalidHeader.EmptyBearerToken => "empty export token",
+            http.InvalidHeader.BadValueByte { at, .. } => "invalid export token at byte $at",
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } => "invalid Authorization header name",
+            err => "invalid CSV row: $err",
+        }
+        std.sys.Stdio.eprintln(message)
+        1
+    }
+}
