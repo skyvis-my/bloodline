@@ -32,6 +32,8 @@ The current adapter targets PostgreSQL. Database grants and migrations remain sp
 
 ## Critical execution
 
+The [C15–C22 guide](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all four migrations before starting a new Critical server.
+
 The [command adapter](critical/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](critical/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](critical/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
 
 The [project archive example](critical/archive.in) uses Borm’s version increment and guards the update by tenant, resource and current state. The optional [registry](critical/registry.in) binds each action to its method and path. [Admission](critical/admission.in) shares capacity and quota across workers. The opt-in [delivery worker](critical/delivery.in) publishes a restricted event after commit. The [starter guide](starter/README.md#critical-commands) covers permissions, request examples and response semantics.

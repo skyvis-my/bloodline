@@ -25,8 +25,8 @@ The original C1–C6 design now has an implementation. The table below maps addi
 
 ### What the generator enforces
 
-* [Authorization](critical/command.in) rejects cookies and ambiguous authorization headers before calling the identity provider. The default hooks deny access. Live resource policy remains disabled.
-* The [coordinator](critical/atomic.in) owns the Borm transaction. It distinguishes failure to start from loss of a commit acknowledgement. [Receipts](critical/records.in) compare resource and version under tenant, subject, operation and key. Payloads remain disabled.
+* [Authorization](critical/command.in) rejects cookies and ambiguous authorization headers before calling the identity provider. The default hooks deny access. The state pair additionally checks live grants.
+* The [coordinator](critical/atomic.in) owns the Borm transaction. It distinguishes failure to start from loss of a commit acknowledgement. [Receipts](critical/records.in) compare resource and version under tenant, subject, operation and key. State receipts also compare the versioned boolean descriptor.
 * [OpenAPI](starter/critical_contract.in) derives result schemas from the allowed decisions for each action. [Verification](verify_contract.py) uses independent fixtures and explicit checks that run under optimized Python.
 * [Admission](critical/admission.in) checks tenant and principal budgets together. Writes and probes leave capacity for status reads. Limits apply to one process.
 * [Delivery](critical/delivery.in) checks the remaining lease after claiming a row and fences acknowledgement by generation. Publishers must respect the supplied timeout. Consumers still need deduplication. See [AWS transactional outbox guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html).

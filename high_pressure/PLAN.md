@@ -12,10 +12,10 @@ Minimal stays HTTP-only. The Borm option demonstrates a typed tenant-scoped read
 
 | Stage | Implementation | Acceptance check |
 |---|---|---|
-| Select the profile | [Generator](new.sh) copies only the selected templates and pinned Borm packages | A fresh Critical project has three forward migrations, no role script and no financial routines. |
-| Authorize and bound inputs | [Command adapter](critical/command.in) and [route registration](critical/archive.in) | Deny unconfigured or unauthorized callers. Refuse bodies, multiple keys, weak versions and overflow. Use the verified tenant and subject on both routes. |
+| Select the profile | [Generator](new.sh) copies only the selected templates and pinned Borm packages | A fresh Critical project has four forward migrations, no role script and no financial routines. |
+| Authorize and bound inputs | [Command adapter](critical/command.in) and [route registration](critical/archive.in) | Deny unconfigured or unauthorized callers. Refuse undeclared bodies, multiple keys, weak versions and overflow. Use the verified tenant and subject on both routes. |
 | Isolate execution | [Borm runtime](runtime/queries.blood) and [transaction coordinator](critical/atomic.in) | Only the Critical coordinator passes a transaction scope to the internal change. An unscoped mutation fails. Only the runtime imports the driver. |
-| Prevent duplicates | [Record builders](critical/records.in) and [constraints](critical/01_commands.sql) | Reserve the tenant, subject, operation and key before mutation. Compare resource and version on duplicates. Never run the mutation on a conflicting reservation. |
+| Prevent duplicates | [Record builders](critical/records.in) and [constraints](critical/01_commands.sql) | Reserve the tenant, subject, operation and key before mutation. Compare resource, version and semantic descriptor on duplicates. Never run the mutation on a conflicting reservation. |
 | Detect stale updates | [Example mutation](critical/archive.in) uses Borm bump_version | Require a scoped predicate and one affected row. Roll back a miss or unexpected row count. |
 | Persist evidence | [Transaction tests](critical/atomic_tests.in) | Receipt, change, audit and outbox share one commit. A failed audit or outbox insert rolls everything back. Persist only the defined command fields. |
 | Resolve uncertainty | Fresh receipt read after ambiguous failures | Report replay only when a matching receipt is visible. Missing evidence stays unknown. Do not retry the mutation automatically. |
@@ -29,4 +29,4 @@ Run `sh high_pressure/verify.sh --borm` for these framework checks. The recorder
 2. Provision separate migration and runtime credentials. Use a fresh schema for this starter. Existing financial installations require an application migration plan and must keep their own migration history.
 3. Configure end-to-end deadlines and choose pool and worker budgets under representative load. Check real contention, duplicate submissions, disconnects and recovery on the chosen deployment backend.
 4. Connect a destination to the opt-in dispatcher. Set retry limits, consumer deduplication and evidence retention. Test a crash between publication and acknowledgement.
-5. Extend the receipt comparison before accepting command payloads. Include every input affecting semantics and test conflicting changes against the same key.
+5. Extend the receipt comparison before extending the state payload. Include every input affecting semantics and test conflicting changes against the same key.

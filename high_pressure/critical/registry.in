@@ -1,36 +1,92 @@
 namespace critical
 
 @derive(Copy, Eq)
-pub enum Action { Submit, Status, Restore, RestoreStatus }
+pub enum Action { Submit, Status, Restore, RestoreStatus, SetState, StateStatus }
 
+priv const STATE_BYTES: u64 = 256
 priv const MOUNT: str = "/projects"
 priv const FEATURE: str = "commands"
 priv const HEALTH: str = "/health"
 
+@derive(Copy, Eq)
+priv enum Contract { Bodyless, StateV1 }
+
+@derive(Eq)
 priv struct Route {
     method: http.Method, path: str, id: str, grant: str, operation: str,
     write: bool, body_limit: u64 = 0, live_acl: bool = false,
-    resource: str = "id", lane: u64, archived: bool,
+    resource: str = "id", lane: u64, archived: bool, contract: Contract,
 }
 
-// The published pair. Restore and RestoreStatus exist so a test fixture can mount a
-// second POST over the same dispatcher; only installed() contributes routes to the
-// generated application and its public contract.
-pub fn installed() -> Vec<Action> { [.Submit, .Status] }
+// A declaration creates both actions. The coordinator selects a closed Borm
+// mapping and the application never receives a transaction or a raw model.
+@derive(Copy, Eq)
+pub enum ProjectCommand { Archive, SetState }
 
-priv fn route(a: Action) -> Route {
-    match a {
-        .Submit => Route { method: .Post, path: "/{id}/archive", id: "archiveProject", grant: "project.archive", operation: "project.archive", write: true, lane: LANE_WRITE, archived: true },
-        .Status => Route { method: .Get, path: "/{id}/status", id: "commandStatus", grant: "project.receipt.read", operation: "project.archive", write: false, lane: LANE_STATUS, archived: true },
-        .Restore => Route { method: .Post, path: "/{id}/restore", id: "restoreProject", grant: "project.restore", operation: "project.restore", write: true, lane: LANE_WRITE, archived: false },
-        .RestoreStatus => Route { method: .Get, path: "/{id}/restore/status", id: "restoreStatus", grant: "project.restore.read", operation: "project.restore", write: false, lane: LANE_STATUS, archived: false },
+priv struct Pair {
+    write: Action, read: Action, operation: str,
+    path: str, status_path: str, id: str, status_id: str,
+    permission: str, read_permission: str, archived: bool, contract: Contract = .Bodyless,
+}
+
+priv fn declaration(kind: ProjectCommand) -> Pair {
+    match kind {
+        .Archive => Pair { write: .Submit, read: .Status, operation: "project.archive",
+            path: "/{id}/archive", status_path: "/{id}/status", id: "archiveProject", status_id: "commandStatus",
+            permission: "project.archive", read_permission: "project.receipt.read", archived: true },
+        .SetState => Pair { write: .SetState, read: .StateStatus, operation: "project.state",
+            path: "/{id}/state", status_path: "/{id}/state/status", id: "setProjectState", status_id: "projectStateStatus",
+            permission: "project.state.write", read_permission: "project.state.read", archived: false, contract: .StateV1 },
     }
 }
 
-// Every row the dispatcher can bind, installed or not. A row missing here can only ever
-// be refused, so an unbound action fails closed instead of serving unreviewed.
-priv fn table() -> Vec<Action> { [Action.Submit, Action.Status, Action.Restore, Action.RestoreStatus] }
+priv fn restore_fixture() -> Pair {
+    Pair { write: .Restore, read: .RestoreStatus, operation: "project.restore",
+            path: "/{id}/restore", status_path: "/{id}/restore/status", id: "restoreProject", status_id: "restoreStatus",
+            permission: "project.restore", read_permission: "project.restore.read", archived: false }
+}
 
+priv fn actions_for(kinds: [ProjectCommand]) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    for kind in kinds {
+        let pair = declaration(kind)
+        actions.push(pair.write)
+        actions.push(pair.read)
+    }
+    move actions
+}
+
+pub fn installed() -> Vec<Action> { actions_for([ProjectCommand.Archive, .SetState]) }
+priv fn table() -> Vec<Action> {
+    let all = installed()
+    all.push(.Restore)
+    all.push(.RestoreStatus)
+    move all
+}
+
+priv fn route(a: Action) -> Route {
+    let pair = match a {
+        .Submit | .Status => declaration(.Archive),
+        .SetState | .StateStatus => declaration(.SetState),
+        .Restore | .RestoreStatus => restore_fixture(),
+    }
+    let write = a == pair.write
+    Route { method: if write { .Post } else { .Get }, path: if write { pair.path.clone() } else { pair.status_path.clone() },
+        id: if write { pair.id.clone() } else { pair.status_id.clone() },
+        grant: if write { pair.permission.clone() } else { pair.read_permission.clone() },
+        operation: pair.operation.clone(), write, lane: if write { LANE_WRITE } else { LANE_STATUS },
+        body_limit: if write && pair.contract == .StateV1 { STATE_BYTES } else { 0 }, contract: pair.contract, live_acl: pair.contract == .StateV1, archived: pair.archived }
+}
+
+priv fn binding(operation: str, write: bool) -> Option<Action> {
+    for action in table() {
+        let r = route(action)
+        if r.operation == operation && r.write == write { return .Some(action) }
+    }
+    .None
+}
+
+pub fn Action.state_v1(a: Action) -> bool { route(a).contract == .StateV1 }
 pub fn Action.permission(a: Action) -> str { route(a).grant }
 pub fn Action.operation_id(a: Action) -> str { route(a).id }
 pub fn Action.operation(a: Action) -> str { route(a).operation }
@@ -72,7 +128,7 @@ priv fn capture(req: http.Request, a: Action) -> Result<str, bloodline.Fault> {
 // lists the operations it accepts.
 priv fn operation_archived(operation: str) -> Option<bool> {
     for a in table() {
-        if a.writes() && route(a).operation == operation { return .Some(route(a).archived) }
+        if a.writes() && !a.state_v1() && route(a).operation == operation { return .Some(route(a).archived) }
     }
     .None
 }
@@ -81,14 +137,33 @@ priv fn declared(r: Route) -> bool {
     bloodline.param_slots("${MOUNT}${r.path}").slot(r.resource).is_some()
 }
 
-// Fail closed until an operation supplies semantic equivalence and a typed payload
-// mapping, or a synchronized Borm authorization predicate. A row that spends the wrong
-// lane restates the method, so it counts as incomplete, and a capture the router would
-// not resolve for the pattern is unbindable.
 priv fn supported(r: Route) -> bool {
-    r.body_limit == 0 && !r.live_acl && key_valid(r.operation) && key_valid(r.resource) &&
+    let .Some(owner) = binding(r.operation, r.write) else { return false }
+    if r != route(owner) { return false }
+    let state = r.contract == .StateV1
+    if state && r.grant.len() > 64 { return false }
+    if state != (r.operation == "project.state") { return false }
+    let limit: u64 = if state && r.write { STATE_BYTES } else { 0 }
+    r.body_limit == limit && r.live_acl == state && key_valid(r.operation) && key_valid(r.resource) &&
     r.method == (if r.write { http.Method.Post } else { http.Method.Get }) && r.lane == (if r.write { LANE_WRITE } else { LANE_STATUS }) &&
     declared(r)
+}
+
+// Refuse incomplete projections before any command can commit.
+priv fn projection_valid(a: Action, results: [Decision]) -> bool {
+    let applied = false
+    let replayed = false
+    let confirmed = false
+    for d in results {
+        if d.status() != 200 { continue }
+        let .Some(out) = projected(d) else { return false }
+        match out {
+            .Applied => applied = true,
+            .Replayed => replayed = true,
+            .Confirmed => confirmed = true,
+        }
+    }
+    if a.writes() { applied && replayed && !confirmed } else { confirmed && !applied && !replayed }
 }
 
 priv fn distinct_names(first: str, second: str) -> bool {
@@ -138,7 +213,8 @@ priv fn covered(inventory: str, actions: [Action]) -> bool {
     }
     if !health { return false }
     for a in actions {
-        if !supported(route(a)) || !seen.contains(a.operation_id()) { return false }
+        if binding(a.operation(), a.writes()) != .Some(a) || !supported(route(a)) || !seen.contains(a.operation_id()) { return false }
+        if !projection_valid(a, decisions(a)) { return false }
         let paired = false
         for b in actions {
             if a == b { continue }
@@ -146,7 +222,7 @@ priv fn covered(inventory: str, actions: [Action]) -> bool {
             if !distinct_names(a.permission(), b.permission()) { return false }
             if route(a).method == route(b).method && equivalent(route(a).path, route(b).path) { return false }
             if a.operation() == b.operation() {
-                if paired || a.writes() == b.writes() || a.installs() != b.installs() || a.resource() != b.resource() { return false }
+                if paired || a.writes() == b.writes() || a.installs() != b.installs() || a.resource() != b.resource() || a.state_v1() != b.state_v1() { return false }
                 paired = true
             }
         }

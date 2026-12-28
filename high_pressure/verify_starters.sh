@@ -33,10 +33,15 @@ for kind in high-pressure critical borm; do
         blood test bloodline_borm
         blood test critical
         # Separate consumer package must not be able to call the coordinator.
-        printf 'namespace hp\npriv fn forbidden() { let _ = critical.run_atomic }\n' >hp/boundary.blood
-        if blood check >boundary.log 2>&1; then echo "Critical coordinator exposed"; exit 1; fi
-        grep -q 'unbound_name: critical.run_atomic' boundary.log || { cat boundary.log; exit 1; }
-        rm hp/boundary.blood
+        for sym in run_atomic Command ScopedProject grant_allowed; do
+            case "$sym" in
+                Command|ScopedProject) printf 'namespace hp\npriv fn forbidden(value: critical.%s) {}\n' "$sym" ;;
+                *) printf 'namespace hp\npriv fn forbidden() { let _ = critical.%s }\n' "$sym" ;;
+            esac >hp/boundary.blood
+            if blood check >boundary.log 2>&1; then echo "Critical $sym exposed"; exit 1; fi
+            grep -q "unbound_name: critical.$sym" boundary.log || { cat boundary.log; exit 1; }
+            rm hp/boundary.blood
+        done
         blood check
     else
         test ! -e critical
@@ -61,7 +66,7 @@ for kind in high-pressure critical borm; do
     echo "Verified migrations for $kind"
     if [ "$kind" = critical ]; then
         path=/projects/i/status
-        psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
+        psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
     else
         path=/projects/1
         psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.projects TO hp_api;'

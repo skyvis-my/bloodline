@@ -15,11 +15,11 @@ In the project example, implement `verify` to return the authorized tenant. Use 
 Critical generates a separate package. Run `blood test critical` for its HTTP, admission, transaction and delivery tests. The `hp` consumer wires the server and owns two hooks in `hp/main.blood`.
 
 1. Implement `identify` with authenticated claims. Return `.Denied` for missing or invalid credentials and `.Unavailable` for an identity provider outage. The default denies access. Never derive a tenant or principal from unverified headers. Cookie authentication is disabled.
-2. Implement `permit` for the exact principal, action and project ID. Check both membership and resource access. Grant `.Submit` and `.Status` independently. Each retry checks the current policy. The default grants neither action. Keep the hooks free of network and database effects. The example supports decisions over verified claims, with no built-in directory or live ACL lookup.
+2. Implement `permit` for the exact principal, action and project ID. Check both membership and resource access. Grant `.Submit`, `.Status`, `.SetState` and `.StateStatus` independently. Each retry checks the current policy. The default grants no action. Keep the hooks free of network and database effects. These hooks evaluate verified claims. The coordinator owns the live grant lookup. The state pair also requires a stored grant row; see below.
 
 A principal has a tenant of 1–96 bytes and a subject of 1–150 bytes. Use ASCII letters, digits or `.:_@~-`. The subject must be stable and unique within the tenant. For a federated tenant, return `critical.federated(tenant, issuerAlias, subject)` from `identify` for every principal. Map verified issuers to stable, distinct aliases. The encoded subject must fit 150 bytes. Never mix raw and federated subjects in one tenant. Preserve existing receipt identities or explicitly migrate them.
 
-`critical/registry.blood` checks the complete locked mount. `critical/archive.blood` implements the approved versioned change. The application receives no transaction handle. For a new operation extend the reviewed registry, scoped Borm mapping, contract and independent tests together. The current mapping supports the bodyless project archive only.
+`critical/registry.blood` checks the complete locked mount. `critical/archive.blood` implements the approved versioned change. The application receives no transaction handle. For a new operation extend the reviewed registry, scoped Borm mapping, contract and independent tests together. Select complete pairs with `critical.project_commands(verify, [critical.ProjectCommand.Archive, .SetState])`. Use only `[critical.ProjectCommand.SetState]` to require live grants on every mutation.
 
 The sample archives an existing unarchived project. With a verifier installed, send the following two requests as the same authorized caller. Both have empty bodies.
 
@@ -51,6 +51,44 @@ The key and project ID each allow 1–128 ASCII letters, digits, dots, hyphens o
 | 500 | Internal failure. No driver details are returned. |
 | 503 outcome_unknown | Read status with the original identity, resource, key and version. A missing receipt cannot prove rollback. |
 
+### Project state pair
+
+`.SetState` serves `POST /projects/{id}/state` and `.StateStatus` serves `GET /projects/{id}/state/status`. Both carry the same `Idempotency-Key` and `If-Match` headers as the archive pair, with one strong quoted version of the project. The status read uses the key, resource and version of the write it reports on.
+
+```http
+POST /projects/p1/state HTTP/1.1
+Host: localhost
+Idempotency-Key: example-010
+If-Match: "1"
+Content-Type: application/json
+
+{"archived":true}
+
+GET /projects/p1/state/status HTTP/1.1
+Host: localhost
+Idempotency-Key: example-010
+If-Match: "1"
+```
+
+The write body is one strict JSON object of at most 256 bytes holding the single member `archived`, whose value must be a JSON boolean. There is no default, no coercion and no partial acceptance. A body over the limit, an extra or unknown member, a non-boolean value, trailing content or a mismatched media type fails as 413 or 422 before the transaction starts. A 412 means the project was missing, already at the requested state, or at another version, and the reservation rolls back.
+
+A successful state reply projects its outcome as a JSON object with exactly one member, instead of the bare text label every other command outcome returns.
+
+| Action | 200 body |
+|---|---|
+| `.SetState` | `{"result":"applied"}` or `{"result":"replayed"}` |
+| `.StateStatus` | `{"result":"confirmed"}` |
+
+Read `result` for these two operations only. Refusals retain the documented error bodies. Archive successes remain plain text. The 409, 429, 500 and 503 meanings and the outcome_unknown recovery rule are unchanged, and a state write reserves project versions exactly as an archive does.
+
+`bloodline-cli openapi` reflects this shape: the `.SetState` operation documents a required request body whose schema allows only a boolean `archived`, both 200 declarations require a `result` member, and each operation carries its own `x-critical-permission` value. `bloodline-cli routes` and `bloodline-cli policy check` list the pair as guarded under the same mount, so health stays the only public route.
+
+Access needs two independent decisions. The `identify` and `permit` hooks must accept the exact action and resource, and `hp.grants` must hold a row for that verified tenant, subject and resource with the matching permission and `enabled` true. The permission is `project.state.write` for `.SetState` and `project.state.read` for `.StateStatus`. Deny is the stored state, so a missing row and a disabled row give the same answer, and route registration never reads a grant as approval. Grant write and read separately; a caller allowed to change state does not inherit the status read.
+
+The state command stores `v1:true` or `v1:false` with the receipt, audit entry and outbox record. Equivalent JSON whitespace replays the original result. Changing the boolean, resource or expected version under the same scoped key returns 409. Status uses the original key, resource and version without a body. Bodyless archive receipts keep the empty descriptor.
+
+The state grant is read under a shared Borm lock before reservation, including retries. A fresh recovery transaction rechecks the write grant. Status requires the separate read grant. Archive remains an independent permission. Keep it denied if all state changes must use live grants.
+
 ### Capacity and recovery
 
 The smaller of HTTP workers and pool size bounds concurrent admitted requests. Critical requires at least two of each, a pool size up to 64 and a pool wait of 1–500 ms. Submissions and anonymous probes together leave one admission slot for command status. This reservation applies after HTTP dispatch. It cannot reserve a network worker. The two-second cooperative budget cannot interrupt a blocked driver call. Configure external deadlines separately.
@@ -61,19 +99,19 @@ The default `critical.Silent` observer discards telemetry. Replace it with a `cr
 
 ### Optional delivery
 
-Apply all three migrations through Borm. Only a separate worker should provide `critical.Destination`, a Borm session and transaction services, then call `critical.deliver_one(max_attempts)` with a limit of 1–100. Supply synchronized epoch milliseconds. Implement `publish(event, timeout_ms)` with the supplied deadline and return true only on destination acknowledgement. The dispatcher reserves one second of the remaining lease for acknowledgement and declines publication on clock regression or insufficient time. Poll with bounded idle backoff. The HTTP server never starts this worker.
+Apply all four migrations through Borm. Only a separate worker should provide `critical.Destination`, a Borm session and transaction services, then call `critical.deliver_one(max_attempts)` with a limit of 1–100. Supply synchronized epoch milliseconds. Implement `publish(event, timeout_ms)` with the supplied deadline and return true only on destination acknowledgement. The dispatcher reserves one second of the remaining lease for acknowledgement and declines publication on clock regression or insufficient time. Poll with bounded idle backoff. The HTTP server never starts this worker.
 
 A claim commits before publication. Generation counts attempts and fences late acknowledgements. After 30 seconds a failed or abandoned claim becomes eligible for recovery. Exhausted events are quarantined on the next eligible scan. Deduplicate by event ID even after successful publication. Keep the destination stable across retries. A worker losing a lease must not mark the event delivered. Monitor quarantine and reconcile older rows with null event IDs manually before allowing publication.
 
-Retain receipts throughout the client retry window. Restrict access to audit and receipt identifiers. Do not log raw headers or publish the request key. A new command accepting additional inputs requires versioned comparison covering every semantic field.
+Retain receipts throughout the client retry window. Restrict access to audit and receipt identifiers. Do not log raw headers or publish the request key. A new command accepting additional inputs requires versioned comparison covering every semantic field; the state pair is the one accepted gap today, and its limit is stated above.
 
 ## Running locally
 
-Critical startup requires the migration owner’s version 3 record from `03_capabilities.sql`. Missing, unreadable or incompatible evidence prevents the listener from starting. The app does not run migrations. Apply the complete sequence in order and verify grants before switching traffic. Older deployments must review compatibility before rollout.
+Critical startup requires two pieces of migration-owner evidence: the version 3 `critical` record from `03_capabilities.sql` and the version 4 `enforcement` marker that `04_enforcement.sql` writes to `hp.enforcement`. Missing, unreadable or incompatible evidence prevents the listener from starting. The app does not run migrations. Apply the complete sequence in order and verify grants before switching traffic. Older deployments must review compatibility before rollout.
 
-Use a fresh development database. Review `borm migrate --directory sql --dry-run` and apply with `borm migrate --directory sql` using the migration owner's `BORM_DB_URL`. Set `HP_DATABASE_URL` separately for a restricted application login. Grant schema usage and read access to hp.projects. Critical also needs SELECT on hp.capabilities, UPDATE on projects, SELECT and INSERT on receipts, and INSERT on audit and outbox. Reserve outbox delivery updates for the dispatcher. Project setup and identity provisioning belong to the application.
+Use a fresh development database. Review `borm migrate --directory sql --dry-run` and apply with `borm migrate --directory sql` using the migration owner's `BORM_DB_URL`. The directory holds four Borm migrations, and `04_enforcement.sql` is the fourth reviewed step; it installs `hp.grants`, the `hp.enforcement` marker and the reserved `semantic` columns. Set `HP_DATABASE_URL` separately for a restricted application login. Grant schema usage and read access to hp.projects. Critical also needs SELECT on hp.capabilities, hp.enforcement and hp.grants, UPDATE on projects, SELECT and INSERT on receipts, and INSERT on audit and outbox. Grant the API role column-level UPDATE on `hp.grants.lock_token` only for locking reads. Only a separate provisioning role may change `enabled`. Reserve outbox delivery updates for the dispatcher. Project setup and identity provisioning belong to the application.
 
-Run `./server` with synthetic data. Health is public on loopback. Critical probes readable project and receipt columns before serving. This does not validate write grants or a running dispatcher.
+Run `./server` with synthetic data. Health is public on loopback. Critical probes readable project and receipt columns before serving. This does not validate write grants, the grant rows a state pair caller needs, or a running dispatcher.
 
 ## Process limits
 

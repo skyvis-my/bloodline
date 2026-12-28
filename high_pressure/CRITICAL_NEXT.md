@@ -4,7 +4,7 @@
 
 The generated starter now binds grants and receipt ownership to matched actions (C7), checks credentials before provider calls (C8), distinguishes transaction phases (C9) and projects bounded responses and observations (C10). C11 covers process-local admission. C13 checks delivery leases and C14 requires migration-owner evidence. The sections below specify the acceptance criteria for changes to these primitives.
 
-**Capability limits** — C8 supports verified claims only. Borm provides transaction locks. A synchronized live ACL still needs an application-owned grant model and enforcement on every receipt read. C12 remains disabled pending a versioned semantic payload mapping. Registration rejects both unsupported modes. The restore route pair is a test fixture. Only archive and status are installed alongside health.
+**Current scope** — [C15–C22](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) add a strictly typed state command and its status route. Both require live grants. Archive retains its original bodyless contract and verified claims policy. Restore remains a fixture. New payload formats and resource mappings need explicit declarations.
 
 ## Copy this brief into an implementation task
 

@@ -11,11 +11,20 @@ import sys
 from pathlib import Path
 
 POLICY_SCHEMA = "bloodline-policy/1"
-CRITICAL_MIGRATIONS = ("01_commands.sql", "02_delivery.sql", "03_capabilities.sql")
+CRITICAL_MIGRATIONS = ("01_commands.sql", "02_delivery.sql", "03_capabilities.sql", "04_enforcement.sql")
 HTTP_METHODS = ("connect", "delete", "get", "head", "options", "patch", "post", "put", "query", "trace")
+TEXT = "text/plain"
+JSON = "application/json"
+RESULT = "Command result"
+UNCERTAIN = "Unavailable or uncertain. Check status with the original key."
+STATE_INPUT = {"type": "object", "required": ["archived"], "additionalProperties": False,
+               "properties": {"archived": {"type": "boolean"}}}
 CRITICAL_OPERATIONS = {
     "archiveProject": {"permission": "project.archive", "operation": "project.archive"},
     "commandStatus": {"permission": "project.receipt.read", "operation": "project.archive"},
+    "setProjectState": {"permission": "project.state.write", "operation": "project.state",
+                        "max-body": 256, "input": STATE_INPUT},
+    "projectStateStatus": {"permission": "project.state.read", "operation": "project.state"},
 }
 COMMAND_PARAMETERS = (("path", "id", 128), ("header", "Idempotency-Key", 128), ("header", "If-Match", 21))
 _SQL_NOISE = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.S)
@@ -25,9 +34,6 @@ _PROCEDURAL = re.compile(
     r"|event\s+trigger|rule|extension|text\s+search)|\blanguage\s+(?:sql|plpgsql|c|perl"
     r"|python\w*)|\$\w*\$|\bdo\b\s*(?:\$|;)|^\s*\\", re.I | re.M)
 _NON_FORWARD = re.compile(r"\bdrop\b|\btruncate\b|\bdelete\s+from\b|\bupdate\s+\w", re.I)
-TEXT = "text/plain"
-RESULT = "Command result"
-UNCERTAIN = "Unavailable or uncertain. Check status with the original key."
 
 
 def body(schema, description):
@@ -40,14 +46,25 @@ def refusal(description):
 
 def command_error(description, label):
     schema = {"type": "object", "const": {"error": label}}
-    return {"description": description, "content": {"application/json": {"schema": schema}}}
+    return {"description": description, "content": {JSON: {"schema": schema}}}
+
+
+def labels_schema(*labels):
+    return ({"type": "string", "enum": list(labels)} if len(labels) > 1
+            else {"type": "string", "const": labels[0]})
 
 
 def outcome(description, *labels):
     """A projected result carries only its bounded labels, never a raw body."""
-    schema = ({"type": "string", "enum": list(labels)} if len(labels) > 1
-              else {"type": "string", "const": labels[0]})
-    return body(schema, description)
+    return body(labels_schema(*labels), description)
+
+
+def projected(description, result):
+    """A bounded result field travels as JSON instead of a bare text label."""
+    return {"description": description,
+            "content": {JSON: {"schema": {"type": "object", "required": ["result"],
+                                          "additionalProperties": False,
+                                          "properties": {"result": result}}}}}
 
 
 RESPONSES = {
@@ -72,6 +89,27 @@ RESPONSES = {
     },
     "commandStatus": {
         "200": outcome(RESULT, "confirmed"),
+        "403": command_error("Denied", "denied"),
+        "409": outcome(RESULT, "conflict"),
+        "413": command_error("Body not permitted", "too_large"),
+        "422": command_error("Invalid request", "invalid"),
+        "429": outcome(RESULT, "rate_limited"),
+        "500": command_error("Internal error", "internal"),
+        "503": outcome(UNCERTAIN, "outcome_unknown", "unavailable"),
+    },
+    "setProjectState": {
+        "200": projected(RESULT, labels_schema("applied", "replayed")),
+        "403": command_error("Denied", "denied"),
+        "409": outcome(RESULT, "conflict"),
+        "412": outcome(RESULT, "stale"),
+        "413": command_error("Body not permitted", "too_large"),
+        "422": command_error("Invalid request", "invalid"),
+        "429": outcome(RESULT, "rate_limited"),
+        "500": command_error("Internal error", "internal"),
+        "503": outcome(UNCERTAIN, "outcome_unknown", "unavailable"),
+    },
+    "projectStateStatus": {
+        "200": projected(RESULT, labels_schema("confirmed")),
         "403": command_error("Denied", "denied"),
         "409": outcome(RESULT, "conflict"),
         "413": command_error("Body not permitted", "too_large"),
@@ -130,7 +168,7 @@ def load(name):
 
 
 def verify_critical_migrations(shipped=Path("sql")):
-    """Exactly three reviewed, forward-only, routine-free Critical migrations in order."""
+    """Exactly four reviewed, forward-only, routine-free Critical migrations in order."""
     shipped = Path(shipped)
     names = sorted(p.name for p in shipped.glob("*.sql"))
     check(names == sorted(CRITICAL_MIGRATIONS), f"Critical ships {names}, not {list(CRITICAL_MIGRATIONS)}")
@@ -143,6 +181,12 @@ def verify_critical_migrations(shipped=Path("sql")):
         reviewed, generated = read(template, f"template {name}"), read(shipped / name, f"shipped {name}")
         check(reviewed == generated, f"{name} drifted from new.sh")
         body = _SQL_NOISE.sub(" ", generated)
+        if name == "04_enforcement.sql":
+            normalized = " ".join(body.lower().split())
+            for table in ("receipts", "audit", "outbox"):
+                check(f"alter table hp.{table} add column semantic text not null default" in normalized,
+                      f"{table} lacks semantic evidence")
+            check("enabled boolean not null default false" in normalized, "grant must default to disabled")
         check(body.strip(), f"{name} declares nothing outside comments")
         for probe, label in ((_PROCEDURAL, "procedural SQL"), (_NON_FORWARD, "non-forward statement")):
             hit = probe.search(body)
@@ -214,6 +258,18 @@ def compare_parameters(where, parameters):
         check(schema == expected, f"{where} {name} validation differs from the reviewed contract")
 
 
+def compare_request_body(where, declared, reviewed):
+    """An accepted payload is one required JSON media type over a strict reviewed schema."""
+    check(isinstance(declared, dict), f"{where} requestBody is a JSON {type(declared).__name__}, not an object")
+    check(field(declared, "required", f"{where} requestBody") is True, f"{where} accepts an absent body")
+    content = field(declared, "content", f"{where} requestBody")
+    check(isinstance(content, dict), f"{where} body content is a JSON {type(content).__name__}, not an object")
+    check(list(content) == [JSON], f"{where} accepts {sorted(content)}, not {[JSON]}")
+    media = field(content, JSON, f"{where} requestBody")
+    check(field(media, "schema", f"{where} {JSON}") == reviewed,
+          f"{where} body schema differs from the reviewed contract")
+
+
 def compare_responses(name, actual):
     expected = RESPONSES[name]
     check(isinstance(actual, dict), f"{name} responses is a JSON {type(actual).__name__}, not an object")
@@ -237,8 +293,14 @@ def compare_operation(route, name, operations, inventory, decisions):
     reviewed = CRITICAL_OPERATIONS.get(name)
     if reviewed is None:
         return
-    check("requestBody" not in operation, f"{where} declares a request body")
-    check(field(operation, "x-bloodline-max-body", where) == 0, f"{where} accepts a body")
+    limit = reviewed.get("max-body", 0)
+    if limit == 0:
+        check("requestBody" not in operation, f"{where} declares a request body")
+        check(field(operation, "x-bloodline-max-body", where) == 0, f"{where} accepts a body")
+    else:
+        check(field(operation, "x-bloodline-max-body", where) == limit,
+              f"{where} accepts {operation['x-bloodline-max-body']!r} bytes, not {limit}")
+        compare_request_body(where, field(operation, "requestBody", where), reviewed["input"])
     check(field(operation, "x-critical-permission", where) == reviewed["permission"],
           f"{where} is granted {operation['x-critical-permission']!r}, not {reviewed['permission']!r}")
     check(field(operation, "x-critical-operation", where) == reviewed["operation"],
@@ -259,6 +321,8 @@ def main(argv):
         check(not Path("roles.sql").exists(), "Critical ships roles.sql")
         expected[("GET", "/projects/{id}/status")] = "commandStatus"
         expected[("POST", "/projects/{id}/archive")] = "archiveProject"
+        expected[("POST", "/projects/{id}/state")] = "setProjectState"
+        expected[("GET", "/projects/{id}/state/status")] = "projectStateStatus"
     else:
         expected[("GET", "/projects/{id}")] = "getProject"
     names = set(expected.values())

@@ -46,6 +46,33 @@ def main():
                 schema["properties"] = {"subject": {"type": "string"}}
             (folder / "openapi.json").write_text(json.dumps(spec))
             verify(folder, case, 1)
+        state_cases = ("state body limit", "state body open", "state archived type",
+                       "state archived optional", "state 200 media type",
+                       "state 200 result open", "state 200 result extra")
+        for case in state_cases:
+            spec = json.loads(Path("openapi.json").read_text())
+            state = spec["paths"]["/projects/{id}/state"]["post"]
+            input_schema = state["requestBody"]["content"]["application/json"]["schema"]
+            result_schema = state["responses"]["200"]["content"]["application/json"]["schema"]
+            if case == "state body limit":
+                state["x-bloodline-max-body"] = 257
+            elif case == "state body open":
+                input_schema["additionalProperties"] = True
+            elif case == "state archived type":
+                input_schema["properties"]["archived"] = {"type": "string"}
+            elif case == "state archived optional":
+                del input_schema["required"]
+            elif case == "state 200 media type":
+                projected = state["responses"]["200"]["content"].pop("application/json")
+                state["responses"]["200"]["content"]["text/plain"] = projected
+            elif case == "state 200 result open":
+                result_schema["properties"]["result"] = {"type": "string"}
+            else:
+                result_schema["additionalProperties"] = True
+            (folder / "openapi.json").write_text(json.dumps(spec))
+            verify(folder, case, 1)
+        shutil.copy("openapi.json", folder)
+        verify(folder, "restored contract", 0)
     print("Critical contract mutations rejected in normal and optimized Python")
 
 

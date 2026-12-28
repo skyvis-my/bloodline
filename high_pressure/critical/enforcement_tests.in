@@ -1,0 +1,199 @@
+namespace critical
+
+priv fn state_post(body: str) -> http.TestReq {
+    http.TestReq.post("/projects/i/state").header("Idempotency-Key","k").header("If-Match","\"1\"")
+        .header("Content-Type","application/json").body_bytes(std.bytes.of_str(body))
+}
+priv fn state_get() -> http.TestReq {
+    http.TestReq.get("/projects/i/state/status").header("Idempotency-Key","k").header("If-Match","\"1\"")
+}
+priv fn grant_rows(enabled: bool) -> sql.Rows {
+    if !enabled { return sql.Rows { columns: ["resource"], items: [] } }
+    sql.Rows { columns: ["resource"], items: [sql.Record { vals: [sql.text("i")] }] }
+}
+priv fn state_saved() -> sql.Rows {
+    sql.Rows { columns: ["resource","expected","semantic"], items: [sql.Record { vals: [sql.text("i"),sql.int(1),sql.text("v1:true")] }] }
+}
+
+test "state payload validation precedes the grant read" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(test_actor)) } {
+        for body in ["{}", "[]", r#"{"archived":"true"}"#, r#"{"archived":true,"tenant":"t"}"#,
+                     r#"{"archived":true,"archived":false}"#, r#"{"archived":true,"archiv\u0065d":false}"#] {
+            assert http.call_req(state_post(body)).status == 422
+        }
+        assert http.call_req(state_post(r#"{"archived":true}"#).header("Content-Type","text/plain")).status == 422
+        let long = ""
+        for _ in 0..256 { long.push(" ") }
+        assert http.call_req(state_post(long)).status == 422
+        long.push(" ")
+        assert http.call_req(state_post(long)).status == 413
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "one semantic key replays whitespace changes and conflicts on changed intent" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(test_actor)) } {
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        let first = http.call_req(state_post(r#"{"archived":true}"#))
+        assert first.status == 200
+        assert first.body_text()? == r#"{"result":"applied"}"#
+        uncacheable(first)
+        for _ in 0..2 {
+            sql.RecorderCtrl.push_rows(grant_rows(true))
+            sql.RecorderCtrl.push_exec(0)
+            sql.RecorderCtrl.push_rows(state_saved())
+        }
+        assert http.call_req(state_post(r#"{ "archived" : true }"#)).body_text()? == r#"{"result":"replayed"}"#
+        assert http.call_req(state_post(r#"{"archived":false}"#)).status == 409
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        assert http.call_req(state_get()).status == 403
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_rows(state_saved())
+        assert http.call_req(state_get()).body_text()? == r#"{"result":"confirmed"}"#
+        let calls = sql.RecorderCtrl.calls()
+        let _ = tx_write_statements(calls, 6)
+        if calls[calls.len()-3] is .TxQuery { params: values, .. } {
+            assert values[3] == sql.text("project.state.read")
+        } else { assert false }
+    }
+}
+
+priv fn state_change() -> Command {
+    Command { tenant: "t", subject: "s", operation: "project.state", resource: "i", expected: 1, key: "k", semantic: "v1:true" }
+}
+
+test "recovery after commit loss rechecks the live grant before looking up a receipt" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_begin(1)
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_commit_err(sql.Error.Connection)
+        sql.RecorderCtrl.push_rollback_ok()
+        sql.RecorderCtrl.push_begin(2)
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        assert CommandStore.apply(state_change()) is .Denied
+        let calls = sql.RecorderCtrl.calls()
+        let _ = tx_write_statements(calls, 4)
+        let reads: u64 = 0
+        for call in calls {
+            if call is .TxQuery { sql: query, params: values, tx_id: tx } {
+                reads += 1
+                assert tx == reads
+                assert query.contains("FOR SHARE") && query.contains("grants")
+                assert values == [sql.text("t"), sql.text("s"), sql.text("i"), sql.text("project.state.write"), sql.bool(true)]
+            }
+        }
+        assert reads == 2
+    }
+}
+
+test "state evidence failure rolls back the versioned change and its reservation" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        for _ in 0..3 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_exec_err(sql.Error.Constraint)
+        assert CommandStore.apply(state_change()) is .Internal
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[calls.len()-1] is .Rollback { .. }
+        for at in [3u64,5,6] {
+            if calls[at] is .TxExec { params: values, .. } {
+                assert values[6] == sql.text("v1:true")
+            } else { assert false }
+        }
+    }
+}
+
+test "startup requires the enforcement marker and a supported locking read" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(probe_rows(3))
+        assert (try { require_enforcement()?; false } catch { sql.Error.MigrationMismatch { .. } => true, _ => ? })
+        sql.RecorderCtrl.push_rows(probe_rows(4))
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        require_enforcement()?
+        let _ = tx_write_statements(sql.RecorderCtrl.calls(), 0)
+    }
+}
+
+test "application declarations select complete pairs and reject duplicate or empty sets" {
+    let only = project_commands(test_actor, [ProjectCommand.SetState])
+    assert only.valid()
+    let rows = only.inventory()
+    assert rows.contains("/projects/{id}/state/status") && !rows.contains("/archive")
+    assert !project_commands(test_actor, [ProjectCommand.Archive, .Archive]).valid()
+    assert !project_commands(test_actor, []).valid()
+    assert !projection_valid(.SetState, [Decision.Applied])
+    assert !projection_valid(.StateStatus, [Decision.Confirmed, .Applied])
+    let swapped = route(.SetState)
+    swapped.grant = Action.StateStatus.permission()
+    assert !supported(swapped)
+    let renamed = route(.StateStatus)
+    renamed.id = "unreviewedStatus"
+    assert !supported(renamed)
+    let state = route(.SetState)
+    state.live_acl = false
+    assert !supported(state)
+    let read = route(.StateStatus)
+    read.body_limit = 256
+    assert !supported(read)
+}
+
+test "the grant read has no fallback outside a locking transaction" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Sqlite) } {
+        let direct = bf_transactions.Scope.conn()
+        let before = sql.RecorderCtrl.call_count()
+        assert (try { let _ = grant_allowed(direct, state_change(), "project.state.write")?; false }
+                catch { sql.Error.Usage => true, _ => ? })
+        let scope = bf_transactions.Scope.at(sql.Dialect.Sqlite, sql.TxScope.In(1u64), .None, bf_transactions.Transport.Direct)
+        assert (try { let _ = grant_allowed(scope, state_change(), "project.state.write")?; false }
+                catch { bf_transactions.Error.Unsupported { what: w, .. } => w == bf_transactions.Unsupported.RowLock, _ => ? })
+        assert sql.RecorderCtrl.call_count() == before
+    }
+}
+
+test "a grant refusal prevents even a duplicate reservation" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        assert CommandStore.apply(state_change()) is .Denied
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 4 && calls[2] is .TxQuery { .. }
+        let _ = tx_write_statements(calls, 0)
+    }
+}
+
+test "semantic comparison uses decoded booleans and rejects unsupported versions" {
+    assert parse_archived(r#"{"archive\u0064":false}"#) == .Some(false)
+    assert parse_archived(r#"{"archived":true}{}"#).is_none()
+    let c = state_change()
+    c.semantic = "v2:false"
+    assert (try { let _ = scoped_project(c)?; false } catch { sql.Error.Usage => true, _ => ? })
+    c.semantic = "v1:false"
+    let change = archive_query(c)?.render_all(.Postgres)?
+    assert change.params == [sql.bool(false), sql.text("t"), sql.text("i"), sql.bool(true), sql.int(1)]
+}
+
+test "state requires one JSON media type and accepts a valid document at the byte limit" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(test_actor)) } {
+        let body = r#"{"archived":true}"#
+        for media in ["text/plain", "application/jsonml", "application/json,application/json"] {
+            let res = http.call_req(http.TestReq.post("/projects/i/state").header("Idempotency-Key","k")
+                .header("If-Match","\"1\"").header("Content-Type",media).body_text(body))
+            assert res.status == 422 && res.body_text()? == r#"{"error":"invalid"}"#
+        }
+        assert http.call_req(http.TestReq.post("/projects/i/state").header("Idempotency-Key","k")
+            .header("If-Match","\"1\"").body_text(body)).status == 422
+        let raw: Vec<u8> = [0x7b, 0xff, 0x7d]
+        assert http.call_req(http.TestReq.post("/projects/i/state").header("Idempotency-Key","k")
+            .header("If-Match","\"1\"").header("Content-Type","application/json").body_bytes(raw.view_of())).status == 422
+        assert http.call_req(state_get().body_text(body)).status == 413
+        assert sql.RecorderCtrl.call_count() == 0
+        let padded = body.clone()
+        for _ in body.len()..256 { padded.push(" ") }
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        assert http.call_req(state_post(padded)).status == 200
+    }
+}

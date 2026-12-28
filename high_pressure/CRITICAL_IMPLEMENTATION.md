@@ -8,20 +8,44 @@ The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use 
 
 | Area | Shipped in the generator | Remaining scope |
 |---|---|---|
-| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](verify_contract.py) | One public command pair and a second pair in tests. |
+| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](verify_contract.py) | Archive and state pairs ship by default. Restore is a fixture. |
 | C2 | [Identity and policy hooks](starter/critical.in) and private resource grants | Application identity verification and issuer mapping. |
 | C3 | [Private coordinator](critical/atomic.in) and [tenant-scoped update](critical/archive.in) | New mutation types and state-dependent ACL policies require reviewed mappings. |
-| C4 | [Bodyless input and closed results](critical/command.in) and no-store tests | Payloads disabled. Applications supply the observer sink. |
+| C4 | [Bodyless input and closed results](critical/command.in) and no-store tests | Only the state write accepts a payload. Applications supply the observer sink. |
 | C5 | [Shared admission](critical/admission.in), separate quota lanes and cooperative budget | External deadline enforcement and fleet-wide limits. |
 | C6 | [Borm delivery](critical/delivery.in), generation fencing and quarantine | Destination implementation, worker scheduling, retention and operational qualification. |
 | C7 | [Matched actions](critical/registry.in) bind exact grants, receipt namespaces and status lanes | Review each new resource mapping and operation pair. |
-| C8 | [Credential checks and issuer scoping](critical/command.in) before command preparation | Applications verify identities and evaluate claims. Live ACL declarations refuse registration. |
+| C8 | [Credential checks and issuer scoping](critical/command.in) before command preparation | Applications verify identities and evaluate claims. State also requires live grants. |
 | C9 | [Transaction phase checks](critical/atomic.in) and one fresh read after an uncertain commit | Qualify connection failures against the deployment. |
 | C10 | [Closed decisions and observer](critical/outcome.in), [wire schemas](starter/critical_contract.in) and [negative checks](verify_contract_tests.py) | Keep the expected contract independent. |
 | C11 | [Tenant and principal quotas](critical/admission.in), separate probes and reserved status capacity | Process scope only. |
-| C12 | Bodyless descriptors only | Define versioned input equivalence before enabling payloads. |
+| C12 | Bodyless archive and versioned state payload | Review new input formats separately. |
 | C13 | [Lease-aware publication](critical/delivery.in) with a bounded timeout | Publisher must enforce the timeout and consumers must deduplicate. |
-| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all three migrations. Verify runtime grants separately. |
+| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all four migrations. Verify runtime grants separately. |
+
+## C15–C22 implementation
+
+The generated [application](starter/critical.in) selects reviewed pairs with `critical.project_commands(verify, [critical.ProjectCommand.Archive, .SetState])`. Use just `[critical.ProjectCommand.SetState]` if every mutation needs a stored grant. Update the independent expected route inventory when intentionally changing the generated default.
+
+| Primitive | Enforcement | Regression check |
+|---|---|---|
+| C15 Command declarations | [Pair registry](critical/registry.in) derives submit and status bindings from one declaration. | Empty and duplicate selections fail registration. |
+| C16 Scoped persistence | [ScopedProject](critical/archive.in) binds tenant, project, prior state and version to a Borm update. | Both boolean targets and their opposite-state predicates are checked. |
+| C17 Live policy | [Grant guard](critical/enforcement.in) takes a shared Borm lock inside the transaction. | Missing permission stops the reservation. Recovery checks permission before disclosure. |
+| C18 Typed input | [Adapter](critical/command.in) accepts one JSON boolean member and applies the per-route byte limit. | Unknown, duplicate, malformed and oversized input stops before persistence. |
+| C19 Semantic replay | [Records](critical/records.in) store a versioned descriptor with the receipt, audit and outbox. | Equivalent JSON replays. Changed intent returns 409. |
+| C20 Atomic execution | [Private coordinator](critical/atomic.in) owns the Borm scope and all four writes. | Failed evidence rolls back. A consumer compilation probe rejects private symbols. |
+| C21 Response projection | [Success enum](critical/command.in) permits only applied, replayed and confirmed results on their declared actions. | Exact public bodies and closed response schemas exclude storage fields. |
+| C22 Startup and contract checks | [Startup](starter/critical.in) validates the mount, both version markers and a locking probe. [Contract gate](verify_contract.py) checks the generated surface. | An incompatible marker or unsupported lock fails. Mutated contracts fail under optimized Python too. |
+
+### Adding a command
+
+1. Define a pair in the registry. Choose distinct action permissions, stable operation identity, input contract and result projection. Include both actions in binding and registration checks.
+2. Add a private scoped mapping that derives the tenant from verified claims. Use typed Borm builders. Keep transaction creation, grant checks and evidence writes in the coordinator.
+3. Version every field affecting replay. Preserve earlier receipt meanings and add forward migrations for new evidence. Keep secrets out of descriptors.
+4. Extend the OpenAPI projection and independent Python fixtures. Add a permitted control, a denial with zero mutations and a recovery test to [the enforcement suite](critical/enforcement_tests.in). Run `sh high_pressure/verify.sh --borm`.
+
+These mappings cover the generated project resource. Arbitrary application models require their own reviewed declarations. Recorder checks establish ordering and bindings. Verify concurrency, revocation timing and migration privileges against the target backend before deployment.
 
 ## Agent handoff
 
