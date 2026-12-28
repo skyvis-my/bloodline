@@ -1,0 +1,91 @@
+namespace market
+
+// Each workflow runs inside the request transaction. Lock the cart before reading its lines.
+priv fn price(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let details = market.checkout.parse(body) ?? fail market.db.Error.Invalid
+    let lock = db.query("""
+        SELECT completed::text FROM market.carts WHERE tenant=$1 AND subject=$2 AND id=$3 FOR UPDATE
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id)], 0, .None)?
+    if market.db.row(lock)? != "false" { fail market.db.Error.Conflict }
+    let rows = db.query("""
+        SELECT sum(p.unit_price*l.quantity)::text FROM market.lines l
+        JOIN market.products p ON p.tenant=l.tenant AND p.id=l.product_id
+        WHERE l.tenant=$1 AND l.cart_id=$2 HAVING count(*)>0
+        """, [pg.Param.text(actor.tenant), pg.Param.text(id)], 0, .None)?
+    if rows.rows.is_empty() { fail market.db.Error.Invalid }
+    let amount = market.db.number(rows)?
+    let discount = store.discount
+    let saving = discount(details.coupon, amount) ?? fail market.db.Error.Invalid
+    if saving > amount { fail market.db.Error.Invalid }
+    let fee = market.shipping.quote(store.delivery, details.country, amount-saving) ?? fail market.db.Error.Invalid
+    let quote = market.pricing.quote(amount, saving, fee, store.tax_bps) ?? fail market.db.Error.Invalid
+    let raw = std.text.from_utf8_slice(body) ?? fail market.db.Error.Invalid
+    let _ = db.exec("""
+        UPDATE market.carts SET version=version+1, details=$4::jsonb,
+          quote=$5::jsonb || jsonb_build_object('currency',$6::text,'delivery',$7::text)
+        WHERE tenant=$1 AND subject=$2 AND id=$3
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id),
+              pg.Param.text(raw), pg.Param.text(std.json.encode(quote)), pg.Param.text(store.currency),
+              pg.Param.text(store.delivery.id)], 0, .None)?
+    market.carts.get(mut db, actor, id)?
+}
+
+priv fn evidence(mut db: pg.Conn, actor: market.identity.Actor, id: str, kind: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    market.audit.record(mut db, actor, id, kind)?
+    market.events.emit(mut db, actor.tenant, id, kind)?
+}
+
+priv fn complete(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let key = market.headers.single(req, "Idempotency-Key") ?? fail market.db.Error.Invalid
+    if !market.keys.valid(key) { fail market.db.Error.Invalid }
+    let tag = market.headers.single(req, "If-Match") ?? fail market.db.Error.Invalid
+    let version = market.headers.version(tag) ?? fail market.db.Error.Invalid
+    let read = req.method() == .Get
+    if !market.receipts.claim(mut db, actor, id, key, version, read)? {
+        return if read { r#"{"decision":"confirmed"}"# } else { r#"{"decision":"replayed"}"# }
+    }
+    let cart = db.query("""
+        SELECT quote->>'total' FROM market.carts WHERE tenant=$1 AND subject=$2 AND id=$3
+        AND version=$4 AND NOT completed AND quote->>'currency'=$5 FOR UPDATE
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id),
+              pg.Param.text("$version"), pg.Param.text(store.currency)], 0, .None)?
+    if cart.rows.is_empty() { fail market.db.Error.Stale }
+    let amount = market.db.number(cart)?
+    market.reserve.stock(mut db, actor.tenant, id, false)?
+    let decide = store.payment
+    let payment = decide(market.payment.Request { tenant: actor.tenant.clone(), subject: actor.subject.clone(),
+        cart_id: id.clone(), currency: store.currency.clone(), amount, version })
+    if payment is .Declined { fail market.db.Error.Conflict }
+    let inserted = db.exec("""
+        INSERT INTO market.orders(tenant,id,subject,quote,details,payment,currency,items)
+        SELECT c.tenant,c.id,c.subject,c.quote,c.details,$4,$5,
+          (SELECT jsonb_agg(jsonb_build_object('product_id',p.id,'title',p.title,
+             'quantity',l.quantity,'unit_price',p.unit_price) ORDER BY p.id)
+           FROM market.lines l JOIN market.products p ON p.tenant=l.tenant AND p.id=l.product_id
+           WHERE l.tenant=c.tenant AND l.cart_id=c.id)
+        FROM market.carts c WHERE c.tenant=$1 AND c.subject=$2 AND c.id=$3
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id),
+              pg.Param.text(market.payment.label(payment)), pg.Param.text(store.currency)], 0, .None)?
+    if inserted != 1 { fail market.db.Error.Unavailable }
+    let _ = db.exec("""
+        UPDATE market.carts SET completed=true, version=version+1 WHERE tenant=$1 AND subject=$2 AND id=$3
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id)], 0, .None)?
+    evidence(mut db, actor, id, "order.placed")?
+    r#"{"decision":"applied"}"#
+}
+
+priv fn fulfill(mut db: pg.Conn, actor: market.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let next = market.fulfillment.parse(body) ?? fail market.db.Error.Invalid
+    let locked = db.query("SELECT status FROM market.orders WHERE tenant=$1 AND id=$2 FOR UPDATE",
+        [pg.Param.text(actor.tenant), pg.Param.text(id)], 0, .None)?
+    if !market.fulfillment.allows(market.db.row(locked)?, next) { fail market.db.Error.Conflict }
+    if next == "cancelled" { market.reserve.stock(mut db, actor.tenant, id, true)? }
+    let _ = db.exec("UPDATE market.orders SET status=$3 WHERE tenant=$1 AND id=$2",
+        [pg.Param.text(actor.tenant), pg.Param.text(id), pg.Param.text(next)], 0, .None)?
+    evidence(mut db, actor, id, "order.$next")?
+    market.orders.get(mut db, actor, id)?
+}

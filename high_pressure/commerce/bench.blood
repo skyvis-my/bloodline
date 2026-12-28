@@ -1,0 +1,135 @@
+namespace commerce.bench
+
+priv const WARMUPS: u64 = 2
+priv const SAMPLES: u64 = 15
+priv const STEPS: [str; 7] = ["products", "create_cart", "add_line_item", "guest_shipping_payment", "complete", "replay", "status"]
+
+@derive(Copy)
+priv struct Timing { steps_ns: [u64; 7], total_ns: u64 }
+
+@derive(std.Json, Copy)
+priv struct Percentiles { p50_ms: f64, p95_ms: f64 }
+
+@derive(std.Json)
+priv struct Report {
+    base_url: str
+    warmups: u64
+    samples: u64
+    flow: Percentiles
+    steps: Map<str, Percentiles>
+    samples_ms: Vec<f64>
+}
+
+priv struct BenchError { detail: str }
+
+priv fn preview(body: [u8]) -> str {
+    std.text.from_utf8_lossy(body[0..std.num.min(body.len, 200)])
+}
+
+priv fn request(base: str, method: http.Method, path: str, payload: str, headers: Map<str, str>) -> (http.ClientResponse, u64)
+    needs { http.Client, std.sys.Clock } fails { BenchError, commerce.client.TransportError } {
+    let begin = std.sys.Clock.now()
+    let reply = commerce.client.request(base, method, path, payload, headers, false, 60_000)?
+    let elapsed = std.sys.Clock.now() - begin
+    if reply.status != 200 {
+        let verb = if method == .Get { "GET" } else { "POST" }
+        fail BenchError { detail: "$verb $path returned ${reply.status}: ${preview(reply.bytes())}" }
+    }
+    (move reply, elapsed)
+}
+
+priv fn cart_field(reply: http.ClientResponse, key: str) -> std.json.Value fails { BenchError } {
+    let value = std.json.Value.parse_bytes(reply.bytes()) ?? .Null
+    let field = commerce.client.field(commerce.client.field(value, "cart"), key)
+    if field.is_null() { fail BenchError { detail: "malformed cart response: ${preview(reply.bytes())}" } }
+    field
+}
+
+priv fn flow(base: str) -> Timing needs { http.Client, std.sys.Random, std.sys.Clock } fails { BenchError, std.os.Errno, commerce.client.TransportError } {
+    let none: Map<str, str> = Map.new()
+    let (_, products) = request(base, .Get, "/store/products", "", none)?
+    let (created, create_cart) = request(base, .Post, "/store/carts", "", none)?
+    let .Some(id) = cart_field(created, "id")?.as_str() else {
+        fail BenchError { detail: "cart ID is not a string" }
+    }
+    let (_, add_line_item) = request(base, .Post, "/store/carts/$id/line-items",
+        r#"{"product_id":"tea","quantity":1}"#, none)?
+    let steps: Vec<commerce.client.Step> = []
+    let begin = std.sys.Clock.now()
+    let version = commerce.client.prepare(base, mut steps, id)?
+    let preparation = std.sys.Clock.now() - begin
+    let guarded = commerce.client.guarded_headers(std.Uuid.v4()?.text(), version)
+    let path = "/store/carts/$id/complete"
+    let (_, complete) = request(base, .Post, path, "", guarded)?
+    let (_, replay) = request(base, .Post, path, "", guarded)?
+    let (_, status) = request(base, .Get, "$path/status", "", guarded)?
+    let steps_ns = [products, create_cart, add_line_item, preparation, complete, replay, status]
+    let total_ns = 0u64
+    for duration in steps_ns { total_ns += duration }
+    Timing { steps_ns, total_ns }
+}
+
+priv fn ms(ns: u64) -> f64 {
+    let micros = ns / 1000
+    let remainder = ns % 1000
+    let rounded = if remainder > 500 || (remainder == 500 && micros % 2 == 1) { micros + 1 } else { micros }
+    rounded.to_f64() / 1000.0
+}
+
+priv fn percentiles(move ordered: Vec<u64>) -> Percentiles {
+    ordered.sort()
+    Percentiles { p50_ms: ms(ordered[(ordered.len() * 50 + 99) / 100 - 1]),
+        p95_ms: ms(ordered[(ordered.len() * 95 + 99) / 100 - 1]) }
+}
+
+priv fn benchmark(raw: str, base: str) -> Report needs { http.Client, std.sys.Random, std.sys.Clock }
+    fails { BenchError, std.os.Errno, commerce.client.TransportError } {
+    let runs: Vec<Timing> = []
+    let totals: Vec<u64> = []
+    let samples_ms: Vec<f64> = []
+    for _ in 0..WARMUPS { let _ = flow(base)? }
+    for _ in 0..SAMPLES {
+        let run = flow(base)?
+        totals.push(run.total_ns)
+        samples_ms.push(ms(run.total_ns))
+        runs.push(move run)
+    }
+    let steps: Map<str, Percentiles> = Map.new()
+    for index in 0..7 {
+        let durations: Vec<u64> = []
+        for run in runs { durations.push(run.steps_ns[index]) }
+        steps.insert(STEPS[index].clone(), percentiles(move durations))
+    }
+    Report { base_url: raw.clone(), warmups: WARMUPS, samples: SAMPLES, flow: percentiles(move totals), steps, samples_ms }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { commerce.client.Host, http.Client.Reactor(commerce.client.TRANSPORT) } {
+        let args = std.os.args()
+        if args.len() != 1 || (try http.parse_url(args[0])).is_err() {
+            std.sys.Stdio.eprintln("usage: commerce.bench.main http://127.0.0.1:18526")
+            return 1
+        }
+        let report = benchmark(args[0], commerce.client.base_url(args[0])) catch {
+            BenchError { detail } => {
+                std.sys.Stdio.eprintln(detail)
+                return 1
+            }
+            commerce.client.TransportError { detail } => {
+                std.sys.Stdio.eprintln(detail)
+                return 1
+            }
+            _ => ?,
+        }
+        std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+        0
+    }
+}
+
+test "nearest rank p95 includes the slowest of fifteen flows" {
+    let samples: Vec<u64> = []
+    for sample in 1..=15 { samples.push(sample * 1_000_000) }
+    let result = percentiles(move samples)
+    assert result.p50_ms == 8.0
+    assert result.p95_ms == 15.0
+}

@@ -1,0 +1,140 @@
+namespace market.pricing
+
+// A quote is the set of amounts a checkout has to agree with the buyer about before it takes money: what
+// the lines cost, what came off, what tax adds, what delivery costs, and what the card is charged. The
+// arithmetic lives in `market.money` and `market.tax`; this namespace only fixes the order they run in,
+// because a total assembled any other way is a different number. Tax on the gross rather than the net, or
+// shipping inside the taxable base, each pass a spot check and fail an audit.
+//
+// Amounts are u64 in the minor unit the storefront quotes in, so the only rounding here is the basis-point
+// division `market.tax.calculate` performs, and the ceiling on a rate is that namespace's to define rather
+// than one invented on top of it. Nothing traps on a cart it cannot price: `quote` answers `.None`. That
+// matters because `+ - *` are checked in every build mode, so an unguarded `subtotal - discount` would bring
+// the process down on buyer input, which is ordinary traffic.
+
+/// The priced result, in the minor unit. Each component is carried alongside the total so a client can show
+/// the buyer what the total is made of instead of asking them to trust one number.
+@derive(std.Json)
+pub struct Quote {
+    /// Sum of the line items, before any discount.
+    pub subtotal: u64,
+    /// Removed from the subtotal. Never larger than it, which is what makes the net subtractable.
+    pub discount: u64,
+    /// Tax on the discounted net.
+    pub tax: u64,
+    /// Delivery charge, added after tax so an untaxed shipment stays untaxed.
+    pub shipping: u64,
+    /// What the buyer pays.
+    pub total: u64,
+}
+
+/// Price a cart at `tax_bps` basis points on the discounted net, with `shipping` added afterwards.
+///
+/// `market.money.total` receives the gross `subtotal` rather than the net: it takes the discount itself, so
+/// the deduction is checked for overflow in one place instead of being re-derived here.
+///
+/// `.None` is the whole refusal surface: a discount the subtotal cannot cover, a rate the tax engine will
+/// not apply, or a total that does not fit u64. The components of a `.Some` answer add up to its `total` by
+/// construction, since none of them is computed a second time.
+pub fn quote(subtotal: u64, discount: u64, shipping: u64, tax_bps: u64) -> Option<Quote> {
+    if discount > subtotal { return .None }
+    let net = subtotal - discount
+    let tax = market.tax.calculate(net, tax_bps)?
+    let total = market.money.total(subtotal, discount, shipping, tax)?
+    .Some(Quote { subtotal: subtotal, discount: discount, tax: tax, shipping: shipping, total: total })
+}
+
+test "tax applies to the discounted net and shipping joins after it" {
+    let .Some(q) = quote(100_000, 20_000, 5_000, 1_000) else {
+        assert false
+        return
+    }
+    assert q.subtotal == 100_000
+    assert q.discount == 20_000
+    assert q.tax == 8_000
+    assert q.shipping == 5_000
+    assert q.total == 93_000
+}
+
+/// The zero cases are the ones a caller assembles by hand, so the echo has to be exact: an untouched cart
+/// returns its own subtotal and every other component reads zero rather than being absent.
+test "no discount, no rate and no shipping returns the subtotal alone" {
+    let .Some(q) = quote(2_500, 0, 0, 0) else {
+        assert false
+        return
+    }
+    assert q.tax == 0
+    assert q.shipping == 0
+    assert q.total == 2_500
+}
+
+/// A cart paid entirely by discount still owes delivery. Refusing to ship for free is a business rule that
+/// survives here precisely because the tax base goes to zero while the shipping line does not.
+test "a discount that covers the subtotal still carries shipping" {
+    let .Some(q) = quote(5_000, 5_000, 1_000, 800) else {
+        assert false
+        return
+    }
+    assert q.tax == 0
+    assert q.total == 1_000
+}
+
+/// The underflow guard is the load-bearing line in the module. An over-discounted cart is a data-entry
+/// mistake, so it has to be refused before the subtraction reaches checked arithmetic, not caught after it.
+/// The cases either side of it are pinned at the ceiling, where a wrap would be silent: one unit short of a
+/// full discount is a payable order, and one unit over is not.
+test "a discount the subtotal cannot cover is refused instead of wrapping" {
+    assert quote(1_000, 1_001, 0, 0).is_none()
+    assert quote(0, 1, 0, 0).is_none()
+    let .Some(one) = quote(std.u64.MAX, std.u64.MAX - 1, 0, 0) else {
+        assert false
+        return
+    }
+    assert one.subtotal == std.u64.MAX
+    assert one.discount == std.u64.MAX - 1
+    assert one.shipping == 0
+    assert one.tax == 0
+    assert one.total == 1
+    let .Some(cleared) = quote(std.u64.MAX, std.u64.MAX, 0, 0) else {
+        assert false
+        return
+    }
+    assert cleared.tax == 0
+    assert cleared.total == 0
+}
+
+/// A rate the tax engine cannot apply propagates as a refusal rather than a partial quote. Ten thousand
+/// basis points on the widest u64 cannot be represented in u64 at all, so any correct `calculate` answers
+/// `.None` and there is no total to report.
+test "a tax the engine refuses is the whole answer" {
+    assert quote(std.u64.MAX, 0, 0, 10_000).is_none()
+}
+
+/// The total is assembled elsewhere, so its overflow is that namespace's to detect and this one's to pass
+/// up. A zero rate isolates the failure: the tax step cannot be what refused.
+test "a total that does not fit u64 refuses the quote" {
+    assert quote(std.u64.MAX, 0, 1, 0).is_none()
+    let .Some(q) = quote(std.u64.MAX - 1, 0, 1, 0) else {
+        assert false
+        return
+    }
+    assert q.total == std.u64.MAX
+}
+
+/// The derived codec is the contract a client parses, so it is tested from both ends: every amount keeps its
+/// declared name, and a round trip preserves all five rather than just the total a buyer sees.
+test "every amount survives the json round trip" {
+    let q = Quote { subtotal: 90_000, discount: 10_000, tax: 7_200, shipping: 5_000, total: 92_200 }
+    let raw = std.json.encode(q)
+    assert raw.contains("\"subtotal\"")
+    assert raw.contains("\"discount\"")
+    assert raw.contains("\"tax\"")
+    assert raw.contains("\"shipping\"")
+    assert raw.contains("\"total\"")
+    let back = std.json.decode<Quote>(raw)?
+    assert back.subtotal == 90_000
+    assert back.discount == 10_000
+    assert back.tax == 7_200
+    assert back.shipping == 5_000
+    assert back.total == 92_200
+}

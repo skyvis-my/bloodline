@@ -1,6 +1,6 @@
 # Security and observability defaults
 
-Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination or durable audit store. The optional [process-local quota](sample/quota.blood) requires an application-verified subject. The optional [session guard](FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
+Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination or durable audit store. The optional [process-local quota](sample/quota.blood) requires an application-verified subject. The optional [session guard](guides/FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
 
 See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
 
@@ -13,7 +13,7 @@ The default sample rejects every order request. The benchmark and test programs 
 ## Bound inputs and responses
 
 - A feature starts at 65,536 body bytes. `limit_body` overrides the limit, including zero. Registration passes it to the HTTP router and dispatch checks buffered bytes before invoking callbacks. The underlying server may apply a lower global limit. Apply transport limits at the edge as well.
-- Attach a [contract](DEVELOPMENT.md) to validate closed object shapes, parameters and the final successful JSON reply. With the standalone JSON helper alone, extra keys follow the decoder. Only bind explicitly declared fields. The default fault mapper returns stable error codes with no submitted values.
+- Attach a [contract](guides/DEVELOPMENT.md) to validate closed object shapes, parameters and the final successful JSON reply. With the standalone JSON helper alone, extra keys follow the decoder. Only bind explicitly declared fields. The default fault mapper returns stable error codes with no submitted values.
 - The dispatcher finalizes nosniff after hooks, and no-store for protected routes and errors. A live 65,537-byte request produced a transport-level 413 before application dispatch, without the application headers or access event. Configure the edge for those rejections. A shared proxy must respect cache policy.
 
 ## Access logs and traces
@@ -33,7 +33,7 @@ The wrapper writes a JSON event per application request to stderr. Its allowlist
 
 By default, each request starts a fresh trace. Only enable trust_parent behind a trusted component that sanitizes inbound trace context. A valid W3C traceparent then supplies the trace and remote parent IDs. Invalid input starts a new trace. Local sampling ignores inbound flags. No baggage or tracestate is forwarded.
 
-When enabled, stdout carries newline-delimited OTLP/JSON ExportTraceServiceRequest objects containing HTTP server spans. Reserve stdout for those records. The default sampling rate is approximately 1% with all 5xx responses retained. Use 0 for server errors only or 100 for every request. Sampling does not reduce access logging. The wrapper measures application handling only. It does not send network requests, batch, retry, manage an OpenTelemetry Collector or propagate context into downstream calls. For explicit trusted downstream requests and operator-only metrics, see the [development guide](DEVELOPMENT.md#observe-requests). Pipe stdout to the optional [local Collector forwarder](tools/OTEL.md) for bounded batches and drop reporting. Use backpressure controls, restricted log access and retention limits suitable for the deployment.
+When enabled, stdout carries newline-delimited OTLP/JSON ExportTraceServiceRequest objects containing HTTP server spans. Reserve stdout for those records. The default sampling rate is approximately 1% with all 5xx responses retained. Use 0 for server errors only or 100 for every request. Sampling does not reduce access logging. The wrapper measures application handling only. It does not send network requests, batch, retry, manage an OpenTelemetry Collector or propagate context into downstream calls. For explicit trusted downstream requests and operator-only metrics, see the [development guide](guides/DEVELOPMENT.md#observe-requests). Pipe stdout to the optional [local Collector forwarder](tools/OTEL.md) for bounded batches and drop reporting. Use backpressure controls, restricted log access and retention limits suitable for the deployment.
 
 [OWASP REST guidance](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html), [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html), [W3C Trace Context](https://www.w3.org/TR/trace-context/), [OTLP encoding](https://opentelemetry.io/docs/specs/otlp/) and [HTTP span conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/) informed these choices.
 
@@ -49,7 +49,7 @@ Pair disables public documentation by default. Passing true as the third argumen
 
 ## Uploads and browser sessions
 
-See [file handling and sessions](FILES.md) for the multipart subset, private storage requirements, streaming listener limits, signed cookie policy, CSRF checks and revocation responsibilities.
+See [file handling and sessions](guides/FILES.md) for the multipart subset, private storage requirements, streaming listener limits, signed cookie policy, CSRF checks and revocation responsibilities.
 
 
 ## Explicit policies

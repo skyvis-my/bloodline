@@ -34,7 +34,7 @@ blood run bench/dx/features/edits.blood -- /tmp/bloodline-resident-edits --resid
 blood run bench/dx/features/edits.blood -- /tmp/bloodline-logic-edits --logic
 ```
 
-The macOS resident run uses the [resident demo](../../../DX_WORKFLOWS.md#reload-a-handler-in-a-resident-process) and the same five GET computations. Each timed interval includes compiling, publishing and loading the library, waiting for the changed response and checking all 19 cases. Outside the timer, the harness uses `lsof` to verify the listener PID is unchanged and checks OpenAPI. Run `sh tests/resident_reload.sh` separately for failed builds, recovery and host invalidation.
+The macOS resident run uses the [resident demo](../../../guides/DX_WORKFLOWS.md#reload-a-handler-in-a-resident-process) and the same five GET computations. Each timed interval includes compiling, publishing and loading the library, waiting for the changed response and checking all 19 cases. Outside the timer, the harness uses `lsof` to verify the listener PID is unchanged and checks OpenAPI. Run `sh tests/resident_reload.sh` separately for failed builds, recovery and host invalidation.
 
 The `--logic` lane uses the same timer, expressions, listener and checks with only the typed lookup in a separate Blood workspace. The host owns HTTP and serialization. Run `sh tests/resident_reload.sh --logic` for recovery and invalidation.
 

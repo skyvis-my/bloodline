@@ -1,0 +1,131 @@
+namespace commerce.race
+
+@derive(std.Json)
+priv struct CartPair {
+    first: str
+    first_version: std.json.Value
+    second: str
+    second_version: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Attempt {
+    attempt: u64
+    status: u16
+    idempotency_key: str
+    if_match: str
+    response: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Orders {
+    applied_id: str
+    applied_status: u16
+    refused_id: str
+    refused_status: u16
+}
+
+@derive(std.Json)
+priv struct Report {
+    base: str
+    attempts: Vec<Attempt> = []
+    steps: Vec<commerce.client.Step> = []
+    @std.Json(omit_empty)
+    cart: Option<CartPair> = .None
+    @std.Json(omit_empty)
+    orders: Option<Orders> = .None
+    ok: bool = false
+    @std.Json(omit_empty)
+    error: Option<str> = .None
+}
+
+priv fn open_cart(base: str, mut steps: Vec<commerce.client.Step>, name: str, headers: Map<str, str>)
+    -> Option<(str, std.json.Value)> needs { http.Client } fails { commerce.client.TransportError } {
+    let creation = commerce.client.go(base, mut steps, "create $name", .Post, "/store/carts", "", headers)?
+    let created = commerce.client.unwrap(creation.response, "cart")
+    let .Some(id) = commerce.client.field(created, "id").as_str() else { return .None }
+    if creation.status != 200 || commerce.client.field(created, "version").is_null() { return .None }
+    let priced = commerce.client.go(base, mut steps, "price $name", .Post, "/store/carts/$id/line-items",
+        r#"{"product_id":"mug","quantity":1}"#, headers)?
+    let version = commerce.client.field(commerce.client.unwrap(priced.response, "cart"), "version")
+    if priced.status != 200 || version.is_null() { return .None }
+    let ready = commerce.client.prepare(base, mut steps, id)?
+    .Some((move id, move ready))
+}
+
+priv fn race(mut report: Report) -> Option<str> needs { http.Client, std.sys.Random }
+    fails { commerce.client.TransportError, std.os.Errno } {
+    let none: Map<str, str> = Map.new()
+    let .Some((first_id, first_version)) = open_cart(report.base, mut report.steps, "first cart", none)? else {
+        return .Some("the first cart could not be created and priced")
+    }
+    let .Some((second_id, second_version)) = open_cart(report.base, mut report.steps, "second cart", none)? else {
+        return .Some("the second cart could not be created and priced")
+    }
+    let ids = [first_id.clone(), second_id.clone()]
+    report.cart = .Some(CartPair { first: first_id.clone(), first_version: first_version.clone(),
+        second: second_id.clone(), second_version: second_version.clone() })
+    let keys = [std.Uuid.v4()?.text(), std.Uuid.v4()?.text()]
+    let headers = [commerce.client.guarded_headers(keys[0], first_version), commerce.client.guarded_headers(keys[1], second_version)]
+    let requests = [
+        commerce.client.make_request(report.base, .Post, "/store/carts/$first_id/complete", "", headers[0], true, 10_000)?,
+        commerce.client.make_request(report.base, .Post, "/store/carts/$second_id/complete", "", headers[1], true, 10_000)?,
+    ]
+    let replies = http.Client.execute_all(requests, 2)
+    for slot in 0..2 {
+        let (status, payload) = match replies[slot] {
+            .Ok(reply) => (reply.status, commerce.client.decode(reply)),
+            .Err(err) => (0u16, std.json.Value.Str { value: err.describe() }),
+        }
+        report.attempts.push(Attempt { attempt: slot, status, idempotency_key: keys[slot].clone(),
+            if_match: headers[slot].get("If-Match") ?? "", response: move payload })
+    }
+    let first = report.attempts[0].status
+    let second = report.attempts[1].status
+    let (applied, refused) = if first == 200 { (0u64, 1u64) } else { (1u64, 0u64) }
+    if report.attempts[applied].status != 200 || report.attempts[refused].status != 412 {
+        return .Some("expected one 200 and one 412, received $first and $second")
+    }
+    if commerce.client.field(report.attempts[applied].response, "decision").as_str() != .Some("applied")
+        || commerce.client.field(report.attempts[refused].response, "decision").as_str() != .Some("stale") {
+        return .Some("expected one applied and one stale decision")
+    }
+    let winner = ids[applied]
+    let ghost = ids[refused]
+    let read = commerce.client.go(report.base, mut report.steps, "read applied order", .Get, "/store/orders/$winner", "", none)?
+    let missing = commerce.client.go(report.base, mut report.steps, "read refused order", .Get, "/store/orders/$ghost", "", none)?
+    report.orders = .Some(Orders { applied_id: winner.clone(), applied_status: read.status,
+        refused_id: ghost.clone(), refused_status: missing.status })
+    if read.status != 200 || commerce.client.order_id(commerce.client.unwrap(read.response, "order")) != .Some(winner.clone()) {
+        return .Some("order $winner from the applied completion did not read back as 200")
+    }
+    if missing.status != 404 { return .Some("order $ghost from the refused completion reads back as ${missing.status}") }
+    let products = commerce.client.go(report.base, mut report.steps, "read stock", .Get, "/store/products", "", none)?
+    if products.status != 200 { return .Some("product list did not return 200") }
+    let catalog = commerce.client.field(products.response, "products")
+    for index in 0..catalog.len() {
+        let product = catalog.at(index) ?? .Null
+        if commerce.client.field(product, "id").as_str() == .Some("mug")
+            && commerce.client.field(product, "stock").as_u64() == .Some(0) { return .None }
+    }
+    .Some("mug stock did not reach zero")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { commerce.client.Host, http.Client.Reactor(commerce.client.TRANSPORT) } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: commerce.race.main <base-url>")
+            return 1
+        }
+        let base = commerce.client.base_url(args[0])
+        let report = Report { base: base.clone() }
+        report.error = race(mut report) catch {
+            commerce.client.TransportError { detail } => .Some("cannot reach $base: $detail"),
+            _ => ?,
+        }
+        report.ok = report.error.is_none()
+        std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+        if report.ok { 0 } else { 1 }
+    }
+}

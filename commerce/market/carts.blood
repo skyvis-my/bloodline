@@ -1,0 +1,51 @@
+namespace market.carts
+
+// Cart reads through Postgres, scoped to one actor. A cart belongs to the subject that opened it inside a
+// tenant, and both halves of that scope are predicates rather than filters: a cart under another subject
+// reads back the same way an absent one does, so the store never confirms that an id exists somewhere else.
+// [[quote]] is stored, not computed here — this module reports what the cart currently holds.
+
+/// The cart `id` as the actor sees it: version, completion flag, lines and the stored quote. An empty cart
+/// returns an empty `items` array rather than an absent one, so a reader never has to tell "nothing added
+/// yet" apart from "nothing to show", and a cart that was never quoted carries a JSON null.
+///
+/// The cart row is locked before the aggregate is built. Without that, lines and version could be read from
+/// either side of a concurrent edit and the payload would describe a cart that never existed at any one
+/// instant.
+pub fn get(mut db: pg.Conn, actor: market.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let tenant = pg.Param.text(actor.tenant)
+    let subject = pg.Param.text(actor.subject)
+    let cart = pg.Param.text(id)
+    let lock = db.query("""
+        SELECT 1 FROM market.carts WHERE tenant = $1 AND subject = $2 AND id = $3 FOR SHARE
+        """, [tenant.clone(), subject.clone(), cart.clone()], 0, .None)?
+    if lock.rows.is_empty() { fail .Missing }
+    let result = db.query("""
+        SELECT json_build_object('cart', json_build_object(
+            'id', c.id, 'version', c.version, 'completed', c.completed,
+            'items', (SELECT COALESCE(json_agg(i ORDER BY i.product_id), '[]'::json)
+                FROM (SELECT l.product_id, l.quantity, p.title, p.unit_price
+                      FROM market.lines l JOIN market.products p ON p.tenant = l.tenant AND p.id = l.product_id
+                      WHERE l.tenant = c.tenant AND l.cart_id = c.id) i),
+            'quote', c.quote))
+        FROM market.carts c WHERE c.tenant = $1 AND c.subject = $2 AND c.id = $3
+        """, [move tenant, move subject, move cart], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Open an empty cart for the actor and return it in the same shape as [[get]]. The identifier is a fresh
+/// v4 UUID rendered as hex under a `cart_` prefix, so it is unguessable and cannot collide with an id
+/// another tenant was handed; `version`, `completed` and `quote` are left to the table so the row states
+/// what the schema declares a new cart to be rather than what this call assumes.
+pub fn create(mut db: pg.Conn, actor: market.identity.Actor) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let id = "cart_${uuid.text().replace("-", "")}"
+    let result = db.query("""
+        INSERT INTO market.carts (tenant, subject, id) VALUES ($1, $2, $3)
+        RETURNING json_build_object('cart', json_build_object(
+            'id', id, 'version', version, 'completed', completed, 'items', '[]'::json, 'quote', quote))
+        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}

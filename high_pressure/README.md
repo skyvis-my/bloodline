@@ -1,5 +1,7 @@
 # Bloodline High Pressure and Critical
 
+[Headless commerce example](commerce/README.md) · [Medusa feature comparison and benchmark](commerce/compare.md)
+
 [Enforcement criteria C7–C14](CRITICAL_NEXT.md) · [Ten-framework comparison](CRITICAL_RESEARCH.md)
 
 [Baseline implementation C1–C6](CRITICAL_IMPLEMENTATION.md)

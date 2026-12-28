@@ -1,6 +1,6 @@
 # Database-free business slices
 
-Use the [working example](../../../sample/business.blood) and [API guide](../../../BUSINESS.md).
+Use the [working example](../../../sample/business.blood) and [API guide](../../../guides/BUSINESS.md).
 The loopback example uses a synthetic header for testing. Supply a verified identity source in an application.
 
 ## Scaffold with the checkout CLI
@@ -36,7 +36,7 @@ Run `bloodline-cli addons list` first. These APIs are optional. Enable only the 
 
 - Use `audited_service` for capability-dependent work or `audited_once` for typed callbacks. Supply `Receipts` and `AuditSink`. Return `.Uncertain` after an ambiguous timeout. Never release a claim without confirming no effect occurred.
 - For incoming events, supply a provider-specific `DeliveryVerifier` and call `receive_once`. Keep test verifiers out of deployed handlers.
-- Use `sensitive(value)` to block incidental JSON and display. Use `Throttle.charge` for weighted local quotas. See the [guide](../../../BUSINESS.md) for limits and examples.
+- Use `sensitive(value)` to block incidental JSON and display. Use `Throttle.charge` for weighted local quotas. See the [guide](../../../guides/BUSINESS.md) for limits and examples.
 
 ## Command surface
 

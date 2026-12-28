@@ -10,6 +10,7 @@ pub struct Feature<C> {
     priv guarded: bool,
     priv max_body: u64 = 65536,
     priv capped: bool = false,
+    priv access: Vec<AccessRule<C>> = [],
     priv guard: fn(http.Request) -> Result<C, Fault>,
     priv hooks: Vec<fn(mut http.Response) -> ()> = [],
     priv checks: Vec<fn(http.Request, C) -> Result<(), Fault>> = [],
@@ -86,7 +87,7 @@ pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
 priv struct Entry {
     timeout_ms: Option<u64> = .None,
     requires_clock: bool = false,
-    needs_access: bool = false,
+    invalid_access: bool = false,
     actions: Vec<CommandSpec>, commands: bool, versioned: bool,
     contract: Contract,
     feature_checks: u64, route_checks: u64, route_hooks: u64,
@@ -148,8 +149,8 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
         let r = feature.routes[i]
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
         app.entries.push(Entry { timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
-            needs_access: !r.policy.access.is_empty(), actions: operation_specs(r.policy), commands: r.action is .Commands,
-            versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
+            invalid_access: !access_ready(feature, r.policy), actions: operation_specs(r.policy), commands: r.action is .Commands,
+            versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len() + feature.access.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
             guarded, verified: has_guard(feature, r.policy), hooks: feature.hooks.len(), name: r.policy.name.clone() })
     }
@@ -191,7 +192,7 @@ pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConfl
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "timed routes require a timed site and a positive timeout" }
         }
-        if r.needs_access && !r.verified {
+        if r.invalid_access {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "permissions require a verifier" }
         }
@@ -254,6 +255,7 @@ priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request, mut exe
 }
 
 priv fn call_handler<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
+    for rule in m.feature.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
     for check in m.feature.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
@@ -269,6 +271,7 @@ priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mu
     if at >= scopes.len() { return dispatch(m, req, ctx, mut execution) }
     let scope = scopes[at]
     if !scope.verifies {
+        for rule in scope.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
         for check in scope.checks {
             if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
         }
@@ -283,6 +286,7 @@ priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mu
 /// Run the checks a verifying level registered, under the context that level produced.
 priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
     let scope = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes[at]
+    for rule in scope.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
     for check in scope.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
@@ -373,7 +377,7 @@ priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req
     let execution = Execution { deadline }
     let response = if req.body_bytes().len > app.entries[id].max_body {
         answer(app, .TooLarge)
-    } else if route.plan.simple && m.feature.checks.is_empty() && app.checks.is_empty() {
+    } else if route.plan.simple && m.feature.access.is_empty() && m.feature.checks.is_empty() && app.checks.is_empty() {
         let guard = m.feature.guard
         let verified = guard(req).clone()
         match verified {

@@ -1,0 +1,59 @@
+namespace market.edit
+
+// Writes to the line set of one cart, scoped to an actor exactly the way the cart reads are: tenant and
+// subject are both predicates on the cart row, so an id belonging to another subject of the same tenant
+// fails the same way an absent id does and the store never confirms that someone else's cart exists. Every
+// statement runs inside a transaction the caller opened and this module never opens or closes one, so the
+// row lock taken here is held until that caller commits, and the order two concurrent edits land in is
+// settled by the commit rather than by the order the statements arrived.
+
+/// Set the line for `line.product_id` in the cart `id` to `line.quantity` and answer with the cart as the
+/// read path reports it.
+///
+/// The quantity is absolute, not a delta: the same call twice leaves one line at that quantity and never
+/// accumulates, so the argument is the state asked for rather than an increment to apply. A quantity of zero
+/// is the removal, because the line table stores no empty line, and removing a line the cart does not hold is
+/// `.Missing` rather than a success that changed nothing. A quantity above the line limit is refused before
+/// the write so that an out-of-range argument stays a domain answer instead of ending the caller's
+/// transaction on a column check.
+///
+/// The cart is decided before any line is touched. It is locked `FOR UPDATE` first, which both rejects a
+/// cart the actor cannot name and serializes this edit against every other write to the same cart, so the
+/// line set read back at the end is the one this call left behind rather than a state that held at some
+/// instant during it. A product the tenant does not list is `.Missing`, and that probe is what turns a
+/// product unpublished while a cart was open into a refusal rather than a foreign key violation.
+///
+/// An accepted call always moves the cart version and always clears the stored quote, even when the quantity
+/// asked for is the one already written: the quote priced a cart, and editing the cart is enough to make it
+/// stale, so the checkout has to re-quote rather than charge the number it last saw.
+pub fn set_line(mut db: pg.Conn, actor: market.identity.Actor, id: str, line: market.lines.Line) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    if line.quantity > market.lines.MAX_QUANTITY { fail .Invalid }
+    let tenant = pg.Param.text(actor.tenant)
+    let subject = pg.Param.text(actor.subject)
+    let cart = pg.Param.text(id)
+    let product = pg.Param.text(line.product_id)
+    let locked = db.query("""
+        SELECT to_json(completed) FROM market.carts
+        WHERE tenant = $1 AND subject = $2 AND id = $3
+        FOR UPDATE
+        """, [tenant.clone(), move subject, cart.clone()], 0, .None)?
+    if locked.rows.is_empty() { fail .Missing }
+    if market.db.row(locked)? == "true" { fail .Conflict }
+    let listed = db.query("SELECT 1 FROM market.products WHERE tenant = $1 AND id = $2",
+        [tenant.clone(), product.clone()], 0, .None)?
+    if listed.rows.is_empty() { fail .Missing }
+    let written = if line.quantity == 0 {
+        db.exec("DELETE FROM market.lines WHERE tenant = $1 AND cart_id = $2 AND product_id = $3",
+            [tenant.clone(), cart.clone(), product.clone()], 0, .None)?
+    } else {
+        db.exec("""
+            INSERT INTO market.lines (tenant, cart_id, product_id, quantity) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (tenant, cart_id, product_id) DO UPDATE SET quantity = excluded.quantity
+            """, [tenant.clone(), cart.clone(), product.clone(), pg.Param.text("${line.quantity}")], 0, .None)?
+    }
+    if written != 1 { fail .Missing }
+    let _ = db.exec("UPDATE market.carts SET version = version + 1, quote = NULL WHERE tenant = $1 AND id = $2",
+        [move tenant, move cart], 0, .None)?
+    market.carts.get(mut db, actor, id)?
+}

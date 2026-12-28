@@ -68,7 +68,7 @@ Register it inside `application`, before moving the home feature into the app.
 home.add(.Get, "/health", health)
 ```
 
-Restart `blood run sample.main` and request `http://127.0.0.1:18481/health`. For protected data, start with [route middleware](../MIDDLEWARE.md).
+Restart `blood run sample.main` and request `http://127.0.0.1:18481/health`. For protected data, start with [route middleware](../guides/MIDDLEWARE.md).
 
 ## Develop with an agent
 

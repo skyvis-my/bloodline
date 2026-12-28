@@ -1,0 +1,182 @@
+namespace commerce.cart
+
+@derive(Copy)
+pub enum Error { Invalid, Missing, Closed, Unavailable }
+
+pub const LINE_LIMIT: u64 = 99
+
+pub struct Line {
+    pub product_id: str
+    pub quantity: u64
+}
+
+pub fn parse_line(body: [u8]) -> Line fails { Error } {
+    let value = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if !value.is_object() || value.len() != 2 { fail .Invalid }
+    let product = value.get("product_id") ?? fail .Invalid
+    let quantity = value.get("quantity") ?? fail .Invalid
+    let product_id = product.as_str() ?? fail .Invalid
+    let count = quantity.as_u64() ?? fail .Invalid
+    if product_id.is_empty() || count < 1 || count > LINE_LIMIT { fail .Invalid }
+    Line { product_id: move product_id, quantity: count }
+}
+
+pub fn valid_id(id: str) -> bool {
+    if !id.starts_with("cart_") || id.len() != 37 { return false }
+    for i in 5..37 {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn json_row(result: pg.QueryResult) -> str fails { Error } {
+    if result.rows.is_empty() { fail .Missing }
+    let bytes = result.rows[0][0] ?? fail .Unavailable
+    std.text.from_utf8(bytes) ?? fail .Unavailable
+}
+
+pub fn products(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let result = db.query("""
+        SELECT json_build_object('products', COALESCE(json_agg(p ORDER BY p.id), '[]'::json))
+        FROM (SELECT id, title, unit_price, stock FROM hp.products) p
+        """, [], 0, .None)?
+    json_row(result)?
+}
+
+pub fn create(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, Error } {
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let id = "cart_${uuid.text().replace("-", "")}"
+    let result = db.query("""
+        INSERT INTO hp.carts (tenant, id) VALUES ('demo', $1)
+        RETURNING json_build_object('cart', json_build_object(
+            'id', id, 'version', version, 'completed', completed, 'items', '[]'::json))
+        """, [pg.Param.text(id)], 0, .None)?
+    json_row(result)?
+}
+
+pub fn get(mut db: pg.Conn, id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    // Lock the cart first so all subsequent statements see a stable version and line set.
+    let lock = db.query("SELECT 1 FROM hp.carts WHERE tenant = 'demo' AND id = $1 FOR SHARE", [pg.Param.text(id)], 0, .None)?
+    if lock.rows.is_empty() { fail .Missing }
+    let result = db.query("""
+        SELECT json_build_object('cart', json_build_object(
+            'id', c.id, 'version', c.version, 'completed', c.completed, 'email', c.email, 'shipping_address', c.address,
+            'shipping_selected', c.shipping, 'payment_ready', c.payment, 'currency_code', 'usd',
+            'total', (SELECT COALESCE(sum(l.quantity*p.unit_price),0) FROM hp.lines l
+                JOIN hp.products p ON p.id=l.product_id WHERE l.tenant=c.tenant AND l.cart_id=c.id),
+            'items', (SELECT COALESCE(json_agg(i ORDER BY i.product_id), '[]'::json)
+                FROM (SELECT l.product_id, l.quantity, p.title, p.unit_price
+                      FROM hp.lines l JOIN hp.products p ON p.id = l.product_id
+                      WHERE l.tenant = c.tenant AND l.cart_id = c.id) i)))
+        FROM hp.carts c WHERE c.tenant = 'demo' AND c.id = $1
+        """, [pg.Param.text(id)], 0, .None)?
+    json_row(result)?
+}
+
+pub fn add(mut db: pg.Conn, id: str, line: Line) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let cart_id = pg.Param.text(id)
+    let product_id = pg.Param.text(line.product_id)
+    let cart = db.query("SELECT to_json(completed) FROM hp.carts WHERE tenant = 'demo' AND id = $1 FOR UPDATE", [cart_id.clone()], 0, .None)?
+    if json_row(cart)? == "true" { fail Error.Closed }
+    let product = db.query("SELECT 1 FROM hp.products WHERE id = $1", [product_id.clone()], 0, .None)?
+    if product.rows.is_empty() { fail .Missing }
+    let written = db.exec("""
+        INSERT INTO hp.lines (tenant, cart_id, product_id, quantity) VALUES ('demo', $1, $2, $3)
+        ON CONFLICT (tenant, cart_id, product_id)
+        DO UPDATE SET quantity = hp.lines.quantity + excluded.quantity
+        WHERE hp.lines.quantity + excluded.quantity <= $4
+        """, [cart_id.clone(), move product_id, pg.Param.text("${line.quantity}"), pg.Param.text("$LINE_LIMIT")], 0, .None)?
+    if written != 1 { fail .Invalid }
+    let _ = db.exec("UPDATE hp.carts SET payment = false, version = version + 1 WHERE tenant = 'demo' AND id = $1", [move cart_id], 0, .None)?
+    get(mut db, id)?
+}
+
+pub fn order(mut db: pg.Conn, id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let result = db.query("""
+        SELECT json_build_object('order', json_build_object(
+            'id', cart_id, 'cart_id', cart_id, 'total', total, 'items', items, 'currency_code', 'usd',
+            'email', email, 'shipping_address', address, 'shipping_method', 'standard', 'payment_status', 'pending'))
+        FROM hp.orders WHERE tenant = 'demo' AND cart_id = $1
+        """, [pg.Param.text(id)], 0, .None)?
+    json_row(result)?
+}
+
+test "cart lines accept exactly a product and whole quantity" {
+    let ok = parse_line(std.bytes.of_str(r#"{"product_id":"tea","quantity":99}"#))?
+    assert ok.product_id == "tea" && ok.quantity == 99
+    for body in [r#"{"product_id":"tea","quantity":100}"#, r#"{"product_id":"tea","quantity":1.0}"#,
+        r#"{"product_id":"tea","quantity":true}"#, r#"{"product_id":"tea","quantity":0}"#,
+        r#"{"product_id":"tea","quantity":1,"unit_price":0}"#, r#"{"product_id":"tea","product_id":"mug"}"#] {
+        assert (try parse_line(std.bytes.of_str(body))).is_err()
+    }
+}
+
+// Only the synthetic US region, free delivery and offline payment are configured.
+priv fn required(object: std.json.Value, key: str) -> str fails { Error } {
+    let value = object.get(key) ?? fail .Invalid
+    let text = value.as_str() ?? fail .Invalid
+    if text.trim().is_empty() || text.len() > 128 { fail .Invalid }
+    text
+}
+
+pub fn address(mut db: pg.Conn, id: str, body: [u8]) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let value = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let email = required(value, "email")?
+    let addr = value.get("shipping_address") ?? fail .Invalid
+    if value.len() != 2 || !email.contains("@") || required(addr, "country_code")? != "us" || addr.len() != 7 { fail .Invalid }
+    for key in ["first_name", "last_name", "address_1", "city", "province", "postal_code"] {
+        let _ = required(addr, key)?
+    }
+    let count = db.exec("""
+        UPDATE hp.carts SET email=$2, address=$3::jsonb, shipping=false, payment=false, version=version+1
+        WHERE tenant='demo' AND id=$1 AND NOT completed
+        """, [pg.Param.text(id), pg.Param.text(email), pg.Param.text(addr.encode())], 0, .None)?
+    if count != 1 { fail Error.Closed }
+    get(mut db, id)?
+}
+
+pub fn select_method(mut db: pg.Conn, id: str, body: [u8], pay: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let value = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let key = if pay { "provider_id" } else { "option_id" }
+    let choice = if pay { "offline" } else { "standard" }
+    if value.len() != 1 || required(value, key)? != choice { fail .Invalid }
+    let query = if pay {
+        """
+        UPDATE hp.carts SET payment=true, version=version+1
+        WHERE tenant='demo' AND id=$1 AND NOT completed AND shipping
+          AND EXISTS (SELECT FROM hp.lines WHERE tenant='demo' AND cart_id=$1)
+        """
+    } else {
+        """
+        UPDATE hp.carts SET shipping=true, payment=false, version=version+1
+        WHERE tenant='demo' AND id=$1 AND NOT completed AND address IS NOT NULL
+        """
+    }
+    if db.exec(query, [pg.Param.text(id)], 0, .None)? != 1 { fail Error.Closed }
+    get(mut db, id)?
+}
+
+// Quantity zero removes the line. Every edit invalidates the previous payment selection.
+pub fn change(mut db: pg.Conn, id: str, product: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let value = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let field = value.get("quantity") ?? fail .Invalid
+    let count = field.as_u64() ?? fail .Invalid
+    if value.len() != 1 || count > LINE_LIMIT { fail .Invalid }
+    let cart = db.query("SELECT to_json(completed) FROM hp.carts WHERE tenant='demo' AND id=$1 FOR UPDATE",
+        [pg.Param.text(id)], 0, .None)?
+    if json_row(cart)? == "true" { fail Error.Closed }
+    let changed = if count == 0 {
+        db.exec("DELETE FROM hp.lines WHERE tenant='demo' AND cart_id=$1 AND product_id=$2",
+            [pg.Param.text(id), pg.Param.text(product)], 0, .None)?
+    } else {
+        db.exec("UPDATE hp.lines SET quantity=$3 WHERE tenant='demo' AND cart_id=$1 AND product_id=$2",
+            [pg.Param.text(id), pg.Param.text(product), pg.Param.text("$count")], 0, .None)?
+    }
+    if changed != 1 { fail .Missing }
+    let _ = db.exec("UPDATE hp.carts SET payment=false, version=version+1 WHERE tenant='demo' AND id=$1",
+        [pg.Param.text(id)], 0, .None)?
+    get(mut db, id)?
+}

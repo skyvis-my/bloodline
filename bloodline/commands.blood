@@ -8,10 +8,13 @@ pub enum Decision {
     Revise(CommandScope),
 }
 
+/// An action answers to one gate: `command` supplies the callback a feature wrote, `command_with`
+/// the rule a catalog compiled. Each sets its own field and leaves the other empty.
 priv struct Operation<C> {
     spec: CommandSpec,
-    permit: fn(http.Request, C) -> Result<(), Fault>,
     run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>,
+    permit: Option<fn(http.Request, C) -> Result<(), Fault>> = .None,
+    rule: Option<AccessRule<C>> = .None,
 }
 
 pub linear struct Commands<C> { priv chain: Chain<C> }
@@ -24,7 +27,16 @@ pub fn Feature.commands<C>(move feature: Feature<C>, path: str) -> Commands<C> {
 pub fn Commands.command<C>(move set: Commands<C>, move spec: CommandSpec,
     permit: fn(http.Request, C) -> Result<(), Fault>,
     run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
-    set.chain.policy.operations.push(Operation<C> { spec: move spec, permit, run })
+    set.chain.policy.operations.push(Operation<C> { spec: move spec, run, permit: .Some(permit) })
+    move set
+}
+
+/// Register a command whose only gate is a compiled rule. The action is named from the envelope
+/// first, so `rule` decides against the verified context before `data` is validated, before the
+/// version headers are read and before any service key is built.
+pub fn Commands.command_with<C>(move set: Commands<C>, move spec: CommandSpec, move rule: AccessRule<C>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    set.chain.policy.operations.push(Operation<C> { spec: move spec, run, rule: .Some(move rule) })
     move set
 }
 
@@ -60,6 +72,18 @@ pub fn Commands.revise<C>(move set: Commands<C>, move action: str, move input: S
     Commands.command(move opened, move spec, permit, run)
 }
 
+/// Register a revision action gated by a compiled rule instead of a permit callback. The set is
+/// versioned exactly as [[.revise]] versions it, and the rule is enforced before validation of the
+/// action data, so a caller without the grant never reaches the replay store.
+pub fn Commands.revise_with<C>(move set: Commands<C>, move action: str, move input: Shape,
+    move rule: AccessRule<C>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    let output = Shape.new().uint("revision", 1, std.u64.MAX)
+    let spec = CommandSpec { action: move action, input: move input, output: .Some(move output) }
+    let opened = Commands.versioned(move set)
+    Commands.command_with(move opened, move spec, move rule, run)
+}
+
 pub fn Commands.finish<C>(move set: Commands<C>) -> Feature<C> {
     let Commands { chain } = move set
     finish(move chain, .Commands, .None)
@@ -92,8 +116,11 @@ priv fn run_command<C>(policy: Policy<C>, req: http.Request, ctx: C, mut selecte
     for i in 0..policy.operations.len() {
         let op = policy.operations[i]
         if op.spec.action != env.action { continue }
-        let permit = op.permit
-        if permit(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
+        if op.rule is .Some(rule) {
+            if !access_allowed(rule, ctx) { return .Err(.Denied) }
+        } else if op.permit is .Some(permit) {
+            if permit(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
+        } else { return .Err(.Denied) }
         if op.spec.input.void { return .Err(.Invalid) }
         let data = root.get("data") ?? return .Err(.Invalid)
         scan(op.spec.input, data, "")?

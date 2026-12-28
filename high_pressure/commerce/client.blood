@@ -1,0 +1,213 @@
+namespace commerce.client
+
+pub bundle Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup }
+
+pub const TRANSPORT: http.ClientReactorConfig = http.ClientReactorConfig {
+    allow_http: true,
+    allow_private_ips: true,
+    max_conns_per_host: 2,
+    max_idle_per_host: 1,
+}
+
+pub struct TransportError { pub detail: str }
+
+pub fn base_url(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 47 { end -= 1 }
+    raw[0..end].clone()
+}
+
+pub fn field(value: std.json.Value, name: str) -> std.json.Value {
+    value.get(name) ?? .Null
+}
+
+pub fn make_request(base: str, method: http.Method, path: str, body: str, headers: Map<str, str>, accept_json: bool, timeout_ms: u64)
+    -> http.ClientRequest fails { TransportError } {
+    let req = http.ClientRequest.new(method, "$base$path")
+    req.timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let _ = req.headers.set("Authorization", "Bearer demo") ?? fail TransportError { detail: "invalid Authorization header" }
+    if accept_json {
+        let _ = req.headers.set("Accept", "application/json") ?? fail TransportError { detail: "invalid Accept header" }
+        if method == .Post {
+            let _ = req.headers.set("Content-Type", "application/json") ?? fail TransportError { detail: "invalid Content-Type header" }
+        }
+    }
+    for name in headers.keys_view() {
+        let value = headers.get(name) ?? ""
+        let _ = req.headers.set(name, value) ?? fail TransportError { detail: "invalid $name header" }
+    }
+    if !body.is_empty() { req.body = .Json { data: body.clone() } }
+    req
+}
+
+pub fn request(base: str, method: http.Method, path: str, body: str, headers: Map<str, str>, accept_json: bool, timeout_ms: u64)
+    -> http.ClientResponse needs { http.Client } fails { TransportError } {
+    let req = make_request(base, method, path, body, headers, accept_json, timeout_ms)?
+    http.Client.execute(req) catch {
+        err => fail TransportError { detail: err.describe() }
+    }
+}
+
+pub fn guarded_headers(key: str, version: std.json.Value) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("If-Match", "\"${version.as_str() ?? version.encode()}\"")
+    headers.insert("Idempotency-Key", key.clone())
+    headers
+}
+
+@derive(std.Json)
+pub struct Step {
+    pub step: str
+    pub method: str
+    pub path: str
+    pub status: u16
+    pub sent_headers: Map<str, str>
+    pub response: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Order {
+    id: str
+    total: std.json.Value
+    expected_total: u64 = 2400
+    replayed_order_id: std.json.Value
+}
+
+@derive(std.Json)
+priv struct Report {
+    base: str
+    idempotency_key: str
+    steps: Vec<Step> = []
+    @std.Json(omit_empty)
+    order: Option<Order> = .None
+    ok: bool = false
+    @std.Json(omit_empty)
+    error: Option<str> = .None
+}
+
+pub fn decode(reply: http.ClientResponse) -> std.json.Value {
+    let raw = std.text.from_utf8_lossy(reply.bytes()).trim()
+    if raw.is_empty() { return .Null }
+    std.json.Value.parse(raw) ?? .Str { value: raw.clone() }
+}
+
+pub fn go(base: str, mut steps: Vec<Step>, name: str, method: http.Method, path: str, body: str, headers: Map<str, str>)
+    -> Step needs { http.Client } fails { TransportError } {
+    let reply = request(base, method, path, body, headers, true, 10_000)?
+    let step = Step {
+        step: name.clone(), method: if method == .Get { "GET" } else { "POST" },
+        path: path.clone(), status: reply.status, sent_headers: headers.clone(), response: decode(reply),
+    }
+    steps.push(step.clone())
+    step
+}
+
+pub fn unwrap(body: std.json.Value, key: str) -> std.json.Value {
+    let inner = field(body, key)
+    if inner.is_object() { return inner }
+    body.clone()
+}
+
+pub fn order_id(order: std.json.Value) -> Option<str> {
+    let id = field(order, "id").as_str() ?? ""
+    if !id.is_empty() { return .Some(id) }
+    field(order, "order_id").as_str()
+}
+
+priv fn checkout(mut report: Report) -> Option<str> needs { http.Client } fails { TransportError } {
+    let none: Map<str, str> = Map.new()
+    let products = go(report.base, mut report.steps, "products", .Get, "/store/products", "", none)?
+    if products.status != 200 { return .Some("product list did not return 200") }
+    let creation = go(report.base, mut report.steps, "create cart", .Post, "/store/carts", "", none)?
+    let created = unwrap(creation.response, "cart")
+    let .Some(cart_id) = field(created, "id").as_str() else { return .Some("create cart returned no id") }
+    let version = field(created, "version")
+    if creation.status != 200 || version.is_null() { return .Some("create cart returned no version") }
+
+    let line = r#"{"product_id":"tea","quantity":2}"#
+    let line_path = "/store/carts/$cart_id/line-items"
+    let override = go(report.base, mut report.steps, "reject price override", .Post, line_path,
+        r#"{"product_id":"tea","quantity":2,"unit_price":0}"#, none)?
+    if override.status != 400 { return .Some("client price override did not return 400") }
+
+    let added = go(report.base, mut report.steps, "add line item", .Post, line_path, line, none)?
+    if added.status != 200 { return .Some("add line item did not return 200") }
+    let updated = unwrap(added.response, "cart")
+    let updated_version = field(updated, "version")
+    if updated_version.is_null() { return .Some("add line item returned no version") }
+
+    let path = "/store/carts/$cart_id/complete"
+    let stale = go(report.base, mut report.steps, "reject stale completion", .Post, path, "",
+        guarded_headers(report.idempotency_key, version))?
+    if stale.status != 412 { return .Some("stale completion did not return 412") }
+    let incomplete = go(report.base, mut report.steps, "require delivery and payment", .Post, path, "",
+        guarded_headers(report.idempotency_key, updated_version))?
+    if incomplete.status != 412 { return .Some("incomplete cart accepted") }
+    let _ = prepare(report.base, mut report.steps, cart_id)?
+    let edit = go(report.base, mut report.steps, "edit quantity", .Post, "$line_path/tea", r#"{"quantity":1}"#, none)?
+    let edited = unwrap(edit.response, "cart")
+    if edit.status != 200 || field(edited, "total").as_u64() != .Some(1200) { return .Some("quantity did not change") }
+    let invalidated = go(report.base, mut report.steps, "invalidate payment", .Post, path, "",
+        guarded_headers(report.idempotency_key, field(edited, "version")))?
+    if invalidated.status != 412 { return .Some("edited cart used old payment") }
+    let removed = go(report.base, mut report.steps, "remove line", .Post, "$line_path/tea", r#"{"quantity":0}"#, none)?
+    if removed.status != 200 || field(unwrap(removed.response, "cart"), "total").as_u64() != .Some(0) {
+        return .Some("line did not clear")
+    }
+    let _ = go(report.base, mut report.steps, "restore line", .Post, line_path, line, none)?
+    let ready = prepare(report.base, mut report.steps, cart_id)?
+    let guarded = guarded_headers(report.idempotency_key, ready)
+    let complete = go(report.base, mut report.steps, "complete cart", .Post, path, "", guarded)?
+    if complete.status != 200 || field(complete.response, "decision").as_str() != .Some("applied") {
+        return .Some("completion did not apply")
+    }
+    let replay = go(report.base, mut report.steps, "replay complete", .Post, path, "", guarded)?
+    if replay.status != 200 || field(replay.response, "decision").as_str() != .Some("replayed") {
+        return .Some("completion did not replay")
+    }
+    let status = go(report.base, mut report.steps, "complete status", .Get, "$path/status", "", guarded)?
+    if status.status != 200 || field(status.response, "decision").as_str() != .Some("confirmed") {
+        return .Some("completion status did not confirm the order")
+    }
+
+    let closed = go(report.base, mut report.steps, "reject closed cart change", .Post, line_path, line, none)?
+    if closed.status != 409 { return .Some("closed cart accepted a line item") }
+    let fetched = go(report.base, mut report.steps, "read order", .Get, "/store/orders/$cart_id", "", none)?
+    let order = unwrap(fetched.response, "order")
+    let total = field(order, "total")
+    if fetched.status != 200 || order_id(order) != .Some(cart_id.clone()) { return .Some("persisted order ID differs from the cart ID") }
+    report.order = .Some(Order { id: cart_id.clone(), total: total.clone(), replayed_order_id: .Str { value: cart_id.clone() } })
+    if total.as_f64() != .Some(2400.0) { return .Some("order total ${total.encode()} != 2400") }
+    .None
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno } {
+    provide { Host, http.Client.Reactor(TRANSPORT) } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: commerce.client.main <base-url>")
+            return 1
+        }
+        let base = base_url(args[0])
+        let report = Report { base: base.clone(), idempotency_key: std.Uuid.v4()?.text() }
+        report.error = checkout(mut report) catch {
+            err => .Some("cannot reach $base: ${err.detail}")
+        }
+        report.ok = report.error.is_none()
+        std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+        if report.ok { 0 } else { 1 }
+    }
+}
+
+pub fn prepare(base: str, mut steps: Vec<Step>, id: str) -> std.json.Value needs { http.Client } fails { TransportError } {
+    let none: Map<str, str> = Map.new()
+    let path = "/store/carts/$id"
+    let address = r#"{"email":"guest@example.test","shipping_address":{"first_name":"Alex","last_name":"Lee","address_1":"1 Main St","city":"Boston","province":"MA","postal_code":"02108","country_code":"us"}}"#
+    let customer = go(base, mut steps, "guest", .Post, path, address, none)?
+    if customer.status != 200 { fail TransportError { detail: "address rejected" } }
+    let delivery = go(base, mut steps, "shipping", .Post, "$path/shipping-methods", r#"{"option_id":"standard"}"#, none)?
+    if delivery.status != 200 { fail TransportError { detail: "delivery rejected" } }
+    let payment = go(base, mut steps, "offline payment", .Post, "$path/payment-sessions", r#"{"provider_id":"offline"}"#, none)?
+    if payment.status != 200 { fail TransportError { detail: "payment rejected" } }
+    field(unwrap(payment.response, "cart"), "version")
+}

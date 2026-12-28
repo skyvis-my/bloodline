@@ -8,13 +8,13 @@
 </p>
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
-[Two-tier application cache](CACHE.md) · Choose local or Redis L2 with cross-worker invalidation and single-flight loading in Redis mode.
+[Two-tier application cache](guides/CACHE.md) · Choose local or Redis L2 with cross-worker invalidation and single-flight loading in Redis mode.
 
 **206,694 JSON requests/s** · **2.4 MiB RSS** · **10 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
-[Run the catalog](OPERATIONS.md) · [Distroless Docker](OPERATIONS.md#distroless-docker-sample) · [Automatic connection limits](OPERATIONS.md#sizing-connections) · [Overload protection](OPERATIONS.md#request-admission) · [Kubernetes](deploy/kubernetes/README.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
+[Run the catalog](guides/OPERATIONS.md) · [Distroless Docker](guides/OPERATIONS.md#distroless-docker-sample) · [Automatic connection limits](guides/OPERATIONS.md#sizing-connections) · [Overload protection](guides/OPERATIONS.md#request-admission) · [Kubernetes](deploy/kubernetes/README.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](guides/OPERATIONS.md#release-checks)
 
 [Compare Core, Enterprise and Critical and install their Codex skills](https://skyvis-my.github.io/bloodline/levels.html).
 
@@ -36,7 +36,7 @@ The guard supplies a typed `Member`. The ownership check runs before the handler
 
 ## Handle a retried command
 
-The [business API example](BUSINESS.md) checks ownership before replaying a saved reply. A fresh update must match the resource revision. The example uses a bounded in-memory store that resets on restart.
+The [business API example](guides/BUSINESS.md) checks ownership before replaying a saved reply. A fresh update must match the resource revision. The example uses a bounded in-memory store that resets on restart.
 
 ```blood
 let note = bloodline.Shape.new().text("note", 1, 128)
@@ -45,11 +45,11 @@ let routes = deals.commands("/{id}").require(owns)
     .alias("/api", "/v1")
 ```
 
-[Run the example](sample/business.blood) · [Generate a vertical slice](BUSINESS.md#generate-a-vertical-slice) · [See the concurrency tests](tests/integration/business.blood)
+[Run the example](sample/business.blood) · [Generate a vertical slice](guides/BUSINESS.md#generate-a-vertical-slice) · [See the concurrency tests](tests/integration/business.blood)
 
 ## Run your first API
 
-See the [development guide](DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
+See the [development guide](guides/DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
 
@@ -82,11 +82,11 @@ blood test
 blood run api.main
 ```
 
-Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. See [DX workflows](DX_WORKFLOWS.md) for the minimal and managed templates, contract replay, typed SDKs and the API playground. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
+Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. See [DX workflows](guides/DX_WORKFLOWS.md) for the minimal and managed templates, contract replay, typed SDKs and the API playground. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
 
 ## Optional add-ons
 
-Proxy trust, conditional caching, compression, route metrics, sensitive values, weighted quotas, audited receipts and webhooks are **off by default**. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](BUSINESS.md#optional-add-ons).
+Proxy trust, conditional caching, compression, route metrics, sensitive values, weighted quotas, audited receipts and webhooks are **off by default**. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](guides/BUSINESS.md#optional-add-ons).
 
 ```sh
 ./bloodline-cli new ../release-api --with weighted-quota --with sensitive
@@ -96,13 +96,13 @@ Proxy trust, conditional caching, compression, route metrics, sensitive values, 
 
 | What you need | How Bloodline handles it |
 | --- | --- |
-| [Service lifecycle](DEVELOPMENT.md#running-a-managed-service) | Check exposure before binding, set route deadlines and drain connections on SIGTERM. |
-| [Inspect a request](DEVELOPMENT.md#reviewing-a-change) | Resolve a path to its owner, guard, hooks, declared limits and contract offline. |
-| [Nested routes](FILES.md#compose-a-feature) | Mount features under a prefix. Child routes inherit outer checks and can tighten body limits. |
-| [Middleware per route](MIDDLEWARE.md) | Chain checks in order and run response hooks on success or denial. |
+| [Service lifecycle](guides/DEVELOPMENT.md#running-a-managed-service) | Check exposure before binding, set route deadlines and drain connections on SIGTERM. |
+| [Inspect a request](guides/DEVELOPMENT.md#reviewing-a-change) | Resolve a path to its owner, guard, hooks, declared limits and contract offline. |
+| [Nested routes](guides/FILES.md#compose-a-feature) | Mount features under a prefix. Child routes inherit outer checks and can tighten body limits. |
+| [Middleware per route](guides/MIDDLEWARE.md) | Chain checks in order and run response hooks on success or denial. |
 | [Validated JSON](sample/users.blood) | Decode a typed draft, apply domain rules and map failures to consistent JSON errors. |
-| [Uploads](FILES.md#buffered-forms) | Bound file count, size and image dimensions. A separate experimental, single-client listener supports streaming to private storage. |
-| [Browser sessions](FILES.md#cookies-sessions-and-csrf) | Opt in to signed, host-only cookies and enforce origin and CSRF checks on unsafe requests. |
+| [Uploads](guides/FILES.md#buffered-forms) | Bound file count, size and image dimensions. A separate experimental, single-client listener supports streaming to private storage. |
+| [Browser sessions](guides/FILES.md#cookies-sessions-and-csrf) | Opt in to signed, host-only cookies and enforce origin and CSRF checks on unsafe requests. |
 | [Logs and traces](SECURITY.md#access-logs-and-traces) | Correlate structured access logs with request IDs and enable sampled OpenTelemetry spans. |
 
 See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
@@ -155,6 +155,8 @@ The [full report](bench/net11-matrix/native/RESULTS.md) covers 87 measurements, 
 
 ## Developer guide
 
+[Guides by task](guides/README.md) · [Repository map and checks](AGENTS.md)
+
 [Website docs](https://skyvis-my.github.io/bloodline/start.html) · [Application wiring](sample/main.blood) · [OpenAPI example](bench/dx/features/bloodline.blood) · [Contract tests](bench/dx/features/CONTRACTS.md)
 
 <details>
@@ -184,7 +186,7 @@ curl -i http://127.0.0.1:18481/orders/42
 curl -i -H 'x-demo-role: member' http://127.0.0.1:18481/orders/42
 ```
 
-Expect `hello`, a user, a 201 echo and two 403 denials. A caller cannot acquire a member identity by setting the demo header on the default sample. The last two responses carry `Cache-Control: no-store`. Data is synthetic and nothing is persisted. Stop with Ctrl-C. Bun is needed only for the [benchmark](REPORT.md).
+Expect `hello`, a user, a 201 echo and two 403 denials. A caller cannot acquire a member identity by setting the demo header on the default sample. The last two responses carry `Cache-Control: no-store`. Data is synthetic and nothing is persisted. Stop with Ctrl-C. Bun is needed only for the [benchmark](bench/reports/REPORT.md).
 
 </details>
 
@@ -241,29 +243,7 @@ Callbacks are synchronous and noncapturing. Responses are buffered. The ordinary
 
 </details>
 
-<details>
-<summary><strong>Developer experience and earlier benchmarks</strong></summary>
-
-The [feature and edit-loop benchmark](FEATURES.md) compares Bloodline with ten API frameworks on a three-route application. It includes validation, guard composition, generated OpenAPI checks, source size and time from an edit to a passing HTTP contract.
-
-The [eleven-server comparison](DX.md) covers a guarded endpoint, code size, startup, throughput and observability overhead. The [reproduction guide](bench/dx/README.md) includes the raw logs and commands.
-
-See the [Blood 0.0.25 rerun](bench/next/core.md) for the current core results, including plain Blood and Elysia.
-
-## Earlier four-route loopback benchmarks
-
-Median requests per second on one Apple M4 Pro, with Blood 0.0.23 and Elysia 2.0.0-rc.13 on Bun 1.5.0.
-
-| Workload | Bloodline | Plain Blood | Elysia 2 RC |
-|---|---:|---:|---:|
-| GET / | 205,116 | 202,964 | 192,333 |
-| GET /users/42 | 186,180 | 205,168 | 171,072 |
-| POST /users with JSON validation | 192,448 | 185,993 | 156,038 |
-| GET /orders/42 with a role guard | 202,670 | 195,391 | 170,712 |
-
-The four-route rerun used three 3-second trials per cell, 64 connections and a 1-second warmup. Bloodline led Elysia by 23.3% on validated POST and trailed plain Blood by 9.3% on ID lookup. These short, synthetic tests measure this host and workload. See the [rerun report](RERUN.md) for latency, memory, allocations and the larger routing table. The [original report](REPORT.md) preserves the v0.1.0 measurements and ten proposed improvements.
-
-</details>
+See [earlier benchmarks and developer experience reports](bench/reports/README.md) for historical comparisons.
 
 ## Contribute
 

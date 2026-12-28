@@ -1,0 +1,175 @@
+namespace market.headers
+
+priv const QUOTE_BYTE: u8 = 34u8
+priv const DIGIT_ZERO: u8 = 48u8
+priv const DIGIT_NINE: u8 = 57u8
+priv const LINE_FEED: u8 = 10u8
+priv const PROBE: u32 = 1
+
+/// The value of the request field `name` when exactly one such line arrived, or `.None` when the
+/// field is absent, repeats, or holds bytes that are not text.
+///
+/// A repeat is refused instead of resolved: a proxy is allowed to append a second copy of a field,
+/// and whichever line won would then pick the cart, the price or the revision a write replaces.
+/// Treating `.None` as a refusal means no handler ever acts on a field the peer duplicated.
+///
+/// Surrounding whitespace is already trimmed by the head parser and the name is matched ignoring
+/// ASCII case. A present-but-empty field yields `.Some("")`, so a caller can still tell "sent empty"
+/// from "not sent", and a comma list stays one unparsed value rather than becoming a choice.
+pub fn single(req: http.Request, name: str) -> Option<str> {
+    let rx = req.rx.view_of()
+    let block = req.head.headers
+    let span = http.header_in(rx, block, name) ?? return .None
+    let begin = span.off.to_u64()
+    let end = begin + span.len.to_u64()
+    let stop = block.off.to_u64() + block.len.to_u64()
+    if end > stop || stop > rx.len { return .None }
+    let line_end = std.bytes.find_byte(rx, end, stop, LINE_FEED)
+    if line_end < stop {
+        let tail = std.bytes.Span { off: (line_end + 1).to_u32(), len: (stop - line_end - 1).to_u32() }
+        let repeated = try {
+            let _ = http.header_in(rx, tail, name)?
+            true
+        } catch { std.NotFound { .. } => false }
+        if repeated { return .None }
+    }
+    let text = http.text(rx, begin, end) ?? return .None
+    .Some(move text)
+}
+
+/// The revision a strong entity-tag names, or `.None` for anything else.
+///
+/// Accepted is exactly `"` ASCII digits `"`, at least one digit, no redundant leading zero, and a
+/// value strictly below [[std.i64.MAX]]. The ceiling is what leaves the signed increment a store
+/// applies on write in range: a revision that round-trips through a signed column can never come
+/// back as a different number, so `If-Match` cannot be satisfied by a value nobody ever issued.
+///
+/// Refused are `*`, weak tags, comma lists, unquoted numbers, empty tags, internal or padded
+/// whitespace, signs, non-digits and every number the bound cannot hold. A refusal is the caller's
+/// 400, never a silent `0` that reads back as the first revision.
+pub fn version(value: str) -> Option<u64> {
+    let wide = value.len()
+    if wide < 3 || wide > 21 { return .None }
+    if value.byte(0) != QUOTE_BYTE || value.byte(wide - 1) != QUOTE_BYTE { return .None }
+    let count = wide - 2
+    if value.byte(1) == DIGIT_ZERO { return .None }
+    let top: u64 = std.i64.MAX.to_u64() - 1
+    let revision: u64 = 0
+    for at in 0..count {
+        let digit = value.byte(1 + at)
+        if digit < DIGIT_ZERO || digit > DIGIT_NINE { return .None }
+        let next = (digit - DIGIT_ZERO).to_u64()
+        if revision > (top - next) / 10 { return .None }
+        revision = revision * 10 + next
+    }
+    .Some(revision)
+}
+
+// Reports one read of one field: the value in brackets, or 404 for every `.None`.
+priv fn probe(req: http.Request) -> http.Response {
+    let .Some(name) = req.param(0) else { return http.Response.status(400u16) }
+    match single(req, name) {
+        .Some(value) => http.Response.ok("[${value}]"),
+        .None => http.Response.empty(404u16),
+    }
+}
+
+priv layer Probe: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/probe/{name}", PROBE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        probe(req)
+    }
+}
+
+test "a field that arrived once is read and a field that arrived twice is not" {
+    provide { Probe } {
+        let once = http.call_req(http.TestReq.get("/probe/x-cart").header("X-Cart", "cart_7"))
+        assert once.status == 200
+        assert once.body_text()? == "[cart_7]"
+
+        let absent = http.call_req(http.TestReq.get("/probe/x-cart"))
+        assert absent.status == 404
+
+        let twin = http.call_req(http.TestReq.get("/probe/x-cart")
+            .header("X-Cart", "cart_7").header("X-Cart", "cart_8"))
+        assert twin.status == 404
+
+        // A proxy that folds its own copy in another spelling is still a second line.
+        let folded = http.call_req(http.TestReq.get("/probe/x-cart")
+            .header("X-Cart", "cart_7").header("x-cart", "cart_7"))
+        assert folded.status == 404
+
+        let apart = http.call_req(http.TestReq.get("/probe/x-cart")
+            .header("X-Cart", "cart_7").header("X-Trace", "t").header("X-Cart", "cart_8"))
+        assert apart.status == 404
+
+        // One name repeating says nothing about any other name on the same head.
+        let neighbour = http.call_req(http.TestReq.get("/probe/x-trace")
+            .header("X-Cart", "cart_7").header("X-Trace", "t").header("X-Cart", "cart_8"))
+        assert neighbour.status == 200
+        assert neighbour.body_text()? == "[t]"
+    }
+}
+
+test "the name matches ignoring case and the value arrives trimmed" {
+    provide { Probe } {
+        let padded = http.call_req(http.TestReq.get("/probe/x-cart").header("X-Cart", "  cart_7  "))
+        assert padded.status == 200
+        assert padded.body_text()? == "[cart_7]"
+
+        for name in ["x-cart", "X-CART", "X-Cart"] {
+            let res = http.call_req(http.TestReq.get("/probe/X-Cart").header(name, "cart_7"))
+            std.test.assert_msg(res.status == 200, "${name} got ${res.status}")
+            assert res.body_text()? == "[cart_7]"
+        }
+    }
+}
+
+test "an empty field, a list and a tag are each still one value" {
+    provide { Probe } {
+        let empty = http.call_req(http.TestReq.get("/probe/x-cart").header("X-Cart", ""))
+        assert empty.status == 200
+        assert empty.body_text()? == "[]"
+
+        let listed = http.call_req(http.TestReq.get("/probe/if-match").header("If-Match", "\"7\", \"8\""))
+        assert listed.status == 200
+        assert listed.body_text()? == "[\"7\", \"8\"]"
+
+        // What [[single]] hands back is what [[version]] is asked to read.
+        let tagged = http.call_req(http.TestReq.get("/probe/if-match").header("If-Match", "\"7\""))
+        assert tagged.status == 200
+        let stamped = tagged.body_text()?
+        assert stamped == "[\"7\"]"
+        assert version(stamped[1..(stamped.len() - 1)]) == .Some(7)
+
+        let doubled = http.call_req(http.TestReq.get("/probe/if-match")
+            .header("If-Match", "\"7\"").header("If-Match", "\"8\""))
+        assert doubled.status == 404
+    }
+}
+
+test "a quoted decimal below the signed ceiling names a revision" {
+    assert version("\"1\"") == .Some(1)
+    assert version("\"7\"") == .Some(7)
+    assert version("\"42\"") == .Some(42)
+    assert version("\"9223372036854775806\"") == .Some(std.i64.MAX.to_u64() - 1)
+    for width in 1..20 {
+        let digits = std.text.repeat("7", width)
+        let tag = "\"${digits}\""
+        std.test.assert_msg(version(tag).is_some(), "tag ${tag} refused")
+    }
+}
+
+test "anything that is not one positive decimal revision is refused" {
+    for tag in ["", "\"", "\"\"", "\" \"", "\"7", "7\"", "\"7 ", "7\"", "7", "seven", "*",
+        "\"*\"", "\"0\"", "\"00\"", "\"07\"", "\"0000000000000000007\"", "\"+7\"", "\"-7\"", "\"7.0\"",
+        "\"0x7\"", "\"7a\"", "\"a7\"", "\" 7 \"", "\"7\t\"", "\"7\", \"8\"", "\"7\", \"7\"",
+        "\"9223372036854775807\"", "\"9223372036854775808\"", "\"99999999999999999999\"",
+        "\"18446744073709551615\"", "\"18446744073709551616\"", "W/\"7\"", "w/\"7\"", "\"7\",",
+        ",\"7\"", "\"78901234567890123456\""] {
+        std.test.assert_msg(version(tag).is_none(), "tag ${tag} accepted")
+    }
+}

@@ -27,7 +27,7 @@ For the [edit experiment](edits/edits.jsonl), change the response ID from 42 to 
 
 ## Results
 
-At depth ten Bloodline's median successful rate was 26% above Elysia and 3.43 times Hono's. Bloodline's zero and ten ranges overlap. These short runs cannot isolate small per-check costs. Elysia was quickest to verify a source edit. See [the developer guide](../../../MIDDLEWARE.md) for ownership and scope.
+At depth ten Bloodline's median successful rate was 26% above Elysia and 3.43 times Hono's. Bloodline's zero and ten ranges overlap. These short runs cannot isolate small per-check costs. Elysia was quickest to verify a source edit. See [the developer guide](../../../guides/MIDDLEWARE.md) for ownership and scope.
 
 ### Success
 
