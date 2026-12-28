@@ -34,3 +34,11 @@ Start with the [HTTP workload](https://skyvis-my.github.io/bloodline/comparison.
 ## Documentation references
 
 The organization follows [Django’s distinction between tutorials, topics and reference](https://docs.djangoproject.com/en/6.1/). The worked examples follow the progression in [FastAPI’s tutorial](https://fastapi.tiangolo.com/tutorial/) and the request checks in [Go’s Gin tutorial](https://go.dev/doc/tutorial/web-service-gin). Bloodline’s own starter code and tests define the behavior described here.
+
+## Database verification
+
+The [Enterprise results](tenancy.md#verified-results) cover PostgreSQL tenant isolation and repeated Redis reads. The [Critical results](recovery.md#verified-results) include HTTP responses, SQL checks for duplicate writes and recovery after a failed delivery acknowledgement.
+
+The live exercises used [Bloodline at daf6cd3](https://github.com/skyvis-my/bloodline/tree/daf6cd3), Blood 0.0.25 and [the pinned Borm revision](../high_pressure/borm.rev). The follow-up starter suite passed for High Pressure, Critical and plain Borm. Each applied its migrations, applied zero on a second pass, served health and denied an unauthenticated protected request. These checks used disposable local services and synthetic data.
+
+The [framework CI run](https://github.com/skyvis-my/bloodline/actions/runs/52362297771) and [catalog qualification](https://github.com/skyvis-my/bloodline/actions/runs/52362297895) passed separately on [1bafd92](https://github.com/skyvis-my/bloodline/commit/1bafd92). The authenticated database exercises ran locally.

@@ -61,3 +61,29 @@ Change the harbour title through a write path that invalidates the same tenant a
 ## Budget connections
 
 Three replicas with HP_POOL_SIZE set to 10 can consume 30 PostgreSQL connections before background workers and migrations. Reserve administrative headroom. Test checkout exhaustion separately from a slow query. A pool wait limit cannot interrupt SQL execution. See [troubleshooting](diagnose.md) for 503 responses.
+
+## Verified results
+
+On 29 December 2026 (Malaysia time), the generated High Pressure application served all four cases above against a disposable PostgreSQL database. The test used synthetic authenticated members and a restricted database login. It ran the matrix once without Redis, then twice with Redis enabled to exercise repeated reads.
+
+| Request | PostgreSQL only | Redis enabled, both passes |
+|---|---|---|
+| harbour reads p1 | 200 · Pier repair | 200 · Pier repair |
+| valley reads p1 | 200 · Bridge repair | 200 · Bridge repair |
+| harbour reads p2 | 404 | 404 |
+| valley reads p2 | 200 · Road survey | 200 · Road survey |
+
+The shared ID returned each tenant’s own title. The missing row stayed hidden even after the other tenant fetched it. The default application also returned 403 before the test verifier was installed.
+
+### What the cache tests covered
+
+Seven tests passed in the generated package with the [Redis fixtures](../high_pressure/starter/project_cache_test.in) installed. Separate Redis clients exercised remote invalidation, one retry after a superseded read and a direct store read after a second invalidation. Those tests used a fixture store. The HTTP exercise above used PostgreSQL. Neither measured propagation time across deployed replicas.
+
+From the framework checkout, run the suites separately with PostgreSQL tools, Redis, Blood 0.0.25 and the pinned Bloodflow checkout available.
+
+```sh
+sh high_pressure/verify.sh --starters
+sh high_pressure/verify_cache.sh
+```
+
+The first command checks migrations, startup, health and default denial. The second exercises the Redis fixtures. To repeat the authenticated HTTP matrix, follow the setup and membership steps above.

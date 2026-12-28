@@ -79,3 +79,43 @@ Check that p1 is archived at version 2. Verify exactly one matching receipt, aud
 ## Distinguish delivery from commit
 
 A confirmed command can still have an unpublished event. Run the optional dispatcher separately. Simulate a worker exit after destination acknowledgement but before recording delivery. Deduplicate by event ID when the lease expires and the event is retried. Monitor exhausted attempts in quarantine. See [delivery details](https://skyvis-my.github.io/bloodline/starter.html) and [implementation guarantees](https://skyvis-my.github.io/bloodline/implementation.html).
+
+## Verified results
+
+On 29 December 2026 (Malaysia time), a generated Critical application ran against disposable PostgreSQL with synthetic claims and separate stored read and write grants. The client submitted the change, then used the original key and version to recover its result. This simulated a lost response by ignoring the first reply. The test did not interrupt a database commit.
+
+| Request in execution order | Observed HTTP response |
+|---|---|
+| Set archived to true at version 1 | 200 · `{"result":"applied"}` |
+| Read status with the original key and version | 200 · `{"result":"confirmed"}` |
+| Repeat with different JSON whitespace | 200 · `{"result":"replayed"}` |
+| Change the boolean under the same key | 409 · `conflict` |
+| Submit a new key at stale version 1 | 412 · `stale` |
+| Read status after revoking the stored read grant | 403 · `{"error":"denied"}` |
+| Submit a string with the write grant still enabled | 422 · `{"error":"invalid"}` |
+
+### Check the committed evidence
+
+Run these read-only queries as a fixture owner in the fresh exercise database. The application role does not need general audit access.
+
+```sql
+SELECT version, archived FROM hp.projects
+WHERE tenant = 'harbour' AND id = 'p1';
+
+SELECT 'receipts' AS source, count(*) AS rows_seen, min(semantic) AS descriptor
+FROM hp.receipts WHERE tenant = 'harbour' AND resource = 'p1'
+UNION ALL
+SELECT 'audit', count(*), min(semantic) FROM hp.audit
+WHERE tenant = 'harbour' AND resource = 'p1'
+UNION ALL
+SELECT 'outbox', count(*), min(semantic) FROM hp.outbox
+WHERE tenant = 'harbour' AND resource = 'p1';
+```
+
+The project finished at version **2** with `archived = true`. Each evidence table contained **one row** with descriptor `v1:true`. Counting across all keys for p1 also catches an unexpected reservation left by the stale request.
+
+### Recover a failed delivery acknowledgement
+
+A separate PostgreSQL fixture used a test destination and an injected clock. The destination accepted an event, but the dispatcher lacked permission to update the delivered flag. PostgreSQL rejected the acknowledgement. The row remained undelivered at generation 1.
+
+After restoring that permission, the test started a fresh worker 1 ms into the lease. It returned `Delivery.Idle`. At 30,001 ms the next worker published the **same event ID**, returned `Delivery.Sent` and left the row delivered at generation 2. The destination can receive a duplicate even when the command commits only once. Deduplicate by event ID. This drill used a local sink and did not test an external broker.
