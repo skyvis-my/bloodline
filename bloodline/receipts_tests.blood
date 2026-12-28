@@ -1,0 +1,174 @@
+namespace bloodline
+
+priv layer TestAudit(journal: std.sync.Shared<std.sync.Mutex<Vec<AuditEvent>>>, fail_at: Option<AuditStage>): AuditSink {
+    fn record(event: AuditEvent) -> bool {
+        if fail_at == .Some(event.stage) { return false }
+        std.sync.Shared.with_mutex(journal, { mut events => events.push(event.clone()) })
+        true
+    }
+}
+
+priv fn event_stages(journal: std.sync.Shared<std.sync.Mutex<Vec<AuditEvent>>>) -> Vec<AuditStage> {
+    std.sync.Shared.with_mutex(journal, { mut events => {
+        let stages: Vec<AuditStage> = []
+        for event in events { stages.push(event.stage) }
+        move stages
+    } })
+}
+
+priv fn publish_effect(req: http.Request, mode: str, ticket: u64) -> Effect {
+    if mode == "reject" { return .Rejected(.Denied) }
+    if mode == "unknown" { return .Uncertain }
+    let body = if mode == "invalid" { "no" } else { "{\"ticket\":$ticket}" }
+    .Applied(SavedReply { status: 201, revision: ticket, body: move body })
+}
+
+priv layer PublishBackend: Backend needs { Receipts, AuditSink, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        audited_once(review_scope(), "publish", req, key, publish_effect)
+    }
+}
+
+priv fn publish_route() -> Feature<Public> {
+    let g = guard("", allow)
+    g.service_route(.Post, "/publish/{attempt}", draft_attempt)
+    move g
+}
+
+test "audited operation records outcomes and a receipt prevents repeat execution" {
+    let store = ReplayStore.new(4, 60000)
+    defer ReplayStore.release(move store)
+    let journal = std.sync.Shared.new_mutex<Vec<AuditEvent>>([])
+    defer std.sync.Shared.release_mutex(move journal)
+    provide { std.sys.Host, LocalReceipts(store), TestAudit(journal, .None), PublishBackend, Serve(single(publish_route())) } {
+        let c = Client.new()
+        c.post("/publish/ok").json("{}").send().expect_status(422)
+        c.post("/publish/reject").idempotent("key").json("{}").send().expect_status(403)
+        assert store.pending() == 0
+        c.post("/publish/ok").idempotent("key").json("{}").send().expect_status(201)
+        let retry = c.post("/publish/reject").idempotent("key").json("{}").send()
+        retry.expect_status(201)
+        assert retry.replayed()
+        c.post("/publish/ok").idempotent("key").json("[]").send().expect_status(409)
+    }
+    assert event_stages(journal) == [.Started, .Rejected, .Started, .Applied, .Replayed, .Conflict]
+}
+
+test "uncertain or malformed results stay claimed until reconciliation" {
+    let store = ReplayStore.new(4, 60000)
+    defer ReplayStore.release(move store)
+    let journal = std.sync.Shared.new_mutex<Vec<AuditEvent>>([])
+    defer std.sync.Shared.release_mutex(move journal)
+    provide { std.sys.Host, LocalReceipts(store), TestAudit(journal, .None), PublishBackend, Serve(single(publish_route())) } {
+        let c = Client.new()
+        for mode in ["unknown", "invalid"] {
+            c.post("/publish/$mode").idempotent(mode).json("{}").send().expect_problem(503, "outcome_unknown")
+            c.post("/publish/ok").idempotent(mode).json("{}").send().expect_status(409)
+        }
+        assert store.pending() == 2
+        let ticket = std.sync.Shared.with_mutex(journal, { mut events => events[0].ticket })
+        assert store.complete(ticket, SavedReply { status: 200, body: "{}", revision: 3 }, now_ms())
+        assert c.post("/publish/ok").idempotent("unknown").json("{}").send().replayed()
+    }
+    assert event_stages(journal) == [.Started, .Uncertain, .Busy, .Started, .Uncertain, .Busy, .Replayed]
+}
+
+test "audit failure blocks execution before work and retains the claim after work" {
+    let store = ReplayStore.new(4, 60000)
+    defer ReplayStore.release(move store)
+    let journal = std.sync.Shared.new_mutex<Vec<AuditEvent>>([])
+    defer std.sync.Shared.release_mutex(move journal)
+    for stage in [AuditStage.Started, AuditStage.Applied] {
+        provide { std.sys.Host, LocalReceipts(store), TestAudit(journal, .Some(stage)), PublishBackend, Serve(single(publish_route())) } {
+            let res = Client.new().post("/publish/ok").idempotent("key").json("{}").send()
+            if stage == .Started {
+                res.expect_status(500)
+                assert store.tracked() == 0
+            } else {
+                res.expect_problem(503, "outcome_unknown")
+                assert store.pending() == 1
+            }
+        }
+    }
+}
+
+// A deterministic verifier for the test fixture only.
+priv layer FixtureDelivery: DeliveryVerifier needs { std.sys.Clock } {
+    fn verify(req: http.Request) -> Result<Delivery, Fault> {
+        let marker = unique_header(req, "X-Fixture") ?? return .Err(.Denied)
+        if marker != "accepted" && marker != "stale" { return .Err(.Denied) }
+        let stamp = if marker == "stale" { 1u64 } else { receipt_time() }
+        .Ok(Delivery { scope: review_scope(), event_id: "event1", signed_at: stamp })
+    }
+}
+
+priv fn delivered(req: http.Request, event: Delivery, ticket: u64) -> Effect {
+    publish_effect(req, "ok", ticket)
+}
+
+priv layer ReceiveBackend: Backend needs { DeliveryVerifier, Receipts, AuditSink, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        receive_once("notify", req, delivered)
+    }
+}
+
+test "webhooks verify before every replay and ignore caller idempotency keys" {
+    let store = ReplayStore.new(4, 60000)
+    defer ReplayStore.release(move store)
+    let journal = std.sync.Shared.new_mutex<Vec<AuditEvent>>([])
+    defer std.sync.Shared.release_mutex(move journal)
+    provide { std.sys.Host, FixtureDelivery, LocalReceipts(store), TestAudit(journal, .None),
+        ReceiveBackend, Serve(single(publish_route())) } {
+        let c = Client.new()
+        let p = "/publish/event"
+        c.post(p).header("X-Fixture", "stale").json("{}").send().expect_status(403)
+        assert store.tracked() == 0
+        c.post(p).header("X-Fixture", "accepted").json("{}").send().expect_status(201)
+        c.post(p).json("{}").send().expect_status(403)
+        assert c.post(p).header("X-Fixture", "accepted").idempotent("new").json("{}").send().replayed()
+        c.post(p).header("X-Fixture", "accepted").json("[]").send().expect_status(409)
+    }
+    assert event_stages(journal) == [.Started, .Applied, .Replayed, .Conflict]
+}
+
+priv layer InterruptedStore(store: ReplayStore): Receipts needs { std.sys.Clock } {
+    fn claim(scope: str, key: str, fingerprint: str) -> Result<Claim, Fault> {
+        .Ok(store.claim(scope, key, fingerprint, now_ms()))
+    }
+    fn complete(ticket: u64, reply: SavedReply) -> bool { false }
+    fn abort(ticket: u64) -> bool { store.abort(ticket) }
+}
+
+priv layer ApplyPublication(gate: VersionGate): EffectHandler {
+    fn execute(scope: CommandScope, action: str, req: http.Request, ticket: u64) -> Effect {
+        let revision = gate.advance(gate.current()) ?? return .Uncertain
+        .Applied(SavedReply { status: 200, body: "{}", revision })
+    }
+}
+
+priv layer PublicationService: Backend needs { Receipts, AuditSink, EffectHandler, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        audited_service(review_scope(), "publish", req)
+    }
+}
+
+test "a lost receipt after service execution never authorizes an automatic retry" {
+    let gate = VersionGate.new(1)
+    defer VersionGate.release(move gate)
+    let store = ReplayStore.new(4, 60000)
+    defer ReplayStore.release(move store)
+    let journal = std.sync.Shared.new_mutex<Vec<AuditEvent>>([])
+    defer std.sync.Shared.release_mutex(move journal)
+    provide { std.sys.Host, InterruptedStore(store), TestAudit(journal, .None),
+        ApplyPublication(gate), PublicationService, Serve(single(publish_route())) } {
+        let c = Client.new()
+        c.post("/publish/service").idempotent("key").json("{}").send().expect_problem(503, "outcome_unknown")
+        c.post("/publish/service").idempotent("key").json("{}").send().expect_status(409)
+        assert gate.current() == 2
+        assert store.pending() == 1
+    }
+    assert event_stages(journal) == [.Started, .Applied, .Uncertain, .Busy]
+    let correlated = std.sync.Shared.with_mutex(journal, { mut events =>
+        events[0].operation_id.len() == 64 && events[0].operation_id == events[3].operation_id })
+    assert correlated
+}

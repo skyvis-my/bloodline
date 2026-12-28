@@ -108,6 +108,48 @@ Form, query, path and header values are strings. Convert numeric fields explicit
 
 Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON errors. `problem(status, code, message)` supports `.json()`, `.details()` and `.html()`. Use public messages, never raw internal error text. Use `.with_request_id(id)` and `.with_retry_after(seconds)` when appropriate.
 
+## Protect a change that needs approval
+
+A release, account change or document publication can require multiple independent reviewers. Use verified identities from the same tenant. Check the reviewer’s role and resource access before each approval. Bind the original maker, resource, action, revision and every significant input to the intent.
+
+```blood
+let scope = bloodline.CommandScope { tenant: "org", actor: "author", resource: "release/7" }
+let intent = bloodline.Intent.new(scope, "publish", 3, "draft")?
+let reviews = bloodline.Reviews.new(intent.clone(), 2, 100, 160)?
+reviews.approve(intent, first_reviewer, 110)?
+reviews.approve(intent, second_reviewer, 120)?
+reviews.consume(intent, 130)?
+```
+
+The example uses a single clock and two verified `Subject` values. Use a consistent time unit. Rebuild the current intent from trusted state before adding each review and before consumption. A changed payload, expired review, duplicate reviewer or self-approval fails. The window includes its start and excludes its end. Keep one authoritative instance and serialize updates. A copied instance, separate replica or restarted process cannot enforce global single use.
+
+Use `transition(mut state, next, allowed)` with an application enum and a list of directed pairs to reject skipped steps. Authorization and persistent conditional writes belong to the application. See the [approval and transition tests](bloodline/approval_tests.blood).
+
+## Audit work and reconcile an uncertain result
+
+Use `audited_once(scope, action, req, ctx, apply)` for a typed callback. Use `audited_service(scope, action, req)` with an `EffectHandler` layer when the operation needs application services. Both require a `Receipts` adapter, an `AuditSink` and a clock. Run current authorization and input validation first on every attempt. Choose a static action name. Include inputs outside the body that change the result in the verified scope.
+
+| Handler outcome | What happens to the key |
+|---|---|
+| `.Applied(saved)` | Audit the result and save the successful JSON response for replay. |
+| `.Rejected(fault)` | Release the claim. Use only when no effect occurred. |
+| `.Uncertain` | Return 503 with `outcome_unknown` and retain the claim. A matching retry sees 409 while pending. |
+
+The audit sink must acknowledge `Started` before execution. A failure saving the reply or recording success retains the claim for investigation. The `Applied` event describes the handler’s result. A subsequent `Uncertain` means settlement could not be confirmed. Correlate attempts using `operation_id`. This digest is pseudonymous and needs access controls. Fresh attempts receive a nonzero ticket. Replay, busy and conflict records use ticket zero. Checks before admission need separate logging.
+
+For local work, provide `LocalReceipts(store)` with a `ReplayStore`. For shared storage, implement atomic claim, complete and abort operations with unique tickets that fence settlements. Keep pending claims until an authorized reconciler verifies the outcome against the system of record. Complete the original ticket with the confirmed reply, or abort only after confirming no effect occurred. A timeout alone cannot establish failure. A local restart loses claims. The audit sink and the effect are separate writes. See the [service, audit and interrupted storage examples](bloodline/receipts_tests.blood).
+
+## Receive a webhook
+
+Call `receive_once("notify", req, apply)` from a backend with a `DeliveryVerifier`, `Receipts`, `AuditSink` and clock. Supply a provider-specific verifier that checks the original bytes and signed metadata before returning a trusted scope, event ID and Unix timestamp. The test fixture simulates that decision and must never authenticate live calls.
+
+Bloodline checks freshness on every delivery, allowing 300 seconds of skew by default and a configurable 1–3,600 seconds. Deduplication uses the verified event ID, ignoring caller-supplied idempotency keys. Changed body bytes for the same live event conflict. Set retention to cover the provider’s retry window. Handle out-of-order events with application revisions or state transitions.
+
+## Limit cost and disclosure
+
+- `throttle.charge(subject, units, now_ms)` charges a server-calculated cost against the same fixed window as ordinary one-unit checks. A denied charge consumes nothing. This local quota cannot reserve or refund shared balances.
+- `let value = bloodline.sensitive("private")` prevents ordinary JSON encoding and string interpolation. Use `value.redacted()` for diagnostics. `value.reveal()` consumes the wrapper and returns the underlying value. Call `value.discard()` to consume it without disclosure. The wrapper provides no encryption, memory wiping or protection after disclosure.
+
 ## Generate a vertical slice
 
 ```sh

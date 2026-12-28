@@ -30,6 +30,13 @@ OpenAPI routes too, since manual edits can make a manifest stale.
 - Use `modules<C>()` and `.bind(move feature)` for multiple features with the same context. Declare public exceptions explicitly. Check `.inventory_of(i)` and `.openapi_of(i)`. Build `.links()` after the last mount.
 - Read JSON with `body<T>`, query and URL form values with `query_fields` and `url_form`, path and header bindings with `params_as<T>` and `headers_as<T>`. Multipart `Form.decode<T>()` reads only text fields.
 
+## Approval and recovery
+
+- Rebuild `Intent` from verified state before `Reviews.approve` and `.consume`. Only accept authorized reviewers in the resource tenant. Keep one authoritative review state per revision.
+- Use `audited_service` for capability-dependent work or `audited_once` for typed callbacks. Supply `Receipts` and `AuditSink`. Return `.Uncertain` after an ambiguous timeout. Never release a claim without confirming no effect occurred.
+- For incoming events, supply a provider-specific `DeliveryVerifier` and call `receive_once`. Keep test verifiers out of deployed handlers.
+- Use `sensitive(value)` to block incidental JSON and display. Use `Throttle.charge` for weighted local quotas. See the [guide](../../../BUSINESS.md) for limits and examples.
+
 ## Command surface
 
 `bloodline.guard(prefix, verify)` yields a `Feature<C>` the application owns: `C` is the app's own

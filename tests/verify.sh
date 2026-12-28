@@ -39,7 +39,7 @@ root_checks() {
 negative() {
     mkdir "$tmp/negative"
     cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
-    for fixture in no_guard wrong_context unfinished; do
+    for fixture in no_guard wrong_context unfinished sensitive_json sensitive_display; do
         cp "tests/$fixture.blood.invalid" "$tmp/negative/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
             echo "Expected $fixture to fail compilation" >&2
@@ -47,6 +47,8 @@ negative() {
         fi
         case "$fixture" in
             unfinished) patterns="linear_not_consumed pending" ;;
+            sensitive_json) patterns="type_argument std.json.encode Discard linear" ;;
+            sensitive_display) patterns="trait_impl std.Show" ;;
             *) patterns="type_mismatch Member Public" ;;
         esac
         for pattern in negative.blood $patterns; do
