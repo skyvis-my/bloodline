@@ -63,20 +63,33 @@ $$;
 UPDATE hp.projects SET title='0';
 """
 
-def measure(app, out, here, port, service, pg, password, rp, sql, evals):
+def measure(app, out, here, port, service, pg, password, rp, sql, evals, matrix_mode=False):
     duration = int(os.getenv("MIX_SECONDS", "75"))
+    schedule = [(10,("pg","tiered")), (30,("tiered","pg"))]
+    if matrix_mode:
+        import matrix, json
+        modes = ["pg","local","redis","tiered","adaptive"]
+        schedule = [(pct, modes if (n + pct//30)%2 == 0 else modes[::-1])
+                    for n in range(int(os.getenv("MIX_ROUNDS","2"))) for pct in (10,30)]
     with open(out/"mixed.csv","w") as f:
-        table = csv.writer(f)
+        table = csv.writer(f, lineterminator="\n")
         table.writerow("write_pct mode good_rps seconds p50_us p95_us p99_us reads writes unavailable bad socket_errors evals probes stale probe_errors final_mismatches".split())
-        for pct, modes in [(10,("pg","redis")), (30,("redis","pg"))]:
+        for trial,(pct, modes) in enumerate(schedule):
             for mode in modes:
                 if os.getenv("MIX_DIAG") == "1" and mode == "pg":
                     continue
-                name = f"{pct}-{mode}"
+                name = f"{pct}-{mode}-{trial//2+1}" if matrix_mode else f"{pct}-{mode}"
+                if matrix_mode:
+                    limit = float(os.getenv("MIX_MAX_LOAD", str(os.cpu_count())))
+                    until = time.monotonic()+60
+                    while os.getloadavg()[0] > limit and time.monotonic() < until:
+                        time.sleep(2)
+                load_before = os.getloadavg()[0]
                 http_port = port()
                 env = dict(os.environ, HP_PORT=http_port, HP_HTTP_WORKERS="4", HP_POOL_SIZE="10",
                            HP_DATABASE_URL=f"postgresql://reader:{password}@127.0.0.1:{pg}/postgres?sslmode=disable")
-                if mode == "redis":
+                env["HP_CACHE_MODE"] = mode
+                if mode in ("redis","tiered","adaptive"):
                     env.update(HP_REDIS_URL=f"redis://127.0.0.1:{rp}/0", HP_CACHE_PREFIX=name)
                 url = "http://127.0.0.1:" + http_port
                 with service(name+".server", app/"server", env=env) as proc:
@@ -98,10 +111,12 @@ def measure(app, out, here, port, service, pg, password, rp, sql, evals):
                     def load(seconds):
                         return ["wrk","-t4","-c128",f"-d{seconds}s","--latency","-s",here/"mixed.lua",url,"--",str(pct)]
                     subprocess.run(load(3),check=True,stdout=subprocess.DEVNULL)
+                    if matrix_mode:
+                        before = matrix.snapshot(url, mode)
                     start = evals()
                     probes = stale = errors = 0
                     with open(out/(name+".txt"),"w") as log, open(out/(name+"-probes.csv"),"w") as pf:
-                        trace = csv.writer(pf)
+                        trace = csv.writer(pf, lineterminator="\n")
                         trace.writerow(["version","connection","observed","elapsed_us"])
                         with subprocess.Popen(load(duration), stdout=log) as bench:
                             while bench.poll() is None:
@@ -119,6 +134,11 @@ def measure(app, out, here, port, service, pg, password, rp, sql, evals):
                                 time.sleep(.15)
                             assert bench.returncode == 0
                     delta = evals()-start
+                    if matrix_mode:
+                        after = matrix.snapshot(url, mode)
+                        prof = {key: val-before[key] for key,val in after.items()}
+                        prof.update(load_before=load_before,load_after=os.getloadavg()[0],trial=trial//2+1)
+                        (out/(name+".json")).write_text(json.dumps(prof,indent=2)+"\n")
                     count,us,p50,p95,p99,reads,writes,unavail,bad,sock = map(int,(out/(name+".txt")).read_text().split("RESULT ")[1].split())
                     assert reads and writes and count == reads+writes+unavail+bad
                     time.sleep(.3)

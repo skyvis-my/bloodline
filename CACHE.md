@@ -84,6 +84,12 @@ All writers must publish on the same channel. A raw Redis change, eviction or a 
 
 Choose `RedisCache<V>` for shared data and coordinated loads across workers. Each worker owns one connection and a bounded local LRU. Use the same Redis database, prefix and JSON schema across workers. Keys are strings and values implement `std.Json + Clone`. Change the prefix when changing incompatible schemas.
 
+For Redis alone, set `redis_only: true` with `connect`. This skips local storage and subscription while still publishing invalidations for peers. Background mode requires a subscription and an L1.
+
+For a side-effect-free getter, optionally enable `adaptive: true` and check `should_bypass(key)` before calling `get_or_load`. When true, read the source directly without filling the cache. Always invalidate after a committed write, even during bypass. The policy tracks at most `l1_entries` keys. In a 250 ms window, at least four observed invalidations and at least as many invalidations as local reads trigger bypass for the next window. Tracking expires after 500 ms of inactivity. This is a per-worker heuristic. It adds bookkeeping and can reduce throughput on read-heavy keys. Generic loaders retain single-flight semantics.
+
+`profile()` returns per-instance cumulative counts and elapsed nanoseconds. Subtract two snapshots to measure an interval. Script timings include argument construction and Redis round trips, local timings cover successful trusted L1 lookups, and renewal measures marker publication. Loader time excludes direct bypass reads. These are operation timings and exclude time waiting to acquire the application's cache mutex.
+
 Run `blood pkg fetch`. In a function providing `std.sys.Host` and propagating `bloodline.RedisCacheError`, pass the Redis URL from application configuration. Keep credentials out of source and logs.
 
 ```blood
@@ -104,7 +110,7 @@ Only `url` and `prefix` are required. By default `subscribe: true` uses RESP3 an
 - **Validated reads.** Each read validates the local version in Redis. An unchanged hit saves payload transfer and JSON decoding but still costs one round trip. A completed put, invalidate or clear takes effect on the next read across workers. Clear rotates the prefix generation in constant time. Old values and leases expire on their original deadlines.
 - **Single-flight.** A miss atomically rechecks the value and claims a per-key lease. Other workers poll until a value appears, they acquire the lease, or the wait budget expires. Return `.Err(.Load)` on loader failure to release the lease immediately. The wait budget covers contention, excluding the loader and any blocking network overrun.
 - **Recovery.** Set the lease above normal load duration. A crashed worker stops blocking others when the lease expires. Expiry, Redis eviction or invalidation can permit overlapping work, so use idempotent loaders. A displaced owner receives `Superseded` and cannot overwrite a newer result. On `Backend`, close and reconnect before retrying. Validated mode propagates Redis failures.
-- **Deployment.** Use a standalone Redis primary with scripting enabled. The client uses EVAL with GET, SET, HGET, HSET, DEL and PEXPIRE. Cluster routing and replica reads are outside this implementation. Blood's TLS implementation is pre-alpha and unaudited.
+- **Deployment.** Use a standalone Redis primary with scripting enabled. Before upgrading, allow SCRIPT LOAD and EVALSHA, plus GET, SET, HGET, HSET, DEL, PEXPIRE and PUBLISH. Keep EVAL available to older workers during rollout. Each connection loads the script at startup. Only NOSCRIPT triggers one reload and one retry. Timeouts and ambiguous failures are never replayed. Cluster routing and replica reads are outside this implementation. Blood's TLS implementation is pre-alpha and unaudited.
 
 Run `sh tests/redis_cache.sh` with Blood, Python 3, redis-cli and redis-server installed. It starts an isolated loopback server without persistence, exercises multiple processes and removes the temporary instance on exit.
 

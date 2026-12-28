@@ -39,10 +39,14 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     assert "HP_REDIS_URL" in src
     main.write_text(src.replace('verify(req: http.Request) -> Result<Member, bloodline.Fault> { .Err(.Denied) }',
                                 'verify(req: http.Request) -> Result<Member, bloodline.Fault> { project_member(req) }'))
-    mixed_mode = "--mixed" in sys.argv
+    matrix_mode = "--matrix" in sys.argv
+    mixed_mode = "--mixed" in sys.argv or matrix_mode
     if mixed_mode:
         import mixed
         mixed.patch(app)
+        if matrix_mode:
+            import matrix
+            matrix.patch(app)
     run("blood", "pkg", "fetch", cwd=app)
     run("blood", "build", "hp.main", "--release", "-o", "server", cwd=app)
     db = pathlib.Path(tmp) / "pg"
@@ -68,12 +72,12 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         return run("redis-cli", "-p", rp, *args)
     def evals():
         for line in redis("info", "commandstats").splitlines():
-            if line.startswith("cmdstat_eval:"):
+            if line.startswith("cmdstat_evalsha:"):
                 return int(line.split("=")[1].split(",")[0])
         return 0
     if mixed_mode:
         sql(mixed.schema)
-        mixed.measure(app, out, here, port, service, pg, password, rp, sql, evals)
+        mixed.measure(app, out, here, port, service, pg, password, rp, sql, evals, matrix_mode)
         sys.exit(0)
     results = stack.enter_context(open(out/"results.csv", "w"))
     table = csv.writer(results)

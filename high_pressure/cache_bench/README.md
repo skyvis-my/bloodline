@@ -64,3 +64,37 @@ A separate [15-second diagnostic per mix](mixed-results/diagnostic/mixed.csv) la
 All 7,140,165 measured requests succeeded, including 1,322,599 writes. No socket errors, mismatches or probe failures were observed across 6,648 immediate reads and 1,040 final comparisons. The two cached trials account for 3,456 immediate reads. These checks sample freshness on a separate key during load.
 
 Within the rerun, caching increased goodput 35.0% at 10% writes and reduced it 51.6% at 30% writes. Cached p99 was higher in both mixes. Prefer direct reads for this write-heavy workload. The host was shared and the PostgreSQL baselines changed substantially between runs. A single trial per cell cannot isolate the performance cost of retries. The generated starter test forces one and two revocations and checks that unrelated failures are not retried.
+
+### Comparing cache modes
+
+Run from a clean checkout with the same prerequisites as the mixed benchmark. Choose a new output directory.
+
+```sh
+MIX_SECONDS=25 MIX_ROUNDS=3 python3 -B high_pressure/cache_bench/run.py bin/cache-matrix --matrix
+python3 -B high_pressure/cache_bench/summarize.py bin/cache-matrix
+```
+
+Each round exercises 10% and 30% writes with four HTTP workers and 128 connections. Mode order reverses between mixes and between rounds. Each trial starts a fresh server, warms it for three seconds and measures one continuous interval. The runner waits up to 60 seconds when the one-minute host load exceeds MIX_MAX_LOAD (default logical CPU count), then records load before and after. This does not isolate the machine. Use MIX_SECONDS=75 for uninterrupted trials longer than the L2 TTL.
+
+- `pg` uses PostgreSQL directly.
+- `local` shares a bounded L1 across all four workers in one process. A write invalidates its key and fences outstanding fills with a shared epoch. This benchmark fixture cannot invalidate other processes.
+- `redis` uses Redis without L1 or a subscription.
+- `tiered` and `adaptive` use per-worker L1 with Redis push invalidations. Adaptive reads may bypass the cache. Both modes invalidate on writes.
+
+The matrix injects the local layer and a statistics route only into the disposable benchmark app. JSON snapshots bracket the load and include probe traffic. The CSV evals column counts EVALSHA calls in current runs and EVAL in historical runs. Worker snapshots are sequential, so boundaries can differ slightly. The summary reports the median of trial rates and percentiles, plus summed counts. Timings are weighted means over recorded calls. Local-only lookup timing includes mutex acquisition. Tiered L1 timing starts inside the mutex. Script timings include client work and network time. Loader timing excludes direct reads and bypasses. Concurrent elapsed times overlap and cannot be added to estimate request latency.
+
+### Matrix results on 2026-12-29
+
+[Trial medians and ranges](matrix-results/summary.csv), [operation timings](matrix-results/timings.csv) and [individual trials](matrix-results/mixed.csv) cover 30 trials on a shared Apple M4 Pro. Each cell has three separate 25-second measurements. No single measurement crossed the 60-second Redis TTL. Redis logged an off-CPU delay. The comparison does not isolate the change from EVAL to EVALSHA.
+
+| Mode | 10% writes req/s | p99 ms | 30% writes req/s | p99 ms |
+|---|---:|---:|---:|---:|
+| PostgreSQL | 29,767 | 12.8 | 25,935 | 11.1 |
+| Shared L1 | 73,706 | 5.5 | 33,008 | 12.9 |
+| Redis only | 27,926 | 54.8 | 18,703 | 56.1 |
+| L1 + Redis | 23,776 | 336.8 | 14,574 | 76.5 |
+| Adaptive | 26,913 | 57.2 | 17,050 | 25.5 |
+
+All 21,569,631 requests succeeded, including 3,769,138 writes. There were no socket errors, stale samples or probe errors in 14,936 immediate samples and no mismatches across 7,800 final comparisons. Individual 10% write trials reached p99 of 815 ms for shared L1 and 705 ms for two-tier caching. The cause of these spikes remains unresolved.
+
+At 30% writes, a trusted two-tier hit averaged 0.33 µs inside the lock. A Redis get averaged 64.75 µs, a claim 45.84 µs, a database load 140.03 µs and a commit 51.84 µs. A cold fill can require all four operations. Adaptive mode reduced script calls from 1,209,347 to 468,655 and improved median throughput 17% over two-tier caching. It still invalidated on every write. Prefer direct PostgreSQL for this inexpensive query across multiple instances. Shared L1 is suitable only where all writers share the same process and invalidation mechanism.

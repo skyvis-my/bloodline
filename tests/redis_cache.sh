@@ -18,13 +18,13 @@ await_line() {
 }
 await_line 'Ready to accept connections' "$tmp/log"
 url="redis://127.0.0.1:$port/0"
-# Confirm hot reads issue no EVAL, then drop only the subscriber and remove
+# Confirm hot reads issue no EVALSHA, then drop only the subscriber and remove
 # the stored value without a publication. Reconnection must discard old L1.
 "$tmp/worker" "$url" background "$tmp" >"$tmp/background.log" 2>&1 &
 probe=$!
 await_line warm "$tmp/background.log"
 eval_count() {
-    redis-cli -p "$port" info commandstats | sed -n 's/^cmdstat_eval:calls=\([0-9]*\).*/\1/p'
+    redis-cli -p "$port" info commandstats | sed -n 's/^cmdstat_evalsha:calls=\([0-9]*\).*/\1/p'
 }
 ping_count() {
     redis-cli -p "$port" info commandstats | sed -n 's/^cmdstat_ping:calls=\([0-9]*\).*/\1/p'
@@ -34,6 +34,7 @@ sleep 0.65
 test "$(ping_count)" = "$pings"
 before=$(eval_count)
 test "$before" -gt 0
+test "$(redis-cli -p "$port" script flush)" = OK
 touch "$tmp/warm"
 await_line read "$tmp/background.log"
 test "$(eval_count)" = "$before"
@@ -41,6 +42,8 @@ test "$(redis-cli -p "$port" client kill type pubsub)" = 1
 test "$(redis-cli -p "$port" del bl:4:test:d:probe)" = 1
 touch "$tmp/read"
 await_line reconnect "$tmp/background.log"
+# One script load at startup and precisely one reload after NOSCRIPT.
+test "$(redis-cli -p "$port" info commandstats | sed -n 's/^cmdstat_script|load:calls=\([0-9]*\).*/\1/p')" = 2
 # Force a Redis WRONGTYPE failure while the worker holds a hot copy.
 test "$(redis-cli -p "$port" set bl:4:test:d:probe incompatible)" = OK
 touch "$tmp/reconnect"

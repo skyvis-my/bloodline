@@ -4,6 +4,8 @@ namespace bloodline
 pub struct RedisCacheConfig {
     pub url: str,
     pub subscribe: bool = true,
+    pub redis_only: bool = false,
+    pub adaptive: bool = false,
     /// Maximum age of an acknowledged background subscription marker.
     pub listener_trust_ms: u64 = 1000,
     pub prefix: str,
@@ -22,6 +24,11 @@ priv struct RedisEntry<V> { version: str, value: V }
 
 pub linear struct RedisCache<V> {
     priv client: redis.Client,
+    priv sha: str,
+    priv redis_only: bool,
+    priv adaptive: bool,
+    priv churn: cache.Cache<str, MutationWindow>,
+    priv profile: CacheProfile = CacheProfile {},
     priv inbox: std.sync.Shared<std.sync.Mutex<RedisInbox>>,
     priv listener: Option<std.sys.Thread<()>>,
     priv hot: cache.Cache<str, RedisEntry<V>>,
@@ -56,6 +63,7 @@ priv fn redis_open<V>(options: RedisCacheConfig, foreground: bool) -> RedisCache
     }
     let hot = cache.Cache.new<str, RedisEntry<V>>(cache.Config { max_entries: options.l1_entries,
         ttl_ns: options.l1_ttl_ms * 1000000 }) catch { cache.Error.InvalidConfig => fail .InvalidConfig }
+    let churn = cache.Cache.new<str, MutationWindow>(cache.Config { max_entries: options.l1_entries, ttl_ns: 500000000 }) catch { cache.Error.InvalidConfig => fail .InvalidConfig }
     let config = redis.Config.from_url(options.url) catch { _ => fail .InvalidConfig }
     if options.subscribe && config.protocol != .Resp3 { fail .InvalidConfig }
     let base = "bl:${options.prefix.len()}:${options.prefix}"
@@ -68,10 +76,11 @@ priv fn redis_open<V>(options: RedisCacheConfig, foreground: bool) -> RedisCache
     }
     let client = redis.Client.connect(config) catch { _ => fail .Backend }
     errdefer client.close()
-    if foreground && options.subscribe {
+    let sha = load_cache_script(mut client) catch { _ => fail .Backend }
+    if foreground && options.subscribe && !options.redis_only {
         let _ = client.subscribe([channel.clone()]) catch { _ => fail .Backend }
     }
-    RedisCache { trust_ns: std.u64.saturating_mul(options.listener_trust_ms, 1000000), inbox: std.sync.Shared.new_mutex(RedisInbox {}), listener: .None, client: move client, hot: move hot, base: move base, channel: move channel, sender: move sender,
+    RedisCache { sha: move sha, redis_only: options.redis_only, adaptive: options.adaptive, churn: move churn, trust_ns: std.u64.saturating_mul(options.listener_trust_ms, 1000000), inbox: std.sync.Shared.new_mutex(RedisInbox {}), listener: .None, client: move client, hot: move hot, base: move base, channel: move channel, sender: move sender,
         l2_ttl_ms: options.l2_ttl_ms, lease_ms: options.lease_ms, wait_ms: options.wait_ms, poll_ms: options.poll_ms }
 }
 
@@ -103,7 +112,7 @@ if not epoch then
   end
 end
 if op == 'clear' then redis.call('SET', generation, token) notify('clear') return 'OK' end
-if op == 'invalidate' then redis.call('DEL', data, lock) notify('k' .. ARGV[6]) return 'OK' end
+if op == 'invalidate' then redis.call('DEL', data, lock) notify('i' .. ARGV[6]) return 'OK' end
 if op == 'release' then
   if epoch and redis.call('GET', lock) == epoch .. token then redis.call('DEL', lock) end
   return 'OK'
@@ -136,16 +145,39 @@ priv struct RedisAction {
     payload: str = "",
 }
 
+priv fn load_cache_script(mut client: redis.Client) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let reply = client.cmd_strs(["SCRIPT", "LOAD", REDIS_CACHE_SCRIPT])?
+    reply.into_str()?
+}
+
+priv fn run_cache_script<V>(mut c: RedisCache<V>, mut args: Vec<str>) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    // Only NOSCRIPT guarantees that Redis never executed the operation.
+    let first = try c.client.cmd_strs(args)
+    match move first {
+        .Ok(reply) => return move reply,
+        .Err(.Server(e)) => if !e.is_noscript() { fail .Server(e.clone()) },
+        .Err(e) => fail e.clone(),
+    }
+    c.sha = load_cache_script(mut c.client)?
+    args[1] = c.sha.clone()
+    c.client.cmd_strs(args)?
+}
+
 priv fn redis_transition<V>(mut c: RedisCache<V>, key: str, action: RedisAction) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RedisCacheError } {
     let base = c.base
     let ttl = if action.op == "claim" { c.lease_ms } else { c.l2_ttl_ms }
-    let reply = c.client.eval(REDIS_CACHE_SCRIPT, ["$base:d:$key", "$base:l:$key", "$base:g"],
-        [action.op.clone(), action.token.clone(), "$ttl", action.payload.clone(), c.channel.clone(), key.clone(), c.sender.clone()]) catch { _ => {
+    let started = std.sys.Clock.now()
+    let args: Vec<str> = ["EVALSHA", c.sha.clone(), "3", "$base:d:$key", "$base:l:$key", "$base:g",
+        action.op.clone(), action.token.clone(), "$ttl", action.payload.clone(), c.channel.clone(), key.clone(), c.sender.clone()]
+    let reply = run_cache_script(mut c, mut args) catch { _ => {
             // A command may have committed before the connection failed.
             c.hot.clear()
             fail .Backend
         } }
+    record_operation(mut c.profile, action.op, std.sys.Clock.now() - started)
     drain_invalidations(mut c)
     reply.into_str() catch { _ => fail .Backend }
 }
@@ -163,10 +195,13 @@ pub fn RedisCache.get<V: std.Json + Clone>(mut c: RedisCache<V>, key: str) -> Op
     if c.listener.is_some() && now >= c.renew_at {
         let ticket = request_marker(mut c, now)
         let _ = c.client.publish(c.channel, "${c.sender}sync:$ticket") catch { _ => { c.hot.clear(); fail .Backend } }
+        add_timing(mut c.profile.renew, std.sys.Clock.now() - now)
     }
-    let live = apply_events(mut c, std.sys.Clock.now())
+    let lookup_start = std.sys.Clock.now()
+    let live = apply_events(mut c, lookup_start)
     if c.hot.get_at(key, std.sys.Clock.now()) is .Some(local) {
         if live {
+            add_timing(mut c.profile.local, std.sys.Clock.now() - lookup_start)
             c.local_hits = std.u64.saturating_add(c.local_hits, 1)
             return .Some(move local.value)
         }
@@ -187,7 +222,7 @@ priv fn redis_decode<V: std.Json + Clone>(mut c: RedisCache<V>, key: str, reply:
     let remaining = std.num.parse_u64(reply[36..split]) catch { _ => fail .Codec }
     let value = std.json.decode<V>(reply[split + 1..reply.len()]) catch { _ => fail .Codec }
     let ttl = std.num.min(c.hot.config().ttl_ns, std.u64.saturating_mul(remaining, 1000000))
-    if ttl > 0 {
+    if !c.redis_only && ttl > 0 {
         let _ = c.hot.put_with_ttl(key.clone(), RedisEntry { version: reply[0..36].clone(), value: value.clone() }, ttl, now)
     }
     .Some(move value)
@@ -198,12 +233,13 @@ pub fn RedisCache.put<V: std.Json + Clone>(mut c: RedisCache<V>, key: str, value
     let token = redis_token()?
     let started = std.sys.Clock.now()
     let _ = redis_transition(mut c, key, RedisAction { op: "put", token: token.clone(), payload: std.json.encode(value) })?
-    let _ = c.hot.put_at(key.clone(), RedisEntry { version: move token, value: value.clone() }, started)
+    if !c.redis_only { let _ = c.hot.put_at(key.clone(), RedisEntry { version: move token, value: value.clone() }, started) }
 }
 
 pub fn RedisCache.invalidate<V>(mut c: RedisCache<V>, key: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RedisCacheError } {
     let _ = redis_transition(mut c, key, RedisAction { op: "invalidate" })?
+    note_mutation(mut c, key, std.sys.Clock.now())
     let _ = c.hot.remove_at(key, std.sys.Clock.now())
 }
 
@@ -225,7 +261,9 @@ pub fn RedisCache.get_or_load<V: std.Json + Clone>(
         if now >= deadline { fail .Timeout }
         let reply = redis_transition(mut c, key, RedisAction { op: "claim", token: token.clone() })?
         if reply == "owner" {
+            let load_start = std.sys.Clock.now()
             let result = load()
+            add_timing(mut c.profile.loader, std.sys.Clock.now() - load_start)
             if result is .Err(err) {
                 let _ = redis_transition(mut c, key, RedisAction { op: "release", token: token.clone() })?
                 fail err
@@ -234,7 +272,7 @@ pub fn RedisCache.get_or_load<V: std.Json + Clone>(
             let started = std.sys.Clock.now()
             let status = redis_transition(mut c, key, RedisAction { op: "commit", token: token.clone(), payload: std.json.encode(value) })?
             if status != "OK" { fail .Superseded }
-            let _ = c.hot.put_at(key.clone(), RedisEntry { version: token.clone(), value: value.clone() }, started)
+            if !c.redis_only { let _ = c.hot.put_at(key.clone(), RedisEntry { version: token.clone(), value: value.clone() }, started) }
             return move value
         }
         if reply != "busy" {
@@ -258,7 +296,8 @@ priv fn drain_invalidations<V>(mut c: RedisCache<V>) needs { std.sys.Clock } {
         if frame.len() != 3 { c.hot.clear(); continue }
         let message = frame[2].clone().into_str() ?? ""
         if message.starts_with(c.sender) || sync_marker(message) { continue }
-        if message.len() >= 37 && message.byte(36) == 'k' {
+        if message.len() >= 37 && (message.byte(36) == 'k' || message.byte(36) == 'i') {
+            if message.byte(36) == 'i' { note_mutation(mut c, message[37..message.len()].clone(), std.sys.Clock.now()) }
             let _ = c.hot.remove_at(message[37..message.len()], std.sys.Clock.now())
         } else {
             c.hot.clear()
