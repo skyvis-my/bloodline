@@ -4,7 +4,9 @@ Run the sample, inspect a protected response, then generate a standalone API. Bl
 
 ## Install the toolchain
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer. You’ll also need Git and Python 3 for the starter generator.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
+
+**The compiled server runs without Python.** Use Git to clone the repository and Blood to build and run the sample. Install Python 3 for the Bloodline CLI, starter generator, full verification suite, benchmark drivers, documentation build or optional OTLP forwarder. The forwarder runs in a separate process.
 
 Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
 

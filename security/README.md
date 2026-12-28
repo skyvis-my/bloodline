@@ -4,19 +4,25 @@ Use the [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editio
 
 ## Local verification on 28 December 2026
 
-Blood 0.0.25 on macOS arm64. The workspace runs the shared library tests once. The generated starter runs its API tests and the add-on workspace runs the tests declared by its installed modules. Each workspace still has separate compilation and release checks.
+Blood 0.0.25 on macOS arm64, tested at [`317b5bb`](https://github.com/skyvis-my/bloodline/commit/317b5bb). The workspace runs the shared library tests once. The generated starter runs its API tests and the add-on workspace runs the tests declared by its installed modules. Each workspace still has separate compilation and release checks.
 
 | Check | Result |
 |---|---|
-| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 478/478 workspace tests and 3/3 starter tests passed. All five invalid programs were rejected as expected. |
-| Optional modules | 53/53 add-on tests passed. Core and unused-add-on release binaries were byte-identical at 1,183,331 bytes each on this host. |
+| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 480/480 workspace tests and 3/3 starter tests passed. All five invalid programs were rejected as expected. |
+| Optional modules | 53/53 add-on tests passed. Core and unused-add-on release binaries were byte-identical at 1,199,891 bytes each on this host. |
 | [Generated contract cases](peers/generated.jsonl) | 27/27 passed, including authorization before validation |
 | [HTTP comparison](#ten-peer-frameworks) | 297/297 shared checks and 4/4 Bloodline-specific checks passed. The other 40 observations are informational. |
 | Advisory review | Three review tests passed and the live feed matched all seven reviewed records. |
 | `sh tests/tools.sh` | CLI, generator, slice and schema checks passed, including 14 loopback OTLP cases. |
-| `python3 site/check.py` | 458 local links and resources checked. |
+| `python3 site/check.py` | 459 local links and resources checked. |
 
 ### Catalog qualification
+
+The latest [shared-host run](catalog-shared.jsonl) passed all three five-second intervals, including response, allocation, memory and latency checks. With 32 connections and two wrk threads, the median was 32,184 requests/s, the highest interval p99 was 147.33 ms and the highest sampled RSS was 1,904 KiB. Other builds and tests ran concurrently. The [host snapshot](peers/env.jsonl) recorded a one-minute load average of 35.38 on 14 logical CPUs. These runs cannot isolate the effect of the listener changes. See [container capacity tests](../OPERATIONS.md) for separate saturation and recovery results.
+
+The sample release linked only to libSystem on this host. With an empty executable search path it served `GET /users/42` with 200 and `GET /orders/42` without credentials with 403.
+
+#### Earlier reference run
 
 After the [test port change](https://github.com/skyvis-my/bloodline/commit/f5d66f8), `sh tests/qualification.sh` passed with Go 1.27.5. It checked four OpenAPI operations, Go race and vet checks, worker failover, shared quotas, reload recovery and allocation limits. The [raw intervals](catalog.jsonl) show 109,787 median requests/s, 0.509 ms worst interval p99 and 2,624 KiB maximum sampled RSS for GET `/items/42` with two wrk threads and 32 connections over 15.2 seconds. A separate 24-hour soak was active on this host. Use these figures only to check release thresholds. The soak is excluded from this report.
 
