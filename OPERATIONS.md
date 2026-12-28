@@ -97,17 +97,39 @@ sh tests/catalog_container.sh
 
 To leave a worker running, use `docker compose -f deploy/compose.yaml up -d --no-build`. Get the container ID with `docker compose -f deploy/compose.yaml ps -q catalog`. A client in its network namespace can reach `http://127.0.0.1:18670/health/ready`. Stop it with `docker compose -f deploy/compose.yaml down`.
 
-The [multi-stage build](deploy/Catalog.Dockerfile) verifies Blood, caches locked dependencies separately from source edits and strips the release binary. The digest-pinned distroless Debian runtime provides libc. It contains no shell, compiler or package manager. The process runs as UID and GID 65532. Compose drops all capabilities, prevents privilege escalation and mounts a read-only root. It limits the worker to one CPU, 16 processes, 256 file descriptors and 32 MiB with no extra swap. These limits apply to this sample. A different application needs its own load test and memory budget.
+The [multi-stage build](deploy/Catalog.Dockerfile) verifies Blood, caches locked dependencies separately from source edits and strips the release binary. The digest-pinned distroless Debian runtime provides libc. It contains no shell, compiler or package manager. The process runs as UID and GID 65532. Compose drops all capabilities, prevents privilege escalation and mounts a read-only root. It limits the worker to one CPU, 16 processes, 8,448 file descriptors and 32 MiB by default with no extra swap. These limits apply to this sample. A different application needs its own load test and memory budget.
 
 | Worker limit | Behavior |
 |---|---|
 | 1,024 body bytes per route, 8,192 chunked wire bytes | Return 413 for oversized input. This tightens the previous GET and health allowance of 65,536 bytes. |
 | 16,384 request head bytes, 64 headers | Refuse excessive headers with 431 or an excessive target with 414. |
-| 128 simultaneous connections | Close excess connections before allocating another handler. |
+| 512 simultaneous connections by default | Close excess connections before allocating another handler. |
 | 2 seconds without read progress, 10 seconds total read, 5 seconds write | Reclaim stalled connections. |
 | 3 seconds of drain time | SIGTERM stops acceptance and allows active requests to finish within the grace period. |
 
-The [recovery test](tests/catalog_limits.py) leaves 96 partial requests open, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
+### Sizing connections
+
+Compose passes the same memory budget to Docker and the catalog. The sample budgets 64 KiB per connection for request buffers, socket state and working space. Set `CATALOG_MEMORY_MIB` from 32 to 512 to choose the budget. The default `auto` limit is 16 connections per MiB. Set `CATALOG_MAX_CONNECTIONS` to a positive integer for a lower cap. The worker refuses configurations above the budget. These settings apply only to the catalog sample. Other Bloodline apps supply their own `http.ServeOptions`.
+
+```sh
+# Allow 1,024 simultaneous connections with 64 MiB.
+CATALOG_MEMORY_MIB=64 docker compose -f deploy/compose.yaml up -d --build
+
+# Exercise the selected limit in a temporary container.
+CATALOG_MEMORY_MIB=64 sh tests/catalog_container.sh
+```
+
+An ARM64 Linux Docker run on December 28, 2026 measured the following cgroup v2 memory peaks. The client ran in a separate container. Each partial request held about 15 KB of headers. The test measures simultaneous connections. It does not measure throughput.
+
+| Memory limit | Connections | Peak memory |
+|---:|---:|---:|
+| 32 MiB | 512 | 12.7 MiB |
+| 64 MiB | 1,024 | 24.8 MiB |
+| 128 MiB | 2,048 | 47.7 MiB |
+| 256 MiB | 4,096 | 87.8 MiB |
+| 512 MiB | 8,192 | 168.6 MiB |
+
+The [recovery test](tests/catalog_limits.py) fills all but one slot with partial requests, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
 
 The optional gateway bounds open client connections to the configured in-flight limit plus 32, including clients still sending headers. It caps upstream response headers at 32 KiB. The separate quota service permits 256 connections. Apply separate resource budgets for these Go processes.
 

@@ -7,6 +7,7 @@ import time
 
 port = int(sys.argv[1]) if len(sys.argv) > 1 else 18670
 address = ("127.0.0.1", port)
+limit = int(sys.argv[2]) if len(sys.argv) > 2 else 512
 
 
 def check(path, expected, body=None, headers=None):
@@ -45,7 +46,7 @@ check("/items", 422, b'{"name":"a","name":"b"}')
 # normal traffic, then verify that the idle connections are actually reclaimed.
 pending = []
 try:
-    for _ in range(96):
+    for _ in range(limit - 1):
         sock = socket.create_connection(address, timeout=5)
         pending.append(sock)
         sock.sendall(
@@ -66,7 +67,7 @@ finally:
 # Even if a socket is closed immediately, the worker must survive the burst.
 held = []
 try:
-    for _ in range(128):
+    for _ in range(limit):
         held.append(socket.create_connection(address, timeout=5))
     try:
         check("/health/ready", 503)
@@ -77,4 +78,4 @@ finally:
         sock.close()
 
 assert check("/items", 201, b'{"name":"Lin"}') == b'{"id":42,"name":"Lin"}'
-print("Passed body, chunk, header and stalled connection limits and recovery")
+print(f"Passed request limits, recovery and saturation at {limit} connections")
