@@ -17,6 +17,7 @@ base = 'https://skyvis-my.github.io/bloodline/'
 pages = {
     'start': ('Quickstart','site/start.md'),
     'development': ('CLI and contracts','DEVELOPMENT.md'),
+    'business': ('Business APIs','BUSINESS.md'),
     'routing': ('Routes and services','skills/bloodline/references/development.md'),
     'middleware': ('Route middleware','MIDDLEWARE.md'),
     'files': ('Uploads and sessions','FILES.md'),

@@ -1,0 +1,166 @@
+/// Strict `application/x-www-form-urlencoded` and `?query` reads that keep every key distinct.
+namespace bloodline
+
+/// Fields decoded from one form body or `?query`, in the order they were supplied. A decoded key
+/// appears at most once: a client that sent one name twice is refused rather than read as whichever
+/// field the parser happened to keep.
+pub struct Fields { priv form: Form }
+
+/// The largest form body `url_form` scans. A larger one answers `TooLarge` before its bytes are
+/// validated as text.
+priv const MAX_BODY_BYTES: u64 = 65536
+
+/// The largest `?query` `query_fields` scans. The transport already refuses a request head beyond
+/// `http.MAX_HEAD` bytes, so this only bounds a head assembled another way.
+priv const MAX_QUERY_BYTES: u64 = 8192
+
+/// How many fields one read decodes at most.
+priv const MAX_FIELDS: u64 = 64
+
+priv const FORM_MEDIA: str = "application/x-www-form-urlencoded"
+priv const AMP: u8 = 38
+priv const EQUAL: u8 = 61
+priv const PLUS: u8 = 43
+priv const PERCENT: u8 = 37
+
+/// Read an `application/x-www-form-urlencoded` body: `+` is a space and `%XX` is its byte, with
+/// every escape required to be well-formed and to assemble valid UTF-8.
+///
+/// The request must carry exactly one `Content-Type` naming the media type, in any ASCII case, with
+/// no parameter other than a single `charset=utf-8`. A field is `name=value` split at its first `=`;
+/// a field with no `=` has an empty value, and an empty name, an empty field, or a repeated decoded
+/// name is `Invalid`. Because `&` and `=` separate, a value holding one must arrive escaped, and a
+/// byte sent unescaped is kept as it was sent. The body's size and framing belong to the route's
+/// body limit, which runs before this; a body past 64 KiB still answers `TooLarge`.
+pub fn url_form(req: http.Request) -> Result<Fields, Fault> {
+    require_form_media(req)?
+    let body = req.body_bytes()
+    if body.len > MAX_BODY_BYTES { return .Err(.TooLarge) }
+    let raw = std.text.from_utf8_slice(body) ?? return .Err(.Invalid)
+    fields_of(raw)
+}
+
+/// Read the request's `?query` with the same escapes, splits, and refusals as `url_form`, and no
+/// media type consulted: what a body declares says nothing about what a target carries. A target
+/// with no `?` decodes to no fields. The transport refuses a malformed escape in a request target
+/// before any handler runs, so this read meets one only from a head built another way.
+pub fn query_fields(req: http.Request) -> Result<Fields, Fault> {
+    let raw = req.query()
+    if raw.len > MAX_QUERY_BYTES { return .Err(.TooLarge) }
+    let text = std.text.from_utf8_slice(raw) ?? return .Err(.Invalid)
+    fields_of(text)
+}
+
+/// How many fields were decoded. A read that accepted nothing has zero.
+pub fn Fields.len(fields: Fields) -> u64 { fields.form.fields.len() }
+
+/// The text supplied under `name`, refusing an absent field as `Invalid` exactly as `Form.text`
+/// does for a multipart field.
+pub fn Fields.text(fields: Fields, name: str) -> Result<str, Fault> {
+    fields.form.text(name)
+}
+
+/// The base-ten unsigned integer supplied under `name`, required to fall in `minimum..=maximum`.
+/// `std.num.parse_u64` reads it, so digits with one leading `+` and any leading zeros pass and a
+/// `-`, a space, or any other text is `Invalid`. A sign reaches a value only as `%2B`, because an
+/// unescaped `+` decodes to a space first.
+pub fn Fields.uint(fields: Fields, name: str, minimum: u64, maximum: u64) -> Result<u64, Fault> {
+    fields.form.uint(name, minimum, maximum)
+}
+
+/// Decode the fields into a typed `T` through its `std.Json` reader.
+///
+/// Each key is presented as a JSON string, and so is each value, so `T` reads numbers and booleans
+/// as text (`"count": "12"`) and never guesses a type a form did not state. Keys and values are
+/// escaped as JSON writes them, so a value holding `"`, `\`, a control byte, or raw UTF-8 reaches
+/// `T` unchanged. What `T`'s own reader refuses — a field it declares that the form never supplied
+/// — is `Invalid`, and what it ignores, such as a field `T` does not declare, stays ignored. Use
+/// `Fields.uint` for the range a form's text cannot state.
+pub fn Fields.decode<T: std.Json>(fields: Fields) -> Result<T, Fault> {
+    decode_fields<T>(fields.form)
+}
+
+priv fn decode_fields<T: std.Json>(form: Form) -> Result<T, Fault> {
+    let doc = std.bytes.Bytes.new()
+    doc.push_byte('{')
+    let first: bool = true
+    for held in form.fields {
+        if !first { doc.push_byte(',') }
+        first = false
+        std.json.push_str_with(mut doc, held.name, std.json.PutStrOptions {})
+        doc.push_byte(':')
+        std.json.push_str_with(mut doc, held.value, std.json.PutStrOptions {})
+    }
+    doc.push_byte('}')
+    let text = doc.to_str() ?? return .Err(.Invalid)
+    let value = std.json.decode<T>(text) ?? return .Err(.Invalid)
+    .Ok(move value)
+}
+
+/// Split `raw` on `&` and decode each field, refusing a malformed escape, an empty name, and a name
+/// another field already decoded to. Each caller bounds the input before its bytes become text.
+priv fn fields_of(raw: str) -> Result<Fields, Fault> {
+    let bytes: [u8] = raw
+    let out = Fields { form: Form {} }
+    if bytes.len == 0 { return .Ok(move out) }
+    let at: u64 = 0
+    loop {
+        if out.form.fields.len() >= MAX_FIELDS { return .Err(.TooLarge) }
+        let stop = std.bytes.find_byte(bytes, at, bytes.len, AMP)
+        if stop == at { return .Err(.Invalid) }
+        let split = std.bytes.find_byte(bytes, at, stop, EQUAL)
+        if split == at { return .Err(.Invalid) }
+        let name = decoded(raw, at, split) ?? return .Err(.Invalid)
+        let value: str = if split < stop { decoded(raw, split + 1, stop) ?? return .Err(.Invalid) } else { "" }
+        if holds(out, name) { return .Err(.Invalid) }
+        out.form.fields.push(Field { name: move name, value: move value })
+        if stop >= bytes.len { break }
+        at = stop + 1
+    }
+    .Ok(move out)
+}
+
+/// One field's text, with every `%XX` read as its byte and `+` as a space. A truncated escape, a
+/// non-hex digit, or bytes that are not UTF-8 is `Malformed` and refuses the whole read. A field
+/// with no escape is copied whole: the caller validated all of `raw` as text first, and a `&` or
+/// `=` never falls inside a character, so the range is already the value.
+priv fn decoded(raw: str, from: u64, to: u64) -> Option<str> {
+    let bytes: [u8] = raw
+    if std.bytes.find_byte2(bytes, from, to, PERCENT, PLUS) >= to { return .Some(raw[from..to].clone()) }
+    let text: str = ""
+    try {
+        std.url.decode_component(raw[from..to], mut text)?
+    } catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+/// Whether `name` was already decoded under that exact spelling. Keys are few and bounded, so the
+/// scan stays cheaper than hashing an attacker-chosen name.
+priv fn holds(fields: Fields, name: str) -> bool {
+    for held in fields.form.fields {
+        if held.name == name { return true }
+    }
+    false
+}
+
+priv fn require_form_media(req: http.Request) -> Result<(), Fault> {
+    let .Some(ct) = unique_header(req, "Content-Type") else { return .Err(.Invalid) }
+    if form_media(ct) { .Ok(()) } else { .Err(.Invalid) }
+}
+
+/// Whether `Content-Type` is this media type with at most one `charset=utf-8` and nothing else.
+/// A second media type, a parameter without a value, another parameter, or another charset is
+/// refused: the bytes are decoded as UTF-8 or not at all, so a claim otherwise is not honoured.
+priv fn form_media(ct: str) -> bool {
+    let parts = ct.split(";")
+    if !parts[0].trim().eq_ignore_ascii_case(FORM_MEDIA) { return false }
+    let charset: bool = false
+    for i in 1..parts.len() {
+        if charset { return false }
+        let at = parts[i].find("=") ?? return false
+        if !parts[i][0..at].trim().eq_ignore_ascii_case("charset") { return false }
+        if !parts[i][at + 1..parts[i].len()].trim().eq_ignore_ascii_case("utf-8") { return false }
+        charset = true
+    }
+    true
+}

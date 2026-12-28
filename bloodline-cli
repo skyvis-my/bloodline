@@ -13,8 +13,14 @@ The workspace decides which entry points are used.
 
 Flags the wrapper does not know are forwarded. Put them after `--` to keep them out of the
 wrapper's own parsing, for example `bloodline-cli test -- --release` or `bloodline-cli dev -- --help`.
+
+Slice verbs work on a slice path such as `finance/invoices`. They call the slice helpers in
+skills/bloodline/scripts, and nothing else: `add slice` and `add command` run slice.py, while
+`inspect`, `routes SLICE` and `test SLICE` run inspect_slices.py. A `test` positional with a `/`
+in it is a slice path, whose test substring the inspector picks; without a `/` it stays a filter.
 """
 import argparse
+import json
 import re
 import shlex
 import shutil
@@ -32,6 +38,8 @@ FRAMEWORK = 'bloodline'
 NOT_APP = {'sample', 'plain', 'bench'}
 ENTRY = {'routes': ('inventory', 'prints the registered method, path, owner, policy and hooks'),
          'openapi': ('contract', 'prints the generated OpenAPI document')}
+SLICE_PATH = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)+')
+FILTER_KEYS = ('filter', 'test_filter', 'test', 'name', 'filters', 'tests')
 BENCH_PORTS = (18481, 18482, 18483)
 
 
@@ -92,6 +100,65 @@ def need_script(name, verb):
                       f'It backs `{PROG} {verb}`. Update the checkout this CLI came from, or add '
                       f'skills/bloodline/scripts/{name}.py.')
     return str(path)
+
+
+def need_slice(text, verb):
+    if not SLICE_PATH.fullmatch(text):
+        raise Usage(f'{PROG} {verb} takes a slice path such as finance/invoices, not {text}.')
+    return text
+
+
+def filter_strings(doc):
+    """Nonempty test substrings inside whatever JSON the inspector emitted."""
+    if isinstance(doc, str):
+        return [doc.strip()] if doc.strip() else []
+    if isinstance(doc, list):
+        return [row for item in doc for row in filter_strings(item)]
+    if isinstance(doc, dict):
+        for key in FILTER_KEYS:
+            rows = filter_strings(doc[key]) if key in doc else []
+            if rows:
+                return rows
+    return []
+
+
+def test_substring(text):
+    if text.strip()[:1] in '[{"':
+        try:
+            return (filter_strings(json.loads(text)) or [''])[0]
+        except ValueError:
+            pass
+    return next((line.strip() for line in text.splitlines() if line.strip()), '')
+
+
+def trace(argv, cwd, stream=sys.stderr):
+    print('+ ' + ' '.join(shlex.quote(str(part)) for part in argv) + f'    # in {cwd}', file=stream, flush=True)
+
+
+def root_flag(ws, forward):
+    """The slice scripts take the workspace themselves, unless the caller named another one."""
+    return [] if '--root' in forward else ['--root', str(ws.root)]
+
+
+def inspector(ws, verb, forward, path, extra):
+    """The read-only slice inspector, pointed at this workspace."""
+    return ([interpreter(), need_script('inspect_slices', verb)] + root_flag(ws, forward)
+            + forward + ([path] if path else []) + extra)
+
+
+def ask(argv, ws, verb, dry):
+    """Run a read-only helper and hand back its output; --dry-run still needs to know what it says."""
+    trace(argv, ws.root, sys.stdout if dry else sys.stderr)
+    try:
+        done = subprocess.run([str(part) for part in argv], cwd=str(ws.root), capture_output=True, text=True)
+    except OSError as error:
+        raise Blocked(f'{rel(Path(argv[1]))} did not run: {error}',
+                      f'Run it yourself to see why, it backs `{PROG} {verb}`.')
+    if done.returncode:
+        last = (done.stderr.strip() or done.stdout.strip() or f'exit {done.returncode}').splitlines()[-1]
+        raise Blocked(f'{rel(Path(argv[1]))} failed for `{PROG} {verb}`: {last}',
+                      'Run the command printed above for the full report.')
+    return done.stdout
 
 
 def members_of(text):
@@ -155,7 +222,15 @@ def plan_run(ws, verb, forward):
 
 
 def plan_routes(ns, ws, forward, dry):
-    return plan_run(ws, 'routes', forward)
+    if not ns.slice:
+        return plan_run(ws, 'routes', forward)
+    path = need_slice(ns.slice, 'routes')
+    return [(inspector(ws, 'routes', forward, path, ['--routes']), str(ws.root))]
+
+
+def plan_inspect(ns, ws, forward, dry):
+    path = need_slice(ns.slice, 'inspect') if ns.slice else ''
+    return [(inspector(ws, 'inspect', forward, path, []), str(ws.root))]
 
 
 def plan_openapi(ns, ws, forward, dry):
@@ -164,8 +239,18 @@ def plan_openapi(ns, ws, forward, dry):
 
 def plan_test(ns, ws, forward, dry):
     argv = [blood(), 'test']
-    for pattern in ns.filter:
-        argv += ['-k', pattern]
+    if any('/' in part for part in ns.filter):
+        if len(ns.filter) != 1:
+            raise Usage(f'test takes one slice path, or substrings: {PROG} test finance/invoices')
+        path = need_slice(ns.filter[0], 'test')
+        found = test_substring(ask(inspector(ws, 'test', [], path, ['--filter']), ws, 'test', dry))
+        if not found:
+            raise Blocked(f'{rel(SCRIPTS / "inspect_slices.py")} gave no test substring for {path}.',
+                          f'Give the slice a test, or filter yourself with `{PROG} test SUBSTRING`.')
+        argv += ['-k', found]
+    else:
+        for pattern in ns.filter:
+            argv += ['-k', pattern]
     return [(argv + forward, str(ws.root))]
 
 
@@ -178,12 +263,22 @@ def plan_add(ns, ws, forward, dry):
         if len(ns.names) != 1:
             raise Usage(f'add feature takes one name: {PROG} add feature projects')
         head = ['feature'] + ns.names
+    elif ns.kind == 'slice':
+        if len(ns.names) != 1:
+            raise Usage(f'add slice takes one slice path: {PROG} add slice finance/invoices')
+        head = ['slice', need_slice(ns.names[0], 'add slice')]
+    elif ns.kind == 'command':
+        if len(ns.names) != 2:
+            raise Usage(f'add command takes a slice path and a name: {PROG} add command finance/invoices approve')
+        head = ['command', need_slice(ns.names[0], 'add command'), ns.names[1]]
     else:
         if len(ns.names) != 2:
             raise Usage(f'add route takes a feature and a name: {PROG} add route projects create')
         head = ['route'] + ns.names
-    # add.py reads --root before its subcommand, and the wrapper already runs it in the workspace.
-    return [([interpreter(), need_script('add', 'add')] + forward + head, str(ws.root))]
+    # The scripts read their options before their subcommand, and the wrapper runs them in the workspace.
+    script = 'slice' if ns.kind in ('slice', 'command') else 'add'
+    root = root_flag(ws, forward) if script == 'slice' else []
+    return [([interpreter(), need_script(script, 'add')] + root + forward + head, str(ws.root))]
 
 
 def bench_fixtures(forward):
@@ -300,7 +395,8 @@ def doctor(ws, dry, full):
         add('pass' if path.is_file() else 'warn', verb,
             f'{ws.app}/{name}.blood found' if path.is_file() else f'{ws.app}/{name}.blood is missing',
             f'`{PROG} {verb}` needs a main that prints the document. Regenerate with `{PROG} new`.')
-    for script, verb in [('new.py', 'new'), ('dev.py', 'dev'), ('add.py', 'add')]:
+    for script, verb in [('new.py', 'new'), ('dev.py', 'dev'), ('add.py', 'add'), ('slice.py', 'add slice'),
+                         ('inspect_slices.py', 'inspect')]:
         present = (SCRIPTS / script).is_file()
         add('pass' if present else 'warn', script,
             rel(SCRIPTS / script) if present else 'not present yet',
@@ -345,8 +441,7 @@ def doctor(ws, dry, full):
 def execute(plan, dry):
     for argv, cwd in plan:
         # A real run must not pollute redirected output, so the trace goes to its own stream.
-        trace = '+ ' + ' '.join(shlex.quote(str(part)) for part in argv) + f'    # in {cwd}'
-        print(trace, file=sys.stdout if dry else sys.stderr, flush=True)
+        trace(argv, cwd, sys.stdout if dry else sys.stderr)
         if dry:
             continue
         try:
@@ -377,11 +472,13 @@ def parser():
                        description='Runs skills/bloodline/scripts/dev.py inside the current workspace.')
     p.set_defaults(handler=plan_dev)
 
-    p = sub.add_parser('add', help='scaffold a feature or a route',
-                       description='Runs skills/bloodline/scripts/add.py inside the current workspace. Names come '
-                                   'first: `add route projects create --method post` passes --method ahead of the '
-                                   'subcommand, where add.py reads it.')
-    p.add_argument('kind', choices=['feature', 'route'], help='feature NAME, or route FEATURE NAME')
+    p = sub.add_parser('add', help='scaffold a feature, a route, a slice or a slice command',
+                       description='Runs skills/bloodline/scripts/add.py for a feature or route, and '
+                                   'skills/bloodline/scripts/slice.py --root <workspace> for a slice or a command. '
+                                   'Names come first: `add route projects create --method post` passes --method '
+                                   'ahead of the subcommand, where the script reads it.')
+    p.add_argument('kind', choices=['feature', 'route', 'slice', 'command'],
+                   help='feature NAME, route FEATURE NAME, slice SLICE, or command SLICE NAME')
     p.add_argument('names', nargs='*', help=argparse.SUPPRESS)
     p.set_defaults(handler=plan_add)
 
@@ -390,16 +487,25 @@ def parser():
     p.add_argument('--full', action='store_true', help='also run `blood check` and `blood lint`')
     p.set_defaults(handler=None)
 
-    p = sub.add_parser('routes', help='print the registered route inventory',
-                       description='Runs the workspace inventory entry point with `blood run`.')
+    p = sub.add_parser('routes', help='print the registered route inventory, or one slice\'s routes',
+                       description='Runs the workspace inventory entry point with `blood run`. With a slice path it '
+                                   'asks skills/bloodline/scripts/inspect_slices.py --routes instead.')
+    p.add_argument('slice', nargs='?', help='slice path, such as finance/invoices')
     p.set_defaults(handler=plan_routes)
 
     p = sub.add_parser('openapi', help='print the generated OpenAPI document',
                        description='Runs the workspace contract entry point with `blood run`.')
     p.set_defaults(handler=plan_openapi)
 
+    p = sub.add_parser('inspect', help='print the slice registry as JSON',
+                       description='Runs skills/bloodline/scripts/inspect_slices.py --root <workspace> [SLICE] and '
+                                   'prints the JSON it emits.')
+    p.add_argument('slice', nargs='?', help='slice path, such as finance/invoices')
+    p.set_defaults(handler=plan_inspect)
+
     p = sub.add_parser('test', help='run workspace tests, optionally filtered',
-                       description='Runs `blood test`, passing each filter through -k.')
+                       description='Runs `blood test`, passing each filter through -k. A positional with a / is a '
+                                   'slice path: the inspector picks its test substring, which is then passed to -k.')
     p.add_argument('filter', nargs='*', help='substring filter passed to `blood test -k`')
     p.set_defaults(handler=plan_test)
 

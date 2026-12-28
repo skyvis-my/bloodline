@@ -49,7 +49,7 @@ def fixture(root, kind):
         write(root / app / f'{name}.blood', f'namespace {app}\n')
     write(root / app / 'package.blood', f'Package {{ name: "{app}" entry: "{app}.main" }}\n')
     write(root / app / 'main.blood', f'namespace {app}\npub fn main() {{ http.serve({port})? }}\n')
-    for name in ['new', 'dev', 'add']:
+    for name in ['new', 'dev', 'add', 'slice', 'inspect_slices']:
         write(root / SCRIPTS / f'{name}.py', RECORDER, exe=True)
     if kind == 'repository':
         write(root / 'plain' / 'package.blood', 'Package { name: "plain" }\n')
@@ -116,7 +116,7 @@ def test_launcher_is_executable(home):
 
 def test_help_lists_every_verb(home):
     text = call(CLI, ['--help'], home, dict(os.environ)).stdout
-    for verb in ['new', 'dev', 'add', 'doctor', 'routes', 'test', 'openapi', 'bench']:
+    for verb in ['new', 'dev', 'add', 'doctor', 'routes', 'test', 'openapi', 'bench', 'inspect']:
         assert verb in text, verb
 
 
@@ -197,6 +197,58 @@ def test_add_matches_the_script_arguments(home):
     assert all(row['cwd'] == str(checkout) for row in rows), rows
     for bad in [['add', 'route', 'projects'], ['add', 'feature'], ['add', 'feature', 'a', 'b'], ['add', 'model']]:
         call(cli, bad, checkout, env, expect=2)
+
+
+def test_slice_verbs_call_the_helpers(home):
+    checkout, home, env = setup(home)
+    cli = checkout / 'bloodline-cli'
+    env = dict(env, FAKE_OUT='invoices-approve')
+    call(cli, ['add', 'slice', 'finance/invoices', '--root', str(checkout)], checkout, env)
+    call(cli, ['add', 'command', 'finance/invoices', 'approve'], checkout, env)
+    rows = logged(home)
+    assert [row['name'] for row in rows] == ['slice.py'] * 2, rows
+    assert [row['argv'] for row in rows] == [['--root', str(checkout), 'slice', 'finance/invoices'],
+                                             ['--root', str(checkout), 'command', 'finance/invoices', 'approve']], rows
+    assert all(row['cwd'] == str(checkout) for row in rows), rows
+    (home / 'calls.jsonl').unlink()
+    done = call(cli, ['inspect'], checkout, dict(env, FAKE_OUT='{"slices": []}'))
+    assert done.stdout.strip() == '{"slices": []}', done.stdout
+    assert logged(home)[0]['argv'] == ['--root', str(checkout)], logged(home)
+    call(cli, ['routes', 'finance/invoices', '--', '--json'], checkout, env)
+    assert logged(home)[-1]['argv'] == ['--root', str(checkout), '--json', 'finance/invoices', '--routes'], logged(home)
+    call(cli, ['test', 'finance/invoices'], checkout, env)
+    rows = logged(home)[-2:]
+    assert [row['name'] for row in rows] == ['inspect_slices.py', 'blood'], rows
+    assert rows[0]['argv'] == ['--root', str(checkout), 'finance/invoices', '--filter'], rows
+    assert rows[1]['argv'] == ['test', '-k', 'invoices-approve'], rows
+    (home / 'calls.jsonl').unlink()
+    dry = plans(call(cli, ['--dry-run', 'test', 'finance/invoices'], checkout, env))
+    assert Path(dry[0][0]).name.startswith('python') and Path(dry[0][1]).name == 'inspect_slices.py', dry
+    assert dry[0][2:] == ['--root', str(checkout), 'finance/invoices', '--filter'], dry
+    assert Path(dry[1][0]).name == 'blood' and dry[1][1:] == ['test', '-k', 'invoices-approve'], dry
+    assert [row['name'] for row in logged(home)] == ['inspect_slices.py'], 'dry-run ran the compiler'
+
+
+def test_slice_verbs_stop_on_bad_input(home):
+    checkout, home, env = setup(home)
+    cli = checkout / 'bloodline-cli'
+    for bad in [['add', 'slice'], ['add', 'slice', 'a', 'b'], ['add', 'slice', 'finance'],
+                ['add', 'command', 'finance/invoices'], ['add', 'command', 'finance/invoices', 'a', 'b'],
+                ['inspect', 'finance'], ['routes', '../invoices'], ['test', 'finance/invoices', 'extra']]:
+        assert 'finance/invoices' in call(cli, bad, checkout, env, expect=2).stderr, bad
+    (checkout / SCRIPTS / 'slice.py').unlink()
+    assert 'slice.py is not present yet' in call(cli, ['add', 'slice', 'finance/invoices'], checkout, env,
+                                                 expect=3).stderr
+    (checkout / SCRIPTS / 'inspect_slices.py').unlink()
+    for verb in [['inspect'], ['routes', 'finance/invoices'], ['test', 'finance/invoices']]:
+        done = call(cli, verb, checkout, env, expect=3)
+        assert 'inspect_slices.py is not present yet' in done.stderr, (verb, done.stderr)
+    write(checkout / SCRIPTS / 'inspect_slices.py', RECORDER, exe=True)
+    assert 'failed for `bloodline-cli test`' in call(cli, ['test', 'finance/invoices'], checkout,
+                                                     dict(env, FAKE_RC='4'), expect=3).stderr
+    assert 'no test substring' in call(cli, ['test', 'finance/invoices'], checkout, dict(env, FAKE_OUT=''),
+                                       expect=3).stderr
+    assert [row['name'] for row in logged(home)] == ['inspect_slices.py'] * 2, 'a blocked command ran the compiler'
 
 
 def test_dev_runs_in_the_workspace(home):
@@ -330,10 +382,15 @@ def test_doctor_without_a_compiler(home):
 
 def test_no_verb_plans_git_or_publishing(home):
     battery = {'repository': [['new', '../api'], ['new', '../api', '--source', '.'], ['dev'], ['dev', '--once'],
-                              ['add', 'feature', 'notes'], ['add', 'route', 'projects', 'create'], ['routes'],
+                              ['add', 'feature', 'notes'], ['add', 'route', 'projects', 'create'],
+                              ['add', 'slice', 'finance/invoices'], ['add', 'command', 'finance/invoices', 'approve'],
+                              ['inspect', 'finance/invoices'], ['routes', 'finance/invoices'],
+                              ['test', 'finance/invoices'],
+                              ['routes'],
                               ['openapi'], ['test'], ['test', 'a', 'b'], ['bench'], ['bench', '--build',
                               '--summary', '--scale']],
-               'starter': [['dev'], ['add', 'feature', 'notes'], ['routes'], ['openapi'], ['test'],
+               'starter': [['dev'], ['add', 'feature', 'notes'], ['add', 'slice', 'finance/invoices'], ['routes'],
+                           ['routes', 'finance/invoices'], ['inspect'], ['openapi'], ['test'],
                            ['test', '--', '--release']]}
     allowed = {'blood', 'sh', 'python', 'python3'}
     for kind, lines in battery.items():

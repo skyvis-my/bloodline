@@ -1,0 +1,134 @@
+namespace bloodline
+
+/// Journal every lifecycle step appends to. It stays alive past the request scope, so a test reads
+/// the exact step order and counts how many times cleanup ran.
+priv struct Tally {
+    pub log: str,
+    pub releases: u64,
+}
+
+/// The request-scoped typed context: who the request is for, plus the shared journal.
+priv struct Desk {
+    pub owner: str,
+    pub journal: std.sync.Shared<std.sync.Mutex<Tally>>,
+}
+
+/// A leased non-database resource: a scratch key and its own journal handle, so the release step
+/// can report while consuming the value.
+priv struct Lease {
+    pub key: str,
+    pub journal: std.sync.Shared<std.sync.Mutex<Tally>>,
+}
+
+priv fn note(journal: std.sync.Shared<std.sync.Mutex<Tally>>, event: str) {
+    std.sync.Shared.with_mutex(journal, { mut t => { t.log.push(event); t.log.push("|") } })
+}
+
+priv fn logged(journal: std.sync.Shared<std.sync.Mutex<Tally>>) -> str {
+    std.sync.Shared.with_mutex(journal, { mut t => t.log.clone() })
+}
+
+priv fn releases(journal: std.sync.Shared<std.sync.Mutex<Tally>>) -> u64 {
+    std.sync.Shared.with_mutex(journal, { mut t => t.releases })
+}
+
+priv fn desk_for(owner: str) -> (std.sync.Shared<std.sync.Mutex<Tally>>, Desk) {
+    let journal = std.sync.Shared.new_mutex<Tally>(Tally { log: "", releases: 0 })
+    (journal, Desk { owner: owner.clone(), journal: journal.share() })
+}
+
+priv fn closed(move journal: std.sync.Shared<std.sync.Mutex<Tally>>, move desk: Desk) {
+    std.sync.Shared.release_mutex(move desk.journal)
+    std.sync.Shared.release_mutex(move journal)
+}
+
+priv fn take_lease(desk: Desk) -> Result<Lease, Fault> {
+    note(desk.journal, "acquire")
+    if desk.owner.is_empty() { return .Err(.Denied) }
+    .Ok(Lease { key: desk.owner.clone(), journal: desk.journal.share() })
+}
+
+priv fn fill_lease(desk: Desk, mut lease: Lease) -> Result<u64, Fault> {
+    note(desk.journal, "use")
+    lease.key = "${lease.key}!"
+    if lease.key == "bad!" { return .Err(.Invalid) }
+    .Ok(lease.key.len())
+}
+
+priv fn attest(desk: Desk, mut lease: Lease) {
+    lease.key = "${lease.key}*"
+    note(desk.journal, "commit")
+}
+
+priv fn drop_lease(move lease: Lease) {
+    note(lease.journal, "release ${lease.key}")
+    std.sync.Shared.with_mutex(lease.journal, { mut t => t.releases += 1 })
+    std.sync.Shared.release_mutex(move lease.journal)
+}
+
+test "a successful request commits, then releases the lease once" {
+    let (journal, desk) = desk_for("acct-7")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, fill_lease, .Some(attest))? == 7
+    assert logged(journal) == "acquire|use|commit|release acct-7!*|"
+    assert releases(journal) == 1
+}
+
+test "omitting the success callback still releases the lease" {
+    let (journal, desk) = desk_for("acct-8")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, fill_lease)? == 7
+    assert logged(journal) == "acquire|use|release acct-8!|"
+    assert releases(journal) == 1
+}
+
+test "an early fault releases the partly used lease once and skips the commit" {
+    let (journal, desk) = desk_for("bad")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, fill_lease, .Some(attest)) == .Err(.Invalid)
+    assert logged(journal) == "acquire|use|release bad!|"
+    assert releases(journal) == 1
+}
+
+test "a fault while acquiring runs no work and releases nothing" {
+    let (journal, desk) = desk_for("")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, fill_lease, .Some(attest)) == .Err(.Denied)
+    assert logged(journal) == "acquire|"
+    assert releases(journal) == 0
+}
+
+priv fn inner_use(desk: Desk, mut outer: Lease) -> Result<str, Fault> {
+    note(desk.journal, "outer use")
+    let below = Desk { owner: "in", journal: desk.journal.share() }
+    defer std.sync.Shared.release_mutex(move below.journal)
+    let inner = lifecycle(below, take_lease, drop_lease, fill_lease)?
+    .Ok("${outer.key} over ${inner}")
+}
+
+test "a nested lease closes before the lease that opened it" {
+    let (journal, desk) = desk_for("acct-9")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, inner_use, .Some(attest))? == "acct-9 over 3"
+    assert logged(journal) == "acquire|outer use|acquire|use|release in!|commit|release acct-9*|"
+    assert releases(journal) == 2
+}
+
+priv fn no_lease(desk: Desk) -> Result<Lease, Fault> {
+    note(desk.journal, "inner acquire")
+    .Err(.Missing)
+}
+
+priv fn refused_inner(desk: Desk, mut lease: Lease) -> Result<u64, Fault> {
+    let outcome = lifecycle(desk, no_lease, drop_lease, fill_lease)
+    note(desk.journal, "inner ${outcome.is_err()}")
+    .Ok(lease.key.len())
+}
+
+test "an inner refusal does not skip the outer release" {
+    let (journal, desk) = desk_for("acct-5")
+    defer closed(move journal, move desk)
+    assert lifecycle(desk, take_lease, drop_lease, refused_inner, .Some(attest))? == 6
+    assert logged(journal) == "acquire|inner acquire|inner true|commit|release acct-5*|"
+    assert releases(journal) == 1
+}

@@ -27,6 +27,7 @@ priv struct Route<C> {
 
 @derive(Copy)
 priv enum Action<C> {
+    Commands,
     Files(fn(http.Request, C, Form) -> Result<http.Response, Fault>),
     UInt(fn(http.Request, C, u64) -> Result<http.Response, Fault>),
     Return(fn(http.Request, C) -> Result<http.Response, Fault>),
@@ -79,6 +80,7 @@ pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
 }
 
 priv struct Entry {
+    actions: Vec<CommandSpec>, commands: bool, versioned: bool,
     contract: Contract,
     feature_checks: u64, route_checks: u64, route_hooks: u64,
     field: Option<UIntField>, max_body: u64, method: http.Method,
@@ -106,7 +108,8 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
         feature.routes[i].protected = guarded
         let r = feature.routes[i]
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
-        app.entries.push(Entry { contract: r.policy.contract.clone(), feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len(),
+        app.entries.push(Entry { actions: operation_specs(r.policy), commands: r.action is .Commands,
+            versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len(), route_checks: level_checks(r.policy) + r.policy.checks.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
             guarded, verified: has_guard(feature, r.policy), hooks: feature.hooks.len() })
     }
@@ -130,6 +133,10 @@ pub fn App.inventory(app: App) -> str {
 pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConflict } {
     for i in 0..app.entries.len() {
         let r = app.entries[i]
+        if r.commands && (!r.verified || !valid_commands(r.actions)) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                reason: "commands need a verifier and unique, nonempty actions" }
+        }
         b.add(r.method, r.path, i.to_u32(), http.RoutePolicy { max_body: .Some(r.max_body) })?
     }
 }
@@ -175,57 +182,58 @@ pub layer Unconfigured: Backend {
     fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> { .Err(.Internal) }
 }
 
-priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> Result<http.Response, Fault> needs { Backend } {
+priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request, mut selected: Option<u64>) -> Result<http.Response, Fault> needs { Backend } {
     for check in app.checks {
         if check(req) is .Err(fault) { return .Err(fault.clone()) }
     }
     let guard = m.feature.guard
     let context = guard(req).clone()
     let ctx = context?
-    call_handler(m, req, ctx)
+    call_handler(m, req, ctx, mut selected)
 }
 
-priv fn call_handler<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
+priv fn call_handler<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, mut selected: Option<u64>) -> Result<http.Response, Fault> needs { Backend } {
     for check in m.feature.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
-    walk(m, req, ctx, 0u64)
+    walk(m, req, ctx, 0u64, mut selected)
 }
 
 /// Walk mounted group levels outermost first. A level that owns a verifier supplies the
 /// context for its own checks and every level below it.
-priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64) -> Result<http.Response, Fault> needs { Backend } {
+priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mut selected: Option<u64>) -> Result<http.Response, Fault> needs { Backend } {
     let scopes = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes
-    if at >= scopes.len() { return dispatch(m, req, ctx) }
+    if at >= scopes.len() { return dispatch(m, req, ctx, mut selected) }
     let scope = scopes[at]
     if !scope.verifies {
         for check in scope.checks {
             if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
         }
-        return walk(m, req, ctx, at + 1u64)
+        return walk(m, req, ctx, at + 1u64, mut selected)
     }
     let verify = scope.guard
     let verified = verify(req).clone()
     let fresh = verified?
-    entered(m, req, fresh, at)
+    entered(m, req, fresh, at, mut selected)
 }
 
 /// Run the checks a verifying level registered, under the context that level produced.
-priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64) -> Result<http.Response, Fault> needs { Backend } {
+priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mut selected: Option<u64>) -> Result<http.Response, Fault> needs { Backend } {
     let scope = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes[at]
     for check in scope.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
-    walk(m, req, ctx, at + 1u64)
+    walk(m, req, ctx, at + 1u64, mut selected)
 }
 
-priv fn dispatch<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
+priv fn dispatch<C>(m: Mounted<C>, req: http.Request, ctx: C, mut selected: Option<u64>) -> Result<http.Response, Fault> needs { Backend } {
     let route = m.feature.routes[req.route_id.to_u64() - m.start]
     for check in route.policy.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
     check_contract(route.policy.contract, req)?
     match route.action {
+        .Commands => run_command(route.policy, req, ctx, mut selected),
         .Files(handler) => {
             let .Some(rule) = route.policy.upload else { return .Err(.Internal) }
             let form = checked_files(req, rule)?
@@ -260,14 +268,18 @@ pub fn Mounted.run<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> 
         app.entries[id].owner != m.feature.owner || app.entries[id].method != route.method {
         return app.fallback(req)
     }
+    let selected: Option<u64> = .None
     let response = if req.body_bytes().len > app.entries[id].max_body {
         map(.TooLarge).clone()
     } else {
-        invoke(m, app, req).unwrap_or_else { move fault => map(fault).clone() }
+        invoke(m, app, req, mut selected).unwrap_or_else { move fault => map(fault).clone() }
     }
     for hook in route.policy.hooks { hook(mut response) }
     for hook in m.feature.hooks { hook(mut response) }
     for hook in app.hooks { hook(mut response) }
+    if route.action is .Commands && !valid_command_reply(route.policy, selected, response) {
+        return protect(map(.Internal).clone(), true)
+    }
     if !allows_response(route.policy.contract, response) { return protect(map(.Internal).clone(), true) }
     protect(move response, guarded || !app.checks.is_empty())
 }

@@ -1,0 +1,75 @@
+namespace bloodline
+
+/// The resource's version is the only state this adapter changes. A replay
+/// store and its gate must have the same lifetime. Never insert side effects
+/// between claiming a key and advancing the gate.
+pub layer RevisionBackend(store: ReplayStore, gate: VersionGate, metrics: Workflow): Backend needs { std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        .Ok(advance_once(store, gate, metrics, key, req))
+    }
+}
+
+priv fn revision_reply(saved: SavedReply, replayed: bool) -> http.Response {
+    let res = http.Response.text(saved.status, saved.body.clone()).with_content_type("application/json")
+    etag(mut res, saved.revision)
+    if replayed { header(mut res, "Idempotent-Replayed", "true") }
+    move res
+}
+
+priv fn request_fingerprint(req: http.Request, expected: u64) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(std.bytes.of_str("$expected:"))
+    hash.update(req.body_bytes())
+    std.enc.hex_32(hash.finish())
+}
+
+/// Call after authorization. A retry compares the exact body bytes and the
+/// originally presented revision before consulting today's revision.
+pub fn advance_once(store: ReplayStore, gate: VersionGate, metrics: Workflow, scope: str, req: http.Request)
+    -> http.Response needs { std.sys.Clock } {
+    let expected = match if_match(req) {
+        .Err(reason) => return revision_problem(reason),
+        .Ok(version) => version,
+    }
+    let .Some(key) = unique_header(req, "idempotency-key") else { return business_error(.Invalid) }
+    if !replay_id_ok(key, 128) { return business_error(.Invalid) }
+    let start = std.sys.Clock.now()
+    let claim = store.claim(scope, key, request_fingerprint(req, expected), now_ms())
+    metrics.elapsed(.ReplayCheck, std.sys.Clock.now() - start)
+    match claim {
+        .Replay(saved) => {
+            metrics.record(.Replay)
+            revision_reply(saved, true)
+        },
+        .Conflict => {
+            metrics.record(.Conflict)
+            problem(409, "idempotency_conflict", "Request key already used for different content.").json()
+        },
+        .Busy => {
+            metrics.record(.Busy)
+            problem(409, "in_progress", "Request in progress.").json()
+        },
+        .Full => {
+            metrics.record(.Failed)
+            problem(503, "capacity", "Retry later.").json()
+        },
+        .Invalid => business_error(.Invalid),
+        .Fresh(ticket) => {
+            let tick = std.sys.Clock.now()
+            let next = gate.advance(expected)
+            metrics.elapsed(.Execute, std.sys.Clock.now() - tick)
+            let .Some(revision) = next else {
+                let _ = store.abort(ticket)
+                metrics.record(.Stale)
+                return revision_problem(.Stale)
+            }
+            let saved = SavedReply { status: 200, body: "{\"revision\":$revision}", revision }
+            if !store.complete(ticket, saved, now_ms()) {
+                metrics.record(.Failed)
+                return business_error(.Internal)
+            }
+            metrics.record(.Applied)
+            revision_reply(saved, false)
+        },
+    }
+}

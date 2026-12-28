@@ -1,0 +1,162 @@
+namespace bloodline
+
+@derive(std.Json, Eq)
+priv struct BizSeen { key: str, tag: str, action: str, data: str }
+
+@derive(std.Json, Eq, Copy)
+priv struct BizSaved { revision: u64 }
+
+@derive(std.Json, Eq)
+priv struct BizReason { error: str }
+
+priv fn biz_tree(req: http.Request) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse_bytes(req.body_bytes())?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn biz_part(env: std.json.Value, name: str) -> str {
+    let member = env.get(name) ?? return ""
+    member.as_str() ?? member.encode()
+}
+
+priv fn biz_seen(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let .Some(env) = biz_tree(req) else { return .Err(.Invalid) }
+    let body = BizSeen { key: req.header("Idempotency-Key") ?? "", tag: req.header("If-Match") ?? "",
+        action: biz_part(env, "action"), data: biz_part(env, "data") }
+    .Ok(http.Response.json(200, body))
+}
+
+priv fn biz_applied(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, BizSaved { revision: 8 })
+    header(mut res, "ETag", "\"8\"")
+    .Ok(move res)
+}
+
+priv fn biz_replayed(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, BizSaved { revision: 8 })
+    header(mut res, "ETag", "\"8\"")
+    header(mut res, "Idempotent-Replayed", "true")
+    .Ok(move res)
+}
+
+priv fn biz_aliased(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, BizSaved { revision: 8 })
+    header(mut res, "ETag", "\"8\"")
+    header(mut res, "Idempotency-Replayed", "1")
+    .Ok(move res)
+}
+
+priv fn biz_stale(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(412, BizReason { error: "stale_revision" })
+    header(mut res, "Cache-Control", "no-store")
+    .Ok(move res)
+}
+
+priv fn biz_moved(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let body = "{\"type\":\"https://api.test/errors/stale_revision\",\"title\":\"Precondition failed\",\"status\":412}"
+    .Ok(http.Response.text(412, body).with_content_type("application/problem+json"))
+}
+
+priv fn biz_sealed(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let body = "{\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"slow down\",\"code\":\"rate_limited\"}"
+    let res = http.Response.text(429, body).with_content_type("application/problem+json")
+    header(mut res, "X-Error-Code", "rate_limited")
+    .Ok(move res)
+}
+
+priv fn biz_html(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.text(415, "<h1>Unsupported Media Type</h1>").with_content_type("text/html; charset=utf-8")
+    header(mut res, "X-Error-Code", "unsupported_media")
+    .Ok(move res)
+}
+
+priv fn biz_routes() -> Feature<Public> {
+    let group = public_group("business", "")
+    group.add(.Post, "/seen", biz_seen)
+    group.add(.Post, "/applied", biz_applied)
+    group.add(.Post, "/replayed", biz_replayed)
+    group.add(.Post, "/aliased", biz_aliased)
+    group.add(.Post, "/stale", biz_stale)
+    group.add(.Post, "/moved", biz_moved)
+    group.add(.Post, "/sealed", biz_sealed)
+    group.add(.Post, "/html", biz_html)
+    move group
+}
+
+test "the key, the quoted tag and the command envelope reach the wire as written" {
+    let draft = Client.new().post("/seen").idempotent("k/1").match_etag("7").command("approve", BizSaved { revision: 7 })
+    let wire = std.text.from_utf8(draft.build().to_http1_bytes()?)?
+    assert wire.contains("Idempotency-Key: k/1")
+    assert wire.contains("If-Match: \"7\"")
+    assert wire.ends_with("{\"action\":\"approve\",\"data\":{\"revision\":7}}")
+    let bare = std.text.from_utf8(Client.new().post("/seen").command_empty("poll").build().to_http1_bytes()?)?
+    assert bare.ends_with("{\"action\":\"poll\",\"data\":{}}")
+    assert bare.contains("Content-Type: application/json")
+    assert !bare.contains("Idempotency-Key")
+    assert !bare.contains("If-Match")
+    let wide = std.text.from_utf8(Client.new().post("/seen").match_any().idempotent("*").build().to_http1_bytes()?)?
+    assert wide.contains("If-Match: *")
+    assert wide.contains("Idempotency-Key: *")
+    let rough = std.text.from_utf8(Client.new().post("/seen").match_etag("a\"b\\c").build().to_http1_bytes()?)?
+    assert rough.contains("If-Match: \"a\\\"b\\\\c\"")
+}
+
+test "an echoed command reads back with its key, tag and payload intact" {
+    provide { Unconfigured, Serve(single(biz_routes())) } {
+        let stamp = Client.new().post("/applied").send()
+        stamp.expect_ok()
+        stamp.expect_revision(8)
+        stamp.expect_fresh()
+        assert stamp.etag() == .Some("8")
+        assert stamp.revision() == .Some(8)
+        let seen = Client.new().post("/seen").idempotent("k/1").match_reply(stamp)
+            .command("approve", BizSaved { revision: 8 }).send()
+        seen.expect_status(200)
+        seen.expect_json("key", "k/1")
+        seen.expect_json("tag", "\"8\"")
+        seen.expect_json("action", "approve")
+        seen.expect_json("data", "{\"revision\":8}")
+        let loose = Client.new().post("/seen").command_empty("poll").send()
+        loose.expect_json("action", "poll")
+        loose.expect_json("data", "{}")
+        loose.expect_json("key", "")
+        loose.expect_json("tag", "")
+        assert Client.new().post("/seen").body("not json").send().status() == 422
+    }
+}
+
+test "expect_problem reads the fault body, a problem code and the error header alike" {
+    provide { Unconfigured, Serve(single(biz_routes())) } {
+        let stale = Client.new().post("/stale").match_etag("3").idempotent("k1").send()
+        stale.expect_problem(412, "stale_revision")
+        stale.expect_header("Cache-Control", "no-store")
+        assert stale.problem_code() == .Some("stale_revision")
+        let moved = Client.new().post("/moved").send()
+        moved.expect_problem(412, "stale_revision")
+        moved.expect_revision(412, "status")
+        let sealed = Client.new().post("/sealed").send()
+        sealed.expect_problem(429, "rate_limited")
+        let page = Client.new().post("/html").send()
+        page.expect_status(415)
+        assert page.problem_code() == .Some("unsupported_media")
+        let refused = Client.new().post("/seen").body("nope").send()
+        refused.expect_problem(422, "invalid")
+        assert Client.new().post("/applied").send().problem_code() == .None
+        assert Client.new().post("/seen").body("nope").send().revision() == .None
+    }
+}
+
+test "expect_replayed holds a retry to the answer that ran" {
+    provide { Unconfigured, Serve(single(biz_routes())) } {
+        let ran = Client.new().post("/applied").idempotent("k1").command_empty("settle").send()
+        ran.expect_fresh()
+        assert !ran.replayed()
+        let stored = Client.new().post("/replayed").idempotent("k1").command_empty("settle").send()
+        stored.expect_replayed(ran)
+        stored.expect_revision(8)
+        assert stored.replayed()
+        let aliased = Client.new().post("/aliased").send()
+        aliased.expect_replayed(ran)
+        let whole = Client.new().post("/replayed").send().take()
+        assert whole.status == 200
+    }
+}

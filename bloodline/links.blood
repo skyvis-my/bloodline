@@ -1,0 +1,207 @@
+namespace bloodline
+
+priv const LINK_NAME_LIMIT: u64 = 64
+priv const LINK_LITERAL_REFUSED: str = "\"#%*<>?\\^`{}|"
+
+/// Why a route name could not be bound, or a bound name could not produce a link.
+@derive(Eq, Show)
+pub enum LinkFault {
+    /// A name that is empty, longer than 64 bytes, or outside ASCII letters, digits, `_`, `-` and
+    /// `.`; or a pattern that cannot be rendered as a path.
+    Invalid { name: str },
+    /// No binding carries this name.
+    Unknown { name: str },
+    /// An earlier binding already carries this name.
+    Reserved { name: str },
+    /// The App registered `found` entries, rather than exactly one, for the method and pattern.
+    Ambiguous { name: str, found: u64 },
+    /// A pattern capture that no value supplied.
+    Missing { name: str, param: str },
+    /// One param name supplied twice, so the capture it fills has no single answer.
+    Duplicate { name: str, param: str },
+    /// A supplied param the bound pattern never captures.
+    Extra { name: str, param: str },
+    /// A link that would carry a `.` or `..` segment, which a proxy or the router collapses into a
+    /// path other than the one it names.
+    Unsafe { name: str },
+}
+
+/// Route names bound to the entries one App registered.
+pub struct Links {
+    priv routes: Vec<(http.Method, str)> = [],
+    priv bindings: Vec<(str, str)> = [],
+}
+
+pub fn Links.new() -> Links { Links {} }
+
+/// Read the methods and patterns an App registered. Build it after the last mount, so every route a
+/// name could point at is already in the table.
+pub fn App.links(app: App) -> Links {
+    let links = Links.new()
+    for entry in app.entries {
+        links.routes.push((entry.method, entry.path.clone()))
+    }
+    move links
+}
+
+/// Bind `name` to the entry registered for `method` and `pattern`. The pair has to identify one
+/// entry: a pattern that was never registered, or that two entries share, is refused here rather
+/// than producing a link no request can reach.
+pub fn Links.bind(mut links: Links, name: str, method: http.Method, pattern: str) -> Result<(), LinkFault> {
+    if !link_named(name) { return .Err(.Invalid { name: name.clone() }) }
+    for held in links.bindings {
+        if held.0 == name { return .Err(.Reserved { name: name.clone() }) }
+    }
+    let found: u64 = 0
+    for route in links.routes {
+        if route.0 == method && route.1 == pattern { found += 1 }
+    }
+    if found != 1 { return .Err(.Ambiguous { name: name.clone(), found }) }
+    links.bindings.push((name.clone(), pattern.clone()))
+    .Ok(())
+}
+
+/// Fill in a bound name. Values are percent-escaped as path text, so a value cannot open a segment,
+/// reach a query or a fragment, or smuggle the link past the route it names. The escaping stays on
+/// the wire, which is how a handler reads the capture back with `param`.
+pub fn Links.url(links: Links, name: str, params: [(str, str)]) -> Result<str, LinkFault> {
+    let pattern: Option<str> = .None
+    for held in links.bindings {
+        if held.0 == name { pattern = .Some(held.1.clone()) }
+    }
+    let .Some(text) = pattern else { return .Err(.Unknown { name: name.clone() }) }
+    link_render(name, text, params)
+}
+
+priv fn link_render(link: str, pattern: str, params: [(str, str)]) -> Result<str, LinkFault> {
+    let raw: [u8] = pattern
+    let plen: u64 = raw.len
+    if plen == 0 || raw[0] != '/' { return .Err(.Invalid { name: link.clone() }) }
+    for i in 0..params.len() {
+        for j in 0..i {
+            if params[i].0 == params[j].0 {
+                return .Err(.Duplicate { name: link.clone(), param: params[i].0.clone() })
+            }
+        }
+    }
+    let used = Vec.filled<bool>(params.len(), false)
+    let url = ""
+    let at: u64 = 0
+    while at < plen {
+        let next = pattern.find_from("/", at) ?? plen
+        if next != at { link_segment(link, pattern, at, next, next == plen, params, mut used, mut url)? }
+        if next < plen { url.push("/") }
+        at = next + 1
+    }
+    for i in 0..params.len() {
+        if !used[i] { return .Err(.Extra { name: link.clone(), param: params[i].0.clone() }) }
+    }
+    for part in url.split("/") {
+        if part == "." || part == ".." { return .Err(.Unsafe { name: link.clone() }) }
+    }
+    .Ok(move url)
+}
+
+/// Render one pattern segment. A `{name}` capture fills exactly one segment, and a final `*name`
+/// catch-all fills one or more.
+priv fn link_segment(link: str, pattern: str, at: u64, to: u64, last: bool, params: [(str, str)],
+    mut used: Vec<bool>, mut url: str) -> Result<(), LinkFault> {
+    let seg = pattern[at..to]
+    let raw: [u8] = seg
+    if raw.len > 0 && raw[0] == '*' {
+        let key = seg[1..]
+        if !last || !link_ident(key) { return .Err(.Invalid { name: link.clone() }) }
+        let .Some(slot) = link_slot(key, params) else {
+            return .Err(.Missing { name: link.clone(), param: key.clone() })
+        }
+        used[slot] = true
+        std.enc.push_percent(mut url, params[slot].1, .Path)
+        return .Ok(())
+    }
+    let open = seg.find("{") ?? raw.len
+    let close = seg.find("}") ?? raw.len
+    if open == raw.len && close == raw.len {
+        if !link_literal(seg) { return .Err(.Invalid { name: link.clone() }) }
+        url.push(seg)
+        return .Ok(())
+    }
+    if open == raw.len || close == raw.len || open >= close || close == open + 1 {
+        return .Err(.Invalid { name: link.clone() })
+    }
+    let key = seg[open + 1 .. close]
+    let head = seg[0..open]
+    let tail = seg[close + 1..]
+    if !link_key(key) || !link_literal(head) || !link_literal(tail) {
+        return .Err(.Invalid { name: link.clone() })
+    }
+    let .Some(slot) = link_slot(key, params) else {
+        return .Err(.Missing { name: link.clone(), param: key.clone() })
+    }
+    used[slot] = true
+    url.push(head)
+    std.enc.push_percent(mut url, params[slot].1, .Component)
+    url.push(tail)
+    .Ok(())
+}
+
+priv fn link_slot(key: str, params: [(str, str)]) -> Option<u64> {
+    for at in 0..params.len() {
+        if params[at].0 == key { return .Some(at) }
+    }
+    .None
+}
+
+/// A route name: a legible key, never emitted, so it stays inside one small charset.
+priv fn link_named(text: str) -> bool {
+    if text.is_empty() || text.len() > LINK_NAME_LIMIT { return false }
+    let raw: [u8] = text
+    for at in 0..raw.len {
+        let b = raw[at]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// A capture name, which the router leaves free-form apart from the braces that delimit it.
+priv fn link_key(text: str) -> bool {
+    let raw: [u8] = text
+    if raw.len == 0 { return false }
+    for at in 0..raw.len {
+        let b = raw[at]
+        if b <= ' ' || b == 127 || b == '{' || b == '}' { return false }
+    }
+    true
+}
+
+/// A catch-all name, held to the rule the router applies to `*name`.
+priv fn link_ident(text: str) -> bool {
+    let raw: [u8] = text
+    if raw.len == 0 { return false }
+    for at in 0..raw.len {
+        let b = raw[at]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+            || (at > 0 && b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Literal pattern text, copied to the link unchanged. Bytes that would change where the link
+/// lands, or that have no defined wire form, are refused instead of guessed at.
+priv fn link_literal(text: str) -> bool {
+    let raw: [u8] = text
+    let refused: [u8] = LINK_LITERAL_REFUSED
+    for at in 0..raw.len {
+        let b = raw[at]
+        if b <= ' ' || b > 126 { return false }
+        for c in refused {
+            if b == c { return false }
+        }
+    }
+    true
+}
+
+pub fn Locked.links<C>(site: Locked<C>) -> Links { site.app.links() }
+pub fn Modules.links<C>(site: Modules<C>) -> Links { site.app.links() }

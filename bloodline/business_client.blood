@@ -1,0 +1,146 @@
+namespace bloodline
+
+priv const IDEMPOTENCY_LINE: str = "Idempotency-Key"
+priv const REPLAYED_LINE: str = "Idempotent-Replayed"
+priv const REPLAYED_ALIAS: str = "Idempotency-Replayed"
+priv const MATCH_LINE: str = "If-Match"
+priv const CODE_LINE: str = "X-Error-Code"
+priv const PROBLEM_TYPE: str = "application/problem+json"
+priv const CODE_KEYS: [str; 4] = ["error", "code", "type", "title"]
+
+/// Carry `Idempotency-Key: key`, replacing any key the draft already held. A retry is written by
+/// repeating this call on a fresh draft, not by resending a built request.
+pub fn Draft.idempotent(move draft: Draft, key: str) -> Draft { draft.header(IDEMPOTENCY_LINE, key) }
+
+/// Send `tag` as one strong quoted `If-Match` tag: `7` becomes `"7"`, and a value that already
+/// carries its quotes is quoted once, so an [[Reply.etag]] feeds straight back in. A quote or
+/// backslash inside `tag` is escaped rather than allowed to end the quoted string early.
+pub fn Draft.match_etag(move draft: Draft, tag: str) -> Draft {
+    if tag == "*" { return draft.match_any() }
+    draft.header(MATCH_LINE, std.json.encode(quoted(tag)))
+}
+
+/// Send the wildcard `If-Match: *`. A strict adapter refuses it, which is the point of asking for it.
+pub fn Draft.match_any(move draft: Draft) -> Draft { draft.header(MATCH_LINE, "*") }
+
+/// Reuse the tag `reply` stamped. An answer that stamped none sends an empty tag, so the write is
+/// refused rather than silently authorized.
+pub fn Draft.match_reply(move draft: Draft, reply: Reply) -> Draft { draft.match_etag(reply.etag() ?? "") }
+
+/// Send the command envelope `{"action":...,"data":...}` as [[Draft.json]] does. `action` is encoded,
+/// so a quote in an action name cannot break out of its member, and `data` keeps the shape `T` has.
+pub fn Draft.command<T: std.Json>(move draft: Draft, action: str, data: T) -> Draft {
+    draft.json(wrapped(action, std.json.encode(data)))
+}
+
+/// The envelope with an empty payload: `{"action":...,"data":{}}`.
+pub fn Draft.command_empty(move draft: Draft, action: str) -> Draft { draft.json(wrapped(action, "{}")) }
+
+/// The `{"action":...,"data":payload}` body, with `payload` already valid JSON.
+priv fn wrapped(action: str, payload: str) -> str {
+    let out = "{\"action\":${std.json.encode(action)},\"data\":"
+    out.push(payload)
+    out.push("}")
+    out
+}
+
+/// The `ETag` value with one layer of quotes removed, so a stamped revision reads as digits and can
+/// go straight into [[Draft.match_etag]]. A weak tag keeps its `W/` and stays visibly different.
+pub fn Reply.etag(reply: Reply) -> Option<str> {
+    let .Some(tag) = reply.header("ETag") else { return .None }
+    .Some(quoted(tag))
+}
+
+/// Whether the answer arrived with the replay marker set to `true` or `1`. Both the
+/// `Idempotent-Replayed` and the `Idempotency-Replayed` spelling mark the same thing.
+pub fn Reply.replayed(reply: Reply) -> bool {
+    let .Some(mark) = replay_mark(reply) else { return false }
+    mark.eq_ignore_ascii_case("true") || mark == "1"
+}
+
+/// The revision the body reports at `path` — a top-level `revision` unless told otherwise. Digits
+/// only: a quoted number reads as digits too, and anything else, including a sign or padding, is
+/// `None` rather than a partial parse.
+pub fn Reply.revision(reply: Reply, path: str = "revision") -> Option<u64> {
+    let .Some(text) = reply.field(path) else { return .None }
+    counted(text)
+}
+
+/// The machine-readable reason a refusal carries. `X-Error-Code` wins: it is the normalized token and
+/// it rides along when the answer renders HTML. Otherwise the first body member found — `error`, the
+/// bloodline fault body, then `code` from an RFC 9457 problem, then the last `:` or `/` separated
+/// piece of `type`, then `title`. `None` means none of them named a code.
+pub fn Reply.problem_code(reply: Reply) -> Option<str> {
+    let .Some(token) = reply.header(CODE_LINE) else { return told(reply) }
+    .Some(token)
+}
+
+priv fn told(reply: Reply) -> Option<str> {
+    for name in CODE_KEYS {
+        let .Some(found) = reply.field(name) else { continue }
+        if name == "type" { return .Some(coded(found)) }
+        return .Some(found)
+    }
+    .None
+}
+
+/// Assert a refusal in the business shape: HTTP `want`, a JSON media type, and `code` as its reason.
+/// Pins the status and the reason only, so a mapper is free to add `detail`, `instance`, extra
+/// members or either media type, and to carry the reason as `X-Error-Code` or in the body under
+/// `error`, `code`, `type` or `title`.
+pub fn Reply.expect_problem(reply: Reply, want: u16, code: str) needs { std.test.Asserts } {
+    reply.expect_status(want)
+    let kind = reply.content_type() ?? "(absent)"
+    std.test.assert_msg(media_json(reply), "problem media got $kind want application/json or application/problem+json")
+    let got = reply.problem_code() ?? "(absent)"
+    std.test.assert_msg(got == code, "problem code got $got want $code in ${shown(reply)}")
+}
+
+/// Assert the body reports revision `want` at `path`. A body that is not JSON, or names the member
+/// without a plain decimal, fails with what was read.
+pub fn Reply.expect_revision(reply: Reply, want: u64, path: str = "revision") needs { std.test.Asserts } {
+    let got = reply.field(path) ?? "(absent)"
+    std.test.assert_msg(counted(got) == .Some(want), "revision at $path got $got want $want")
+}
+
+/// Assert the answer is the stored replay of `first`: marker set, and the status, body and `ETag` it
+/// first answered with. Proves nothing about how many times the command ran; pair it with
+/// [[Reply.expect_fresh]] on the attempt that did.
+pub fn Reply.expect_replayed(reply: Reply, first: Reply) needs { std.test.Asserts } {
+    let mark = replay_mark(reply) ?? "(absent)"
+    std.test.assert_msg(reply.replayed(), "replay marker got $mark want it set")
+    reply.expect_status(first.status())
+    let stamp = reply.header("ETag") ?? "(absent)"
+    let wanted = first.header("ETag") ?? "(absent)"
+    std.test.assert_msg(stamp == wanted, "replay tag got $stamp want the first answer's $wanted")
+    let got = shown(reply)
+    std.test.assert_msg(std.bytes.eq(reply.bytes(), first.bytes()), "replay body got $got want the first answer's")
+}
+
+/// Assert no replay marker rode along, so this answer came from the command running.
+pub fn Reply.expect_fresh(reply: Reply) needs { std.test.Asserts } {
+    let mark = replay_mark(reply) ?? "(absent)"
+    std.test.assert_msg(!reply.replayed(), "replay marker got $mark want absent")
+}
+
+priv fn replay_mark(reply: Reply) -> Option<str> {
+    let .Some(mark) = reply.header(REPLAYED_LINE) else { return reply.header(REPLAYED_ALIAS) }
+    .Some(mark)
+}
+
+/// Whether the media type is JSON or a JSON problem document, ignoring any `;` parameters.
+priv fn media_json(reply: Reply) -> bool {
+    let .Some(kind) = reply.content_type() else { return false }
+    let stop = kind.find(";") ?? kind.len()
+    let base = kind[0..stop].trim()
+    base.eq_ignore_ascii_case(JSON_TYPE) || base.eq_ignore_ascii_case(PROBLEM_TYPE)
+}
+
+/// The last `:` or `/` separated piece of a `type` URI, so both `urn:x:stale_revision` and
+/// `https://api.test/errors/stale_revision` read as `stale_revision`.
+priv fn coded(token: str) -> str {
+    let tail = token.clone()
+    for piece in token.split(":") { if piece.len() > 0 { tail = piece.clone() } }
+    for piece in tail.split("/") { if piece.len() > 0 { tail = piece.clone() } }
+    tail
+}

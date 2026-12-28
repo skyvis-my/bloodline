@@ -1,0 +1,271 @@
+namespace bloodline
+
+priv const FORM: str = "application/x-www-form-urlencoded"
+
+@derive(std.Json)
+priv struct Ordered { title: str, count: str, mark: str }
+
+@derive(std.Json)
+priv struct Only { title: str }
+
+/// One request as the transport would hand it over, so a parser test needs no listener. `None` is a
+/// head the transport itself refuses, which never reaches a parser answer.
+priv fn wired(target: str, headers: Vec<str>, body: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST $target HTTP/1.1\r\nHost: localhost\r\n")
+    for line in headers {
+        rx.push_str(line)
+        rx.push_str("\r\n")
+    }
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    let cut = rx.len()
+    rx.push_str(body)
+    let head = http.parse_head(rx.view_of(), cut) ?? return .None
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: cut.to_u32(), len: body.len().to_u32() } }
+    .Some(http.Request.from_wire(wire, move rx))
+}
+
+priv fn form_lines(ct: str) -> Vec<str> {
+    if ct.is_empty() { return [] }
+    ["Content-Type: $ct"]
+}
+
+priv fn posted(ct: str, body: str) -> Result<Fields, Fault> {
+    let req = wired("/submit", form_lines(ct), body) ?? return .Err(.Internal)
+    url_form(req)
+}
+
+/// `Internal` here means the fixture was refused as a request, not that the read refused the query.
+priv fn query_of(target: str) -> Result<Fields, Fault> {
+    let req = wired(target, [], "") ?? return .Err(.Internal)
+    query_fields(req)
+}
+
+priv fn pairs(count: u64) -> str {
+    let text: str = ""
+    for i in 0..count {
+        if i > 0 { text.push("&") }
+        text.push("k${i}=v")
+    }
+    move text
+}
+
+priv fn padded(bytes: u64) -> str {
+    let text: str = "a="
+    while text.len() < bytes { text.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    move text
+}
+
+priv fn sent(value: str) -> str {
+    let text: str = "n="
+    std.url.encode_component(mut text, value)
+    move text
+}
+
+test "a form body reads escapes, plus signs, and fields without a value" {
+    let form = posted(FORM, "title=a%20b&note=x%2By&draft=&flag&n=42&pct=100%25&mark=%E2%9C%93&raw=caf%C3%A9")?
+    assert form.len() == 8
+    assert form.text("title")? == "a b"
+    assert form.text("note")? == "x+y"
+    assert form.text("draft")? == ""
+    assert form.text("flag")? == ""
+    assert form.text("pct")? == "100%"
+    assert form.text("mark")? == "✓"
+    assert form.text("raw")? == "café"
+    assert form.uint("n", 1, 100)? == 42
+    assert form.uint("title", 1, std.u64.MAX).is_err()
+}
+
+test "a truncated, non-hex, or non-UTF-8 escape refuses the whole body" {
+    for bad in ["a=%", "a=%4", "a=%z1", "a=%4%", "a=100%off", "a=%ff", "a=%C3", "a=%C3%28", "a=%ED%A0%80"] {
+        assert posted(FORM, bad) is .Err(.Invalid)
+    }
+    let upper = posted(FORM, "a=%4A&b=%e2%9c%93")?
+    assert upper.text("a")? == "J"
+    assert upper.text("b")? == "✓"
+    assert posted(FORM, "title=%C3%A9&count=1&mark=x")?.text("title")? == "é"
+}
+
+test "a name repeated after decoding is ambiguous, not a second value" {
+    assert posted(FORM, "a=1&a=2") is .Err(.Invalid)
+    assert posted(FORM, "a=1&%61=2") is .Err(.Invalid)
+    assert posted(FORM, "%61=2&a=1") is .Err(.Invalid)
+    assert posted(FORM, "a=1&a=1") is .Err(.Invalid)
+    assert posted(FORM, "ab=1&%61%62=2") is .Err(.Invalid)
+    let cased = posted(FORM, "a=1&A=2&%61b=3")?
+    assert cased.len() == 3
+    assert cased.text("a")? == "1"
+    assert cased.text("A")? == "2"
+    assert cased.text("ab")? == "3"
+}
+
+test "an empty field, an empty name, and a stray separator are refused" {
+    assert posted(FORM, "a=1&&b=2") is .Err(.Invalid)
+    assert posted(FORM, "&a=1") is .Err(.Invalid)
+    assert posted(FORM, "a=1&") is .Err(.Invalid)
+    assert posted(FORM, "=1") is .Err(.Invalid)
+    assert posted(FORM, "&&") is .Err(.Invalid)
+    assert posted(FORM, "&") is .Err(.Invalid)
+    let none = posted(FORM, "")?
+    assert none.len() == 0
+    assert none.text("a").is_err()
+    let semis = posted(FORM, "a=1;b=2&c")?
+    assert semis.len() == 2
+    assert semis.text("a")? == "1;b=2"
+    assert semis.text("c")? == ""
+    let twice = posted(FORM, "a=1=2&b==3")?
+    assert twice.text("a")? == "1=2"
+    assert twice.text("b")? == "=3"
+}
+
+test "only one form media type reaches the parser" {
+    assert posted("", "a=1") is .Err(.Invalid)
+    assert posted("text/plain", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencodedx", "a=1") is .Err(.Invalid)
+    assert posted("multipart/form-data; boundary=B", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded;", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded; charset", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded; charset=ISO-8859-1", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded; charset=\"utf-8\"", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded; charset=utf-8; charset=utf-8", "a=1") is .Err(.Invalid)
+    assert posted("application/x-www-form-urlencoded; boundary=B", "a=1") is .Err(.Invalid)
+    let upper = posted("APPLICATION/X-WWW-FORM-URLENCODED", "a=1")?
+    assert upper.text("a")? == "1"
+    let spaced = posted(" application/x-www-form-urlencoded ", "a=1")?
+    assert spaced.text("a")? == "1"
+    let tight = posted("application/x-www-form-urlencoded;charset=utf-8", "a=1")?
+    assert tight.text("a")? == "1"
+    let mixed = posted("application/x-www-form-urlencoded; CharSet=UTF-8", "a=1")?
+    assert mixed.text("a")? == "1"
+    let dual = wired("/submit", ["Content-Type: application/x-www-form-urlencoded",
+        "Content-Type: application/x-www-form-urlencoded"], "a=1") ?? return
+    assert url_form(dual) is .Err(.Invalid)
+}
+
+test "a query is read whatever the body claims to be" {
+    let plain = wired("/x?a=1", ["Content-Type: text/plain"], "") ?? return
+    assert query_fields(plain)?.text("a")? == "1"
+    let dual = wired("/x?a=1", ["Content-Type: text/plain", "Content-Type: application/json"], "") ?? return
+    assert query_fields(dual)?.text("a")? == "1"
+    assert url_form(dual) is .Err(.Invalid)
+}
+
+test "the read stops at its own byte and field bounds" {
+    assert posted(FORM, padded(65537)) is .Err(.TooLarge)
+    let edge = posted(FORM, padded(65000))?
+    assert edge.len() == 1
+    assert posted(FORM, pairs(65)) is .Err(.TooLarge)
+    let full = posted(FORM, pairs(64))?
+    assert full.len() == 64
+    assert full.text("k63")? == "v"
+    assert query_of("/x?${pairs(65)}") is .Err(.TooLarge)
+    assert query_of("/x?${pairs(64)}")?.len() == 64
+}
+
+test "a query is read with the same escapes, splits, and refusals" {
+    let found = query_of("/search?q=a%20b&n=7&flag&mark=%E2%9C%93&plus=x%2By&caf=caf%C3%A9")?
+    assert found.len() == 6
+    assert found.text("q")? == "a b"
+    assert found.uint("n", 1, 10)? == 7
+    assert found.text("flag")? == ""
+    assert found.text("mark")? == "✓"
+    assert found.text("plus")? == "x+y"
+    assert found.text("caf")? == "café"
+    assert query_of("/search").is_ok()
+    assert query_of("/search?")?.len() == 0
+    assert query_of("/p/p?q=1")?.text("q")? == "1"
+    assert query_of("/x?a=1&a=2") is .Err(.Invalid)
+    assert query_of("/x?a=1&&") is .Err(.Invalid)
+    assert query_of("/x?=1") is .Err(.Invalid)
+    assert query_of("/x?a=1&=2") is .Err(.Invalid)
+}
+
+test "an integer field is base ten, unsigned, and inside its range" {
+    let form = posted(FORM, "zero=0&nine=9&big=18446744073709551615&over=18446744073709551616&plus=%2B5&space=+5")?
+    assert form.uint("zero", 0, 9)? == 0
+    assert form.uint("nine", 1, 9)? == 9
+    assert form.uint("big", 1, std.u64.MAX)? == std.u64.MAX
+    assert form.uint("over", 1, std.u64.MAX).is_err()
+    assert form.uint("plus", 1, 9)? == 5
+    assert form.uint("space", 1, 9).is_err()
+    for bad in [" 5", "5 ", "-1", "+-5", "0x10", "1.0", "5a", "", "٥"] {
+        assert posted(FORM, sent(bad))?.uint("n", 0, std.u64.MAX).is_err()
+    }
+    assert posted(FORM, sent("007"))?.uint("n", 0, std.u64.MAX)? == 7
+}
+
+test "decode hands the typed reader escaped strings and never a guessed type" {
+    let form = posted(FORM, "title=say%20%22hi%22&count=12&mark=%C3%A9%5Cn")?
+    let order = form.decode<Ordered>()?
+    assert order.title == r#"say "hi""#
+    assert order.count == "12"
+    assert order.mark == r"é\n"
+    let control = posted(FORM, "title=x%01y%22z&count=1&mark=%5C")?
+    let escaped = control.decode<Ordered>()?
+    assert escaped.title.len() == 5
+    assert escaped.title.byte(1) == 1
+    assert escaped.title.byte(3) == 34
+    assert escaped.mark.len() == 1
+    assert escaped.mark.byte(0) == 92
+    let raw = posted(FORM, "title=a%26b%3Dc&count=1&mark=x")?
+    assert raw.text("title")? == "a&b=c"
+    assert raw.decode<Ordered>()?.title == "a&b=c"
+    assert posted(FORM, "title=a&b=c&count=1&mark=x")?.len() == 4
+    assert posted(FORM, "title=x")?.decode<Only>()?.title == "x"
+    assert posted(FORM, "count=1&mark=x")?.decode<Only>().is_err()
+    assert posted(FORM, "title=x&count=1")?.decode<Ordered>().is_err()
+    assert posted(FORM, "title=12&count=true&mark=null")?.decode<Ordered>()?.count == "true"
+}
+
+priv fn order_reply(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let order = url_form(req)?.decode<Ordered>()?
+    .Ok(http.Response.ok("${order.title}/${order.count}/${order.mark}"))
+}
+
+priv fn looked(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let query = query_fields(req)?
+    .Ok(http.Response.ok("${query.text("q")?}/${query.uint("n", 1, 10)?}"))
+}
+
+priv fn field_routes() -> Feature<Public> {
+    let g = public_group("fields", "")
+    g.add(.Post, "/order", order_reply)
+    g.add(.Get, "/look", looked)
+    move g
+}
+
+test "a refused form or query answers through the ordinary error mapping" {
+    provide { Unconfigured, Serve(single(field_routes())) } {
+        let hit = http.call_req(http.TestReq.post("/order").header("Content-Type", FORM)
+            .body_text(r#"title=a%20b&count=7&mark=%22x%22"#))
+        assert hit.status == 200
+        assert hit.body_text()? == r#"a b/7/"x""#
+        for bad in [r#"title=a&count=7&mark=x&title=b"#, r#"title=a&count=7&mark=%2"#,
+            "title=a&count=7", "title=a", "&&", ""] {
+            let refused = http.call_req(http.TestReq.post("/order").header("Content-Type", FORM).body_text(bad))
+            assert refused.status == 422
+            assert refused.body_text()? == r#"{"error":"invalid"}"#
+        }
+        let plain = http.call_req(http.TestReq.post("/order").header("Content-Type", "text/plain")
+            .body_text(r#"title=a&count=7&mark=x"#))
+        assert plain.status == 422
+        let typed = http.call_req(http.TestReq.post("/order").header("Content-Type", FORM)
+            .body_text(r#"title=1&count=two&mark=%09"#))
+        assert typed.status == 200
+        assert typed.body_text()? == "1/two/\t"
+        let utf8 = http.call_req(http.TestReq.post("/order").header("Content-Type",
+            "application/x-www-form-urlencoded; charset=utf-8").body_text("title=é&count=1&mark=x"))
+        assert utf8.status == 200
+        assert utf8.body_text()? == "é/1/x"
+        let query = http.call_req(http.TestReq.get("/look?q=%E2%9C%93&n=3"))
+        assert query.status == 200
+        assert query.body_text()? == "✓/3"
+        let plus = http.call_req(http.TestReq.get("/look?q=a+b&n=3"))
+        assert plus.body_text()? == "a b/3"
+        for target in ["/look", "/look?q=1", "/look?q=1&n=0", "/look?q=1&q=2", "/look?a=1"] {
+            assert http.call_req(http.TestReq.get(target)).status == 422
+        }
+        let broken = http.call_req(http.TestReq.get("/look?q=%2"))
+        assert broken.status == 400
+    }
+}

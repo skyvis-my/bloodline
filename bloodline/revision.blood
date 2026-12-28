@@ -1,0 +1,109 @@
+namespace bloodline
+
+/// Why an optimistic write was refused before it touched any state.
+@derive(Eq, Show, Copy)
+pub enum Precondition {
+    /// No `If-Match` field arrived, so the writer never read the revision it is replacing.
+    Missing,
+    /// The field arrived, but not as exactly one strong decimal entity-tag.
+    Invalid,
+    /// The tag is well formed and names a revision other than the one held now.
+    Stale,
+}
+
+priv const IF_MATCH_NAME: str = "If-Match"
+priv const QUOTE_BYTE: u8 = 34u8
+priv const DIGIT_ZERO: u8 = 48u8
+
+@derive(std.Json)
+priv struct PreconditionBody { error: str }
+
+/// The status a refusal answers with: 428 for [[Precondition.Missing]], 400 for
+/// [[Precondition.Invalid]], 412 for [[Precondition.Stale]].
+priv fn precondition_status(fault: Precondition) -> u16 {
+    match fault { .Missing => 428, .Invalid => 400, .Stale => 412 }
+}
+
+/// The stable machine-readable reason carried in the refusal body.
+priv fn precondition_code(fault: Precondition) -> str {
+    match fault { .Missing => "if_match_required", .Invalid => "invalid_if_match", .Stale => "stale_revision" }
+}
+
+/// The one `If-Match` field value on the wire, OWS already trimmed by the head parser.
+///
+/// A second field of the same name is refused rather than chosen between: a proxy may append
+/// one, and whichever line won would decide the write.
+priv fn if_match_field(head: http.RequestHead, rx: [u8]) -> Result<str, Precondition> {
+    let span = http.header_in(rx, head.headers, IF_MATCH_NAME) ?? return .Err(.Missing)
+    let begin = span.off.to_u64()
+    let end = begin + span.len.to_u64()
+    let stop = head.headers.off.to_u64() + head.headers.len.to_u64()
+    if end > stop || stop > rx.len { return .Err(.Invalid) }
+    let line_end = std.bytes.find_byte(rx, end, stop, 10)
+    if line_end < stop {
+        let tail = std.bytes.Span { off: (line_end + 1).to_u32(), len: (stop - line_end - 1).to_u32() }
+        let appended = try {
+            let _ = http.header_in(rx, tail, IF_MATCH_NAME)?
+            true
+        } catch { std.NotFound { .. } => false }
+        if appended { return .Err(.Invalid) }
+    }
+    let text = try { http.text(rx, begin, end)? } catch { std.Malformed { .. } => return .Err(.Invalid) }
+    .Ok(move text)
+}
+
+/// The revision a strict tag names, or `.None` for anything else.
+///
+/// Accepted is exactly `"` ASCII digits `"`, with no redundant leading zero and no value a
+/// `u64` cannot hold. Refused are weak tags, `*`, comma lists, unquoted numbers, empty tags,
+/// internal whitespace, signs, non-digits, padded digits, and overflow.
+priv fn decimal_revision(tag: str) -> Option<u64> {
+    let wide = tag.len()
+    if wide < 3 || wide > 22 { return .None }
+    if tag.byte(0) != QUOTE_BYTE || tag.byte(wide - 1) != QUOTE_BYTE { return .None }
+    let count = wide - 2
+    if count > 1 && tag.byte(1) == DIGIT_ZERO { return .None }
+    let value: u64 = 0
+    for at in 0..count {
+        let digit = tag.byte(1 + at)
+        if digit < DIGIT_ZERO || digit > 57 { return .None }
+        let shifted = try { value.checked_mul(10)? } catch { std.Overflow { .. } => return .None }
+        value = try { shifted.checked_add((digit - DIGIT_ZERO).to_u64())? } catch { std.Overflow { .. } => return .None }
+    }
+    .Some(value)
+}
+
+/// The revision a client claims to have read, from its `If-Match` tag.
+///
+/// [[Precondition.Invalid]] covers every field that is not one strong decimal tag, so a
+/// wildcard or a weak tag never silently authorizes a write.
+pub fn if_match(req: http.Request) -> Result<u64, Precondition> {
+    let tag = if_match_field(req.head, req.rx.view_of())?
+    match decimal_revision(tag) {
+        .Some(value) => .Ok(value),
+        .None => .Err(.Invalid),
+    }
+}
+
+/// Authorize a write against the revision held now. A tag naming any other revision is
+/// [[Precondition.Stale]]; nothing is compared when the field cannot be read.
+pub fn require_revision(req: http.Request, current: u64) -> Result<(), Precondition> {
+    let wanted = if_match(req)?
+    if wanted != current { return .Err(.Stale) }
+    .Ok(())
+}
+
+/// Stamp the reply with the strong decimal tag for `version`, replacing any tag already there.
+/// The form round-trips: offered back as `If-Match` it yields `version`.
+pub fn etag(mut res: http.Response, version: u64) {
+    header(mut res, "ETag", "\"${version}\"")
+}
+
+/// The refusal for a precondition fault: one uncacheable JSON body carrying only
+/// `{"error": ...}`, never the held revision or the rejected tag.
+pub fn precondition_error(fault: Precondition) -> http.Response {
+    let reply = http.Response.json(precondition_status(fault), PreconditionBody { error: precondition_code(fault) })
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    move reply
+}

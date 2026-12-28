@@ -29,6 +29,18 @@ bloodline.guard("/projects", guard)
 
 The guard supplies a typed `Member`. The ownership check runs before the handler decodes the draft. Requests over 4 KiB can be rejected with 413 before authentication. The [starter denies access](skills/bloodline/assets/starter/api/main.blood) until you connect your own verifier.
 
+## Handle a retried command
+
+The [business API example](BUSINESS.md) checks ownership before replaying a saved reply. A fresh update must match the resource revision. The example uses a bounded in-memory store that resets on restart.
+
+```blood
+let routes = deals.commands("/{id}").versioned()
+    .command(move spec, can_approve, approve).finish()
+    .alias("/api", "/v1")
+```
+
+[Run the example](sample/business.blood) · [Generate a vertical slice](BUSINESS.md#generate-a-vertical-slice) · [See the concurrency tests](tests/business.py)
+
 ## Run your first API
 
 See the [development guide](DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
