@@ -28,6 +28,12 @@ Expect 200, 200, 201 and 422 respectively. Stop the development server before st
 
 For collections, authorize and filter by tenant before slicing. `page_window(req)` accepts an offset and a limit from 1 to 100 with a default of 20. The window's end saturates on overflow and next returns no offset after the final page. An absent route returns 404. A bad parameter after authorization returns 422. The [guard test](bloodline/process_tests.blood) checks that a denied caller sees 403 before parameter validation.
 
+### Borrowed JSON and static handlers
+
+Use [`json_bytes(req)`](bloodline/borrow.blood) to read a validated JSON slice for the lifetime of the request. Pass it to `std.json.Pull` to inspect fields without building a model. The parser checks UTF-8, nesting, trailing input and duplicate decoded keys. Plain strings borrow the request. Escaped keys can use scratch space. Objects with more than 16 fields or matching key fingerprints fall back to exact document validation. The [allocation test](bloodline/borrow_tests.blood) covers unescaped text including Unicode. Typed decoding still owns model strings and HTTP responses still own their output.
+
+The [catalog](sample/catalog.blood) specializes `Pair.handle_static<Public, Catalog>` with a [StaticRoutes](bloodline/static_routes.blood) implementation. The compiler can call each selected writer directly. The HTTP router still matches paths at runtime. Keep index, registered method and pattern together in each branch. Return `.None` on a mismatch to use the registered writer. Guards and input checks run before selection. Hooks and output validation run afterward. Routes with scoped checks keep their regular dispatch path.
+
 ### Coming from another framework
 
 | Starting point | Bloodline equivalent | Porting detail |
@@ -82,6 +88,8 @@ The gateway exposes aggregate Prometheus counters and an in-flight gauge on its 
 
 ## Release checks
 
+Build the private worker with `docker build -f deploy/Catalog.Dockerfile -t bloodline-catalog .` and run `sh tests/catalog_container.sh`. The smoke test uses an isolated network namespace and checks GET and POST as the unprivileged runtime user.
+
 Run `sh tests/qualification.sh` from the root with Blood, Go, Python 3, OpenSSL and wrk installed. It checks the reviewed catalog schema, race tests, two-worker outage and recovery, failed and successful edits, allocation counts, RSS, p99 and throughput. The default throughput and latency budgets catch severe failures on shared runners. Set tighter values on controlled hardware. Inspect the recorded intervals in the [performance dashboard](https://skyvis-my.github.io/bloodline/history.html). Add `--baseline previous.jsonl --tolerance 0.20` to compare median throughput, p99 and RSS with a matching local run. The comparison fails on a regression above 20% in any metric.
 
 ```sh
@@ -89,7 +97,7 @@ blood build --release sample.user_allocations.main -o bin/alloc
 python3 tools/qualify_http.py bin/catalog bin/alloc bin/day.jsonl --seconds 86400 --interval 60
 ```
 
-This command generates continuous loopback load for a day. Reserve the machine and ports 18670 and 18672. Keep the JSONL output. RSS is a snapshot at the end of each interval. The allocation probe measures only the application call for a fixed POST. A shorter smoke run does not qualify a day-long soak.
+This command generates continuous loopback load for a day. Reserve the machine and ports 18670 and 18672. Keep the JSONL output. RSS is a snapshot at the end of each interval. The allocation probe measures only the application call for a fixed POST with a 1,000-byte name. Its budget is two allocations and 2,200 bytes. A shorter smoke run does not qualify a day-long soak.
 
 ## Compatibility and roadmap
 

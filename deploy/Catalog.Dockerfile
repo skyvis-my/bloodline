@@ -7,6 +7,7 @@ RUN set -eu; case "$TARGETARCH" in \
     *) exit 1 ;; esac; \
     curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-$arch.tar.gz" -o /tmp/tool.tar.gz; \
     echo "$digest  /tmp/tool.tar.gz" | sha256sum -c -; mkdir /tool; tar xzf /tmp/tool.tar.gz -C /tool
+RUN apt-get install -y --no-install-recommends git
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY bloodline/ bloodline/

@@ -67,8 +67,8 @@ def allocations(binary):
             status, body, headers = call(18672, "/users", json.dumps(draft))
             require(status == 201 and json.loads(body) == draft, "echo parity")
             count, size = int(headers["X-Allocs"]), int(headers["X-Bytes"])
-            # The strict JSON reader includes the duplicate-key walk.
-            require(0 < count <= 6 and 0 < size <= 6800, (count, size))
+            # The borrowed reader validates duplicate keys before decoding.
+            require(0 < count <= 2 and 0 < size <= 2200, (count, size))
     return {"allocations": count, "bytes": size}
 
 
