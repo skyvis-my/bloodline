@@ -15,11 +15,28 @@ We used the same ten peers as the [development benchmark](../../../FEATURES.md).
 | [Litestar test client](https://docs.litestar.dev/latest/usage/testing.html) | OpenAPI describes the bounded field, required path capture and distinct public and protected methods |
 | [Starlette error responses](https://www.starlette.io/testclient/) | An application mapper returns a generic 503 with final header protection on backend failure |
 
+## Additional shared HTTP coverage
+
+The expanded [scenario list](contracts.py) adds two checks per testing reference above. These are original tests for the common orders fixture. Each pair runs on **every** application. The guide names indicate the inspiration for the pair, without claiming that the framework itself implements the fixture policy.
+
+| Reference | First case | Second case |
+|---|---|---|
+| Hono | Project only declared read fields | Filter extra write fields |
+| Elysia | Lower bound with metadata | Upper bound with metadata |
+| Express | Missing text key | Successful read after miss |
+| Fastify | Body quantity takes precedence | Query alone cannot supply a required body field |
+| Koa | Denied guest read | Denied guest write |
+| Django | Member write after guest | Anonymous write after member |
+| FastAPI | Empty string validation | Boolean false validation |
+| Flask | Formatted JSON | Invalid field with charset |
+| Litestar | Missing required property | Omit nested metadata from output |
+| Starlette | Missing record after write | Successful read after error |
+
 ## Loopback results
 
-All eleven fixtures passed all 13 shared requests. These include role changes, query isolation, guard precedence over malformed JSON, recovery after denial, JSON shape and charset checks. Each requires a matching status, typed JSON value, JSON content type and one copy each of no-store and nosniff. The client reuses connections where supported. A server may close a connection between requests.
+All eleven fixtures passed all 33 shared requests. These include role changes, query isolation, guard precedence over malformed JSON, recovery after denial, JSON shape and charset checks. Each requires a matching status, typed JSON value, JSON content type and one copy each of no-store and nosniff. The client reuses connections where supported. A server may close a connection between requests.
 
-Four additional requests compare policies on the same applications. All four must match for Bloodline. Peer responses are observations because the original fixtures did not promise identical policies for these cases. The table shows status only. [The raw records](contracts-run/contracts.jsonl) also show JSON agreement, media type, Allow and protective headers. The 187 requests exclude the existing 19-case baseline and restart checks. This experiment leaves their timing boundaries unchanged.
+Four additional requests compare policies on the same applications. All four must match for Bloodline. Peer responses are observations because the original fixtures did not promise identical policies for these cases. The table shows status only. [The raw records](../../../security/peers/contracts.jsonl) also show JSON agreement, media type, Allow and protective headers. The 407 requests exclude the existing 19-case baseline and restart checks. This experiment leaves their timing boundaries unchanged.
 
 | Fixture | text/plain | No Content-Type | DELETE on GET path | Unknown path |
 |---|---:|---:|---:|---:|
@@ -39,11 +56,11 @@ Five fixtures returned 201 for a valid JSON object sent with either text/plain o
 
 ## Reproduce
 
-In the repository root run `blood test` or the complete gate `sh tests/verify.sh`. The gate runs all 17 live cases on Bloodline without requiring peer dependencies. For the full matrix follow the [dependency setup](README.md) and run from this directory with an unused output path.
+In the repository root run `blood test` or the complete gate `sh tests/verify.sh`. The gate runs all 37 live cases on Bloodline without requiring peer dependencies. It also validates the saved matrix using [four report tests](../../../tests/peer_report_test.py). The ten peer servers run only during an explicit full matrix run. For the full matrix follow the [dependency setup](README.md) and run from this directory with an unused output path.
 
 ```sh
 ../.venv/bin/python -O run.py new-contracts --contracts
 ../.venv/bin/python -O contract_report.py new-contracts
 ```
 
-[Runner](contracts.py) · [Recorded environment](contracts-run/env.jsonl) · [Baseline runs](contracts-run/runs.jsonl)
+[Runner](contracts.py) · [Recorded environment](../../../security/peers/env.jsonl) · [Historical 17-case run](contracts-run/contracts.jsonl)

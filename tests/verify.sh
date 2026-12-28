@@ -77,6 +77,7 @@ starter() {
 addons() { python3 -B tests/addons_test.py; }
 
 contract() {
+    python3 -B tests/peer_report_test.py
     python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --contracts --scratch "$tmp"
 }
 
