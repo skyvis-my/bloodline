@@ -32,7 +32,9 @@ The current adapter targets PostgreSQL. Database grants and migrations remain sp
 
 ## Critical execution
 
-The [C15–C22 guide](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all four migrations before starting a new Critical server.
+Use `bloodline-cli new app --profile high-pressure --critical --state-only` to generate only health and the guarded state pair. The [C23–C30 guide](CRITICAL_IMPLEMENTATION.md#c23c30-implementation) covers optional fleet quotas, deadlines, worker lifecycle and CI.
+
+The [C15–C22 guide](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all five migrations before starting a new Critical server.
 
 The [command adapter](critical/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](critical/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](critical/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
 
@@ -40,7 +42,7 @@ The [project archive example](critical/archive.in) uses Borm’s version increme
 
 ## Verification
 
-Run `sh high_pressure/verify.sh --borm` or `sh high_pressure/verify.sh` with Blood, Git, Python 3 and the pinned Borm checkout. Both generate all optional starters, check and lint them, run in-process tests, build release servers and compare OpenAPI, route inventories and authorization policies. The Critical tests use a recorder under Borm to check query order, rollback and recovery without a database.
+Run `sh high_pressure/verify.sh --borm` or `sh high_pressure/verify.sh` with Blood, Git and the pinned Borm checkout. Both generate all optional starters, check and lint them, run in-process tests, build release servers and compare OpenAPI, route inventories and authorization policies. The Critical tests use a recorder under Borm to check query order, rollback and recovery without a database.
 
 Use `sh high_pressure/verify.sh --starters` for optional database integration. The [financial reference application](finance/README.md) has its own schema and drills. Its historical qualification results do not apply to the new command starter.
 

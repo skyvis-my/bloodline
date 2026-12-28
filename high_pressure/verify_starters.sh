@@ -17,6 +17,11 @@ trap 'exit 1' INT TERM
 if "$cli" new "$work/dry" --profile high-pressure --db sqlite; then exit 1; fi
 [ ! -e "$work/dry" ]
 if [ "$mode" = --borm ]; then
+    if "$cli" new "$work/state" --profile high-pressure --state-only; then
+        echo "State-only accepted without --critical"
+        exit 1
+    fi
+    [ ! -e "$work/state" ]
     (
         cd "$root/high_pressure/contract_check"
         blood pkg fetch
@@ -42,7 +47,7 @@ for kind in high-pressure critical borm; do
         blood test bloodline_borm
         blood test critical
         # Separate consumer package must not be able to call the coordinator.
-        for sym in run_atomic Command ScopedProject grant_allowed; do
+        for sym in run_atomic Command ScopedProject grant_allowed fleet_charge record_query; do
             case "$sym" in
                 Command|ScopedProject) printf 'namespace hp\npriv fn forbidden(value: critical.%s) {}\n' "$sym" ;;
                 *) printf 'namespace hp\npriv fn forbidden() { let _ = critical.%s }\n' "$sym" ;;
@@ -101,3 +106,15 @@ for kind in high-pressure critical borm; do
     stop
     echo "$kind startup, migration replay, health and default denial verified"
 done
+if [ "$mode" = --borm ]; then
+    "$cli" new "$work/state-only" --profile high-pressure --critical --state-only --db postgres
+    cd "$work/state-only"
+    blood pkg fetch
+    blood check
+    blood test hp
+    "$cli" openapi >openapi.json
+    "$cli" routes >routes.txt
+    "$cli" policy check >policy.json
+    "$work/verify-contract" critical-state "$root/high_pressure/critical"
+    echo "state-only critical default denial and state contract verified"
+fi

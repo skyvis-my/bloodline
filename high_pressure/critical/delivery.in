@@ -16,7 +16,33 @@ pub service Destination {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Delivery { Idle, Lost, Sent, Retry, Quarantined }
+pub enum Delivery { Idle, Lost, Sent, Retry, Quarantined, Busy }
+
+// A publisher permit covers one whole delivery, so the lane is the only one the ceiling needs.
+priv const PUBLISH_LANE: u64 = 0
+// A permit spans the scan, claim, publication and acknowledgement. Borm
+// transactions finish before the external destination is called.
+priv const MAX_PUBLISHERS: u64 = 64
+
+/// The number of deliveries one worker process may have in flight. Scope is the process: replicas
+/// each need their own ceiling, and the outbox lease plus generation fence are what bound the fleet.
+pub struct Publishers {
+    priv pool: bloodline.Pressure
+}
+
+/// Build a ceiling of `1..=MAX_PUBLISHERS` concurrent deliveries. Nothing is queued: an attempt that
+/// finds the ceiling full is refused at once, so a worker backs off instead of parking claims whose
+/// leases would lapse before anyone could run them.
+pub fn Publishers.new(limit: u64) -> Option<Publishers> {
+    if limit < 1 || limit > MAX_PUBLISHERS { return .None }
+    .Some(Publishers { pool: bloodline.Pressure.new(limit, []) })
+}
+
+/// Another handle on the same ceiling, for a worker that runs several threads. Each handle,
+/// including every share, needs its own [[release]].
+pub fn Publishers.share(publishers: Publishers) -> Publishers { Publishers { pool: publishers.pool.share() } }
+
+pub fn Publishers.release(move publishers: Publishers) { publishers.pool.release() }
 
 @derive(sql.Row)
 priv struct Candidate {
@@ -87,7 +113,17 @@ priv fn publish_budget(expires_at: i64, published_at: i64) -> Option<u64> {
     .Some(std.num.min(remaining, LEASE_MS - PUBLISH_MARGIN_MS).to_u64())
 }
 
-// Generation doubles as the durable attempt count, including crashed workers.
+// Generation doubles as the durable attempt count, including crashed workers. The publisher permit
+// is taken before the candidate scan and released on every exit, so a refused attempt costs neither
+// a query nor a lease, and a held permit cannot outlive the delivery it covers.
+pub fn Publishers.deliver(publishers: Publishers, max_attempts: i64) -> Delivery
+    needs { Destination, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    if publishers.pool.enter(PUBLISH_LANE) != .Running { return .Busy }
+    defer publishers.pool.leave(PUBLISH_LANE)
+    deliver_one(max_attempts)?
+}
+
 pub fn deliver_one(max_attempts: i64) -> Delivery
     needs { Destination, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
     fails { bf_transactions.Error, sql.Error } {

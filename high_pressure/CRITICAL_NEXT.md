@@ -53,11 +53,11 @@ Track phase only when supported by Borm. Never infer rollback from an error name
 
 **After C7.** Edit [responses](critical/command.in), [contract](starter/critical_contract.in), [contract checker](contract_check/verify_contract.blood) and [profile gate](verify_starters.sh).
 
-Generate allowed status/body pairs from closed per-action results, including early denials, capacity refusals and unknown outcomes. Apply no-store and the same security headers before every protected response leaves the framework. Keep independent expected contract fixtures. Reject duplicate JSON keys in both policy and OpenAPI. Replace Python assertions with explicit nonzero failures or reject optimized execution before reading inputs.
+Generate allowed status/body pairs from closed per-action results, including early denials, capacity refusals and unknown outcomes. Apply no-store and the same security headers before every protected response leaves the framework. Keep independent expected contract fixtures. Reject duplicate JSON keys in both policy and OpenAPI. Use explicit nonzero failures in both development and release builds.
 
 Allow only stable operation IDs, bounded outcome labels, server-issued correlation IDs and timing in default telemetry. Exclude bodies, raw paths, authorization, cookies, request keys, principal values and driver messages. Keep restricted durable evidence separate. Follow [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html).
 
-**Acceptance** — send unique sentinel values through success, failure and pre-dispatch refusal. Inspect returned headers, body and captured telemetry independently. A changed permission, extra success field or duplicate policy key must fail verification even with PYTHONOPTIMIZE=1. A valid normal-mode fixture passes.
+**Acceptance** — send unique sentinel values through success, failure and pre-dispatch refusal. Inspect returned headers, body and captured telemetry independently. A changed permission, extra success field or duplicate policy key must fail verification in both development and release builds. A valid fixture passes in both.
 
 ## C11 · P1 · Bound tenant work and reserve recovery capacity
 

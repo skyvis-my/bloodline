@@ -1,0 +1,63 @@
+namespace critical
+
+// Late completions from before an outage cannot close a newer circuit.
+@derive(Copy)
+priv struct Circuit {
+    failures: u64 = 0, generation: u64 = 0, retry_at: u64 = 0, probing: bool = false,
+}
+
+priv fn acquire(mut circuit: Circuit, now: u64) -> Option<u64> {
+    if circuit.probing || now < circuit.retry_at { return .None }
+    circuit.probing = circuit.retry_at != 0
+    .Some(circuit.generation)
+}
+
+priv fn finish_call(mut circuit: Circuit, generation: u64, failed: bool, now: u64) {
+    if generation != circuit.generation { return }
+    circuit.probing = false
+    if !failed {
+        circuit.failures = 0
+        circuit.retry_at = 0
+        return
+    }
+    circuit.failures += 1
+    if circuit.failures >= 3 {
+        circuit.generation += 1
+        circuit.retry_at = std.u64.saturating_add(now, 1000)
+    }
+}
+
+pub fn dependency_timeout(budget: bloodline.Budget, ceiling_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    if ceiling_ms == 0 || budget.exhausted() { return .None }
+    let remaining = budget.timeout_ms(ceiling_ms) ?? return .None
+    if remaining == 0 { .None } else { .Some(remaining) }
+}
+
+priv fn governed(state: Limits, budget: bloodline.Budget, cmd: Command, write: bool) -> Decision
+    needs { Window, std.sys.Clock, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    if Window.expired() { return .Unavailable }
+    if !Window.admit(cmd, write) { return .Limited }
+    if (dependency_timeout(budget, state.wait_ms) ?? 0) < state.wait_ms { return .Unavailable }
+    let now = bloodline.now_ms()
+    let .Some(ticket) = std.sync.Shared.with_mutex(state.quota, { mut lanes =>
+        if write { acquire(mut lanes.writer, now) } else { acquire(mut lanes.reader, now) }
+    }) else { return .Unavailable }
+    let admission = if state.fleet { fleet_charge(cmd, write, std.sys.Clock.wall().ns / 1_000_000) } else { Decision.Applied }
+    let outcome = if admission != .Applied { admission }
+        else if (dependency_timeout(budget, state.wait_ms) ?? 0) < state.wait_ms { Decision.Unavailable }
+        else if write { submit_command(cmd) ?? Decision.Internal }
+        else { receipt_status(cmd, false) }
+    let failed = outcome == .Unavailable || outcome == .Internal
+    let ended = bloodline.now_ms()
+    std.sync.Shared.with_mutex(state.quota, { mut lanes =>
+        if write { finish_call(mut lanes.writer, ticket, failed, ended) }
+        else { finish_call(mut lanes.reader, ticket, failed, ended) }
+    })
+    outcome
+}
+
+priv layer GovernedStore(state: Limits, budget: bloodline.Budget): CommandStore
+    needs { Window, std.sys.Clock, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    fn apply(cmd: Command) -> Decision { governed(state, budget, cmd, true) }
+    fn status(cmd: Command) -> Decision { governed(state, budget, cmd, false) }
+}

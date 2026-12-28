@@ -12,6 +12,8 @@ priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
     fails { bf_transactions.Error, sql.Error, Aborted } {
     if !s.in_transaction() { fail Aborted.Invalid }
 
+    // The deadline is re-read before every Borm round trip. Each refusal below is raised inside the
+    // body, so no commit was attempted and the whole transaction unwinds with the command.
     if Window.expired() { fail Aborted.Expired }
     if !allowed_in_scope(s, cmd, true)? { return .Denied }
     if Window.expired() { fail Aborted.Expired }
@@ -20,6 +22,7 @@ priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
     let reserved = s.exec(move claim)?
     if reserved != 0i64 && reserved != 1i64 { fail Aborted.Invalid }
     if reserved == 0i64 {
+        if Window.expired() { fail Aborted.Expired }
         let replay: Decision = match read_receipt(s, cmd)? {
             .Confirmed => .Replayed,
             .Conflict => .Conflict,
@@ -33,6 +36,7 @@ priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
     let raw = std.sys.Random.bytes(16) ?? fail Aborted.Invalid
     let event_id = std.enc.hex_str(raw.view_of())
     for target in [RecordTarget.Audit, RecordTarget.Event] {
+        if Window.expired() { fail Aborted.Expired }
         let q = record_query(cmd, target, event_id)?
         if s.exec(move q)? != 1 { fail Aborted.Invalid }
     }
@@ -51,10 +55,11 @@ priv fn receipt_status(cmd: Command, recovering: bool) -> Decision needs { Windo
     if Window.expired() { return .Unknown }
     let seen: Decision = bf_transactions.transaction(|mut tx| {
         let s = tx.scope()
-        if !allowed_in_scope(s, cmd, recovering)? { Decision.Denied }
+        if Window.expired() { Decision.Unknown }
+        else if !allowed_in_scope(s, cmd, recovering)? { Decision.Denied }
         else if Window.expired() { Decision.Unknown }
         else { read_receipt(s, cmd)? }
-    }) ?? return .Unknown
+    }) ?? return if recovering { .Unknown } else { .Unavailable }
     seen
 }
 
@@ -72,6 +77,8 @@ priv fn submit_command(cmd: Command) -> Decision
     fails { sql.Error, bf_transactions.Error } {
     // Borm calls the body only after begin succeeds. Recovery is useful
     // only once the body has returned and commit may have been attempted.
+    // Aborted cannot escape a commit attempt, so it keeps its own arms: collapsing them would
+    // report a rolled-back refusal as uncertain, or an uncertain commit as a definite refusal.
     let ready = false
     bf_transactions.transaction(|mut tx| {
         let decision = run_atomic(tx.scope(), cmd)?

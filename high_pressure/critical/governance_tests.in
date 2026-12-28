@@ -1,0 +1,109 @@
+namespace critical
+
+priv fn quota_fixture(used: i64, window: i64) needs { sql.RecorderCtrl } {
+    sql.RecorderCtrl.push_exec(0)
+    sql.RecorderCtrl.push_rows(sql.Rows { columns: ["window_id","used","version"],
+        items: [sql.Record { vals: [sql.int(window), sql.int(used), sql.int(1)] }] })
+}
+
+test "fleet quota rolls back the tenant when the principal is full" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), TestWindow(false) } {
+        quota_fixture(0, 1)
+        sql.RecorderCtrl.push_exec(1)
+        quota_fixture(60, 1)
+        assert fleet_charge(cmd(), true, 60000) == .Limited
+        let calls = sql.RecorderCtrl.calls()
+        assert calls[calls.len()-1] is .Rollback { .. }
+        assert tx_reads(calls) == 2
+    }
+}
+
+test "fleet status refills both ledgers and rejects a stale version" {
+    for changed in [0i64,1i64] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), TestWindow(false) } {
+            for _ in 0..2 {
+                quota_fixture(600, 1)
+                sql.RecorderCtrl.push_exec(changed)
+            }
+            let result = fleet_charge(cmd(), false, 120000)
+            let calls = sql.RecorderCtrl.calls()
+            if changed == 0 {
+                assert result == .Unavailable && calls[calls.len()-1] is .Rollback { .. }
+            } else {
+                assert result == .Applied && calls[calls.len()-1] is .Commit { .. }
+                let writes = tx_write_statements(calls, 4)
+                assert writes[3].contains("version")
+            }
+        }
+    }
+}
+
+test "one probe after cooldown ignores a late completion" {
+    let c = Circuit {}
+    for _ in 0..3 { finish_call(mut c, 0, true, 1) }
+    finish_call(mut c, 0, false, 2)
+    assert acquire(mut c, 1000) is .None
+    assert acquire(mut c, 1001) == .Some(1)
+    assert acquire(mut c, 1002) is .None
+    finish_call(mut c, 1, false, 1003)
+    assert acquire(mut c, 1003).is_some()
+}
+
+test "expiration after a claim or before evidence rolls back without the next call" {
+    for count in [2u64,3,4,5,6] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, ExpireAfter(count), BormStore } {
+            if count == 3 { sql.RecorderCtrl.push_exec(0) }
+            else { for _ in 2..count { sql.RecorderCtrl.push_exec(1) } }
+            assert CommandStore.apply(cmd()) == .Unavailable
+            let calls = sql.RecorderCtrl.calls()
+            assert calls.len() == count + 1 && calls[count] is .Rollback { .. }
+        }
+    }
+}
+
+test "insufficient remaining pool wait refuses before Borm acquisition" {
+    let state = limits(2,2,250)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let budget = bloodline.Budget.start(100)
+        defer budget.release()
+        provide { Live(state, budget), GovernedStore(state, budget) } {
+            assert dependency_timeout(budget, 200) == .Some(100)
+            assert CommandStore.apply(cmd()) == .Unavailable
+            assert sql.RecorderCtrl.call_count() == 0
+        }
+    }
+}
+
+test "a failed status dependency opens only its own circuit" {
+    let state = limits(2,2,250)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let budget = bloodline.Budget.start(2000)
+        defer budget.release()
+        provide { Live(state, budget), GovernedStore(state, budget) } {
+            for _ in 0..3 {
+                sql.RecorderCtrl.push_rows_err(sql.Error.Connection)
+                assert CommandStore.status(cmd()) == .Unavailable
+            }
+            let before = sql.RecorderCtrl.call_count()
+            assert CommandStore.status(cmd()) == .Unavailable
+            assert sql.RecorderCtrl.call_count() == before
+            for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+            assert CommandStore.apply(cmd()) == .Applied
+        }
+    }
+}
+
+test "fleet mode refuses a missing clock before a local write" {
+    let state = configured_limits(2,2,250,2000,true)?
+    defer state.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let budget = bloodline.Budget.start(2000)
+        defer budget.release()
+        provide { Live(state, budget), GovernedStore(state, budget) } {
+            assert CommandStore.apply(cmd()) == .Unavailable
+            assert sql.RecorderCtrl.call_count() == 0
+        }
+    }
+}

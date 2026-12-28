@@ -18,10 +18,10 @@ The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use 
 | C8 | [Credential checks and issuer scoping](critical/command.in) before command preparation | Applications verify identities and evaluate claims. State also requires live grants. |
 | C9 | [Transaction phase checks](critical/atomic.in) and one fresh read after an uncertain commit | Qualify connection failures against the deployment. |
 | C10 | [Closed decisions and observer](critical/outcome.in), [wire schemas](starter/critical_contract.in) and [negative checks](contract_check/test_contract.blood) | Keep the expected contract independent. |
-| C11 | [Tenant and principal quotas](critical/admission.in), separate probes and reserved status capacity | Process scope only. |
+| C11 | [Tenant and principal quotas](critical/admission.in), separate probes and reserved status capacity | Local by default, with optional shared Borm quotas. |
 | C12 | Bodyless archive and versioned state payload | Review new input formats separately. |
 | C13 | [Lease-aware publication](critical/delivery.in) with a bounded timeout | Publisher must enforce the timeout and consumers must deduplicate. |
-| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all four migrations. Verify runtime grants separately. |
+| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all five migrations. Verify runtime grants separately. |
 
 ## C15–C22 implementation
 
@@ -33,17 +33,32 @@ The generated [application](starter/critical.in) selects reviewed pairs with `cr
 | C16 Scoped persistence | [ScopedProject](critical/archive.in) binds tenant, project, prior state and version to a Borm update. | Both boolean targets and their opposite-state predicates are checked. |
 | C17 Live policy | [Grant guard](critical/enforcement.in) takes a shared Borm lock inside the transaction. | Missing permission stops the reservation. Recovery checks permission before disclosure. |
 | C18 Typed input | [Adapter](critical/command.in) accepts one JSON boolean member and applies the per-route byte limit. | Unknown, duplicate, malformed and oversized input stops before persistence. |
-| C19 Semantic replay | [Records](critical/records.in) store a versioned descriptor with the receipt, audit and outbox. | Equivalent JSON replays. Changed intent returns 409. |
+| C19 Semantic replay | [Records](critical/records.in) store a versioned descriptor with the receipt and outbox. Audit defaults to metadata. | Equivalent JSON replays. Changed intent returns 409. |
 | C20 Atomic execution | [Private coordinator](critical/atomic.in) owns the Borm scope and all four writes. | Failed evidence rolls back. A consumer compilation probe rejects private symbols. |
 | C21 Response projection | [Success enum](critical/command.in) permits only applied, replayed and confirmed results on their declared actions. | Exact public bodies and closed response schemas exclude storage fields. |
-| C22 Startup and contract checks | [Startup](starter/critical.in) validates the mount, both version markers and a locking probe. [Contract gate](contract_check/verify_contract.blood) checks the generated surface. | An incompatible marker or unsupported lock fails. Mutated contracts fail under optimized Python too. |
+| C22 Startup and contract checks | [Startup](starter/critical.in) validates the mount, both version markers and a locking probe. [Contract gate](contract_check/verify_contract.blood) checks the generated surface. | An incompatible marker or unsupported lock fails. Mutated contracts fail in release builds too. |
+
+## C23–C30 implementation
+
+| Primitive | Enforcement | Regression check |
+|---|---|---|
+| C23 Deadlines | [Request limits](critical/isolation.in) reserve a pool wait. The coordinator checks the budget between Borm calls. | Expiry before evidence rolls back. Recovery never starts a second mutation. |
+| C24 Shared admission | [Fleet admission](critical/fleet.in) locks tenant then principal and uses versioned updates. | A full principal rolls back the tenant debit. A stale update fails closed. |
+| C25 Dependency isolation | [Circuits](critical/isolation.in) separate writes and status. [Publisher permits](critical/delivery.in) bound concurrent dispatch. | A failed status lane leaves writes usable. Saturation takes no lease. |
+| C26 Worker lifecycle | [Worker](critical/worker.in) caps polling and backoff, drains the active delivery and reports quarantine. | Stop during publication finishes acknowledgement without a second claim. |
+| C27 Audit | [Evidence](critical/records.in) uses event IDs and omits semantic input by default. | Inspect the audit bindings and force a failed evidence write. |
+| C28 Observability | [Observer](critical/outcome.in) emits registered operation, status, elapsed milliseconds and server correlation. | Exact serialized shape excludes caller data on success and refusal. |
+| C29 Scaffolding | [Generator](new.sh) accepts `--state-only` with `--profile high-pressure --critical`. | The smaller inventory must contain health and exactly the state pair. |
+| C30 CI | [Starter gate](verify_starters.sh) builds the contract checker and tests both presets with pinned Borm. | Private coordinator, quota and evidence calls must fail from the consumer. Mutated contracts must fail in dev and release. |
+
+See the [runtime and rollout guide](starter/README.md) for settings, audit compatibility and worker ownership.
 
 ### Adding a command
 
 1. Define a pair in the registry. Choose distinct action permissions, stable operation identity, input contract and result projection. Include both actions in binding and registration checks.
 2. Add a private scoped mapping that derives the tenant from verified claims. Use typed Borm builders. Keep transaction creation, grant checks and evidence writes in the coordinator.
 3. Version every field affecting replay. Preserve earlier receipt meanings and add forward migrations for new evidence. Keep secrets out of descriptors.
-4. Extend the OpenAPI projection and independent Python fixtures. Add a permitted control, a denial with zero mutations and a recovery test to [the enforcement suite](critical/enforcement_tests.in). Run `sh high_pressure/verify.sh --borm`.
+4. Extend the OpenAPI projection and independent Blood fixtures. Add a permitted control, a denial with zero mutations and a recovery test to [the enforcement suite](critical/enforcement_tests.in). Run `sh high_pressure/verify.sh --borm`.
 
 These mappings cover the generated project resource. Arbitrary application models require their own reviewed declarations. Recorder checks establish ordering and bindings. Verify concurrency, revocation timing and migration privileges against the target backend before deployment.
 
@@ -69,7 +84,7 @@ Move shared enforcement out of the generated hp namespace into an optional Criti
 
 ## C1 · P0 · Validate the complete route set
 
-**Own** [archive.in](critical/archive.in), [critical.in](starter/critical.in), [inventory.in](starter/inventory.in), [contract.in](starter/contract.in) and [contract_check/verify_contract.blood](contract_check/verify_contract.blood). Add the optional package and a validated operation registry.
+**Own** [archive.in](critical/archive.in), [critical.in](starter/critical.in), [inventory.in](starter/inventory.in), [contract.in](starter/contract.in) and [verify_contract.blood](contract_check/verify_contract.blood). Add the optional package and a validated operation registry.
 
 1. Bind each method and canonical route pattern to one operation, action, permission, resource mapping, input bound and result set. Reject duplicate identifiers, ambiguous patterns and missing declarations. Permit only reviewed GET /health as public. Account explicitly for router-generated methods such as HEAD if enabled.
 2. Finalize after all mounts. Compare both ways with the effective router. Never start a listener with an unclassified route. If the router cannot enumerate final routes, add a narrow inspection hook or restrict construction to a closed registry. Never claim coverage based only on generated JSON.
@@ -99,7 +114,7 @@ Apply state-dependent authorization as part of the same scoped operation or a su
 
 ## C4 · P1 · Bound inputs and outputs
 
-**Requires C1–C3. Own** [command.in](critical/command.in), [contract.in](starter/contract.in), [http_tests.in](critical/http_tests.in) and [contract_check/verify_contract.blood](contract_check/verify_contract.blood).
+**Requires C1–C3. Own** [command.in](critical/command.in), [contract.in](starter/contract.in), [http_tests.in](critical/http_tests.in) and [verify_contract.blood](contract_check/verify_contract.blood).
 
 Preserve the zero-byte body, unique headers and checked version for v1. Define a closed per-action response set including failures before dispatch. Verify no-store for protected responses. Keep status read-only. Redact credentials, keys, principal data, raw paths, payloads and driver errors from logs, traces and metrics. Use operation IDs and bounded outcome codes as labels. Keep durable restricted audit evidence separate.
 

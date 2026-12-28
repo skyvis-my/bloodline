@@ -7,6 +7,7 @@ fail() { echo "bloodline-cli: $*" >&2; exit 2; }
 dry=no
 profile=
 critical=no
+state_only=no
 dest=
 db=postgres
 while [ "$#" -gt 0 ]; do
@@ -14,6 +15,7 @@ while [ "$#" -gt 0 ]; do
         new) [ -z "$dest" ] || fail "unexpected new" ;;
         --dry-run) dry=yes ;;
         --critical) critical=yes ;;
+        --state-only) state_only=yes ;;
         --profile) shift; [ "${1-}" = high-pressure ] || fail "expected --profile high-pressure"; profile=high-pressure ;;
         --with) shift; [ "${1-}" = borm ] || fail "expected --with borm"; profile=${profile:-borm} ;;
         --db) shift; db=${1-} ;;
@@ -22,15 +24,18 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-[ -n "$dest" ] && [ -n "$profile" ] || fail "use new DEST --profile high-pressure [--critical] or new DEST --with borm"
+[ -n "$dest" ] && [ -n "$profile" ] || fail "use new DEST --profile high-pressure [--critical [--state-only]] or new DEST --with borm"
 [ "$db" = postgres ] || fail "only --db postgres is supported"
 if [ "$critical" = yes ]; then
     [ "$profile" = high-pressure ] || fail "--critical requires --profile high-pressure"
     profile=critical
 fi
+[ "$state_only" = no ] || [ "$critical" = yes ] || fail "--state-only requires --critical"
 git -C "$borm" cat-file -e "$(cat "$src/borm.rev"):transactions/state.blood" 2>/dev/null || fail "set BORM_ROOT to a Borm checkout with TxState.Live"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "destination exists: $dest"
-printf '%s\n' "$profile -> $dest (Bloodline, Borm builders, transactions and runtime, borm.json, sql/, routes, openapi, policy check)"
+plan="$profile -> $dest (Bloodline, Borm builders, transactions and runtime, borm.json, sql/, routes, openapi, policy check)"
+[ "$state_only" = no ] || plan="$plan, state-only commands"
+printf '%s\n' "$plan"
 [ "$dry" = no ] || exit 0
 mkdir "$dest"
 trap 'rm -rf "$dest"' EXIT
@@ -53,7 +58,11 @@ if [ "$critical" = yes ]; then
     for file in "$src"/critical/*.in; do
         cp "$file" "$dest/critical/$(basename "$file" .in).blood"
     done
-    cp "$src/starter/critical.in" "$dest/hp/main.blood"
+    if [ "$state_only" = yes ]; then
+        sed 's/\[critical\.ProjectCommand\.Archive, \.SetState\]/[critical.ProjectCommand.SetState]/; s|"/projects/1/archive"|"/projects/1/state"|' "$src/starter/critical.in" > "$dest/hp/main.blood"
+    else
+        cp "$src/starter/critical.in" "$dest/hp/main.blood"
+    fi
     cp "$src/critical/"*.sql "$dest/sql/"
 else
     cp "$src/starter/project_contract.in" "$dest/hp/profile_contract.blood"

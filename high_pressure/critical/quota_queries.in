@@ -1,0 +1,93 @@
+namespace critical
+
+// Empty subject identifies the tenant aggregate in the same transaction.
+priv const QUOTA_LANE_MAX: i64 = 1
+priv const QUOTA_SUBJECT_BYTES: u64 = 150
+
+priv struct QuotaKey {
+    tenant: str,
+    subject: str,
+    lane: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct QuotaRow {
+    window_id: i64,
+    used: i64,
+    version: i64,
+}
+
+priv fn quota_table() -> bf_mutations.Table {
+    bf_mutations.Table {
+        name: "quota"
+        schema: .Some("hp")
+        columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "subject", kind: .Text, has_default: true },
+            bf_mutations.Column { name: "lane", kind: .Int },
+            bf_mutations.Column { name: "window_id", kind: .Int },
+            bf_mutations.Column { name: "used", kind: .Int },
+            bf_mutations.Column { name: "version", kind: .Int, has_default: true },
+        ]
+    }
+}
+
+// Every quota statement addresses the primary key and nothing else, so the three queries share one
+// shape check. The tenant follows the caller identity in command.in; a subject may additionally be
+// blank, because that is the aggregate row rather than a principal, so it is shape checked only when
+// it is present. Lanes are the persisted pair from admission.in: the anonymous health lane stays
+// process-local and is refused here.
+priv fn quota_key_ok(k: QuotaKey) -> bool {
+    if !identity_shape_ok(k.tenant, MAX_TENANT_BYTES) { return false }
+    if !k.subject.is_empty() && !identity_shape_ok(k.subject, QUOTA_SUBJECT_BYTES) { return false }
+    k.lane >= 0 && k.lane <= QUOTA_LANE_MAX
+}
+
+// Open a window at zero. `version` is left out so the row takes the schema default of 1, which is the
+// smallest version `bloodline_borm.versioned` accepts and so the first debit after a seed can land.
+// The conflict target is the primary key: an existing row keeps the window it is on, and a concurrent
+// seed that loses simply reads what the winner wrote.
+priv fn quota_seed(k: QuotaKey) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    if !quota_key_ok(k) { fail sql.Error.Usage }
+    let values: Vec<bf_mutations.Value> = [.Text(k.tenant.clone()), .Text(k.subject.clone()),
+        .Int(k.lane), .Int(0), .Int(0)]
+    let stmt = bf_mutations.Insert {
+        table: quota_table()
+        cols: ["tenant", "subject", "lane", "window_id", "used"]
+        rows: [move values]
+        conflict: .Some(.DoNothing(.Columns(["tenant", "subject", "lane"])))
+    }
+    bloodline_borm.insert(stmt)?
+}
+
+priv fn quota_read(k: QuotaKey) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    if !quota_key_ok(k) { fail sql.Error.Usage }
+    let stmt = bf_select.Select.new(bf_select.row3(
+        bf_select.column<i64>("window_id"), bf_select.column<i64>("used"),
+        bf_select.column<i64>("version")))
+        .from_table("hp.quota")
+        .r#where(bf_select.compare(bf_select.column<str>("tenant"), .Eq, .Text(k.tenant.clone())))
+        .r#where(bf_select.compare(bf_select.column<str>("subject"), .Eq, .Text(k.subject.clone())))
+        .r#where(bf_select.compare(bf_select.column<i64>("lane"), .Eq, .I64(k.lane)))
+        .limit(1)
+    bloodline_borm.read(stmt)?
+}
+
+// Borm guards and increments the version. A stale update aborts both debits.
+priv fn quota_update(k: QuotaKey, window_id: i64, used: i64, version: i64) -> bf_transactions.Sql
+    fails { bf_transactions.Error, sql.Error } {
+    if !quota_key_ok(k) || window_id < 0 || used < 0 { fail sql.Error.Usage }
+    let stmt = bf_mutations.Update {
+        table: quota_table()
+        sets: [
+            bf_mutations.Assignment.set("window_id", .Int(window_id)),
+            bf_mutations.Assignment.set("used", .Int(used)),
+        ]
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq, "tenant", .Text(k.tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq, "subject", .Text(k.subject.clone())),
+            bf_mutations.Predicate.cmp(.Eq, "lane", .Int(k.lane)),
+        ]
+    }
+    bloodline_borm.versioned(move stmt, version)?
+}
