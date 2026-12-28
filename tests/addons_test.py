@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'bloodline-cli'
-NAMES = ['sensitive', 'approvals', 'transitions', 'weighted-quota', 'receipts', 'webhooks']
+NAMES = ['sensitive', 'weighted-quota', 'receipts', 'webhooks']
 
 
 def run(root, *argv, error=None):
@@ -69,7 +69,7 @@ pub fn main() fails { std.sys.IoError } {
     run(app, 'blood', 'build', 'api.main', '--release', '--emit', 'ir', '-o', 'ir')
     shards = list((app / 'ir').glob('*.ll'))
     assert shards
-    markers = (b'[redacted]', b'outcome_unknown', b'.receive_once', b'.Reviews.', b'.transition_', b'.charge$')
+    markers = (b'[redacted]', b'outcome_unknown', b'.receive_once', b'.charge$')
     for shard in shards:
         data = shard.read_bytes()
         for marker in markers:
