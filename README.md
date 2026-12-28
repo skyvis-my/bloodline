@@ -99,6 +99,8 @@ Callbacks are synchronous and noncapturing. Responses are buffered. The ordinary
 
 ## Developer experience and performance
 
+The [feature and edit-loop benchmark](FEATURES.md) compares Bloodline with ten API frameworks on a three-route application. It includes validation, guard composition, generated OpenAPI checks, source size and time from an edit to a passing HTTP contract.
+
 The [eleven-server comparison](DX.md) covers a guarded endpoint, code size, startup, throughput and observability overhead. The [reproduction guide](bench/dx/README.md) includes the raw logs and commands.
 
 ## Earlier four-route loopback benchmarks
