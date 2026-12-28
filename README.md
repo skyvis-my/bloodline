@@ -6,6 +6,19 @@ A small native Blood library for HTTP APIs. A feature owns its paths, input type
 
 Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The default sample denies protected requests until you supply a verifier. Only test and benchmark fixtures accept a simulated role.
 
+## Develop with the Bloodline skill
+
+The [Bloodline skill](skills/bloodline/SKILL.md) includes tested application templates, feature composition, service wiring, telemetry and verification guidance for this checkout. To install it in Codex from the repository root, link it once into an unused skill path.
+
+```sh
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills"
+ln -s "$PWD/skills/bloodline" "${CODEX_HOME:-$HOME/.codex}/skills/"
+```
+
+In a new session try `$bloodline add a guarded project endpoint and test resource isolation`. The separate Blood language skill is useful for compiler diagnostics.
+
+To generate a standalone workspace without an agent, run `python3 skills/bloodline/scripts/new.py ../my-api`. The generator copies this checkout's library and license into a new directory. Existing directories are refused. From the generated root run `blood pkg fetch`, `blood test` and `blood run api.main`. The starter serves GET /health on 127.0.0.1 port 18486. The protected preview remains denied until a real guard is wired.
+
 ## Run the sample
 
 Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching standard library and Clang 16 or newer. From the checkout root run

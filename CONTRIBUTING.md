@@ -7,7 +7,7 @@ blood test
 sh tests/verify.sh
 ```
 
-The verification script fetches dependencies, runs tests, checks and lints the workspace, builds the sample, compares its route inventory and checks that a public group rejects a member-only handler. CI invokes the same script. Review the guard and hook columns before deliberately changing [the snapshot](tests/routes.txt). Keep the invalid fixture's extension so it only participates in the isolated negative build.
+The verification script fetches dependencies, runs tests, checks and lints the workspace, builds the sample, compares its route inventory and checks that a public group rejects a member-only handler. It also generates a standalone app from skills/bloodline and tests and builds it. CI invokes the same script. Review the guard and hook columns before deliberately changing [the snapshot](tests/routes.txt). Keep the invalid fixture's extension so it only participates in the isolated negative build.
 
 For wire changes run `sh bench/build.sh` followed by `python3 bench/run.py bench/local/check --check`. Use a new output directory and free loopback ports 18481–18483. Keep benchmark contracts equivalent and report any intentional differences. Follow the [benchmark guide](bench/README.md) for performance changes. Include raw runs and ranges and preserve prior evidence. Explain any new package capability. Keep original contributions compatible with [MIT](LICENSE).
 

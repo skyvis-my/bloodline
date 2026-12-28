@@ -1,0 +1,30 @@
+---
+name: bloodline
+description: Build, extend, debug and test Bloodline HTTP APIs in Blood. Use for Bloodline workspaces, feature registration, typed guards, validation, service layers, request telemetry, framework changes or performance comparisons. For general Blood language and compiler work use the blood skill.
+---
+
+# Bloodline development
+
+Start from the project's declared Blood version, package dependencies and actual framework surface. This skill targets the typed-feature API on Blood 0.0.23. The original v0.1.0 release has a different API. A package version alone may not distinguish them.
+
+```sh
+blood --version
+blood map --sig 'bloodline.*'
+```
+
+If dependencies are missing, run `blood pkg fetch` from the workspace root. If `public_group`, `guarded` or `Mounted` is absent, inspect the local definitions before adapting examples. Preserve the project's chosen version unless an upgrade is requested. Use the Blood skill when available for language diagnostics, ownership and service wiring. Otherwise use `blood guide effects`, `blood guide packages` and `blood show`.
+
+## Choose the shortest appropriate path
+
+- **New application** — Run `python3 <skill-dir>/scripts/new.py <new-directory>` with an existing parent. It copies a local library snapshot, lockfile, license and [starter](assets/starter/api/main.blood). If installed separately, supply `--source /path/to/bloodline-checkout`. Run `blood pkg fetch`, `blood test`, then `blood run api.main` in the new workspace. GET /health returns ready on 127.0.0.1 port 18486. POST /projects/7/preview returns 403 until the application supplies a verified guard. The test identity exists only in [tests](assets/starter/api/tests.blood).
+- **Existing application** — Find the program's `provide` block, then follow `App.mount` to the owning feature. Prefer adding a route there. Keep input types, validation, authorization and handlers together. For a new feature, follow [the typed slice](assets/starter/api/projects.blood) and [composition notes](references/development.md).
+- **Guard or telemetry change** — Read [defaults and observability](references/defaults.md). Keep the distinction between application responses and rejections before dispatch.
+- **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
+
+## Preserve the feature contract
+
+Choose explicit public exposure with `public_group` only for intended public operations. For one policy-only GET use `guarded_get` and `permit`. For user or tenant data use `guarded<C>` with a verified context and authorize the requested resource. Keep unknown identities denied. The peer benchmark's role header is a test fixture.
+
+Use named captures, typed JSON validation and stable faults. Verify success, missing authorization, wrong resource, invalid input and public-sibling isolation with `http.call_req`. Check response headers and returned fields. Update route snapshots only after reviewing the policy changes.
+
+During iteration run `blood test`. Finish with `blood check`, `blood lint` and a release build of the actual entry point. Tests may skip an unreachable main. Report which behavior ran and which integrations remain unverified.

@@ -22,3 +22,14 @@ for pattern in negative.blood Member Public; do
     grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; exit 1; }
 done
 echo 'Unguarded member handler rejected'
+
+# The development skill must generate a working standalone consumer.
+python3 skills/bloodline/scripts/new.py "$tmp/starter"
+(
+    cd "$tmp/starter"
+    blood pkg fetch
+    blood test
+    blood check
+    blood lint
+    blood build api.main --release -o "$tmp/starter-server"
+)
