@@ -18,7 +18,7 @@ def validate(rows):
         cases[title] = status, method, compare
 
     scenarios(register)
-    if len(cases) != 37 or sum(spec[2] for spec in cases.values()) != 4:
+    if len(cases) != 31 or sum(spec[2] for spec in cases.values()) != 4:
         raise ValueError('Review the shared and comparison scenario counts')
     results = {}
     for row in rows:

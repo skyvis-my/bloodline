@@ -199,12 +199,17 @@ pub fn main() fails { std.sys.IoError } {
         assert answered == set(anchors[name]), f'{name} symbols the compiler cannot answer: {anchors[name]}'
         assert not stray, f'Non add-on code references {name}: {stray}'
 
-    listed = run(app, 'blood', 'test', '--list')
-    for name in NAMES:
-        for title in mods[name]['tests']:
-            assert title in listed, f'{name} test never collected: {title}'
-    collected = int(re.search(r'(?m)^ok listed=(\d+) ', listed)[1])
-    verdict = {key: int(value) for key, value in re.findall(r'(\w+)=(-?[0-9]+)', run(app, 'blood', 'test'))}
+    # The root and starter lanes already exercise their suites. Select every
+    # installed add-on test by exact title, checking collection before execution.
+    titles = [title for name in NAMES for title in mods[name]['tests']]
+    assert len(titles) == len(set(titles)), "duplicate add-on test title"
+    args = ['blood', 'test', '--exact']
+    for title in titles:
+        args.extend(['-k', title])
+    listed = run(app, *args, '--list')
+    collected = len(titles)
+    assert set(re.findall(r'^bloodline\.(.+) \(depth ', listed, re.M)) == set(titles), listed
+    verdict = {key: int(value) for key, value in re.findall(r'(\w+)=(-?[0-9]+)', run(app, *args))}
     assert verdict['failed'] == 0 and verdict['skipped'] == 0 and verdict['refused'] == 0, verdict
     assert verdict['picked'] == collected, (verdict, collected)
     assert verdict['executed'] + verdict.get('cached', 0) == verdict['passed'] == collected, verdict

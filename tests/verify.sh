@@ -65,7 +65,8 @@ starter() {
     python3 skills/bloodline/scripts/new.py "$tmp/starter"
     cd "$tmp/starter"
     blood pkg fetch
-    blood test
+    # root_checks runs the shared library suite. Exercise only the generated API here.
+    blood test api
     blood check
     blood lint
     blood build api.contract.main -o "$tmp/starter-contract"

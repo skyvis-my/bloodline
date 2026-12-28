@@ -143,23 +143,6 @@ class Arguments(unittest.TestCase):
         self.assertIn("--entry", err)
 
 
-class Port(unittest.TestCase):
-    def test_refuses_a_busy_loopback_port(self):
-        with socket.socket() as busy:
-            busy.bind((smoke.LOOPBACK, 0))
-            busy.listen()
-            port = busy.getsockname()[1]
-            with self.assertRaises(smoke.SmokeError) as caught:
-                smoke.assert_port_free(port)
-        self.assertIn("loopback port {0} is busy".format(port), str(caught.exception))
-
-    def test_accepts_a_port_nobody_is_listening_on(self):
-        with socket.socket() as probe:
-            probe.bind((smoke.LOOPBACK, 0))
-            port = probe.getsockname()[1]
-        smoke.assert_port_free(port)
-
-
 class Math(unittest.TestCase):
     def test_percentile_uses_nearest_rank(self):
         span = list(range(1, 101))
@@ -467,7 +450,7 @@ class ReleaseBinary(unittest.TestCase):
             code, out, err = capture(["--entry", "sample.main", "--port", str(port), "--json"])
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
-        self.assertIn("is busy", err)
+        self.assertIn(f"loopback port {port} is busy", err)
         self.assertEqual(called, [])
 
 

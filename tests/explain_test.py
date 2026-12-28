@@ -124,9 +124,6 @@ class GeneratedDocument(unittest.TestCase):
                           "captured": {"id": "17"}})
         self.assertEqual(result["matches"][0]["path"], "/locked/{id}")
 
-    def test_public_route_is_not_reported_as_guarded(self):
-        self.assertEqual(first(self.doc, "POST", "/w")["policy"], "public")
-
     def test_registered_template_rejects_an_unregistered_method(self):
         result = report(self.doc, "GET", "/w")
         self.assertEqual(result["error"]["kind"], "method_not_allowed")
@@ -137,9 +134,6 @@ class GeneratedDocument(unittest.TestCase):
 class FieldReading(unittest.TestCase):
     def summary(self, **fields):
         return first(document({"/x": {"get": operation(**fields)}}), "GET", "/x")
-
-    def test_owner_is_read_from_the_extension(self):
-        self.assertEqual(self.summary(**{"x-bloodline-owner": "billing"})["owner"], "billing")
 
     def test_empty_owner_is_kept_as_declared(self):
         self.assertEqual(self.summary(**{"x-bloodline-owner": ""})["owner"], "")

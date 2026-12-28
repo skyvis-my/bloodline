@@ -4,14 +4,14 @@ Use the [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editio
 
 ## Local verification on 28 December 2026
 
-Blood 0.0.25 on macOS arm64. The original release checks used revision [`ef3d4ae`](https://github.com/skyvis-my/bloodline/commit/ef3d4ae). The starter and add-on suites reuse library tests, so their counts overlap.
+Blood 0.0.25 on macOS arm64. The workspace runs the shared library tests once. The generated starter runs its API tests and the add-on workspace runs the tests declared by its installed modules. Each workspace still has separate compilation and release checks.
 
 | Check | Result |
 |---|---|
-| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 484/484 workspace tests and 471/471 starter tests passed. All five invalid programs were rejected as expected. |
-| Optional modules | 524/524 passed, including 53 add-on tests. Core and unused-add-on release binaries were byte-identical at 1,183,331 bytes each on this host. |
+| `BLOOD_NO_VERDICT_CACHE=1 sh tests/verify.sh` | 478/478 workspace tests and 3/3 starter tests passed. All five invalid programs were rejected as expected. |
+| Optional modules | 53/53 add-on tests passed. Core and unused-add-on release binaries were byte-identical at 1,183,331 bytes each on this host. |
 | [Generated contract cases](peers/generated.jsonl) | 27/27 passed, including authorization before validation |
-| [HTTP comparison](#ten-peer-frameworks) | 363/363 shared checks and 4/4 Bloodline-specific checks passed. The other 40 observations are informational. |
+| [HTTP comparison](#ten-peer-frameworks) | 297/297 shared checks and 4/4 Bloodline-specific checks passed. The other 40 observations are informational. |
 | Advisory review | Three review tests passed and the live feed matched all seven reviewed records. |
 | `sh tests/tools.sh` | CLI, generator, slice and schema checks passed, including 14 loopback OTLP cases. |
 | `python3 site/check.py` | 458 local links and resources checked. |
@@ -41,7 +41,7 @@ For the web Top 10, these also address parts of A01, A02, A06, A07 and A10. The 
 
 The [testing references](../bench/dx/features/CONTRACTS.md) explain the scenarios adapted from Hono, Elysia, Express, Fastify, Koa, Django, FastAPI, Flask, Litestar and Starlette. This is the existing comparison group, not a popularity or security ranking. The fixtures use synthetic identities on loopback. They test response behavior and cannot establish the quality of real authentication.
 
-On 28 December 2026, using the framework at [`97b2d22`](https://github.com/skyvis-my/bloodline/commit/97b2d22) with the expanded client, all eleven applications passed 33 shared cases. Bloodline also passed all four policy-specific assertions, including rejecting JSON with missing or incorrect media type. The ten peers' four additional outcomes are observations. The [407 response records](peers/contracts.jsonl) record status, JSON agreement, content type, Allow and protective headers. The [environment](peers/env.jsonl) records tool versions. Use the [fixture setup](../bench/dx/features/README.md) before rerunning.
+On 28 December 2026, all eleven applications passed 27 shared cases. Bloodline also passed all four policy-specific assertions, including rejecting JSON with missing or incorrect media type. The ten peers' four additional outcomes are observations. The [341 response records](peers/contracts.jsonl) record status, JSON agreement, content type, Allow and protective headers. The [environment](peers/env.jsonl) records tool versions. Use the [fixture setup](../bench/dx/features/README.md) before rerunning.
 
 ```sh
 blood pkg fetch

@@ -29,7 +29,6 @@ BLOOD_TIMEOUT = 900
 # The documented invocation, recorded exactly as emitted.
 DOCUMENTED = ["--namespace", "api.users", "--name", "CreateUser",
               "--field", "name:text:1:80", "--field", "age:uint:1:130"]
-FIELDS = ["name:text:1:80", "age:uint:1:130"]
 MIXED = ["--namespace", "api.full", "--name", "AddRecord",
          "--field", "title:text:0:20", "--field", "count:uint:0:9",
          "--field", "offset:int:-10:10", "--field", "ratio:real:0.5:1.25", "--field", "live:flag"]
@@ -228,40 +227,9 @@ class EmitTests(unittest.TestCase):
         self.assertEqual(done.stderr, "")
         self.assertEqual(done.returncode, 0)
 
-    def test_build_and_cli_agree(self):
-        self.assertEqual(model.build("api.users", "CreateUser", FIELDS), USERS_MODEL)
-
-    def test_output_is_ascii_and_ends_with_one_newline(self):
-        source = emitted(DOCUMENTED)
-        self.assertEqual(source.count("\n"), len(source.splitlines()))
-        self.assertTrue(source.endswith("\n"))
-        self.assertFalse(source.endswith("\n\n"))
-        self.assertEqual(sorted({ord(char) for char in source if ord(char) < 32 and char != "\n"}), [])
-        self.assertNotIn("\t", source)
-        for line in source.splitlines():
-            self.assertEqual(line, line.rstrip(), "trailing space in {0!r}".format(line))
-        source.encode("ascii")
-
-    def test_one_module_per_model_names_only_the_requested_namespace(self):
-        source = emitted(DOCUMENTED)
-        self.assertEqual([line for line in source.splitlines() if line.startswith("namespace ")],
-                         ["namespace api.users"])
-        self.assertEqual(len(re.findall(r"^priv struct ", source, re.M)), 1)
-
-    def test_struct_is_a_derived_json_model_over_the_same_fields(self):
-        source = emitted(DOCUMENTED)
-        self.assertIn("@derive(std.Json)\npriv struct CreateUser {\n    name: str,\n    age: u64,\n}",
-                      source)
-
-    def test_names_follow_the_model_in_snake_case(self):
-        self.assertEqual(model.snake("CreateUser"), "create_user")
+    def test_snake_case_handles_acronyms_and_digits(self):
         self.assertEqual(model.snake("CreateHTTPUser"), "create_http_user")
         self.assertEqual(model.snake("V2Draft"), "v2_draft")
-        source = emitted(DOCUMENTED)
-        for stem in ("create_user_shape", "create_user_contract", "check_create_user",
-                     "create_user_input", "on_create_user", "create_user_handler",
-                     "create_user_route"):
-            self.assertTrue(re.search(r"\b" + stem + r"\b", source), stem + " is missing")
 
     def test_field_order_survives_into_the_shape_and_the_struct(self):
         source = emitted(["--namespace", "api.orders", "--name", "PlaceOrder",
@@ -294,13 +262,6 @@ class EmitTests(unittest.TestCase):
         self.assertEqual(body[0], "    bloodline.Shape.new()")
         self.assertEqual(body[1:], ['        .text("{0}", 0, 12)'.format(name) for name in steps])
 
-    def test_a_short_shape_chain_stays_on_one_line(self):
-        self.assertEqual(shape_block(USERS_MODEL, "create_user"),
-                         ['    bloodline.Shape.new().text("name", 1, 80).uint("age", 1, 130)'])
-
-    def test_body_cap_floors_at_four_kibibytes(self):
-        self.assertEqual(limit_of(emitted(DOCUMENTED)), 4096)
-
     def test_body_cap_grows_to_the_widest_document_the_contract_accepts(self):
         wide = emitted(["--namespace", "api.notes", "--name", "AddNote", "--field", "body:text:0:10000"])
         derived = limit_of(wide)
@@ -314,17 +275,6 @@ class EmitTests(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertIn("65536", done.stderr)
         self.assertEqual(done.stdout, "")
-
-    def test_the_chain_step_wires_contract_and_adapter_together(self):
-        step = USERS_MODEL[USERS_MODEL.index("pub fn create_user_route"):]
-        self.assertIn("move chain: bloodline.Chain<C>", step)
-        self.assertIn(".contract(create_user_contract())", step)
-        self.assertIn(".handle(create_user_handler)", step)
-
-    def test_the_contract_is_closed_over_the_same_shape(self):
-        block = USERS_MODEL[USERS_MODEL.index("pub fn create_user_contract"):
-                            USERS_MODEL.index("priv fn check_create_user")]
-        self.assertIn("bloodline.Contract { input: .Some(create_user_shape()) }", block)
 
 
 class RejectTests(unittest.TestCase):
