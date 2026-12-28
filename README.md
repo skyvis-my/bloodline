@@ -6,6 +6,12 @@ A small native Blood library for HTTP APIs. A feature owns its paths, input type
 
 Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. The default sample denies protected requests until you supply a verifier. Only test and benchmark fixtures accept a simulated role.
 
+## v0.2.0 prerelease
+
+The typed feature API changes route registration and application wiring. See [migration from v0.1.0](#migrating-from-v010), [security and observability](SECURITY.md), and the [development skill](skills/bloodline/SKILL.md).
+
+In a single guarded GET benchmark, Bloodline recorded 234,619 median requests per second on an Apple M4 Pro. The [eleven-server comparison](DX.md) includes code size, startup and the cost of logging and sampled traces. The [separate four-route rerun](RERUN.md) covers validation, response allocation and concurrency. Both used synthetic loopback traffic.
+
 ## Develop with the Bloodline skill
 
 The [Bloodline skill](skills/bloodline/SKILL.md) includes tested application templates, feature composition, service wiring, telemetry and verification guidance for this checkout. To install it in Codex from the repository root, link it once into an unused skill path.
