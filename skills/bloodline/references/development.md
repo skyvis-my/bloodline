@@ -29,3 +29,7 @@ If the compiler reports an escaping view from a stored callback, inspect its sig
 For a public health check plus one typed feature, use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
 
 For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument instead of parsing the body again. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive. For multiple fields keep a derived input type and `bloodline.json`.
+
+## Per-route checks
+
+When the checkout exposes Chain, follow the starter's `guard(prefix, verifier).post(path).require(owns_project).limit_body(4096).handle(preview)`. Chain owns the feature until handle returns it. Continue directly with the next method or mount that result. Use add for simple mutation. Apply all checks before validate. Guard failure skips the handler, but response hooks run on mapped application faults. Do not use a hook to grant access. Test denied malformed input, sibling isolation, ordering, body caps and headers. The repository's MIDDLEWARE.md describes the complete API.

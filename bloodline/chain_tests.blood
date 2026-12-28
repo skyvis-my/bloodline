@@ -1,0 +1,100 @@
+namespace bloodline
+
+priv fn allow_step(req: http.Request, ctx: Public) -> Result<(), Fault> { .Ok(()) }
+priv fn refuse(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Denied) }
+priv fn missing_step(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Missing) }
+priv fn route_marker(mut reply: http.Response) { header(mut reply, "X-Step", "route") }
+priv fn feature_marker(mut reply: http.Response) {
+    if reply.header("X-Step") == .Some("route") { header(mut reply, "X-Step", "feature") }
+}
+priv fn app_marker(mut reply: http.Response) {
+    if reply.header("X-Step") == .Some("feature") { header(mut reply, "X-Step", "app") }
+    conflicting(mut reply)
+}
+priv fn app_gate(req: http.Request) -> Result<(), Fault> {
+    if req.pattern == "/app" { return .Err(.Internal) }
+    .Ok(())
+}
+priv fn feature_gate(req: http.Request, ctx: Public) -> Result<(), Fault> {
+    if req.pattern == "/feature" || req.pattern == "/app" { return .Err(.Missing) }
+    .Ok(())
+}
+
+test "middleware is cumulative and hooks unwind even after an early fault" {
+    let group = guard("/", allow)
+        .get("app").require(refuse).after(route_marker).handle(ok)
+        .get("feature").require(refuse).after(route_marker).handle(ok)
+        .get("first").require(refuse).require(missing_step).after(route_marker).handle(ok)
+        .get("second").require(allow_step).require(missing_step).after(route_marker).handle(ok)
+        .get("pass").require(allow_step).after(route_marker).handle(ok)
+    group.before(feature_gate)
+    group.after(feature_marker)
+    let site = single(move group)
+    site.before(app_gate)
+    site.after(app_marker)
+    provide { Unconfigured, Serve(move site) } {
+        assert http.call_req(http.TestReq.get("/app")).status == 500
+        assert http.call_req(http.TestReq.get("/feature")).status == 404
+        assert http.call_req(http.TestReq.get("/first")).status == 403
+        assert http.call_req(http.TestReq.get("/second")).status == 404
+        assert http.call_req(http.TestReq.get("/pass")).status == 200
+        for path in ["/app", "/feature", "/first", "/second", "/pass"] {
+            let res = http.call_req(http.TestReq.get(path))
+            assert res.header("X-Step") == .Some("app")
+            assert res.header("Cache-Control") == .Some("no-store")
+            assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        }
+    }
+}
+
+test "route rules precede validation and stay local to the selected route" {
+    let group = public_group("orders", "")
+        .post("/denied").require(refuse)
+            .validate(UIntField { name: "n", minimum: 1, maximum: 2 }).after(mark).handle(quantity)
+        .post("/allowed").require(allow_step)
+            .validate(UIntField { name: "n", minimum: 1, maximum: 2 }).handle(quantity)
+        .get("/public").handle(ok)
+    let site = single(move group)
+    assert site.app.inventory().contains("route_checks=1 route_hooks=1")
+    provide { Unconfigured, Serve(move site) } {
+        let denied = http.call_req(http.TestReq.post("/denied").body_json("{"))
+        assert denied.status == 403
+        assert denied.header("X-Handled") == .Some("yes")
+        let good = http.call_req(http.TestReq.post("/allowed").body_json(r#"{"n":1}"#))
+        assert good.status == 201
+        assert good.header("Cache-Control") == .Some("no-store")
+        assert good.header("X-Handled") == .None
+        assert http.call_req(http.TestReq.post("/allowed").body_json("{}")).status == 422
+        assert http.call_req(http.TestReq.get("/public")).header("Cache-Control") == .None
+    }
+}
+
+test "route caps only tighten and never raise the feature cap" {
+    let group = public_group("limits", "")
+        .post("/small").limit_body(2).limit_body(8).handle(ok)
+        .post("/large").limit_body(9).handle(ok)
+    group.limit_body(4)
+    provide { Unconfigured, Serve(single(move group)) } {
+        assert http.call_req(http.TestReq.post("/small").body_text("12")).status == 200
+        assert http.call_req(http.TestReq.post("/small").body_text("123")).status == 413
+        assert http.call_req(http.TestReq.post("/large").body_text("1234")).status == 200
+        assert http.call_req(http.TestReq.post("/large").body_text("12345")).status == 413
+    }
+}
+
+priv fn deny_identity(req: http.Request) -> Result<Public, Fault> { .Err(.Denied) }
+
+test "rejected identity skips route checks and retains its response hook" {
+    let g = guard("/locked", deny_identity).delete("").require(missing_step).after(mark).handle(ok)
+    let site = single(move g)
+    site.after(conflicting)
+    provide { Unconfigured, Serve(move site) } {
+        let denied = http.call_req(http.TestReq.delete("/locked"))
+        assert denied.status == 403
+        assert denied.header("X-Handled") == .Some("yes")
+        let wrong = http.call_req(http.TestReq.get("/locked"))
+        assert wrong.status == 405
+        assert wrong.header("X-Handled") == .None
+        assert wrong.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}

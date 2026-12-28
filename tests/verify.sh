@@ -26,15 +26,21 @@ root_checks() {
 negative() {
     mkdir "$tmp/negative"
     cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
-    cp tests/no_guard.blood.invalid "$tmp/negative/sample/negative.blood"
-    if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
-        echo 'Expected the unguarded member handler to fail type checking' >&2
-        exit 1
-    fi
-    for pattern in negative.blood Member Public; do
-        grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; exit 1; }
+    for fixture in no_guard wrong_context unfinished; do
+        cp "tests/$fixture.blood.invalid" "$tmp/negative/sample/negative.blood"
+        if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
+            echo "Expected $fixture to fail compilation" >&2
+            exit 1
+        fi
+        case "$fixture" in
+            unfinished) patterns="linear_not_consumed pending" ;;
+            *) patterns="type_mismatch Member Public" ;;
+        esac
+        for pattern in negative.blood $patterns; do
+            grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; exit 1; }
+        done
+        echo "Rejected $fixture as expected"
     done
-    echo 'Unguarded member handler rejected'
 }
 
 starter() {

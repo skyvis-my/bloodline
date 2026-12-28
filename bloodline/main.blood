@@ -11,6 +11,7 @@ pub struct Feature<C> {
     priv max_body: u64 = 65536,
     priv guard: fn(http.Request) -> Result<C, Fault>,
     priv hooks: Vec<fn(mut http.Response) -> ()> = [],
+    priv checks: Vec<fn(http.Request, C) -> Result<(), Fault>> = [],
     priv routes: Vec<Route<C>> = [],
 }
 
@@ -18,6 +19,7 @@ priv struct Route<C> {
     method: http.Method,
     path: str,
     action: Action<C>,
+    policy: Policy<C> = Policy<C> {},
     field: Option<UIntField> = .None,
 }
 
@@ -70,8 +72,14 @@ pub fn header(mut res: http.Response, name: str, value: str) {
 /// Limit buffered request bodies for this feature, in bytes.
 pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) { feature.max_body = bytes }
 
-priv struct Entry { field: Option<UIntField>, max_body: u64, method: http.Method, path: str, owner: str, guarded: bool, hooks: u64 }
+priv struct Entry {
+    feature_checks: u64, route_checks: u64, route_hooks: u64,
+    field: Option<UIntField>, max_body: u64, method: http.Method,
+    path: str, owner: str, guarded: bool, hooks: u64,
+}
 pub struct App {
+    priv checks: Vec<fn(http.Request) -> Result<(), Fault>> = [],
+    priv hooks: Vec<fn(mut http.Response) -> ()> = [],
     priv entries: Vec<Entry> = [],
     priv mapper: fn(Fault) -> http.Response,
 }
@@ -87,8 +95,10 @@ pub struct Mounted<C> {
 pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
     let start = app.entries.len()
     for r in feature.routes {
-        app.entries.push(Entry { field: r.field.clone(), max_body: feature.max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
-            guarded: feature.guarded, hooks: feature.hooks.len() })
+        let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
+        app.entries.push(Entry { feature_checks: feature.checks.len(), route_checks: r.policy.checks.len(),
+            route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
+            guarded: feature.guarded || !feature.checks.is_empty() || !r.policy.checks.is_empty(), hooks: feature.hooks.len() })
     }
     Mounted<C> { start, feature: move feature }
 }
@@ -96,8 +106,12 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
 pub fn App.inventory(app: App) -> str {
     let text = ""
     for r in app.entries {
-        let policy = if r.guarded { "guarded" } else { "public" }
-        text.push("${http.method_name(r.method)} ${r.path} ${r.owner} $policy hooks=${r.hooks}\n")
+        let policy = if r.guarded || !app.checks.is_empty() { "guarded" } else { "public" }
+        text.push("${http.method_name(r.method)} ${r.path} ${r.owner} $policy hooks=${r.hooks}")
+        if r.feature_checks + r.route_checks + r.route_hooks + app.checks.len() + app.hooks.len() > 0 {
+            text.push(" app_checks=${app.checks.len()} feature_checks=${r.feature_checks} route_checks=${r.route_checks} route_hooks=${r.route_hooks} app_hooks=${app.hooks.len()}")
+        }
+        text.push("\n")
     }
     move text
 }
@@ -127,9 +141,15 @@ priv fn protect(move response: http.Response, guarded: bool) -> http.Response {
 
 pub fn App.fallback(app: App, req: http.Request) -> http.Response {
     let map = app.mapper
-    if req.match_status == 405 { return protect(map(.Method).clone().with_header("Allow", req.allow), true) }
-    if req.match_status == 200 { return protect(map(.Internal).clone(), true) }
-    protect(map(.Missing).clone(), true)
+    let response = if req.match_status == 405 {
+        map(.Method).clone().with_header("Allow", req.allow)
+    } else if req.match_status == 200 {
+        map(.Internal).clone()
+    } else {
+        map(.Missing).clone()
+    }
+    for hook in app.hooks { hook(mut response) }
+    protect(move response, true)
 }
 
 pub fn Mounted.matches<C>(m: Mounted<C>, req: http.Request) -> bool {
@@ -145,7 +165,8 @@ pub layer Unconfigured: Backend {
     fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> { .Err(.Internal) }
 }
 
-priv fn invoke<C: std.Clone>(m: Mounted<C>, req: http.Request) -> Result<http.Response, Fault> needs { Backend } {
+priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> Result<http.Response, Fault> needs { Backend } {
+    for check in app.checks { check(req).clone()? }
     let guard = m.feature.guard
     let context = guard(req).clone()
     let ctx = context?
@@ -153,7 +174,9 @@ priv fn invoke<C: std.Clone>(m: Mounted<C>, req: http.Request) -> Result<http.Re
 }
 
 priv fn call_handler<C>(m: Mounted<C>, req: http.Request, ctx: C) -> Result<http.Response, Fault> needs { Backend } {
+    for check in m.feature.checks { check(req, ctx).clone()? }
     let route = m.feature.routes[req.route_id.to_u64() - m.start]
+    for check in route.policy.checks { check(req, ctx).clone()? }
     match route.action {
         .UInt(handler) => {
             let .Some(rule) = route.field else { return .Err(.Internal) }
@@ -179,17 +202,20 @@ pub fn Mounted.run<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request) -> 
     let map = app.mapper
     let id = req.route_id.to_u64()
     let route = m.feature.routes[id - m.start]
-    if id >= app.entries.len() || req.pattern != route.path || app.entries[id].guarded != m.feature.guarded ||
+    let guarded = m.feature.guarded || !m.feature.checks.is_empty() || !route.policy.checks.is_empty()
+    if id >= app.entries.len() || req.pattern != route.path || app.entries[id].guarded != guarded ||
         app.entries[id].owner != m.feature.owner || app.entries[id].method != route.method {
         return app.fallback(req)
     }
-    let response = if req.body_bytes().len > m.feature.max_body {
+    let response = if req.body_bytes().len > app.entries[id].max_body {
         map(.TooLarge).clone()
     } else {
-        invoke(m, req).unwrap_or_else { move fault => map(fault).clone() }
+        invoke(m, app, req).unwrap_or_else { move fault => map(fault).clone() }
     }
+    for hook in route.policy.hooks { hook(mut response) }
     for hook in m.feature.hooks { hook(mut response) }
-    protect(move response, m.feature.guarded)
+    for hook in app.hooks { hook(mut response) }
+    protect(move response, guarded || !app.checks.is_empty())
 }
 
 pub struct Single {

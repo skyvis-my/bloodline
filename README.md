@@ -8,6 +8,14 @@ Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. 
 
 ## 0.3.0 development build
 
+[Route middleware](MIDDLEWARE.md) supports typed, cumulative checks and scoped response hooks. The [chain benchmark](bench/dx/chains/README.md) compares Bloodline, Elysia and Hono at five depths.
+
+```blood
+let orders = bloodline.guard("/orders", member)
+    .get("/{id}").require(can_read).handle(read)
+    .delete("/{id}").require(admin).require(owns_order).handle(remove)
+```
+
 [Development and verification results](ITERATION.md) cover the updated three-route app and ten peer frameworks. The [starter](skills/bloodline/assets/starter/api/main.blood) uses typed `pair` composition with a health check and a deny-by-default project guard. [The contract fixture](bench/dx/features/bloodline.blood) shows `post_uint` validation and opt-in OpenAPI. Its simulated identity and public schema are for tests only. See [buffered telemetry](SECURITY.md#optional-buffered-delivery) for delivery tradeoffs.
 
 Run `sh tests/verify.sh` for the complete local gate. To edit limits interactively, run `python3 bench/dx/features/run.py bin/rules-session --interactive` with an unused output directory and enter a positive maximum per line. Rebuild after source changes.
@@ -55,7 +63,7 @@ Expect `hello`, a user, a 201 echo and two 403 denials. A caller cannot acquire 
 
 ## Security and observability
 
-Routes require an explicit `public_group` or `guarded` decision. For a single policy-only GET use [guarded_get](sample/quick.blood). For member data use a typed guard. Every feature starts with a 64 KiB request body cap. Set `feature.limit_body(8192)` before mounting to lower it. Application responses receive nosniff. Guarded responses and application errors receive no-store, even if a hook sets a conflicting header.
+Routes require an explicit `public_group`, `guard` or `guarded` decision. For a single policy-only GET use [guarded_get](sample/quick.blood). For member data use a typed guard. Every feature starts with a 64 KiB request body cap. Set `feature.limit_body(8192)` before mounting to lower it. Application responses receive nosniff. Guarded responses and application errors receive no-store, even if a hook sets a conflicting header.
 
 The sample writes structured access logs to stderr and returns a generated request ID. Trace export is off by default. See [security and telemetry](SECURITY.md) for the trust boundary, OpenTelemetry configuration, exclusions and operational limits.
 
