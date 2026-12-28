@@ -1,0 +1,55 @@
+# Security regression coverage
+
+Use the [OWASP API Security Top 10 (2023)](https://owasp.org/API-Security/editions/2023/en/0x11-t10/) and [OWASP Top 10 (2025)](https://owasp.org/Top10/2025/) as review checklists. Passing the tests establishes specific behavior in the tested application. It cannot certify an arbitrary deployment.
+
+## What is enforced and what you own
+
+| API risk | Bloodline evidence | Application or deployment responsibility |
+|---|---|---|
+| API1 Object authorization | [Account fixture](../bloodline/security_policy_tests.blood) checks ownership on reads and writes | Bind the verified principal to the actual tenant and resource on every access |
+| API2 Authentication | [Session tests](../bloodline/session_tests.blood) cover expiration, cookie scope and CSRF | Verify credentials, handle revocation, protect keys and require TLS |
+| API3 Property authorization | [Write allowlist](../bloodline/security_policy_tests.blood) and [contract checks](../bloodline/contract_tests.blood) | Declare closed shapes and authorize sensitive fields separately |
+| API4 Resource consumption | [Concurrency](../bloodline/backpressure_tests.blood), [budgets](../bloodline/budget_tests.blood) and [limits](../bloodline/protection_tests.blood) | Enable appropriate limits and bound connections, uploads, downstream work and costs |
+| API5 Function authorization | [Reader and editor roles](../bloodline/security_policy_tests.blood) | Supply real role and permission policy |
+| API6 Sensitive flows | [Quota](../bloodline/protection_tests.blood) and [replay](../bloodline/replay_tests.blood) primitives | Define business limits and coordinate across instances with durable state |
+| API7 Server-side request forgery | [Trace propagation](../bloodline/propagation_tests.blood) restricts trace headers only | Restrict outbound destinations, DNS, redirects and network access separately |
+| API8 Configuration | [Strict registration](../bloodline/strict_tests.blood) checks public declarations, body caps, documentation and writes | Select strict registration and enforce edge protections on transport failures |
+| API9 Inventory | [Schema metadata](../bloodline/schema_metadata_tests.blood) and [policy tests](../tests/policy_test.py) | Compare deployed routes, independently exposed probes and retired versions against reviewed inventory |
+| API10 Upstream data | Typed contracts can validate declared data | Validate upstream responses, bound time and size, authenticate providers and handle outages |
+
+For the web Top 10, these also address parts of A01, A02, A06, A07 and A10. The dependency review below contributes to A03 and A08. A04 still requires reviewed cryptography and transport configuration. For A05, typed inputs still require parameterized queries and context-specific output encoding. A09 requires enabled logging, a monitored sink, retention and alerting. See [operational defaults](../SECURITY.md) and [OTLP tests](../tests/otlp_test.py).
+
+## Ten peer frameworks
+
+The [testing references](../bench/dx/features/CONTRACTS.md) explain the scenarios adapted from Hono, Elysia, Express, Fastify, Koa, Django, FastAPI, Flask, Litestar and Starlette. This is the existing comparison group, not a popularity or security ranking. The fixtures use synthetic identities on loopback. They test response behavior and cannot establish the quality of real authentication.
+
+On 28 December 2026, using framework revision `9714288`, all eleven applications passed thirteen shared cases. Bloodline also passed all four policy-specific assertions, including rejecting JSON with missing or incorrect media type. The ten peers' four additional outcomes are observations. The [187 raw responses](peers/contracts.jsonl) record status, JSON agreement, content type, Allow and protective headers. The [environment](peers/env.jsonl) records tool versions. Use the [fixture setup](../bench/dx/features/README.md) before rerunning.
+
+```sh
+blood pkg fetch
+blood test
+blood check
+blood lint
+python3 -B tests/blood_review_test.py
+python3 -B tools/blood_review.py --live
+python3 -B bench/dx/features/contract_report.py security/peers
+out=$(mktemp -d)
+bench/dx/.venv/bin/python -B bench/dx/features/run.py "$out/run" --contracts
+python3 -B bench/dx/features/contract_report.py "$out/run"
+```
+
+## Blood advisory review
+
+The [upstream Blood notices](https://github.com/anomalyco/blood/security/advisories) contained seven published records on 28 December 2026. Each listed 0.0.23 as patched. The reviewed toolchain is 0.0.25. None of the seven records supplied a CVE identifier. The [review snapshot](blood-review.json) records each GHSA ID and modification timestamp.
+
+- [GHSA-6hgx-547f-566m](https://github.com/anomalyco/blood/security/advisories/GHSA-6hgx-547f-566m)
+- [GHSA-6hmg-c4g4-8mvr](https://github.com/anomalyco/blood/security/advisories/GHSA-6hmg-c4g4-8mvr)
+- [GHSA-fpr7-g92f-9774](https://github.com/anomalyco/blood/security/advisories/GHSA-fpr7-g92f-9774)
+- [GHSA-hx98-jqvw-jc2w](https://github.com/anomalyco/blood/security/advisories/GHSA-hx98-jqvw-jc2w)
+- [GHSA-jg86-mxm3-g2xj](https://github.com/anomalyco/blood/security/advisories/GHSA-jg86-mxm3-g2xj)
+- [GHSA-rwhq-j9vj-42q8](https://github.com/anomalyco/blood/security/advisories/GHSA-rwhq-j9vj-42q8)
+- [GHSA-xmp2-4vp4-q4ch](https://github.com/anomalyco/blood/security/advisories/GHSA-xmp2-4vp4-q4ch)
+
+The verify workflow checks the installed compiler version and exact content of the library manifest, workspace and lockfile. The scheduled workflow compares the public feed weekly. The live command fails on an unreadable, empty or possibly truncated feed or a changed notice set. On a change, review the vendor's scope and patched releases, update affected dependencies, run the regression suite and update the reviewed metadata in the same reviewed change. Do not automatically accept a changed snapshot.
+
+Coverage is limited to this upstream feed and pinned inputs. It excludes undisclosed issues, independent CVE sources, operating system and container packages, peer fixture dependencies and downstream application dependencies. The compiler version check cannot authenticate the compiler binary. Production release qualification requires separate platform and supply-chain controls.
