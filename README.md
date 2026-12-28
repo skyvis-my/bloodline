@@ -8,6 +8,8 @@ Experimental, targeting Blood 0.0.23. The sample listens on IPv4 loopback only. 
 
 ## 0.3.0 development build
 
+[API testing across eleven apps](bench/dx/features/CONTRACTS.md) covers ten native regression tests, shared request checks and differences in media type and routing behavior.
+
 [Route middleware](MIDDLEWARE.md) supports typed, cumulative checks and scoped response hooks. The [chain benchmark](bench/dx/chains/README.md) compares Bloodline, Elysia and Hono at five depths.
 
 ```blood

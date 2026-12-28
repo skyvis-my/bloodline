@@ -46,3 +46,5 @@ python3 run.py fresh-run --bloodline-only --fresh
 Interactive mode builds once and accepts a maximum from 1 to 999999999 per line until EOF. Restart it after editing source. Rules mode runs the fixed five changes. Both modes adapt the fixture once to parse a startup argument, then write and read maximum.txt and pass its value to the binary. These are configuration tests. Each iteration also restarts the app for an unchanged control. The printed time excludes teardown, schema inspection and that second launch.
 
 Client pairs alternate the order of persistent and fresh connections for twenty pairs on one live server. Each sample contains the same 18 protected checks. The initial health probe is separate. For the historical driver and fixture see commit 895c2c2. The control directory used that revision with the names list restricted to Bloodline. The original results directory remains unchanged.
+
+See [API contract testing](CONTRACTS.md) for the separate untimed regression suite and peer observations.

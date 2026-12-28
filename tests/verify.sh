@@ -54,7 +54,7 @@ starter() {
 }
 
 contract() {
-    python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --check --scratch "$tmp"
+    python3 -O bench/dx/features/run.py "$tmp/check" --bloodline-only --contracts --scratch "$tmp"
 }
 
 pids=""

@@ -21,6 +21,7 @@ names = ['bloodline', *js, *py]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output', type=Path)
 parser.add_argument('--check', action='store_true')
+parser.add_argument('--contracts', action='store_true', help='Run untimed regression cases on the baseline')
 parser.add_argument('--bloodline-only', action='store_true')
 parser.add_argument('--rules', action='store_true', help='Bloodline only, change launch configuration')
 parser.add_argument('--scratch', type=Path, help='Caller-managed parent for a fresh contract workspace')
@@ -28,6 +29,10 @@ parser.add_argument('--client-pairs', action='store_true', help='Compare connect
 parser.add_argument('--interactive', action='store_true', help='Read numeric bounds on stdin after the first build')
 parser.add_argument('--fresh', action='store_true', help='Control with one connection per request')
 args = parser.parse_args()
+if args.contracts:
+    if args.rules or args.interactive or args.client_pairs or args.fresh:
+        parser.error('--contracts requires the standard baseline')
+    args.check = True
 if args.interactive:
     args.rules = True
 if args.scratch and not (args.check and args.bloodline_only):
@@ -207,6 +212,9 @@ def run(name,setup,trial,limit):
             schema = spec(name,limit)
         except OSError as exc:
             raise RuntimeError(f'OpenAPI probe: {exc}') from exc
+        if args.contracts:
+            from contracts import exercise
+            exercise(name, host, port, record)
         if args.client_pairs:
             original = args.fresh
             for pair in range(20):

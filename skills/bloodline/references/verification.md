@@ -15,3 +15,5 @@ The core and peer suites differ in route work, connection count and runtime. Com
 For the three-route contract use `python3 bench/dx/features/run.py <new-dir> --bloodline-only --check`. To explore quantity limits use `--interactive` and enter one positive integer per line. Restart the command after editing code. The live checks include a schema probe outside the timed interval. The full gate also exercises stalled telemetry pipes and listener failure. It uses loopback ports 18487 and 18488.
 
 For route chain work run `sh bench/dx/chains/build.sh`, then from bench/dx/chains use `python3 run.py <new-directory> --check` after installing the pinned peers. For load and edit series follow that folder's README. Keep the explicit membership baseline separate from the number of extra checks.
+
+Run the untimed API regression matrix from bench/dx/features with `../.venv/bin/python -O run.py <new-dir> --contracts` and `../.venv/bin/python -O contract_report.py <new-dir>`. The main gate runs the Bloodline cases automatically. See CONTRACTS.md for shared expectations and peer-specific observations.

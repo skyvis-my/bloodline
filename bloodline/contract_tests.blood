@@ -1,0 +1,171 @@
+namespace bloodline
+
+test "denied identity unwinds route, feature and app hooks into one final header set" {
+    let g = guard("/locked", deny_identity)
+        .get("/session").require(missing_step).after(conflicting).handle(ok)
+    g.after(conflicting)
+    let site = single(move g)
+    site.after(conflicting)
+    provide { Unconfigured, Serve(move site) } {
+        let res = http.call_req(http.TestReq.get("/locked/session"))
+        assert res.status == 403
+        assert res.body_text()? == r#"{"error":"denied"}"#
+        assert res.header("Cache-Control") == .Some("no-store")
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res.headers_all("cache-control").len() == 1
+        assert res.headers_all("x-content-type-options").len() == 1
+    }
+}
+
+test "single-value uint range accepts one value and reports the invalid fault exactly" {
+    let f = public_group("pinned", "")
+    f.post_uint("/", UIntField { name: "n", minimum: 5, maximum: 5 }, quantity)
+    provide { Unconfigured, Serve(single(move f)) } {
+        let hit = http.call_req(http.TestReq.post("/").body_json(r#"{"n":5}"#))
+        assert hit.status == 201
+        assert hit.body_text()? == "5"
+        for bad in [r#"{"n":4}"#, r#"{"n":6}"#, "{}", r#"{"m":5}"#, r#"{"n":"5"}"#, "5"] {
+            let miss = http.call_req(http.TestReq.post("/").body_json(bad))
+            assert miss.status == 422
+            assert miss.body_text()? == r#"{"error":"invalid"}"#
+        }
+    }
+}
+
+test "route hooks stay with the method that registered them" {
+    let group = guard("/", allow)
+        .post("shared").require(refuse).after(route_marker).after(feature_marker).handle(ok)
+        .get("shared").require(allow_step).handle(ok)
+        .get("ordered").after(feature_marker).after(route_marker).handle(ok)
+    let site = single(move group)
+    provide { Unconfigured, Serve(move site) } {
+        let post = http.call_req(http.TestReq.post("/shared"))
+        assert post.status == 403
+        assert post.header("X-Step") == .Some("feature")
+        let get = http.call_req(http.TestReq.get("/shared"))
+        assert get.status == 200
+        assert get.header("X-Step") == .None
+        assert http.call_req(http.TestReq.get("/ordered")).header("X-Step") == .Some("route")
+    }
+}
+
+test "dependency overrides stay inside their provide scope" {
+    provide { Memory("patched"), Serve(repository()) } {
+        assert http.call_req(http.TestReq.get("/data/a")).body_text()? == "patched"
+        assert http.call_req(http.TestReq.get("/data/b")).status == 404
+        provide { Broken, Serve(repository()) } {
+            let inner = http.call_req(http.TestReq.get("/data/a"))
+            assert inner.status == 500
+            assert inner.body_text()? == r#"{"error":"internal"}"#
+        }
+        assert http.call_req(http.TestReq.get("/data/a")).body_text()? == "patched"
+    }
+    provide { Unconfigured, Serve(repository()) } {
+        assert http.call_req(http.TestReq.get("/data/a")).status == 500
+    }
+}
+
+test "uint routes gate on the JSON media type and ignore charset parameters" {
+    let f = public_group("ct", "")
+    f.post_uint("/", UIntField { name: "n", minimum: 2, maximum: 9 }, quantity)
+    provide { Unconfigured, Serve(single(move f)) } {
+        let payload = r#"{"n":2}"#
+        for ct in ["application/json; charset=utf-8", "Application/JSON ; charset=UTF-8"] {
+            let good = http.call_req(http.TestReq.post("/").body_text(payload)
+                .header("content-type", ct))
+            assert good.status == 201
+            assert good.body_text()? == "2"
+        }
+        for ct in ["text/plain; charset=utf-8", "application/jsonp", "application/xml; charset=utf-8"] {
+            let bad = http.call_req(http.TestReq.post("/").body_text(payload)
+                .header("content-type", ct))
+            assert bad.status == 422
+            assert bad.body_text()? == r#"{"error":"invalid"}"#
+        }
+        let missing = http.call_req(http.TestReq.post("/").body_text(payload))
+        assert missing.status == 422
+        assert missing.body_text()? == r#"{"error":"invalid"}"#
+    }
+}
+
+test "openapi marks the guarded post range, path param and public sibling" {
+    let gate = guarded<Public>("gate", "", allow)
+    gate.post_uint("/order/{id}", UIntField { name: "n", minimum: 7, maximum: 9 }, quantity)
+    let desk = public_group("desk", "")
+    desk.add(.Get, "/order/{id}", ok)
+    let app = App.new()
+    let _ = app.mount(move gate)
+    let _ = app.mount(move desk)
+    let doc = std.json.Doc.parse(app.openapi())?
+    let route = doc.root().get("paths").get()?.get("/order/{id}").get()?
+    let post = route.get("post").get()?
+    assert post.get("x-bloodline-guarded").get()?.as_bool() is .Some(true)
+    let params = post.get("parameters").get()?
+    assert params.len() == 1
+    let id = params.at(0).get()?
+    assert id.get("name").get()?.as_str() is .Some("id")
+    assert id.get("in").get()?.as_str() is .Some("path")
+    assert id.get("required").get()?.as_bool() is .Some(true)
+    let body = post.get("requestBody").get()?.get("content").get()?
+    let schema = body.get("application/json").get()?.get("schema").get()?
+    assert schema.get("required").get()?.at(0).get()?.as_str() is .Some("n")
+    let range = schema.get("properties").get()?.get("n").get()?
+    assert range.get("type").get()?.as_str() is .Some("integer")
+    assert (range.get("minimum").get()?.as_u64() ?? 0) == 7
+    assert (range.get("maximum").get()?.as_u64() ?? 0) == 9
+    assert post.get("responses").get()?.get("403") is .Some(_)
+    let open = route.get("get").get()?
+    assert open.get("x-bloodline-guarded").get()?.as_bool() is .Some(false)
+    assert open.get("responses").get()?.get("403") is .None
+}
+
+priv fn redact(fault: Fault) -> http.Response {
+    if fault is .Internal { return http.Response.text(503, "unavailable") }
+    error(fault)
+}
+
+test "custom mapper absorbs the internal backend fault and final headers still win" {
+    let g = public_group("audit", "")
+    g.service_route(.Get, "/{key}", prepare)
+    g.after(conflicting)
+    let site = single(move g)
+    site.app.map_errors(redact)
+    provide { Broken, Serve(move site) } {
+        let res = http.call_req(http.TestReq.get("/internal-token"))
+        assert res.status == 503
+        assert res.body_text()? == "unavailable"
+        assert !res.body_text()?.contains("internal")
+        assert res.header("Cache-Control") == .Some("no-store")
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res.headers_all("cache-control").len() == 1
+        assert http.call_req(http.TestReq.post("/internal-token")).status == 405
+    }
+}
+
+test "query values cannot replace path captures" {
+    let g = public_group("nested", "").get("/{first}/{second}").handle(nested)
+    provide { Unconfigured, Serve(single(move g)) } {
+        let found = http.call_req(http.TestReq.get("/12/34?first=8&first=9&second=0"))
+        assert found.status == 200
+        assert found.body_text()? == "12/34"
+        assert http.call_req(http.TestReq.get("/12/bad?second=34")).status == 422
+    }
+}
+
+test "wrong method lists allowed methods while missing path omits Allow" {
+    let g = public_group("items", "").get("/item").handle(ok).post("/item").handle(ok)
+    provide { Unconfigured, Serve(single(move g)) } {
+        let wrong = http.call_req(http.TestReq.delete("/item"))
+        assert wrong.status == 405
+        assert wrong.body_text()? == r#"{"error":"method"}"#
+        let methods = wrong.header("Allow").get()?
+        assert methods.contains("GET") && methods.contains("POST") && !methods.contains("DELETE")
+        assert wrong.headers_all("Allow").len() == 1
+        assert wrong.header("Cache-Control") == .Some("no-store")
+        let missing = http.call_req(http.TestReq.get("/absent"))
+        assert missing.status == 404
+        assert missing.body_text()? == r#"{"error":"missing"}"#
+        assert missing.header("Allow") == .None
+        assert missing.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
