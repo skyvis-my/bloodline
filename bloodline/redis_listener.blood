@@ -5,6 +5,7 @@ priv struct RedisInbox {
     stop: bool = false,
     healthy: bool = false,
     generation: u64 = 0,
+    requested: u64 = 0,
     ack: u64 = 0,
     flush: bool = false,
     keys: Vec<str> = [],
@@ -57,15 +58,27 @@ priv fn listen_redis(job: RedisListener)
     while !std.sync.Shared.with_mutex(job.state, { mut s => s.stop }) {
         let frame = sub.next_push()?
         let msg = if frame.len() == 3 { frame[2].clone().into_str() ?? "" } else { "" }
-        std.sync.Shared.with_mutex(job.state, { mut s =>
-            if msg.starts_with(job.sender) {
-                if msg == "${job.sender}sync" { s.ack += 1 }
-            } else if msg.len() >= 37 && msg.byte(36) == 'k' && s.keys.len() < 1024 {
-                s.keys.push(msg[37..msg.len()].clone())
-            } else if msg.len() != 40 || !msg.ends_with("sync") {
-                s.flush = true
-            }
-        })
+        std.sync.Shared.with_mutex(job.state, { mut s => receive_event(mut s, job.sender, msg) })
+    }
+}
+
+// Keep control messages separate from keys, including keys ending in "sync".
+priv fn sync_marker(msg: str) -> bool {
+    msg.len() > 41 && msg.is_char_boundary(36) && msg[36..msg.len()].starts_with("sync:")
+}
+
+priv fn receive_event(mut s: RedisInbox, sender: str, msg: str) {
+    if sync_marker(msg) {
+        if msg == "${sender}sync:${s.requested}" { s.ack = s.requested }
+        return
+    }
+    if msg.starts_with(sender) { return }
+    if s.flush { return }
+    if msg.len() >= 37 && msg.byte(36) == 'k' && s.keys.len() < 1024 {
+        s.keys.push(msg[37..msg.len()].clone())
+    } else {
+        s.keys.clear()
+        s.flush = true
     }
 }
 
@@ -95,18 +108,28 @@ pub fn RedisCache.connect_background<V>(options: RedisCacheConfig) -> RedisCache
     move c
 }
 
-priv fn apply_events<V>(mut c: RedisCache<V>, now: u64) -> bool {
+// Start the deadline before publication. A delayed acknowledgement cannot
+// grant another full trust window. Only the owning worker issues tickets.
+priv fn request_marker<V>(mut c: RedisCache<V>, now: u64) -> u64 {
+    c.renew_at = std.u64.saturating_add(now, c.trust_ns)
+    std.sync.Shared.with_mutex(c.inbox, { mut s =>
+        s.requested += 1
+        s.requested
+    })
+}
+
+priv fn apply_events<V>(mut c: RedisCache<V>, now: u64, barrier: bool = false) -> bool {
     if !c.listener.is_some() { return false }
     let (live, flush, keys) = std.sync.Shared.with_mutex(c.inbox, { mut s =>
-        let live = s.healthy
-        let flush = s.flush
+        let live = s.healthy && s.ack == s.requested
+        let flush = s.flush || !s.healthy
         s.flush = false
         (live, flush, std.mem.take(mut s.keys))
     })
-    if flush || !live {
+    if flush {
         c.hot.clear()
     } else {
         for key in keys { let _ = c.hot.remove_at(key, now) }
     }
-    live
+    live && (barrier || now < c.renew_at)
 }

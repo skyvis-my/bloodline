@@ -57,7 +57,7 @@ Use `bloodline.TieredCacheConfig {}` for 128 hot entries lasting 5 seconds and 4
 | Constructor | Hot read | Use when |
 | --- | --- | --- |
 | `RedisCache.connect` | Validates the version in Redis | A completed remote change must be visible on the next read |
-| `RedisCache.connect_background` | Uses local memory while the subscriber is healthy | A short delay after a remote change is acceptable |
+| `RedisCache.connect_background` | Uses local memory while the subscription is acknowledged | A short delay after a remote change is acceptable |
 
 For catalog data, construct a long-lived cache at worker startup. Provide `std.sys.Threads.Live` alongside `std.sys.Host` in the program root. Closing the cache stops and joins the listener. Function definitions, loaders and mutation calls stay the same in either mode.
 
@@ -70,7 +70,7 @@ defer names.close()
 
 Each background cache owns a dedicated OS thread and a second RESP3 connection. The listener blocks on native Redis Pub/Sub frames with `next_push()`. There are no periodic Redis PINGs. The transport checks for local shutdown during timed OS waits. A 24-hour idle read timeout triggers a fresh subscription. Reuse the cache across lookups. The listener queues keys and the owner applies them before a read. A full queue discards the local cache. `local_hits()` counts reads served without a command. `local_entries()` reports resident entries before pending notifications are applied.
 
-**Consistency.** Remote writes become visible after notification delivery. A detected disconnect disables local hits. Silent network partitions can delay detection, so choose an L1 TTL that bounds acceptable staleness. The worker flushes on the next read and uses Redis until the listener resubscribes. A reconnect flushes again. `sync_invalidations()?` publishes an ordered marker and waits for its acknowledgement during startup or an explicit synchronization request. Connection failures on the separate command client still require closing and reopening the cache.
+**Consistency.** Remote writes become visible after notification delivery. A detected disconnect disables local hits. Background reads trust a subscription for at most `listener_trust_ms` (default 1,000 ms) from the start of its last acknowledged marker. Once that interval elapses, the next read publishes a numbered marker. Until the matching acknowledgement arrives, reads validate with Redis. A delayed acknowledgement cannot extend the deadline or satisfy a newer request. An idle worker sends nothing. A busy worker normally sends one renewal per second. If the command connection also stalls, background mode defaults to two-second read and write timeouts unless the URL specifies nonzero timeouts. Command errors discard L1 and propagate a backend error. The worker flushes on the next read and uses Redis until the listener resubscribes. A reconnect flushes again. `sync_invalidations()?` publishes an ordered marker and waits for its acknowledgement during startup or an explicit synchronization request. Connection failures on the separate command client still require closing and reopening the cache.
 
 All writers must publish on the same channel. A raw Redis change, eviction or a writer with `subscribe: false` can leave a cached value until its local deadline. Promotions cap their lifetime at the remaining Redis TTL. Use validated reads for immediate cross-worker visibility. Keep authorization independent of cached data.
 

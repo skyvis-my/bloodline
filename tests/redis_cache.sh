@@ -41,8 +41,11 @@ test "$(redis-cli -p "$port" client kill type pubsub)" = 1
 test "$(redis-cli -p "$port" del bl:4:test:d:probe)" = 1
 touch "$tmp/read"
 await_line reconnect "$tmp/background.log"
+# Force a Redis WRONGTYPE failure while the worker holds a hot copy.
+test "$(redis-cli -p "$port" set bl:4:test:d:probe incompatible)" = OK
 touch "$tmp/reconnect"
 wait "$probe"
+python3 tests/redis_silence.py "$tmp/worker" "$port" "$tmp"
 "$tmp/worker" "$url" basic
 workers=""
 for i in 1 2 3 4 5 6; do
@@ -53,7 +56,7 @@ for worker in $workers; do wait "$worker" || { cat "$tmp/loaders"; exit 1; }; do
 test "$(grep -c loader "$tmp/loaders")" = 1
 # node-lru-cache, HybridCache and cache-manager. Pause the old loader,
 # mutate the key, then allow its commit while the new owner still holds the lease.
-for action in cancel put replace; do
+for action in cancel put clear replace; do
     "$tmp/worker" "$url" cancel
     "$tmp/worker" "$url" race "$tmp/$action.go" "$action" >"$tmp/$action.log" 2>&1 &
     worker=$!

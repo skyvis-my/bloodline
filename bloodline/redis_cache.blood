@@ -4,6 +4,8 @@ namespace bloodline
 pub struct RedisCacheConfig {
     pub url: str,
     pub subscribe: bool = true,
+    /// Maximum age of an acknowledged background subscription marker.
+    pub listener_trust_ms: u64 = 1000,
     pub prefix: str,
     pub l1_entries: u64 = 128,
     pub l1_ttl_ms: u64 = 5000,
@@ -26,6 +28,8 @@ pub linear struct RedisCache<V> {
     priv base: str,
     priv channel: str,
     priv sender: str,
+    priv trust_ns: u64,
+    priv renew_at: u64 = 0,
     priv local_hits: u64 = 0,
     priv dropped: u64 = 0,
     priv l2_ttl_ms: u64,
@@ -57,12 +61,17 @@ priv fn redis_open<V>(options: RedisCacheConfig, foreground: bool) -> RedisCache
     let base = "bl:${options.prefix.len()}:${options.prefix}"
     let channel = if options.subscribe { "bl:${config.db}:$base:events" } else { "" }
     let sender = redis_token()?
+    if !foreground {
+        if options.listener_trust_ms == 0 || options.listener_trust_ms > std.i64.MAX.to_u64() / 1000000 { fail .InvalidConfig }
+        if config.read_timeout_ms == 0 { config.read_timeout_ms = 2000 }
+        if config.write_timeout_ms == 0 { config.write_timeout_ms = 2000 }
+    }
     let client = redis.Client.connect(config) catch { _ => fail .Backend }
     errdefer client.close()
     if foreground && options.subscribe {
         let _ = client.subscribe([channel.clone()]) catch { _ => fail .Backend }
     }
-    RedisCache { inbox: std.sync.Shared.new_mutex(RedisInbox {}), listener: .None, client: move client, hot: move hot, base: move base, channel: move channel, sender: move sender,
+    RedisCache { trust_ns: std.u64.saturating_mul(options.listener_trust_ms, 1000000), inbox: std.sync.Shared.new_mutex(RedisInbox {}), listener: .None, client: move client, hot: move hot, base: move base, channel: move channel, sender: move sender,
         l2_ttl_ms: options.l2_ttl_ms, lease_ms: options.lease_ms, wait_ms: options.wait_ms, poll_ms: options.poll_ms }
 }
 
@@ -132,7 +141,11 @@ priv fn redis_transition<V>(mut c: RedisCache<V>, key: str, action: RedisAction)
     let base = c.base
     let ttl = if action.op == "claim" { c.lease_ms } else { c.l2_ttl_ms }
     let reply = c.client.eval(REDIS_CACHE_SCRIPT, ["$base:d:$key", "$base:l:$key", "$base:g"],
-        [action.op.clone(), action.token.clone(), "$ttl", action.payload.clone(), c.channel.clone(), key.clone(), c.sender.clone()]) catch { _ => fail .Backend }
+        [action.op.clone(), action.token.clone(), "$ttl", action.payload.clone(), c.channel.clone(), key.clone(), c.sender.clone()]) catch { _ => {
+            // A command may have committed before the connection failed.
+            c.hot.clear()
+            fail .Backend
+        } }
     drain_invalidations(mut c)
     reply.into_str() catch { _ => fail .Backend }
 }
@@ -145,8 +158,14 @@ priv fn redis_token() -> str needs { std.sys.Random } fails { RedisCacheError } 
 pub fn RedisCache.get<V: std.Json + Clone>(mut c: RedisCache<V>, key: str) -> Option<V>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RedisCacheError } {
     let now = std.sys.Clock.now()
-    let live = apply_events(mut c, now)
-    if c.hot.get_at(key, now) is .Some(local) {
+    // Never wait on a silent subscriber. While a marker is outstanding use
+    // the command connection to validate reads, even if L1 still has room.
+    if c.listener.is_some() && now >= c.renew_at {
+        let ticket = request_marker(mut c, now)
+        let _ = c.client.publish(c.channel, "${c.sender}sync:$ticket") catch { _ => { c.hot.clear(); fail .Backend } }
+    }
+    let live = apply_events(mut c, std.sys.Clock.now())
+    if c.hot.get_at(key, std.sys.Clock.now()) is .Some(local) {
         if live {
             c.local_hits = std.u64.saturating_add(c.local_hits, 1)
             return .Some(move local.value)
@@ -238,7 +257,7 @@ priv fn drain_invalidations<V>(mut c: RedisCache<V>) needs { std.sys.Clock } {
     while c.client.pop_push() is .Some(frame) {
         if frame.len() != 3 { c.hot.clear(); continue }
         let message = frame[2].clone().into_str() ?? ""
-        if message.starts_with(c.sender) { continue }
+        if message.starts_with(c.sender) || sync_marker(message) { continue }
         if message.len() >= 37 && message.byte(36) == 'k' {
             let _ = c.hot.remove_at(message[37..message.len()], std.sys.Clock.now())
         } else {
@@ -254,16 +273,15 @@ pub fn RedisCache.sync_invalidations<V>(mut c: RedisCache<V>)
         // An ordered marker acknowledges every publication before this barrier.
         let start = std.sys.Clock.now()
         let sent: u64 = 0
-        let prior: u64 = 0
+        let ticket = request_marker(mut c, start)
         loop {
             let (ready, generation, ack) = std.sync.Shared.with_mutex(c.inbox, { mut s =>
                 (s.healthy, s.generation, s.ack)
             })
             if ready && sent != generation {
-                let _ = c.client.publish(c.channel, "${c.sender}sync") catch { _ => fail .Backend }
+                let _ = c.client.publish(c.channel, "${c.sender}sync:$ticket") catch { _ => { c.hot.clear(); fail .Backend } }
                 sent = generation
-                prior = ack
-            } else if ready && ack > prior && apply_events(mut c, std.sys.Clock.now()) {
+            } else if ready && ack == ticket && apply_events(mut c, std.sys.Clock.now(), true) {
                 return
             }
             if std.sys.Clock.now() - start > 2000000000 {
