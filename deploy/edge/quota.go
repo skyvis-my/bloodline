@@ -5,11 +5,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"golang.org/x/net/netutil"
 )
 
 // Optional single-authority, per-tenant fixed window. All gateways contact the
@@ -86,5 +89,9 @@ func runAuthority(addr string) error {
 	cfg.ClientAuth = tls.RequireAndVerifyClientCert
 	server := &http.Server{Addr: addr, Handler: authority(tenant, limit), TLSConfig: cfg,
 		ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 4096}
-	return server.ListenAndServeTLS("", "")
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return server.ServeTLS(netutil.LimitListener(listener, 256), "", "")
 }

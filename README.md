@@ -13,7 +13,7 @@
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
-[Run the catalog](OPERATIONS.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
+[Run the catalog](OPERATIONS.md) · [Distroless Docker](OPERATIONS.md#distroless-docker-sample) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
 
 ## One route, one access policy
 

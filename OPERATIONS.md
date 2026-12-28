@@ -86,9 +86,32 @@ The authority uses TLS 1.3 and requires a verified client certificate. It grants
 
 The gateway exposes aggregate Prometheus counters and an in-flight gauge on its loopback metrics endpoint. For application spans see the [asynchronous Blood writer](sample/queued.blood) and [OTLP forwarder](tools/OTEL.md). The forwarder sends batches to a local collector. Configure any external exporter at the collector.
 
-## Release checks
+## Distroless Docker sample
 
-Build the private worker with `docker build -f deploy/Catalog.Dockerfile -t bloodline-catalog .` and run `sh tests/catalog_container.sh`. The smoke test uses an isolated network namespace and checks GET and POST as the unprivileged runtime user.
+The [Compose sample](deploy/compose.yaml) runs a private catalog worker with no published port. Run these commands from the repository root with Docker Compose v2 or later. The test creates and removes its own Compose project. A temporary client shares only the worker's network namespace.
+
+```sh
+docker compose -f deploy/compose.yaml build
+sh tests/catalog_container.sh
+```
+
+To leave a worker running, use `docker compose -f deploy/compose.yaml up -d --no-build`. Get the container ID with `docker compose -f deploy/compose.yaml ps -q catalog`. A client in its network namespace can reach `http://127.0.0.1:18670/health/ready`. Stop it with `docker compose -f deploy/compose.yaml down`.
+
+The [multi-stage build](deploy/Catalog.Dockerfile) verifies Blood, caches locked dependencies separately from source edits and strips the release binary. The digest-pinned distroless Debian runtime provides libc. It contains no shell, compiler or package manager. The process runs as UID and GID 65532. Compose drops all capabilities, prevents privilege escalation and mounts a read-only root. It limits the worker to one CPU, 16 processes, 256 file descriptors and 32 MiB with no extra swap. These limits apply to this sample. A different application needs its own load test and memory budget.
+
+| Worker limit | Behavior |
+|---|---|
+| 1,024 body bytes per route, 8,192 chunked wire bytes | Return 413 for oversized input. This tightens the previous GET and health allowance of 65,536 bytes. |
+| 16,384 request head bytes, 64 headers | Refuse excessive headers with 431 or an excessive target with 414. |
+| 128 simultaneous connections | Close excess connections before allocating another handler. |
+| 2 seconds without read progress, 10 seconds total read, 5 seconds write | Reclaim stalled connections. |
+| 3 seconds of drain time | SIGTERM stops acceptance and allows active requests to finish within the grace period. |
+
+The [recovery test](tests/catalog_limits.py) leaves 96 partial requests open, checks readiness, waits for reclamation, saturates connection slots and checks a subsequent POST. The harness checks for restarts, OOM termination and shutdown errors. Compose allows three restarts on failure. A memory limit alone can still cause an OOM kill. Watch memory usage and rejection counts under representative traffic.
+
+The optional gateway bounds open client connections to the configured in-flight limit plus 32, including clients still sending headers. It caps upstream response headers at 32 KiB. The separate quota service permits 256 connections. Apply separate resource budgets for these Go processes.
+
+## Release checks
 
 Run `sh tests/qualification.sh` from the root with Blood, Go, Python 3, OpenSSL and wrk installed. It checks the reviewed catalog schema, race tests, two-worker outage and recovery, failed and successful edits, allocation counts, RSS, p99 and throughput. The default throughput and latency budgets catch severe failures on shared runners. Set tighter values on controlled hardware. Inspect the recorded intervals in the [performance dashboard](https://skyvis-my.github.io/bloodline/history.html). Add `--baseline previous.jsonl --tolerance 0.20` to compare median throughput, p99 and RSS with a matching local run. The comparison fails on a regression above 20% in any metric.
 
@@ -97,7 +120,7 @@ blood build --release sample.user_allocations.main -o bin/alloc
 python3 tools/qualify_http.py bin/catalog bin/alloc bin/day.jsonl --seconds 86400 --interval 60
 ```
 
-This command generates continuous loopback load for a day. Reserve the machine and ports 18670 and 18672. Keep the JSONL output. RSS is a snapshot at the end of each interval. The allocation probe measures only the application call for a fixed POST with a 1,000-byte name. Its budget is two allocations and 2,200 bytes. A shorter smoke run does not qualify a day-long soak.
+This command generates continuous loopback load for a day. Reserve the machine and port 18672 for the allocation probe. The load test selects a free loopback port. Keep the JSONL output. RSS is a snapshot at the end of each interval. The allocation probe measures only the application call for a fixed POST with a 1,000-byte name. Its budget is two allocations and 2,200 bytes. A shorter smoke run does not qualify a day-long soak.
 
 ## Compatibility and roadmap
 

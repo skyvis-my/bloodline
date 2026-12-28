@@ -1,23 +1,16 @@
 #!/bin/sh
-# Probe the worker from inside its network namespace without publishing ports.
+# Exercise the shipped restrictions. Keep all test tools outside the worker.
 set -eu
-image=${1:-bloodline-catalog}
-cid=$(docker run -d --network none "$image")
-trap 'docker rm -f "$cid" >/dev/null' EXIT
-docker exec -i "$cid" bash -se <<'PROBE'
-test "$EUID" -eq 65532
-for attempt in {1..50}; do
-    if exec 3<>/dev/tcp/127.0.0.1/18670; then break; fi
-    sleep 0.1
-done
-printf 'GET /items/42 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
-reply=$(cat <&3)
-[[ "$reply" == HTTP/1.1\ 200* && "$reply" == *'{"id":42,"name":"Ada"}' ]]
-exec 3>&-
-exec 3<>/dev/tcp/127.0.0.1/18670
-body='{"name":"Lin"}'
-printf 'POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body" >&3
-reply=$(cat <&3)
-[[ "$reply" == HTTP/1.1\ 201* && "$reply" == *'{"id":42,"name":"Lin"}' ]]
-echo 'Container GET and POST passed as uid 65532'
-PROBE
+export CATALOG_IMAGE=${1:-bloodline-catalog}
+compose() { docker compose -p "catalog-test-$$" -f deploy/compose.yaml "$@"; }
+trap 'compose down --timeout 6' EXIT
+compose up --no-build -d
+cid=$(compose ps -q catalog)
+test "$(docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' "$cid")" = "65532:65532 true 33554432 16"
+docker run --rm -i --network "container:$cid" --cap-drop ALL --read-only \
+    --user 65532:65532 --security-opt no-new-privileges \
+    python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e \
+    python -B - <tests/catalog_limits.py
+test "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$cid")" = "true false 0"
+compose stop
+test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0

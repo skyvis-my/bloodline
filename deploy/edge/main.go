@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/netutil"
 )
 
 type pool struct{ sync.Pool }
@@ -98,6 +101,7 @@ func newEdge(c config, v verifyToken) *edge {
 	transport.DisableCompression = true
 	transport.MaxIdleConnsPerHost = c.capacity
 	transport.MaxIdleConns = c.capacity
+	transport.MaxResponseHeaderBytes = 32768
 	transport.ResponseHeaderTimeout = c.timeout
 	buffers := new(pool)
 	for _, target := range c.workers {
@@ -188,6 +192,14 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	if r.ContentLength > 65536 {
+		w.WriteHeader(413)
+		return
+	}
+	if r.ContentLength < 0 || r.Header.Get("Upgrade") != "" || len(r.Trailer) > 0 {
+		w.WriteHeader(400)
+		return
+	}
 	allowed := false
 	if e.reserve != nil {
 		status, err := e.reserve(ctx)
@@ -209,14 +221,6 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstream := e.pick(e.next.Add(1) - 1)
 	if upstream == nil {
 		w.WriteHeader(503)
-		return
-	}
-	if r.ContentLength > 65536 {
-		w.WriteHeader(413)
-		return
-	}
-	if r.ContentLength < 0 || r.Header.Get("Upgrade") != "" || len(r.Trailer) > 0 {
-		w.WriteHeader(400)
 		return
 	}
 	e.admitted.Add(1)
@@ -271,7 +275,12 @@ func run() error {
 	e.monitor(ctx)
 	s := &http.Server{Addr: c.listen, Handler: e, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: c.timeout, WriteTimeout: c.timeout + time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan error, 1)
-	go func() { done <- s.ListenAndServe() }()
+	// Bound sockets even while a client is still sending its first header.
+	listener, err := net.Listen("tcp", c.listen)
+	if err != nil {
+		return err
+	}
+	go func() { done <- s.Serve(netutil.LimitListener(listener, c.capacity+32)) }()
 	slog.Info("edge listening", "address", c.listen, "workers", strconv.Itoa(len(e.workers)))
 	select {
 	case err := <-done:

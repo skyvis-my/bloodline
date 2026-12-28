@@ -97,6 +97,14 @@ func TestAdmission(t *testing.T) {
 	if request("/") != 401 || request("/", c.key, c.key) != 401 || request("/", "other") != 401 {
 		t.Fatal("authorization")
 	}
+	large := httptest.NewRequest("POST", "/", nil)
+	large.ContentLength = 65537
+	large.Header.Set("X-Api-Key", c.key)
+	refusal := httptest.NewRecorder()
+	e.ServeHTTP(refusal, large)
+	if refusal.Code != 413 {
+		t.Fatal("body limit must precede quota reservation")
+	}
 	if request("/", c.key) != 201 || request("/", c.key) != 429 {
 		t.Fatal("quota")
 	}
