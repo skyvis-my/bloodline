@@ -80,7 +80,10 @@ def contract(limit):
     connection = http.client.HTTPConnection(host, port, timeout=4)
     try:
         for title,path,raw,role,status,body in cases:
-            r,data = request(path,raw,role,connection)
+            try:
+                r,data = request(path,raw,role,connection)
+            except OSError as exc:
+                raise RuntimeError(f'{title} {path} at limit {limit}: {exc}') from exc
             actual = (r.status,r.getheader('Cache-Control'),r.getheader('X-Content-Type-Options'),
                       r.getheader('Content-Type','').split(';')[0],data)
             if (actual[:4] != (status,'no-store','nosniff','application/json') or
@@ -122,12 +125,20 @@ def server(cmd, folder):
                     if r.status!=200 or body!='ready':
                         raise RuntimeError((r.status,body))
                     break
-                except ConnectionRefusedError:
+                except (ConnectionRefusedError, ConnectionResetError) as exc:
+                    # Only the idempotent startup probe can race listener initialization.
+                    if isinstance(exc, ConnectionResetError):
+                        print('Health probe reset during startup',file=sys.stderr)
                     time.sleep(.002)
             else:
                 raise RuntimeError('server startup failed')
             yield
         except Exception:
+            try:
+                proc.wait(timeout=.2)
+            except sp.TimeoutExpired:
+                pass
+            print(f'Server status at failure: {proc.poll()}',file=sys.stderr)
             log.seek(0)
             print(log.read().decode()[-1500:],file=sys.stderr)
             raise
@@ -192,7 +203,10 @@ def run(name,setup,trial,limit):
         ready = clock()
         cases = contract(limit)
         finish = clock()
-        schema = spec(name,limit)
+        try:
+            schema = spec(name,limit)
+        except OSError as exc:
+            raise RuntimeError(f'OpenAPI probe: {exc}') from exc
         if args.client_pairs:
             original = args.fresh
             for pair in range(20):
