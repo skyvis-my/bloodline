@@ -4,14 +4,14 @@
 
 On 28 December 2026, three shuffled loopback rounds ran on an Apple M4 Pro with 24 GiB of memory and macOS 27.3.1. Use the results to choose a local implementation. The ten existing comparison apps are a fixed sample of frameworks, without a market-share ranking.
 
-- For a 100 MiB file, buffered Bloodline took **27.60 ms** versus **40.95 ms** for Blust using the same parser. That is 33% less median elapsed time. Elysia took 21.66 ms.
-- Bloodline's dedicated streaming counter took **21.97 ms** with **2.5 MiB** sampled process RSS. Buffered Bloodline used 240.8 MiB. The separate private file sink took 48.76 ms at 2.6 MiB including file sync, publication, a size and mode check, and removal. Only this last row commits an application object.
-- Unsigned cookie throughput was close at **198,229 requests/s** for Bloodline and **199,890** for Blust. Their trial ranges overlap. At ten prefixes Bloodline recorded 213,883 requests/s and Blust 204,419. Neither series shows a consistent drop as depth increases.
+- For a 100 MiB file, buffered Bloodline took **24.93 ms** versus **36.48 ms** for Blust using the same parser. That is 32% less median elapsed time. Elysia took 19.19 ms.
+- Bloodline's dedicated streaming counter took **25.12 ms** with **2.4 MiB** sampled process RSS. Buffered Bloodline used 240.2 MiB. The separate private file sink took 52.05 ms at 2.3 MiB including file sync, publication, a size and mode check, and removal. Only this last row commits an application object.
+- Unsigned cookie throughput reached **268,746 requests/s** for Bloodline and **215,642** for Blust. At ten prefixes Bloodline recorded 190,207 requests/s and Blust 210,309. Trial ranges overlap for both comparisons, and Bloodline's cookie rate varied from 176,274 to 289,989 requests/s.
 - All 210 measured transfers passed the response checks. There were no reported socket or non-success HTTP errors in 60 measured wrk windows or their warmups. No application error rates under overload were measured.
 
 ## What ran
 
-Bloodline uses Blood 0.0.23. [Blust 0.3.1](https://github.com/amragaey/blust/tree/18c4009b44c66e1880827f2dd3f7b24e55fa1c11) uses 0.0.25. The [lockfile](blust/package.lock) pins the source. Both used release builds. The Blust fixture imports Bloodline's multipart and header parser into an isolated namespace at build time because this revision has no equivalent multipart helper. Compiler, HTTP dependency, routing and response differences remain. The upload comparison cannot isolate framework overhead.
+Bloodline and [Blust 0.3.1](https://github.com/amragaey/blust/tree/18c4009b44c66e1880827f2dd3f7b24e55fa1c11) use Blood 0.0.25. The [lockfile](blust/package.lock) pins the source. Both used release builds. The Blust fixture imports Bloodline's multipart and header parser into an isolated namespace at build time because this revision has no equivalent multipart helper. Routing and response differences remain. The upload comparison cannot isolate framework overhead.
 
 The other apps are Elysia 2.0.0-rc.13 on Bun 1.5.0, Express, Fastify, Hono and Koa on Node 25.9.0, and Django, FastAPI, Flask, Litestar and Starlette on Python 3.13.18 with Uvicorn. See the [parent JS versions](../package.json), [adapters](package.json) and [Python lock](requirements.txt).
 
@@ -27,12 +27,11 @@ The depth test alternates binary order by round and shuffles depths identically 
 
 ## Reproduce
 
-Use Blood 0.0.23 on PATH, a separate Blood 0.0.25 binary, wrk, npm, Node, Bun and uv. The macOS arm64 0.0.25 release archive used here had SHA-256 `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`. Run from the repository root with unused loopback ports 18490–18494 and 18501–18510.
+Use Blood 0.0.25 on PATH, wrk, npm, Node, Bun and uv. The macOS arm64 0.0.25 release archive used here had SHA-256 `d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566`. Run from the repository root with unused loopback ports 18490–18494 and 18501–18510.
 
 ```sh
 blood pkg fetch
-export BLOOD25=/absolute/path/to/blood-0.0.25/blood
-(cd bench/dx/uploads/blust && "$BLOOD25" pkg fetch)
+(cd bench/dx/uploads/blust && blood pkg fetch)
 sh bench/dx/uploads/build.sh
 python3 -B tests/files.py bin/files bin/stream-files
 python3 -B tests/store.py bin/store-files

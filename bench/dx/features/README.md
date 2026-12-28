@@ -1,6 +1,6 @@
 # Reproduce the API development benchmark
 
-Use the Bloodline 0.3 development tree with Blood 0.0.23, Clang, Node, Bun, Python 3.13 and uv. Run from the repository root. The fixtures use simulated membership and synthetic data on loopback port 18487 only.
+Use the Bloodline 0.3 development tree with Blood 0.0.25, Clang, Node, Bun, Python 3.13 and uv. Run from the repository root. The fixtures use simulated membership and synthetic data on loopback port 18487 only.
 
 ```sh
 cd bench/dx

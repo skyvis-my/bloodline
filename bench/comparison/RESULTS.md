@@ -1,42 +1,42 @@
 # Benchmark results
 
-2026-12-28, Apple M4 Pro, macOS 27.3.1, loopback, 64 keep-alive connections, single server process per fixture, 5 rounds, medians. Load average at end: 10.8.
+2026-12-28, Apple M4 Pro, macOS 27.3.1, loopback, 64 keep-alive connections, single server process per fixture, 5 rounds, medians. Load average at end: 5.2.
 
 ## plaintext: `GET /`
 
 | Server | Language | Requests/s (median) | Range | p50 ms | p99 ms | Server CPU cores | RSS MiB | Failed |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Blust | Blood | 198,440 | 189,676–263,303 | 0.33 | 0.59 | 0.91 | 2.3 | 0 |
-| Bloodline | Blood | 188,566 | 180,915–212,555 | 0.35 | 0.63 | 0.97 | 2.4 | 0 |
-| Axum | Rust | 165,852 | 138,301–169,778 | 0.40 | 0.48 | 0.98 | 3.9 | 0 |
-| Gin | Go | 127,629 | 122,372–130,913 | 0.48 | 1.07 | 0.99 | 16.5 | 0 |
-| Fastify | Node | 113,437 | 99,343–114,401 | 0.55 | 1.01 | 1.04 | 100.3 | 0 |
-| Hono | Node | 110,957 | 101,321–115,046 | 0.58 | 0.97 | 1.05 | 97.3 | 0 |
-| Express | Node | 78,218 | 67,900–83,601 | 0.80 | 1.34 | 1.04 | 94.4 | 0 |
-| FastAPI | Python | 34,282 | 33,241–34,758 | 1.84 | 2.40 | 0.99 | 48.8 | 0 |
+| Blust | Blood | 201,566 | 192,884–213,281 | 0.30 | 0.64 | 0.91 | 2.3 | 0 |
+| Bloodline | Blood | 187,855 | 183,210–195,525 | 0.37 | 0.58 | 0.96 | 2.3 | 0 |
+| Axum | Rust | 157,219 | 155,888–166,789 | 0.42 | 0.52 | 0.98 | 4.0 | 0 |
+| Gin | Go | 121,695 | 116,664–130,137 | 0.51 | 1.07 | 0.98 | 16.7 | 0 |
+| Fastify | Node | 105,196 | 99,029–109,062 | 0.60 | 1.01 | 1.04 | 100.2 | 0 |
+| Hono | Node | 101,399 | 96,830–107,434 | 0.61 | 1.03 | 1.04 | 97.4 | 0 |
+| Express | Node | 81,064 | 78,217–81,475 | 0.76 | 1.44 | 1.04 | 94.7 | 0 |
+| FastAPI | Python | 33,232 | 32,910–33,788 | 1.84 | 3.37 | 0.99 | 49.0 | 0 |
 
 ## json: `GET /users/42`
 
 | Server | Language | Requests/s (median) | Range | p50 ms | p99 ms | Server CPU cores | RSS MiB | Failed |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Blust | Blood | 201,395 | 189,188–207,052 | 0.32 | 0.61 | 0.92 | 2.3 | 0 |
-| Bloodline | Blood | 192,496 | 180,735–206,232 | 0.36 | 0.62 | 0.97 | 2.4 | 0 |
-| Axum | Rust | 166,758 | 160,301–169,051 | 0.39 | 0.47 | 0.99 | 4.0 | 0 |
-| Gin | Go | 127,260 | 122,290–128,738 | 0.49 | 1.08 | 0.99 | 16.8 | 0 |
-| Fastify | Node | 103,400 | 75,860–113,709 | 0.64 | 0.98 | 1.01 | 101.2 | 0 |
-| Hono | Node | 101,646 | 97,807–113,352 | 0.65 | 0.97 | 1.01 | 98.0 | 0 |
-| Express | Node | 74,049 | 69,727–77,122 | 0.86 | 1.40 | 1.01 | 100.6 | 0 |
-| FastAPI | Python | 23,526 | 22,946–24,066 | 2.68 | 3.47 | 0.99 | 48.9 | 0 |
+| Blust | Blood | 190,893 | 184,555–204,457 | 0.33 | 0.66 | 0.92 | 2.3 | 0 |
+| Bloodline | Blood | 189,284 | 184,653–189,617 | 0.37 | 0.55 | 0.97 | 2.4 | 0 |
+| Axum | Rust | 154,366 | 147,961–158,740 | 0.43 | 0.50 | 0.98 | 4.0 | 0 |
+| Gin | Go | 118,307 | 114,708–127,573 | 0.53 | 1.11 | 0.99 | 17.0 | 0 |
+| Fastify | Node | 101,013 | 99,278–109,875 | 0.62 | 0.97 | 1.01 | 100.8 | 0 |
+| Hono | Node | 99,023 | 95,878–104,657 | 0.64 | 1.04 | 1.01 | 97.9 | 0 |
+| Express | Node | 74,499 | 73,154–75,372 | 0.83 | 1.54 | 1.00 | 100.8 | 0 |
+| FastAPI | Python | 22,994 | 22,785–23,242 | 2.70 | 5.29 | 0.99 | 49.1 | 0 |
 
 ## Startup (process start to first response)
 
 | Server | ms (median) |
 | --- | ---: |
 | Bloodline | 9 |
-| Blust | 9 |
-| Axum | 9 |
+| Blust | 8 |
+| Axum | 8 |
 | Gin | 9 |
-| Fastify | 80 |
-| Hono | 51 |
-| Express | 63 |
-| FastAPI | 292 |
+| Fastify | 76 |
+| Hono | 50 |
+| Express | 62 |
+| FastAPI | 185 |

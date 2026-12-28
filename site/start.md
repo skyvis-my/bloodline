@@ -4,11 +4,14 @@ Run the sample, inspect a protected response, then generate a standalone API. Bl
 
 ## Install the toolchain
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching standard library and Clang 16 or newer. You’ll also need Git and Python 3 for the starter generator.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer. You’ll also need Git and Python 3 for the starter generator.
+
+Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git
 cd bloodline
+blood --version  # 0.0.25
 blood pkg fetch
 blood test
 blood run sample.main

@@ -1,6 +1,6 @@
 # Nested routes, uploads and browser sessions
 
-Use Blood 0.0.23. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
+Use Blood 0.0.25. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
 
 ## Compose a feature
 
@@ -45,7 +45,7 @@ blood build sample.store_files.main -o bin/store-files
 python3 -B tests/store.py bin/store-files
 ```
 
-Blood 0.0.23 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
+Blood 0.0.25 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
 
 Authorize the head in `UploadHandler.receive` before starting storage. The decoder retains only incomplete headers or a possible delimiter across feeds. It checks the field and declared type. It does **not** perform buffered image checks. Synchronous writes apply backpressure. The default append limit allows 64 KiB plus delimiter carry. `Storage.receive` commits only after a complete body. A parse, read or write failure aborts the temporary file. A dropped response after commit does not roll back the object.
 

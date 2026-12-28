@@ -1,6 +1,6 @@
 # Route middleware experiment
 
-Run from the repository root with Blood 0.0.23, Clang, Node, Bun, npm, Python 3 and wrk. Use previously unused output directories. The sample roles and permission strings are synthetic loopback fixtures.
+Run from the repository root with Blood 0.0.25, Clang, Node, Bun, npm, Python 3 and wrk. Use previously unused output directories. The sample roles and permission strings are synthetic loopback fixtures.
 
 ```sh
 (cd bench/dx && npm ci --ignore-scripts)

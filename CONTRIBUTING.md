@@ -1,6 +1,6 @@
 # Contributing to Bloodline
 
-Use Blood 0.0.23 from the repository root. Keep the library independent of the fixtures. Put a feature's schema, guard, handlers and registration together. Cover accepted and rejected requests in an in-memory `http.call_req` test. Check that unrelated routes are unaffected.
+Use Blood 0.0.25 from the repository root. Keep the library independent of the fixtures. Put a feature's schema, guard, handlers and registration together. Cover accepted and rejected requests in an in-memory `http.call_req` test. Check that unrelated routes are unaffected.
 
 ```sh
 blood test

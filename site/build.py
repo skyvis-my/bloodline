@@ -39,7 +39,7 @@ def page(key,title,body,description):
 <body><a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap nav">{brand}<nav aria-label="Main"><a href="start.html">Docs</a><a href="index.html#benchmarks">Benchmarks</a><a class="git" href="{repo}" aria-label="GitHub">{github}<span>GitHub</span></a></nav></div></header>
 {body}
-<footer><div class="wrap">{brand}<span>Experimental · Blood 0.0.23</span><a href="{repo}/blob/main/LICENSE">MIT License</a><a href="contributing.html">Contribute</a></div></footer></body></html>'''
+<footer><div class="wrap">{brand}<span>Experimental · Blood 0.0.25</span><a href="{repo}/blob/main/LICENSE">MIT License</a><a href="contributing.html">Contribute</a></div></footer></body></html>'''
     (out/slug).write_text(text+'\n')
 
 def highlight(src):
@@ -74,6 +74,12 @@ data = sorted([(rates(n,'json'),rates(n,'plaintext'),n) for n in {r['server'] fo
 bars = ''.join(f'<div class="bar {"ours" if n=="Bloodline" else ""}" data-json="{j}" data-plain="{t}"><span>{n}</span><i><b style="width:{j/data[0][0]*100:.2f}%"></b></i><strong>{j:,}</strong><small>{rates("Bloodline","json")/j:.2f}×</small></div>' for j,t,n in data)
 waves = ''.join(f'<path opacity="{.22+i/120:.2f}" d="M270 {650+i*2} C690 {640-i*4} 701 {480+i*3} 966 {202+i*4} S1300 {60+i*6} 1520 {130-i*4}"/>' for i in range(0,74,2))
 home = Path('site/home.html').read_text().replace('GITHUB',github).replace('COPY',copy).replace('EXAMPLES',snippets).replace('WAVES',waves).replace('BARS',bars)
+def highlight_metric(key):
+    return median(float(r[key]) for r in rows if r['server']=='Bloodline' and r['route']=='json')
+home = (home.replace('JSON_RATE', f'{highlight_metric("rps"):,.0f}')
+            .replace('JSON_P99', f'{highlight_metric("p99"):.2f}')
+            .replace('JSON_RSS', f'{highlight_metric("rss_mib"):.1f}')
+            .replace('FIRST_MS', f'{highlight_metric("startup_ms"):.0f}'))
 flow = re.search(r'<svg class="flow".*?</svg>',home)[0]
 (out/'wave.svg').write_text(flow.replace('class="flow"', 'xmlns="http://www.w3.org/2000/svg"')+'\n')
 home = home.replace(flow,'')

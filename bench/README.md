@@ -1,6 +1,6 @@
 # Reproducing the experiments
 
-Run from the project root on a quiet machine with Blood 0.0.23, Bun 1.5.0, wrk 4.2.0, Python 3 and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
+Run from the project root on a quiet machine with Blood 0.0.25, Bun 1.5.0, wrk 4.2.0, Python 3 and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
 
 ```sh
 sh bench/build.sh

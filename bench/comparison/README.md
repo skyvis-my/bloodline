@@ -4,23 +4,24 @@ See [per-route ranges and percentiles](RESULTS.md) and [all five rounds](runs.ts
 
 | Framework | Language | Plaintext req/s | JSON req/s | JSON p99 ms | RSS MiB | First response ms |
 |---|---|---:|---:|---:|---:|---:|
-| Blust | Blood | 198,440 | 201,395 | 0.61 | 2.3 | 9 |
-| Bloodline | Blood | 188,566 | 192,496 | 0.62 | 2.4 | 9 |
-| Axum | Rust | 165,852 | 166,758 | 0.47 | 4.0 | 9 |
-| Gin | Go | 127,629 | 127,260 | 1.08 | 16.8 | 9 |
-| Fastify | Node | 113,437 | 103,400 | 0.98 | 101.2 | 80 |
-| Hono | Node | 110,957 | 101,646 | 0.97 | 98.0 | 51 |
-| Express | Node | 78,218 | 74,049 | 1.40 | 100.6 | 63 |
-| FastAPI | Python | 34,282 | 23,526 | 3.47 | 48.9 | 292 |
+| Blust | Blood | 201,566 | 190,893 | 0.66 | 2.3 | 8 |
+| Bloodline | Blood | 187,855 | 189,284 | 0.55 | 2.4 | 9 |
+| Axum | Rust | 157,219 | 154,366 | 0.50 | 4.0 | 8 |
+| Gin | Go | 121,695 | 118,307 | 1.11 | 17.0 | 9 |
+| Fastify | Node | 105,196 | 101,013 | 0.97 | 100.8 | 76 |
+| Hono | Node | 101,399 | 99,023 | 1.04 | 97.9 | 50 |
+| Express | Node | 81,064 | 74,499 | 1.54 | 100.8 | 62 |
+| FastAPI | Python | 33,232 | 22,994 | 5.29 | 49.1 | 185 |
 
-Bloodline ranked second for both throughput medians. Its JSON rate was 4.4% below Blust and 15.4% above Axum. Axum had the lowest JSON p99. Bloodline and Blust had overlapping trial ranges, and the machine had a load average of 10.8 at the end of the run. All 14.5 million measured requests completed without reported transport or status errors.
+Bloodline ranked second for both throughput medians. Its JSON throughput was 0.8% below Blust and 22.6% above Axum. Bloodline and Blust had overlapping trial ranges on both routes. Axum recorded the lowest JSON p99. All 14.5 million measured requests completed without reported transport or status errors.
+
+The [previous run](https://github.com/skyvis-my/bloodline/tree/39c457d/bench/comparison) used Blood 0.0.23 for Bloodline. Host load and code changed between runs, so the difference does not isolate compiler performance.
 
 ## Reproduce
 
-Use a disposable checkout of the pinned source. Run from the Bloodline repository root with port 18090 free. This uses Blood 0.0.23 for Bloodline and 0.0.25 for Blust. The local toolchains were Rust 1.96.0, Go 1.27.5, Node 25.9.0 and Python 3.13.18. Upstream locks pin Axum 0.8.9, Gin 1.13.0, Fastify 5.12.10, Hono 5.0.6, Express 5.3.0 and FastAPI 0.128.8.
+Use a disposable checkout of the pinned source. Run from the Bloodline repository root with port 18090 free. Both Bloodline and Blust use Blood 0.0.25. The local toolchains were Rust 1.96.0, Go 1.27.5, Node 25.9.0 and Python 3.13.18. Upstream locks pin Axum 0.8.9, Gin 1.13.0, Fastify 5.12.10, Hono 5.0.6, Express 5.3.0 and FastAPI 0.128.8.
 
 ```sh
-export BLOOD25=/absolute/path/to/blood-0.0.25/blood
 work=$(mktemp -d)
 git clone https://github.com/amragaey/blust.git "$work/blust"
 git -C "$work/blust" checkout --detach 18c4009b44c66e1880827f2dd3f7b24e55fa1c11
@@ -28,7 +29,7 @@ b=$work/blust/bench
 mkdir -p "$b/.deps/bin"
 blood pkg fetch
 blood build --release sample.comparison.main -o "$b/.deps/bin/bloodline"
-(cd "$work/blust" && "$BLOOD25" pkg fetch && "$BLOOD25" build --release benchblust.main -o "$b/.deps/bin/blust")
+(cd "$work/blust" && blood pkg fetch && blood build --release benchblust.main -o "$b/.deps/bin/blust")
 (cd "$b/rust" && cargo build --release --locked)
 (cd "$b/go" && go build -trimpath -ldflags='-s -w' -o ../.deps/bin/go-gin ./gin)
 (cd "$b/node" && npm ci --ignore-scripts --no-audit)

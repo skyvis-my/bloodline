@@ -9,9 +9,9 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**192,496 JSON requests/s** · **2.4 MiB RSS** · **9 ms to first response** in our [five-round loopback benchmark](#performance).
+**189,284 JSON requests/s** · **2.4 MiB RSS** · **9 ms to first response** in our [five-round loopback benchmark](#performance).
 
-Experimental 0.3.0 development build · [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
+Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
 ## One route, one access policy
 
@@ -31,11 +31,14 @@ The guard supplies a typed `Member`. The ownership check runs before the handler
 
 ## Run your first API
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching standard library and Clang 16 or newer. Then run the sample locally.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
+
+Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git
 cd bloodline
+blood --version  # 0.0.25
 blood pkg fetch
 blood run sample.main
 ```
@@ -74,11 +77,11 @@ Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a s
 
 ## Performance
 
-Bloodline served **2.60× Express**, **1.86× Fastify** and **1.15× Axum** JSON throughput on the same machine. Blust led throughput, and Axum had the lowest JSON p99.
+Bloodline served **2.54× Express**, **1.87× Fastify** and **1.23× Axum** JSON throughput on the same machine. Blust led throughput, and Axum had the lowest JSON p99.
 
-[![JSON requests per second on an M4 Pro. Blust 201,395, Bloodline 192,496, Axum 166,758, Gin 127,260, Fastify 103,400, Hono 101,646, Express 74,049 and FastAPI 23,526.](assets/json-throughput.svg)](bench/comparison/README.md)
+[![JSON requests per second on an M4 Pro. Blust 190,893, Bloodline 189,284, Axum 154,366, Gin 118,307, Fastify 101,013, Hono 99,023, Express 74,499 and FastAPI 22,994.](assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.62 ms**. Memory is process RSS after JSON load. The run used 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. Bloodline and Blust’s trial ranges overlap.
+The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.55 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. Bloodline and Blust’s trial ranges overlap.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Guarded routes](DX.md) · [Middleware chains](bench/dx/chains/README.md) · [Uploads and cookies](bench/dx/uploads/README.md)
 
@@ -147,7 +150,7 @@ A handler requiring `Member` cannot register on a public group. `sh tests/verify
 
 Copy `bloodline/` into your workspace, add it to `members`, and merge the grants from [workspace.blood](workspace.blood). Add both dependencies from [sample/package.blood](sample/package.blood) to your program's manifest. Keep your program's own name and entry point. Run `blood pkg lock` then `blood test`.
 
-For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For several feature types, follow [Site and Live](sample/main.blood). Mount each feature once, keep its typed mount alongside the app, register the app's routes, and dispatch a matching request to that mount. Always keep mounts with the app that created them. Blood 0.0.23 requires concrete layer types, so adding a new context type requires explicit wiring. A scope's prefix and route suffix concatenate literally.
+For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For several feature types, follow [Site and Live](sample/main.blood). Mount each feature once, keep its typed mount alongside the app, register the app's routes, and dispatch a matching request to that mount. Always keep mounts with the app that created them. Blood 0.0.25 requires concrete layer types, so adding a new context type requires explicit wiring. A scope's prefix and route suffix concatenate literally.
 
 ### Migrating from v0.1.0
 
