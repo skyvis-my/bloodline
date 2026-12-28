@@ -78,3 +78,11 @@ if (query) {
     if (event.key === 'Escape') { query.value = ''; query.oninput(); }
   };
 }
+
+const guides = document.querySelector('#guide-list');
+if (guides) {
+  const compact = window.matchMedia('(max-width: 820px)');
+  const updateGuides = () => { guides.open = !compact.matches; };
+  updateGuides();
+  compact.addEventListener('change', updateGuides);
+}

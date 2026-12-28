@@ -2,6 +2,8 @@
 
 Run the sample, inspect a protected response, then generate a standalone API. Bloodline is an experimental MIT library built on Blood’s first-party HTTP package.
 
+[Compare Core, Enterprise and Critical and install their Codex skills](levels.md).
+
 ## Install the toolchain
 
 Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.

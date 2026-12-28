@@ -16,6 +16,8 @@ Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomal
 
 [Run the catalog](OPERATIONS.md) · [Distroless Docker](OPERATIONS.md#distroless-docker-sample) · [Automatic connection limits](OPERATIONS.md#sizing-connections) · [Overload protection](OPERATIONS.md#request-admission) · [Kubernetes](deploy/kubernetes/README.md) · [Search APIs and inspect OpenAPI](https://skyvis-my.github.io/bloodline/explorer.html) · [Deployment and checks](OPERATIONS.md#release-checks)
 
+[Compare Core, Enterprise and Critical and install their Codex skills](https://skyvis-my.github.io/bloodline/levels.html).
+
 ## One route, one access policy
 
 A project preview should only accept a small draft from someone who owns the project. Here’s the registration from the [starter](skills/bloodline/assets/starter/api/projects.blood).
