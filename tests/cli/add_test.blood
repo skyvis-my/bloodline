@@ -1,0 +1,213 @@
+priv struct Failure { message: str }
+priv const PROJECTS: str = "api/projects.blood"
+priv const TESTS: str = "api/tests.blood"
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn run(cwd: str, program: str, args: Vec<str>, expected: str = "") -> str needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.cwd = cwd.clone()
+    command.args = args.clone()
+    let result = std.sys.run_bytes(command, 8 * 1024 * 1024)?
+    let out = std.text.from_utf8(result.stdout) ?? "(invalid stdout)"
+    let err = std.text.from_utf8(result.stderr) ?? "(invalid stderr)"
+    let output = "$out$err"
+    let success = result.status == .Code { code: 0 } && !result.truncated
+    if expected.is_empty() { require(success, "$program ${std.text.join(args, " ")} failed\n$output")? }
+    else { require(!success && output.contains(expected), "Expected '$expected' from $program ${std.text.join(args, " ")}\n$output")? }
+    output
+}
+
+priv fn snapshot(app: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files = Map.new<str, str>()
+    for entry in std.sys.Fs.list("$app/api")? {
+        if entry.name.ends_with(".blood") {
+            let path = "api/${entry.name}"
+            let source = std.sys.Fs.read_text("$app/$path")?
+            files.insert(move path, move source)
+        }
+    }
+    files
+}
+
+priv fn compile(app: str, label: str) needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let _ = run(app, "blood", ["pkg", "fetch"])?
+    let result = run(app, "blood", ["test"])?
+    require(result.contains("failed=0"), "$label tests did not report success\n$result")?
+    let _ = run(app, "blood", ["check"])?
+    let _ = run(app, "blood", ["lint"])?
+    std.sys.Stdio.write_out("passed $label compiled, tested and linted\n")?
+}
+
+priv fn add_args(root: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["run", "$root/tools/skills/bloodline/scripts/add.blood", "--"]
+    for arg in args { all.push(arg.clone()) }
+    all
+}
+
+priv fn kept(before: str, after: str) -> bool {
+    let original = before.lines().filter { line => !line.trim().is_empty() }
+    let next: u64 = 0
+    for line in after.lines() {
+        if next < original.len() && line == original[next] { next += 1 }
+    }
+    next == original.len()
+}
+
+priv fn apply(app: str, root: str, args: Vec<str>, changed: Vec<str>) -> Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let label = std.text.join(args, " ")
+    let before = snapshot(app)?
+    let _ = run(app, "blood", add_args(root, args))?
+    let after = snapshot(app)?
+    for name in after.keys_view() {
+        let text = after.get(name) ?? ""
+        let was = before.get(name) ?? ""
+        require((was != text) == changed.contains(name), "$label did not change exactly the expected files ($name)")?
+        require(kept(was, text), "$label removed existing lines in $name")?
+    }
+    for name in before.keys_view() { require(after.contains(name), "$label removed $name")? }
+    for name in changed { require(after.contains(name), "$label did not create $name")? }
+    compile(app, label)?
+    after
+}
+
+priv fn rejected(app: str, root: str, args: Vec<str>, expected: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let before = snapshot(app)?
+    let _ = run(app, "blood", add_args(root, args), expected)?
+    let after = snapshot(app)?
+    require(before.len() == after.len(), "A refused edit changed the number of source files")?
+    for name in before.keys_view() {
+        require(after.get_view(name) == before.get_view(name), "A refused edit changed $name")?
+    }
+    std.sys.Stdio.write_out("passed ${std.text.join(args, " ")} refused\n")?
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 { text.split(needle).len() - 1 }
+
+priv fn draft(name: str) -> str {
+    "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..name.len()]}Draft"
+}
+
+priv fn feature(app: str, root: str, name: str, declared: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let file = "api/$name.blood"
+    let after = apply(app, root, ["feature", name.clone()], [file.clone(), PROJECTS, TESTS])?
+    let text = after.get(file) ?? ""
+    let projects = after.get(PROJECTS) ?? ""
+    let tests = after.get(TESTS) ?? ""
+    let mounted = ".scope(\"/$name\", api.$name.routes)"
+    let chain = projects.split("pub fn routes(")[1].split("\n}")[0].trim()
+    require(occurrences(chain, mounted) == 1 && chain.ends_with(mounted), "Expected one $name mount at the end of routes()")?
+    for ending in ["denies anonymous callers", "checks membership before the body contract", "rejects properties outside its declared contract"] {
+        if declared || !ending.starts_with("rejects") {
+            require(occurrences(tests, "test \"$name $ending\"") == 1, "Missing generated test $name $ending")?
+        }
+    }
+    require(occurrences(text, ".contract(") == (if declared { 1 } else { 0 }), "$file does not match the workspace contract lane")?
+    require(!text.contains("public_group") && !text.contains("bloodline.guard(") && occurrences(text, "scope.clone()") == 1, "$file must inherit the verified member once")?
+    require(occurrences(text, ".post(") == 1 && occurrences(text, ".handle(") == 1, "$file registered more than one guarded route")?
+    require(occurrences(tests, "http.TestReq.post(\"/projects/$name/7\")") >= 3, "Generated tests do not address /projects/$name/7")?
+}
+
+priv fn route(app: str, root: str, module: str, name: str, path: str, declared: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let file = "api/$module.blood"
+    let after = apply(app, root, ["route", module.clone(), name.clone()], [file.clone(), TESTS])?
+    let text = after.get(file) ?? ""
+    let post = ".post(\"/{id}/$name\")"
+    let start = text.find(post) ?? text.len()
+    let lines = text[start..text.len()].lines()
+    let handle: u64 = if declared { 4 } else { 3 }
+    require(lines.len() > handle, "Missing generated route $name")?
+    let check = lines[1].trim()
+    require(check.starts_with(".require(") && check.len() > 10 && check.ends_with(")"), "$name omitted its membership check")?
+    require(lines[2].trim() == ".limit_body(4096)" && lines[handle].trim() == ".handle($name)", "Validation steps must precede the $name handler")?
+    if declared { require(lines[3].trim().starts_with(".contract("), "$name omitted its contract")? }
+    require(occurrences(text, "priv struct ${draft(name)}") == 1 && occurrences(text, "pub fn routes(") == 1, "$file duplicated the registration for $name")?
+    let tests = after.get(TESTS) ?? ""
+    require(occurrences(tests, "http.TestReq.post(\"$path\")") >= 3, "Generated tests do not address $path")?
+}
+
+priv fn clone_feature(app: str, source: str, module: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$app/api/$source.blood")?
+    std.sys.write_text("$app/api/$module.blood", text.replace("namespace api.$source", "namespace api.$module")
+        .replace(draft(source), draft(module)).replace("owns_$source", "owns_$module").replace("validate_$source", "validate_$module"))?
+}
+
+priv fn cases(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let app = "$tmp/starter"
+    let _ = run(root, "blood", ["run", "$root/tools/skills/bloodline/scripts/new.blood", "--", app.clone()])?
+    compile(app, "baseline")?
+    let projects = "$app/$PROJECTS"
+    let tests = "$app/$TESTS"
+    let declared = std.sys.Fs.read_text(projects)?.contains(".contract(")
+    feature(app, root, "invoices", declared)?
+    route(app, root, "projects", "archive", "/projects/7/archive", declared)?
+    route(app, root, "invoices", "dispatch", "/projects/invoices/7/dispatch", declared)?
+    rejected(app, root, ["feature", "invoices"], "already exists")?
+    rejected(app, root, ["route", "projects", "archive"], "already declared")?
+    rejected(app, root, ["route", "invoices", "create"], "already declared")?
+    rejected(app, root, ["route", "accounts", "audit"], "no api/accounts.blood")?
+    for bad in ["Invoice", "a", "9lives", "guard-x", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        rejected(app, root, ["feature", bad.clone()], "must be")?
+    }
+    for bad in ["fn", "priv", "routes", "member"] {
+        rejected(app, root, ["feature", bad.clone()], "collides")?
+    }
+    clone_feature(app, "invoices", "loose")?
+    rejected(app, root, ["route", "loose", "audit"], "not mounted")?
+    let current = std.sys.Fs.read_text(projects)?
+    let invoices = ".scope(\"/invoices\", api.invoices.routes)"
+    let loose = ".scope(\"/loose\", api.loose.routes)"
+    std.sys.write_text(projects, current.replace(invoices, "$invoices\n        $loose"))?
+    compile(app, "hand mounted feature")?
+    clone_feature(app, "loose", "copies")?
+    let current = std.sys.Fs.read_text(projects)?
+    std.sys.write_text(projects, current.replace(loose, "$loose\n        .scope(\"/vault\", api.copies.routes)"))?
+    rejected(app, root, ["feature", "vault"], "already registered")?
+    let original = std.sys.Fs.read_text(projects)?
+    let guard = "bloodline.guard(\"/projects\", guard)"
+    std.sys.write_text(projects, original.replace("    $guard", "    let root = $guard\n    root")
+        .replace(".input<Member, Draft, Preview>()", ".handle(\n                preview)"))?
+    rejected(app, root, ["route", "projects", "ledger"], "dotted chain")?
+    rejected(app, root, ["feature", "budget"], "dotted chain")?
+    std.sys.write_text(projects, original)?
+    let text = std.sys.Fs.read_text(tests)?
+    let duplicate = r#"test "audit in projects denies anonymous callers" {
+    provide { bloodline.Unconfigured, Live(site(deny)) } {
+        assert http.call_req(http.TestReq.get("/health")).body_text()? == "ready"
+    }
+}"#
+    let changed = "$text\n$duplicate\n"
+    std.sys.write_text(tests, changed)?
+    rejected(app, root, ["route", "projects", "audit"], "already has a test named")?
+    std.sys.write_text(tests, changed.replace("test \"audit in projects denies anonymous callers\"", "test \"health stays ready\""))?
+    feature(app, root, "notes", declared)?
+    rejected(app, root, ["route", "notes", "create"], "already declared")?
+    route(app, root, "notes", "dispatch", "/projects/notes/7/dispatch", declared)?
+}
+
+priv fn suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(std.sys.Env.var("BLOODLINE_ROOT") ?? ".")?
+    let temporary = std.r#test.TempDir.with_prefix("bloodline-add-")?
+    let tmp = temporary.path().clone()
+    let status: u8 = 0
+    cases(tmp, root) catch {
+        Failure { message } => { std.sys.Stdio.eprintln(message); status = 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O failure at $path"); status = 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid UTF-8 source"); status = 1 },
+    }
+    if status != 0 || std.os.args().contains("--keep") {
+        let path = std.r#test.TempDir.keep(move temporary)
+        std.sys.Stdio.eprintln("Workspace kept at $path/starter")
+    } else {
+        std.r#test.TempDir.close(move temporary)?
+    }
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        suite() catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("I/O failure at $path"); 1 } }
+    }
+}

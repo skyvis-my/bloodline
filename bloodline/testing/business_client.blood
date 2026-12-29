@@ -1,0 +1,247 @@
+namespace bloodline
+
+priv const IDEMPOTENCY_LINE: str = "Idempotency-Key"
+priv const REPLAYED_LINE: str = "Idempotent-Replayed"
+priv const REPLAYED_ALIAS: str = "Idempotency-Replayed"
+priv const MATCH_LINE: str = "If-Match"
+priv const CODE_LINE: str = "X-Error-Code"
+priv const PROBLEM_TYPE: str = "application/problem+json"
+priv const CODE_KEYS: [str; 4] = ["error", "code", "type", "title"]
+priv const SPOKEN_KEYS: [str; 3] = ["detail", "message", "title"]
+priv const ID_LINE: str = "X-Request-Id"
+priv const RETRY_LINE: str = "Retry-After"
+
+priv const SPOKEN_LIMIT: u64 = 512
+
+pub const BREACH_CODE: str = "contract_breach"
+
+pub const UNREACHED_CODE: str = "call_refused"
+
+pub fn Draft.idempotent(move draft: Draft, key: str) -> Draft { draft.header(IDEMPOTENCY_LINE, key) }
+
+pub fn Draft.match_etag(move draft: Draft, tag: str) -> Draft {
+    if tag == "*" { return draft.match_any() }
+    draft.header(MATCH_LINE, std.json.encode(quoted(tag)))
+}
+
+pub fn Draft.match_any(move draft: Draft) -> Draft { draft.header(MATCH_LINE, "*") }
+
+pub fn Draft.match_reply(move draft: Draft, reply: Reply) -> Draft { draft.match_etag(reply.etag() ?? "") }
+
+pub fn Draft.command<T: std.Json>(move draft: Draft, action: str, data: T) -> Draft {
+    draft.json(wrapped(action, std.json.encode(data)))
+}
+
+pub fn Draft.command_empty(move draft: Draft, action: str) -> Draft { draft.json(wrapped(action, "{}")) }
+
+priv fn wrapped(action: str, payload: str) -> str {
+    let out = "{\"action\":${std.json.encode(action)},\"data\":"
+    out.push(payload)
+    out.push("}")
+    out
+}
+
+pub fn Reply.etag(reply: Reply) -> Option<str> {
+    let .Some(tag) = reply.header("ETag") else { return .None }
+    .Some(quoted(tag))
+}
+
+pub fn Reply.replayed(reply: Reply) -> bool {
+    let .Some(mark) = replay_mark(reply) else { return false }
+    mark.eq_ignore_ascii_case("true") || mark == "1"
+}
+
+pub fn Reply.revision(reply: Reply, path: str = "revision") -> Option<u64> {
+    let .Some(text) = reply.field(path) else { return .None }
+    counted(text)
+}
+
+pub fn Reply.problem_code(reply: Reply) -> Option<str> {
+    let .Some(token) = reply.header(CODE_LINE) else { return told(reply) }
+    .Some(token)
+}
+
+priv fn told(reply: Reply) -> Option<str> {
+    for name in CODE_KEYS {
+        let .Some(found) = reply.field(name) else { continue }
+        if name == "type" { return .Some(coded(found)) }
+        return .Some(found)
+    }
+    .None
+}
+
+pub fn Reply.problem(reply: Reply) -> Option<Problem> {
+    if reply.call_error().is_some() { return .Some(unreached(reply)) }
+    let status = reply.status()
+    if status < 400 { return .None }
+    .Some(stamped(reply, status))
+}
+
+pub fn Reply.conforms(reply: Reply, want: Shape) -> Result<(), Problem> {
+    if !media_plain(reply) { return .Err(breach(reply, "media type")) }
+    match want.validate_bytes(reply.bytes()) {
+        .Ok(_) => .Ok(()),
+        .Err(fault) => .Err(breach(reply, refused_at(fault))),
+    }
+}
+
+pub fn Reply.decode<T: std.Json>(reply: Reply, contract: Contract) -> Result<T, Problem> {
+    let .Some(refusal) = reply.problem() else { return read_model<T>(reply, contract) }
+    .Err(refusal)
+}
+
+priv fn read_model<T: std.Json>(reply: Reply, contract: Contract) -> Result<T, Problem> {
+    if !reply.ok() { return .Err(breach(reply, "status")) }
+    if !media_plain(reply) { return .Err(breach(reply, "media type")) }
+    if contract.output is .Some(shape) { reply.conforms(shape)? }
+    let verdict: Option<T> = try { .Some(std.json.decode<T>(reply.text()?)?) }
+        catch { std.json.Bad { .. } => .None, std.Malformed { .. } => .None }
+    match verdict {
+        .Some(model) => .Ok(move model),
+        .None => .Err(breach(reply, "model")),
+    }
+}
+
+pub fn Reply.expect_problem(reply: Reply, want: u16, code: str) needs { std.test.Asserts } {
+    reply.expect_status(want)
+    let kind = reply.content_type() ?? "(absent)"
+    std.test.assert_msg(media_json(reply), "problem media got $kind want application/json or application/problem+json")
+    let got = reply.problem_code() ?? "(absent)"
+    std.test.assert_msg(got == code, "problem code got $got want $code in ${shown(reply)}")
+}
+
+pub fn Reply.expect_revision(reply: Reply, want: u64, path: str = "revision") needs { std.test.Asserts } {
+    let got = reply.field(path) ?? "(absent)"
+    std.test.assert_msg(counted(got) == .Some(want), "revision at $path got $got want $want")
+}
+
+pub fn Reply.expect_replayed(reply: Reply, first: Reply) needs { std.test.Asserts } {
+    let mark = replay_mark(reply) ?? "(absent)"
+    std.test.assert_msg(reply.replayed(), "replay marker got $mark want it set")
+    reply.expect_status(first.status())
+    let stamp = reply.header("ETag") ?? "(absent)"
+    let wanted = first.header("ETag") ?? "(absent)"
+    std.test.assert_msg(stamp == wanted, "replay tag got $stamp want the first answer's $wanted")
+    let got = shown(reply)
+    std.test.assert_msg(std.bytes.eq(reply.bytes(), first.bytes()), "replay body got $got want the first answer's")
+}
+
+pub fn Reply.expect_fresh(reply: Reply) needs { std.test.Asserts } {
+    let mark = replay_mark(reply) ?? "(absent)"
+    std.test.assert_msg(!reply.replayed(), "replay marker got $mark want absent")
+}
+
+pub fn Reply.expect_shape(reply: Reply, want: Shape) needs { std.test.Asserts } {
+    match reply.conforms(want) {
+        .Ok(_) => (),
+        .Err(breach) => std.test.assert_msg(false, "${breach.message} got ${shown(reply)}"),
+    }
+}
+
+pub fn Reply.expect_output<T: std.Json>(reply: Reply, contract: Contract) needs { std.test.Asserts } {
+    match reply.decode<T>(contract) {
+        .Ok(_) => (),
+        .Err(breach) => std.test.assert_msg(false,
+            "output refused got code=${breach.code} status=${breach.status} ${breach.message} body=${shown(reply)}"),
+    }
+}
+
+priv fn replay_mark(reply: Reply) -> Option<str> {
+    let .Some(mark) = reply.header(REPLAYED_LINE) else { return reply.header(REPLAYED_ALIAS) }
+    .Some(mark)
+}
+
+priv fn media_json(reply: Reply) -> bool {
+    let .Some(kind) = reply.content_type() else { return false }
+    let stop = kind.find(";") ?? kind.len()
+    let base = kind[0..stop].trim()
+    base.eq_ignore_ascii_case(JSON_TYPE) || base.eq_ignore_ascii_case(PROBLEM_TYPE)
+}
+
+priv fn media_plain(reply: Reply) -> bool {
+    let .Some(kind) = reply.content_type() else { return false }
+    let stop = kind.find(";") ?? kind.len()
+    kind[0..stop].trim().eq_ignore_ascii_case(JSON_TYPE)
+}
+
+priv fn stamped(reply: Reply, status: u16) -> Problem {
+    let site = problem(status, reason_code(reply), spoken(reply))
+    match window(reply) {
+        .Some(seconds) => site = site.with_retry_after(seconds),
+        .None => (),
+    }
+    match trace(reply) {
+        .Some(token) => site = site.with_request_id(token),
+        .None => (),
+    }
+    match stated(reply) {
+        .Some(mark) => site.retryable = mark,
+        .None => (),
+    }
+    site
+}
+
+priv fn reason_code(reply: Reply) -> str {
+    let .Some(token) = reply.header(CODE_LINE) else { return told_reason(reply) }
+    token
+}
+
+priv fn told_reason(reply: Reply) -> str {
+    let .Some(token) = told(reply) else { return "" }
+    if token == "blank" { return "" }
+    token
+}
+
+priv fn spoken(reply: Reply) -> str {
+    for name in SPOKEN_KEYS {
+        let .Some(text) = reply.field(name) else { continue }
+        return capped(text)
+    }
+    ""
+}
+
+priv fn window(reply: Reply) -> Option<u64> {
+    let .Some(text) = reply.field("retry_after") else { return counted(reply.header(RETRY_LINE) ?? "") }
+    counted(text)
+}
+
+priv fn trace(reply: Reply) -> Option<str> {
+    let .Some(token) = reply.field("request_id") else { return reply.header(ID_LINE) }
+    .Some(token)
+}
+
+priv fn stated(reply: Reply) -> Option<bool> {
+    match reply.field("retryable") {
+        .Some(flag) if flag == "true" || flag == "1" => .Some(true),
+        .Some(flag) if flag == "false" || flag == "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn capped(text: str) -> str {
+    if text.len() <= SPOKEN_LIMIT { return text.clone() }
+    text[0..text.floor_char_boundary(SPOKEN_LIMIT)].clone()
+}
+
+priv fn breach(reply: Reply, at: str) -> Problem {
+    Problem { status: reply.status(), code: BREACH_CODE, message: "declared output refused at $at" }
+}
+
+priv fn unreached(reply: Reply) -> Problem {
+    let why = capped(reply.call_error() ?? "")
+    Problem { status: reply.status(), code: UNREACHED_CODE, message: "nothing answered: $why" }
+}
+
+priv fn refused_at(fault: Fault) -> str {
+    match fault {
+        .Field { field } if !field.is_empty() => field.clone(),
+        _ => "body",
+    }
+}
+
+priv fn coded(token: str) -> str {
+    let tail = token.clone()
+    for piece in token.split(":") { if piece.len() > 0 { tail = piece.clone() } }
+    for piece in tail.split("/") { if piece.len() > 0 { tail = piece.clone() } }
+    tail
+}

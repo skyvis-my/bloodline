@@ -1,0 +1,149 @@
+namespace critical
+
+@derive(Copy, Eq, Show)
+pub enum PayloadMatch { Omitted, Equal, Different, Unreadable }
+
+pub const CHECKOUT_OPERATION: str = "checkout"
+
+priv const PATH_LIMIT: u64 = 512
+
+pub fn reconcile_path_ok(path: str, checkout: bool) -> bool {
+    if checkout { return key_valid(path) }
+    let wide = path.len()
+    if wide < 1 || wide > PATH_LIMIT { return false }
+    if path.byte(0) != '/' { return false }
+    if wide > 1 && path.byte(wide - 1) == '/' { return false }
+    let run: u64 = 0
+    for at in 0..wide {
+        let b = path.byte(at)
+        if b <= ' ' || b == 127 || b == '\\' || b == '?' || b == '#' { return false }
+        if b != '/' {
+            run += 1
+            continue
+        }
+        if at > 0 {
+            if run == 0 { return false }
+            if !segment_ok(path,at - run,run) { return false }
+        }
+        run = 0
+    }
+    if run > 0 && !segment_ok(path,wide - run,run) { return false }
+    true
+}
+
+priv fn segment_ok(path: str, start: u64, wide: u64) -> bool {
+    if wide > 2 { return true }
+    if path.byte(start) != '.' { return true }
+    if wide == 2 && path.byte(start + 1) != '.' { return true }
+    false
+}
+
+priv fn revision_value(text: str) -> Option<i64> {
+    let wide = text.len()
+    if wide < 1 || wide > 19 { return .None }
+    let top: i64 = std.i64.MAX
+    let total: i64 = 0
+    for at in 0..wide {
+        let digit = text.byte(at)
+        if digit < '0' || digit > '9' { return .None }
+        let next = (digit - '0').to_i64()
+        if total > (top - next) / 10 { return .None }
+        total = total * 10 + next
+    }
+    .Some(total)
+}
+
+pub fn reconcile(cmd: Intent, resource: str, revision: str, payload: PayloadMatch, probe: bool) -> Decision {
+    if resource.is_empty() || revision.is_empty() { return .Unknown }
+    let checkout = cmd.operation == CHECKOUT_OPERATION
+    if !reconcile_path_ok(cmd.resource,checkout) { return .Conflict }
+    if !reconcile_path_ok(resource,checkout) { return .Unknown }
+    if cmd.resource != resource { return .Conflict }
+    let recorded = revision_value(revision) ?? return .Unknown
+    if cmd.expected != recorded {
+        if checkout && cmd.expected == 0 { return .Stale }
+        return .Conflict
+    }
+    match payload {
+        .Unreadable => .Unknown,
+        .Omitted => if probe && cmd.semantic.is_empty() { .Confirmed } else { .Unknown },
+        .Different => .Conflict,
+        .Equal => if probe { .Confirmed } else { .Replayed },
+    }
+}
+
+priv fn command(operation: str, resource: str, expected: i64, semantic: str) -> Intent {
+    Intent { tenant: "demo", subject: "alice", operation: operation.clone(), resource: resource.clone(), key: "one", expected, semantic: semantic.clone() }
+}
+
+test "omitted evidence cannot confirm a supplied payload or authorize replay" {
+    let cmd = Intent { tenant: "demo", subject: "alice", operation: "POST", resource: "/a",
+        key: "one", expected: 3, semantic: "" }
+    assert reconcile(cmd,"/a","3",.Omitted,true) == .Confirmed
+    assert reconcile(cmd,"/a","3",.Omitted,false) == .Unknown
+    assert reconcile(cmd,"/a","2",.Omitted,true) == .Conflict
+    cmd.semantic = "{}"
+    assert reconcile(cmd,"/a","3",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"/a","3",.Different,true) == .Conflict
+    assert reconcile(cmd,"/a","3",.Equal,false) == .Replayed
+}
+
+test "a checkout status read reconciles the cart it was quoted against" {
+    let cmd = command("checkout","cart_9f",5,"")
+    let matched = reconcile(cmd,"cart_9f","5",.Omitted,true)
+    assert matched == .Confirmed && matched.status() == 200 && matched.label() == "confirmed"
+    assert replay(matched) == .Replayed
+}
+
+test "a checkout status read quoting no version is stale, not conflicting" {
+    let unquoted = command("checkout","cart_9f",0,"")
+    let stale = reconcile(unquoted,"cart_9f","5",.Omitted,true)
+    assert stale == .Stale && stale.status() == 412
+    let quoted = reconcile(unquoted,"cart_9f","0",.Omitted,true)
+    assert quoted == .Confirmed
+}
+
+test "a version that moved on conflicts on both surfaces" {
+    assert reconcile(command("checkout","cart_9f",6,""),"cart_9f","5",.Omitted,true) == .Conflict
+    assert reconcile(command("checkout","cart_9f",4,""),"cart_9f","5",.Omitted,true) == .Conflict
+    assert reconcile(command("POST","/a",2,""),"/a","3",.Omitted,true) == .Conflict
+}
+
+test "a checkout receipt names a cart, so its status path never reconciles" {
+    let path = "/store/carts/cart_9f/complete"
+    let cart = command("checkout","cart_9f",5,"")
+    assert reconcile(cart,"cart_0a","5",.Omitted,true) == .Conflict
+    assert reconcile(command("checkout",path,5,""),"cart_9f","5",.Omitted,true) == .Conflict
+    assert !reconcile_path_ok("cart_9f/complete",true)
+    assert reconcile_path_ok("cart_9f",true)
+}
+
+test "an aliased command path reconciles against nothing" {
+    let cmd = command("POST","/admin/products/mint/stock",0,"")
+    for alias in ["/admin//products/mint/stock","/admin/./products/mint/stock",
+        "/admin/../mint/stock","/admin/products/mint/stock/","admin/products/mint/stock",
+        "/admin/products/mint/stock?all=1","/admin/products\\mint"] {
+        assert !reconcile_path_ok(alias,false)
+        assert reconcile(command("POST",alias,0,""),"/admin/products/mint/stock","0",.Omitted,true) == .Conflict
+    }
+    assert reconcile_path_ok("/admin/products/mint/stock",false)
+    assert reconcile(cmd,"/admin/products/mint/stock","0",.Omitted,true) == .Confirmed
+}
+
+test "unusable recorded evidence stays unresolved instead of denying a commit" {
+    let cmd = command("POST","/a",3,"")
+    assert reconcile(cmd,"a","3",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"","3",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"/a","",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"/a","seven",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"/a","9223372036854775808",.Omitted,true) == .Unknown
+    assert reconcile(cmd,"/a","3",.Unreadable,true) == .Unknown
+}
+
+test "original payload evidence is read at the revision the row was written under" {
+    let body = command("POST","/a",3,"{\"quantity\":3}")
+    assert reconcile(body,"/a","3",.Equal,false) == .Replayed
+    assert reconcile(body,"/a","3",.Equal,true) == .Confirmed
+    assert reconcile(body,"/a","3",.Different,false) == .Conflict
+    assert replay(reconcile(body,"/a","3",.Unreadable,false)) == .Unknown
+}

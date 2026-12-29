@@ -1,0 +1,77 @@
+namespace hp
+
+test "project cache reads through, isolates tenants, and honors remote invalidation" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let options = bloodline.RedisCacheConfig { url: "redis://127.0.0.1:PORT/0", prefix: "fixture" }
+        let writer = bloodline.RedisCache.connect<str>(options)?
+        defer writer.close()
+        let cache = std.sync.Mutex.new(bloodline.RedisCache.connect_background<str>(options)?)
+        defer { std.sync.Mutex.into_inner(move cache).close() }
+        check_project_cache(cache, mut writer)?
+    }
+}
+
+priv fn check_project_cache(cache: std.sync.Mutex<bloodline.RedisCache<str>>, mut writer: bloodline.RedisCache<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bloodline.RedisCacheError } {
+    let lookup = Lookup { tenant: "harbour", id: "7" }
+    let key = project_title_key().key(lookup)
+    writer.put(project_title_key().key(Lookup { tenant: "other", id: "7" }), "private")?
+    provide { ProjectFixture, CachedProjects(cache) } {
+        assert ProjectStore.title("harbour", "7").ok() == .Some(.Some(""))
+        assert writer.get(key)? == .Some("")
+        writer.put(key, "changed")?
+        assert std.sync.Mutex.with(cache, { mut c => (try c.sync_invalidations()).is_ok() })
+        assert ProjectStore.title("harbour", "7").ok() == .Some(.Some("changed"))
+        project_title_key().invalidate(mut writer, lookup)?
+        assert std.sync.Mutex.with(cache, { mut c => (try c.sync_invalidations()).is_ok() })
+        assert ProjectStore.title("harbour", "7").ok() == .Some(.Some(""))
+        assert ProjectStore.title("harbour", "9").ok() == .Some(.None)
+        assert ProjectStore.title("harbour", "8") is .Err(.Unavailable)
+    }
+}
+
+priv layer RacingProjects(writer: std.sync.Mutex<bloodline.RedisCache<str>>, calls: std.sync.Atomic<u64>, revocations: u64): ProjectStore
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn title(tenant: str, id: str) -> Result<Option<str>, ProjectFault> {
+        let attempt = calls.fetch_add(1, .Relaxed) + 1
+        if id == "busy" { return .Err(.Unavailable) }
+        if attempt <= revocations {
+            let input = Lookup { tenant: tenant.clone(), id: id.clone() }
+            let ok = std.sync.Mutex.with(writer, { mut w => (try project_title_key().invalidate(mut w, input)).is_ok() })
+            if !ok { return .Err(.Internal) }
+        }
+        .Ok(.Some("version-$attempt"))
+    }
+}
+
+priv fn check_retries(store: std.sync.Mutex<bloodline.RedisCache<str>>, writer: std.sync.Mutex<bloodline.RedisCache<str>>,
+    calls: std.sync.Atomic<u64>, revocations: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let id = "item-$revocations"
+    provide { RacingProjects(writer, calls, revocations), CachedProjects(store) } {
+        let expected = if revocations == 1 { "version-2" } else { "version-3" }
+        assert ProjectStore.title("harbour", id).ok() == .Some(.Some(expected.clone()))
+        assert calls.load(.Relaxed) == revocations + 1
+        let key = project_title_key().key(Lookup { tenant: "harbour", id: id.clone() })
+        let cached = std.sync.Mutex.with(writer, { mut w => try w.get(key) })
+        if revocations == 1 {
+            assert cached == .Ok(.Some(expected.clone()))
+        } else {
+            assert cached == .Ok(.None)
+        }
+        assert ProjectStore.title("harbour", "busy") is .Err(.Unavailable)
+        assert calls.load(.Relaxed) == revocations + 2
+    }
+}
+
+test "superseded reads refill once, then bypass caching, and ordinary failures never retry" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let options = bloodline.RedisCacheConfig { url: "redis://127.0.0.1:PORT/0", prefix: "retry-test" }
+        let writer = std.sync.Mutex.new(bloodline.RedisCache.connect<str>(options)?)
+        defer { std.sync.Mutex.into_inner(move writer).close() }
+        let store = std.sync.Mutex.new(bloodline.RedisCache.connect_background<str>(options)?)
+        defer { std.sync.Mutex.into_inner(move store).close() }
+        check_retries(store, writer, std.sync.Atomic.new<u64>(0), 1)
+        check_retries(store, writer, std.sync.Atomic.new<u64>(0), 2)
+    }
+}

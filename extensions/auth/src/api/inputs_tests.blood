@@ -1,0 +1,165 @@
+namespace bloodline
+
+
+priv const AUTH_JSON: str = "Content-Type: application/json"
+priv const AUTH_REQUEST: str = "/auth/email/request"
+priv const AUTH_VERIFY: str = "/auth/email/verify"
+
+priv fn auth_sent(path: str, headers: Vec<str>, body: str) -> Result<http.Request, Fault> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST $path HTTP/1.1\r\nHost: localhost\r\n")
+    for line in headers {
+        rx.push_str(line)
+        rx.push_str("\r\n")
+    }
+    rx.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    let cut = rx.len()
+    rx.push_str(body)
+    let head = http.parse_head(rx.view_of(), cut) ?? return .Err(.Internal)
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: cut.to_u32(), len: body.len().to_u32() } }
+    .Ok(http.Request.from_wire(wire, move rx))
+}
+
+priv fn auth_asked(body: str) -> Result<http.Request, Fault> {
+    auth_sent(AUTH_REQUEST, [AUTH_JSON], body)
+}
+
+priv fn auth_verified(body: str) -> Result<http.Request, Fault> {
+    auth_sent(AUTH_VERIFY, [AUTH_JSON], body)
+}
+
+priv fn auth_kept(body: str) -> Option<str> {
+    let .Ok(req) = auth_asked(body) else { return .None }
+    let .Ok(read) = CodeRequest.decode(req) else { return .None }
+    .Some(read.email())
+}
+
+priv fn auth_text(reply: http.Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(reply.body.as_bytes())?
+}
+
+priv fn auth_address_at(width: u64) -> str {
+    let at = "a@"
+    while at.len() < width { at.push("x") }
+    move at
+}
+
+test "a code request body reads one canonical address and nothing else" {
+    assert CodeRequest.decode(auth_asked(r#"{"email":"ada@example.com"}"#)?)?.email() == "ada@example.com"
+    let charset = auth_sent(AUTH_REQUEST, ["Content-Type: application/json; charset=utf-8"],
+        r#"{"email":"ada@example.com"}"#)?
+    assert CodeRequest.decode(charset)?.email() == "ada@example.com"
+    let folded = auth_sent(AUTH_REQUEST, ["Content-Type: APPLICATION/JSON"],
+        r#"{"email":"ada@example.com"}"#)?
+    assert CodeRequest.decode(folded)?.email() == "ada@example.com"
+    assert CodeRequest.decode(auth_asked("{}")?) == .Err(.Field { field: "email" })
+    assert CodeRequest.decode(auth_asked(r#"{"mail":"ada@example.com"}"#)?)
+        == .Err(.Field { field: "email" })
+    assert CodeRequest.decode(auth_asked(r#"{"email":null}"#)?) == .Err(.Field { field: "email" })
+    assert CodeRequest.decode(auth_asked(r#"{"email":42}"#)?) == .Err(.Field { field: "email" })
+    assert CodeRequest.decode(auth_asked(r#"{"email":"ada@example.com","code":"123456"}"#)?)
+        == .Err(.Field { field: "code" })
+    assert CodeRequest.decode(auth_sent(AUTH_REQUEST, [AUTH_JSON],
+        "{\"email\":\"${auth_address_at(400)}\"}")?) == .Err(.Field { field: "email" })
+    for refused in ["null", "[]", "{", "", "  ", r#"{"email":"a@b.co","email":"c@d.io"}"#,
+                    r#"{"email":"a@b.co","\u0065mail":"c@d.io"}"#, r#"{"email":"a@b.co",}"#] {
+        assert CodeRequest.decode(auth_asked(refused)?).is_err()
+    }
+    for absent in [r#"{"email":"ada@example.com"}"#, r#"{}"#] {
+        let plain = auth_sent(AUTH_REQUEST, ["Content-Type: text/plain"], absent)?
+        assert CodeRequest.decode(plain) == .Err(.Invalid)
+        let missing = auth_sent(AUTH_REQUEST, [], absent)?
+        assert CodeRequest.decode(missing) == .Err(.Invalid)
+        let dual = auth_sent(AUTH_REQUEST, [AUTH_JSON, AUTH_JSON], absent)?
+        assert CodeRequest.decode(dual) == .Err(.Invalid)
+    }
+}
+
+test "a verification body reads the address and the digits that spend it" {
+    let read = VerifyRequest.decode(auth_verified(r#"{"email":"ada@example.com","code":"123456"}"#)?)?
+    assert read.email() == "ada@example.com"
+    assert read.code() == "123456"
+    assert VerifyRequest.decode(auth_verified(r#"{"email":"ada@example.com","code":"\u003123456"}"#)?)?
+        .code() == "123456"
+    let asked = CodeRequest.decode(auth_asked(r#"{"email":"Ada@Example.com"}"#)?)?
+    let spent = VerifyRequest.decode(auth_verified(r#"{"email":"Ada@Example.com","code":"123456"}"#)?)?
+    assert spent.email() == asked.email()
+    assert VerifyRequest.decode(auth_verified(r#"{"code":"123456"}"#)?) == .Err(.Field { field: "email" })
+    assert VerifyRequest.decode(auth_verified(r#"{"email":"not an address","code":"123456"}"#)?)
+        == .Err(.Field { field: "email" })
+    assert VerifyRequest.decode(auth_verified(
+        r#"{"email":"ada@example.com","code":"123456","purpose":"recovery"}"#)?)
+        == .Err(.Field { field: "purpose" })
+    assert VerifyRequest.decode(auth_verified(r#"{"email":"ada@example.com","code":"123456","code":"654321"}"#)?)
+        .is_err()
+}
+
+test "an accepted sign-in address is printable ASCII inside its bounds" {
+    let accepted: u64 = 0
+    for body in [r#"{"email":"ada@example.com"}"#, r#"{"email":"Ada@Example.COM"}"#,
+                 r#"{"email":"  ada@example.com  "}"#, r#"{"email":"a@b.cc"}"#,
+                 r#"{"email":"ada@exa mple.com"}"#, r#"{"email":"ada@example.com\r"}"#,
+                 r#"{"email":"ada@é.com"}"#, r#"{"email":"ada@例.com"}"#, r#"{"email":"   "}"#,
+                 r#"{"email":"not-an-address"}"#, r#"{"email":"ada@@example.com"}"#,
+                 r#"{"email":"@example.com"}"#, "{\"email\":\"${auth_address_at(254)}\"}"] {
+        let .Some(at) = auth_kept(body) else { continue }
+        accepted += 1
+        assert at.len() >= AUTH_EMAIL_MIN && at.len() <= AUTH_EMAIL_MAX
+        for i in 0..at.len() {
+            let b = at.byte(i)
+            assert b > ' ' && b < 127
+        }
+    }
+    assert accepted > 0
+    assert auth_kept(r#"{"email":"ada@example.com"}"#) == .Some("ada@example.com")
+    assert auth_kept(r#"{"email":"Ada@Example.COM"}"#) == .Some("Ada@example.com")
+    assert auth_kept(r#"{"email":"   "}"#).is_none()
+    assert auth_kept(r#"{"email":"ada@exa mple.com"}"#).is_none()
+    assert auth_kept("{\"email\":\"${auth_address_at(255)}\"}").is_none()
+}
+
+test "a code is digits within its bounds and is never trimmed" {
+    for code in [r#""12345""#, r#""1234567""#, r#""12345678""#, r#""123456789""#, r#""12345a""#,
+                 r#""a23456""#, r#"" 123456""#, r#""123456 ""#, r#""123 456""#, r#""+123456""#,
+                 r#""-123456""#, r#""1234.6""#, r#"123456"#, r#"null"#, r#""1234٥٦""#, r#""١٢٣٤٥٦""#,
+                 r#""12345\n""#, r#""""#] {
+        assert VerifyRequest.decode(auth_verified(
+            "{\"email\":\"ada@example.com\",\"code\":$code}")?) == .Err(.Field { field: "code" })
+    }
+    assert VerifyRequest.decode(auth_verified(r#"{"email":"not an address","code":"12"}"#)?)
+        == .Err(.Field { field: "code" })
+}
+
+test "each sign-in body declares the shape that guards it" {
+    let code = CodeRequest.shape()
+    assert code.schema() == r#"{"type":"object","properties":{"email":{"type":"string","minLength":3,"maxLength":254}},"required":["email"],"additionalProperties":false}"#
+    assert code.field_names().len() == 1
+    assert code.field_names()[0] == "email"
+    let verify = VerifyRequest.shape()
+    assert verify.schema() == r#"{"type":"object","properties":{"email":{"type":"string","minLength":3,"maxLength":254},"code":{"type":"string","minLength":6,"maxLength":6}},"required":["email","code"],"additionalProperties":false}"#
+    assert verify.field_names().len() == 2
+    assert verify.field_names()[1] == "code"
+    assert code.validate(r#"{"email":"ada@example.com"}"#).is_ok()
+    assert verify.validate(r#"{"email":"ada@example.com","code":"123456"}"#).is_ok()
+    assert verify.validate(r#"{"email":"ada@example.com","code":"12345"}"#)
+        == .Err(.Field { field: "code" })
+    assert verify.validate(r#"{"email":"ada@example.com","code":"123456789"}"#)
+        == .Err(.Field { field: "code" })
+    assert verify.validate(r#"{"email":"ada@example.com"}"#) == .Err(.Field { field: "code" })
+    assert CodeRequest.shape().schema() == code.schema()
+}
+
+test "a refused sign-in body never writes the address back" {
+    let names = FieldNames.of(VerifyRequest.shape())
+    for body in [r#"{"email":"ada@example.com"}"#, r#"{"email":"ada@example.com","code":"12"}"#,
+                 r#"{"email":"secret@example.com","code":"12345a"}"#,
+                 r#"{"email":"ada@example.com","code":"123456","password":"hunter2"}"#,
+                 r#"{"email":"not an address","code":"123456"}"#] {
+        let .Err(refusal) = VerifyRequest.decode(auth_verified(body)?) else { assert false; return }
+        assert auth_text(error(refusal))? == r#"{"error":"invalid"}"#
+        let named = auth_text(field_error(refusal, names))?
+        assert !named.contains("ada@example.com") && !named.contains("secret@example.com")
+        assert !named.contains("hunter2") && !named.contains("password")
+        assert !named.contains("12345") && !named.contains("not an address")
+    }
+}

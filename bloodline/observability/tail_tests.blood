@@ -1,0 +1,306 @@
+namespace bloodline
+
+
+priv const T_BITS: u64 = 7
+priv const T_SPAN: u64 = 128
+priv const T_HEAD: u64 = 256
+
+priv fn tail_options(ceiling: u64) -> TailOptions { TailOptions { max_ns: ceiling, precision_bits: T_BITS } }
+
+priv fn cell_holds(read: u64, exact: u64, span: u64) -> bool {
+    if read < exact { return false }
+    read * span <= exact * (span + 1)
+}
+
+priv fn paced_clock_options() -> TailOptions { TailOptions { max_ns: 60_000_000_000, precision_bits: 12 } }
+
+priv layer Paced(each: u64): std.sys.Clock {
+    let dial: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn now() -> u64 { std.sync.Shared.with_mutex(dial, { mut k => { let at = k; k += each; at } }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sync.Shared.with_mutex(dial, { mut k => k }).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn tail_ping(req: http.Request, ctx: Public) -> Result<http.Response, Fault> { .Ok(http.Response.ok("tail")) }
+
+priv fn tail_site() -> Single {
+    let feature = public_group("tail", "")
+    feature.add(.Get, "/", tail_ping)
+    feature.add(.Post, "/write", tail_ping)
+    single(move feature)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_one(t: Tail, ns: u64) { t.record(ns) }
+
+@budget(max_heap_allocs: 0)
+priv fn record_each(t: Tail, values: Vec<u64>) {
+    for ns in values { t.record(ns) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_tail(t: Tail) -> (u64, u64, u64) { (t.p99(), t.p999(), t.count()) }
+
+@budget(max_heap_allocs: 0)
+priv fn report_tail(t: Tail) -> Tail.Report { t.report() }
+
+test "durations below the linear region are reported exactly" {
+    let t = tail(tail_options(60_000_000_000))
+    assert t.report().cells == T_HEAD + 28 * T_SPAN
+    for ns in [0u64, 1, 63, 127, 254, 255] {
+        let one = tail(tail_options(60_000_000_000))
+        one.record(ns)
+        assert one.count() == 1
+        assert one.p99() == ns
+        assert one.p999() == ns
+        assert one.max_ns() == ns
+        assert one.mean_ns() == ns
+        assert one.percentile(1_000) == ns
+        assert one.clamped() == 0
+    }
+    record_each(t, ramp(T_HEAD))
+    let read = report_tail(t)
+    assert read.observations == T_HEAD
+    assert read.p50_ns == 127
+    assert read.p90_ns == 230
+    assert read.p99_ns == 253
+    assert read.p999_ns == 255
+    assert read.max_ns == 255
+    assert read.mean_ns == 127
+    assert read.stable
+    assert read.p50_ns <= read.p90_ns
+}
+
+priv fn ramp(width: u64) -> Vec<u64> {
+    let values: Vec<u64> = []
+    for ns in 0..width { values.push(ns) }
+    move values
+}
+
+test "each octave above the linear region spends the same number of cells" {
+    let t = tail(tail_options(60_000_000_000))
+    for shift in 8..24 {
+        let edge: u64 = 1 << shift
+        let one = tail(tail_options(60_000_000_000))
+        one.record(edge)
+        assert one.p999() == edge + edge / T_SPAN - 1
+        assert cell_holds(one.p999(), edge, T_SPAN)
+        let fixed = tail(tail_options(60_000_000_000))
+        fixed.record(one.p999())
+        assert fixed.p999() == one.p999()
+        let low = tail(tail_options(60_000_000_000))
+        low.record(edge - 1)
+        assert low.p999() < edge + edge / T_SPAN
+        assert low.p999() >= edge - 1
+    }
+    assert t.count() == 0
+}
+
+test "the estimate never understates and never exceeds one cell width" {
+    let t = tail(tail_options(1_000_000_000_000))
+    let step: u64 = 7_919
+    loop (i: u64 = 0) {
+        if i >= 4_000 { break }
+        t.record(i * step + 1)
+        continue (i + 1)
+    }
+    assert t.count() == 4_000
+    let read = report_tail(t)
+    assert read.error_permille == 1_000 / T_SPAN + 1
+    assert cell_holds(read.p50_ns, rank_value(4_000, 500, step), T_SPAN)
+    assert cell_holds(read.p90_ns, rank_value(4_000, 900, step), T_SPAN)
+    assert cell_holds(read.p99_ns, rank_value(4_000, 990, step), T_SPAN)
+    assert cell_holds(read.p999_ns, rank_value(4_000, 999, step), T_SPAN)
+    assert read.max_ns == 3_999 * step + 1
+    assert read.p50_ns < read.p90_ns
+    assert read.p90_ns < read.p99_ns
+    assert read.p99_ns <= read.p999_ns
+}
+
+priv fn rank_value(total: u64, permille: u64, step: u64) -> u64 {
+    let at = (total * permille + 999) / 1_000
+    (at - 1) * step + 1
+}
+
+test "p999 carries an outlier that the mean and p99 both hide" {
+    let t = tail(tail_options(60_000_000_000))
+    for _ in 0..99 { t.record(1_000_000) }
+    t.record(500_000_000)
+    let read = report_tail(t)
+    assert read.observations == 100
+    assert read.mean_ns == 5_990_000
+    assert read.max_ns == 500_000_000
+    assert read.clamped == 0
+    assert read.p50_ns == 1_003_519
+    assert read.p90_ns == 1_003_519
+    assert read.p99_ns == 1_003_519
+    assert read.p999_ns == 501_219_327
+    assert cell_holds(read.p99_ns, 1_000_000, T_SPAN)
+    assert cell_holds(read.p999_ns, 500_000_000, T_SPAN)
+    assert read.p99_ns < read.mean_ns
+    assert read.mean_ns < read.p999_ns
+    assert t.summary().contains("p999_ms=501.219")
+}
+
+test "durations past the ceiling rank at the ceiling and are counted" {
+    let t = tail(tail_options(1_000))
+    let read0 = report_tail(t)
+    assert read0.cells == T_HEAD + 2 * T_SPAN
+    assert read0.ceiling_ns == 1_000
+    for ns in [900u64, 1_000, 4_000, 9_999_999] { t.record(ns) }
+    let read = report_tail(t)
+    assert read.observations == 4
+    assert read.clamped == 2
+    assert read.max_ns == 9_999_999
+    assert read.p50_ns == 1_000
+    assert t.percentile(250) == 903
+    assert read.p90_ns == 1_000
+    assert read.p99_ns == 1_000
+    assert read.p999_ns == 1_000
+    assert t.percentile(1_000) == 1_000
+    assert t.p999() == read.p999_ns
+    let again = tail(tail_options(std.u64.MAX))
+    again.record(std.u64.MAX)
+    assert again.p999() == 3_600_000_000_000
+    assert again.max_ns() == std.u64.MAX
+    assert again.clamped() == 1
+}
+
+test "reset empties the window and keeps the grid" {
+    let t = tail(tail_options(60_000_000_000))
+    record_each(t, [100, 200, 300, 400, 40_000, 40_000_000])
+    assert t.clamped() == 0
+    let before = report_tail(t)
+    assert before.observations == 6
+    assert before.p999_ns > 0
+    t.reset()
+    let cleared = report_tail(t)
+    assert cleared.observations == 0
+    assert cleared.stable
+    assert cleared.p50_ns == 0
+    assert cleared.p90_ns == 0
+    assert cleared.p99_ns == 0
+    assert cleared.p999_ns == 0
+    assert cleared.mean_ns == 0
+    assert cleared.max_ns == 0
+    assert cleared.clamped == 0
+    assert cleared.cells == before.cells
+    assert cleared.ceiling_ns == before.ceiling_ns
+    assert cleared.error_permille == before.error_permille
+    t.record(300)
+    assert t.count() == 1
+    assert t.p999() == 301
+    assert t.max_ns() == 300
+}
+
+test "the grid stays inside its budget whatever the options asked for" {
+    let wide = tail(TailOptions { max_ns: std.u64.MAX, precision_bits: 64 })
+    let read = report_tail(wide)
+    assert read.cells <= 65_536
+    assert read.ceiling_ns == 3_600_000_000_000
+    assert read.error_permille >= 1
+    wide.record(std.u64.MAX)
+    assert wide.count() == 1
+    assert wide.p999() == read.ceiling_ns
+    assert wide.report().cells == read.cells
+    let thin = tail(TailOptions { max_ns: 63, precision_bits: 0 })
+    let edge = report_tail(thin)
+    assert edge.ceiling_ns == 64
+    assert edge.cells == 14
+    assert edge.error_permille == 500
+    thin.record(4_000)
+    assert thin.p99() == 64
+    assert thin.clamped() == 1
+    let wide_ceil = tail(TailOptions { max_ns: 60_000_000_000, precision_bits: 12 })
+    let fine = report_tail(wide_ceil)
+    assert fine.cells == 53_248
+    assert fine.error_permille == 1
+    wide_ceil.record(1_000_000)
+    assert cell_holds(wide_ceil.p99(), 1_000_000, 2_048)
+}
+
+test "recording and reading allocate nothing" {
+    let t = tail(tail_options(60_000_000_000))
+    record_one(t, 250)
+    record_each(t, [251, 252, 253])
+    let (p99, p999, count) = read_tail(t)
+    assert count == 4
+    assert p99 == 253
+    assert p999 == 253
+    let read = report_tail(t)
+    assert read.observations == 4
+    assert read.p50_ns == 251
+    assert read.mean_ns == 251
+    assert read.stable
+    t.reset()
+}
+
+test "concurrent records keep one exact window" {
+    let t = tail(tail_options(1_000_000_000))
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let fast = fork {
+                for _ in 0..500 { record_one(t, 2_000) }
+                0u64
+            }
+            let slow = fork {
+                for _ in 0..500 { record_one(t, 4_000_000) }
+                0u64
+            }
+            let _ = std.tasks.Task.join_ok(move fast)
+            let _ = std.tasks.Task.join_ok(move slow)
+        }
+    }
+    assert t.count() == 1_000
+    let read = report_tail(t)
+    assert read.observations == 1_000
+    assert read.stable
+    assert read.clamped == 0
+    assert read.max_ns == 4_000_000
+    assert read.mean_ns == 2_001_000
+    assert cell_holds(read.p50_ns, 2_000, T_SPAN)
+    assert read.p90_ns >= 4_000_000
+    assert read.p99_ns >= 4_000_000
+    assert cell_holds(read.p999_ns, 4_000_000, T_SPAN)
+}
+
+test "the layer records every reply the router produces" {
+    let t = tail(paced_clock_options())
+    provide { Unconfigured, std.sys.Clock = Paced(1_000_000), Tailed(t), Serve(tail_site()) } {
+        for _ in 0..4 { assert http.call_req(http.TestReq.get("/")).status == 200 }
+        assert http.call_req(http.TestReq.post("/write")).status == 200
+        assert http.call_req(http.TestReq.get("/missing")).status == 404
+        assert http.call_req(http.TestReq.delete("/")).status == 405
+    }
+    assert t.count() == 7
+    let read = report_tail(t)
+    assert read.observations == 7
+    assert read.stable
+    assert read.clamped == 0
+    assert read.mean_ns > 0
+    assert read.max_ns % 1_000_000 == 0
+    assert read.p50_ns <= read.p90_ns
+    assert read.p90_ns <= read.p99_ns
+    assert read.p99_ns <= read.p999_ns
+    assert cell_holds(read.p999_ns, read.max_ns, 2_048)
+    t.reset()
+    assert t.count() == 0
+    provide { Unconfigured, std.sys.Clock = Paced(1_000_000), Tailed(t), Serve(tail_site()) } {
+        assert http.call_req(http.TestReq.get("/")).status == 200
+    }
+    assert t.count() == 1
+    assert t.p999() >= 1_000_000
+    assert cell_holds(t.p999(), t.max_ns(), 2_048)
+}
+
+test "the summary line reports the tail it measured" {
+    let t = tail(tail_options(60_000_000_000))
+    record_each(t, [100_000u64, 200_000, 300_000, 400_000])
+    assert t.summary() == "observations=4 p50_ms=0.200 p90_ms=0.401 p99_ms=0.401 p999_ms=0.401 max_ms=0.400 error=8permille stable=true\n"
+    let idle = tail(tail_options(60_000_000_000))
+    assert idle.summary() == "observations=0 p50_ms=0.000 p90_ms=0.000 p99_ms=0.000 p999_ms=0.000 max_ms=0.000 error=8permille stable=true\n"
+    let past = tail(tail_options(1_000))
+    past.record(4_000)
+    assert past.summary() == "observations=1 p50_ms=0.001 p90_ms=0.001 p99_ms=0.001 p999_ms=0.001 max_ms=0.004 clamped=1 error=8permille stable=true\n"
+}

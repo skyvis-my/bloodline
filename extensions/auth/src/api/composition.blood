@@ -1,0 +1,696 @@
+namespace bloodline
+
+
+priv const AUTH_NAME_MAX: u64 = 128
+priv const AUTH_PATH_MAX: u64 = 512
+priv const AUTH_SLASH: u8 = 47
+priv const AUTH_DOT: u8 = 46
+priv const AUTH_DASH: u8 = 45
+priv const AUTH_UNDER: u8 = 95
+priv const AUTH_TILDE: u8 = 126
+priv const AUTH_OPEN: u8 = 123
+priv const AUTH_CLOSE: u8 = 125
+priv const AUTH_ARROW: str = " -> "
+priv const AUTH_NONE: str = "  none\n"
+
+@derive(Eq, Show)
+pub struct AuthRoute {
+    pub method: http.Method,
+    pub path: str,
+    pub public: bool,
+}
+
+@derive(Eq, Show)
+pub struct AuthVersion {
+    pub owner: str,
+    pub version: str,
+}
+
+pub struct AuthModule {
+    priv name: str,
+    priv required: Vec<str>,
+    priv offered: Vec<str>,
+    priv owned: Vec<str>,
+    priv versions: Vec<str>,
+    priv routes: Vec<AuthRoute>,
+    priv events: Vec<str>,
+    priv settings: Vec<str>,
+}
+
+pub fn AuthModule.new(name: str) -> AuthModule {
+    AuthModule { name: name.clone(), required: [], offered: [], owned: [], versions: [], routes: [],
+        events: [], settings: [] }
+}
+
+pub fn AuthModule.needs(move module: AuthModule, service: str) -> AuthModule {
+    module.required.push(service.clone())
+    move module
+}
+
+pub fn AuthModule.provides(move module: AuthModule, service: str) -> AuthModule {
+    module.offered.push(service.clone())
+    move module
+}
+
+pub fn AuthModule.table(move module: AuthModule, table: str) -> AuthModule {
+    module.owned.push(table.clone())
+    move module
+}
+
+pub fn AuthModule.migration(move module: AuthModule, version: str) -> AuthModule {
+    module.versions.push(version.clone())
+    move module
+}
+
+pub fn AuthModule.route(move module: AuthModule, method: http.Method, path: str,
+    public: bool = false) -> AuthModule {
+    module.routes.push(AuthRoute { method, path: path.clone(), public })
+    move module
+}
+
+pub fn AuthModule.event(move module: AuthModule, event: str) -> AuthModule {
+    module.events.push(event.clone())
+    move module
+}
+
+pub fn AuthModule.setting(move module: AuthModule, key: str) -> AuthModule {
+    module.settings.push(key.clone())
+    move module
+}
+
+pub fn AuthModule.name(module: AuthModule) -> str { module.name.clone() }
+
+pub fn AuthRoute.key(route: AuthRoute) -> str {
+    let method = http.method_name(route.method)
+    "${method} ${route.path}"
+}
+
+pub fn AuthRoute.label(route: AuthRoute) -> str {
+    let mark = if route.public { " public" } else { "" }
+    let method = http.method_name(route.method)
+    "${method} ${route.path}$mark"
+}
+
+@derive(Eq, Show)
+pub enum CompositionFault {
+    BadModule { at: u64, name: str },
+    DuplicateModule { name: str },
+    BadDeclaration { module: str, kind: str, value: str },
+    BadRoute { module: str, path: str },
+    DuplicateRoute { method: str, path: str, module: str, other: str },
+    DuplicateTable { table: str, module: str, other: str },
+    DuplicateVersion { version: str, module: str, other: str },
+    AmbiguousProvider { service: str, modules: Vec<str> },
+    MissingProvider { module: str, service: str },
+    Cycle { modules: Vec<str> },
+}
+
+pub fn CompositionFault.message(fault: CompositionFault) -> str {
+    match fault {
+        .BadModule { at, name } => "module ${at} has no usable name: '$name'",
+        .DuplicateModule { name } => "two modules are both named '$name'",
+        .BadDeclaration { module, kind, value } => {
+            "$module declares a $kind that is not a name: '$value'"
+        },
+        .BadRoute { module, path } => "$module mounts a route that is not a pattern: '$path'",
+        .DuplicateRoute { method, path, module, other } => {
+            let pair = "$module and $other both mount $method $path"
+            if module == other { "$module mounts $method $path twice" } else { pair }
+        },
+        .DuplicateTable { table, module, other } => {
+            let pair = "$module and $other both own the table '$table'"
+            if module == other { "$module owns the table '$table' twice" } else { pair }
+        },
+        .DuplicateVersion { version, module, other } => {
+            let pair = "$module and $other both own schema version '$version'"
+            if module == other { "$module owns schema version '$version' twice" } else { pair }
+        },
+        .AmbiguousProvider { service, modules } => {
+            let who = std.text.join(modules, AUTH_ARROW)
+            "service '$service' has more than one provider: $who"
+        },
+        .MissingProvider { module, service } => {
+            "$module needs '$service' and nothing selected provides it"
+        },
+        .Cycle { modules } => {
+            let ring = std.text.join(modules, AUTH_ARROW)
+            "dependency cycle: $ring"
+        },
+    }
+}
+
+priv struct AuthWiring {
+    needs: Vec<str>,
+    offers: Vec<str>,
+    tables: Vec<str>,
+    versions: Vec<AuthVersion>,
+    routes: Vec<AuthRoute>,
+    events: Vec<str>,
+    settings: Vec<str>,
+}
+
+pub struct Composition {
+    priv order: Vec<str>,
+    priv required: Vec<str>,
+    priv provided: Vec<str>,
+    priv providers: std.Map<str, str>,
+    priv routes: Vec<AuthRoute>,
+    priv exposed: Vec<AuthRoute>,
+    priv route_owners: std.Map<str, str>,
+    priv tables: Vec<str>,
+    priv table_owners: std.Map<str, str>,
+    priv versions: Vec<AuthVersion>,
+    priv events: Vec<str>,
+    priv settings: Vec<str>,
+}
+
+pub fn Composition.new(modules: [AuthModule]) -> Result<Composition, CompositionFault> {
+    let names = auth_listed(modules)?
+    let wiring: std.Map<str, AuthWiring> = std.Map.new<str, AuthWiring>()
+    let claimed: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    for want in names {
+        for held in modules {
+            if held.name != want { continue }
+            let made = auth_normalized(held)?
+            for service in made.offers {
+                let owners = claimed.lookup_str(service) ?? []
+                owners.push(want.clone())
+                claimed.insert_str_view(service, move owners)
+            }
+            wiring.insert_str_view(want, move made)
+        }
+    }
+    let providers = auth_sole_provider(claimed)?
+    let required = auth_satisfies(names, wiring, providers)?
+    let deps = auth_dependencies(names, wiring, providers)
+    let order = auth_ordered(names, deps)?
+    let provided = auth_sorted_keys(providers)
+
+    let routes: Vec<AuthRoute> = []
+    let route_owners: std.Map<str, str> = std.Map.new<str, str>()
+    let tables: Vec<str> = []
+    let table_owners: std.Map<str, str> = std.Map.new<str, str>()
+    let versions: Vec<AuthVersion> = []
+    let version_owners: std.Map<str, str> = std.Map.new<str, str>()
+    let events: Vec<str> = []
+    let settings: Vec<str> = []
+    for want in order {
+        let .Some(declared) = wiring.get_view_str(want) else { continue }
+        for route in declared.routes {
+            let identity = AuthRoute.key(route)
+            let .Some(other) = route_owners.lookup_str(identity) else {
+                route_owners.insert_str_view(identity, want.clone())
+                routes.push(route.clone())
+                continue
+            }
+            return .Err(.DuplicateRoute { method: auth_method_text(route.method),
+                path: route.path.clone(), module: other.clone(), other: want.clone() })
+        }
+        for table in declared.tables {
+            let .Some(other) = table_owners.lookup_str(table) else {
+                table_owners.insert_str_view(table, want.clone())
+                tables.push(table.clone())
+                continue
+            }
+            return .Err(.DuplicateTable { table: table.clone(), module: other.clone(),
+                other: want.clone() })
+        }
+        for version in declared.versions {
+            let .Some(other) = version_owners.lookup_str(version.version) else {
+                version_owners.insert_str_view(version.version, want.clone())
+                versions.push(version.clone())
+                continue
+            }
+            return .Err(.DuplicateVersion { version: version.version.clone(),
+                module: other.clone(), other: want.clone() })
+        }
+        for event in declared.events { events.push(event.clone()) }
+        for key in declared.settings { settings.push(key.clone()) }
+    }
+    let exposed: Vec<AuthRoute> = []
+    for route in routes {
+        if route.public { exposed.push(route.clone()) }
+    }
+    .Ok(Composition {
+        order: move order,
+        required: move required,
+        provided: move provided,
+        providers: move providers,
+        routes: move routes,
+        exposed: move exposed,
+        route_owners: move route_owners,
+        tables: auth_sorted_unique(tables),
+        table_owners: move table_owners,
+        versions: move versions,
+        events: auth_sorted_unique(events),
+        settings: auth_sorted_unique(settings),
+    })
+}
+
+priv fn auth_listed(modules: [AuthModule]) -> Result<Vec<str>, CompositionFault> {
+    let names: Vec<str> = []
+    let at: u64 = 0
+    for held in modules {
+        if !auth_named(held.name) { return .Err(.BadModule { at, name: held.name.clone() }) }
+        if names.contains(held.name) {
+            return .Err(.DuplicateModule { name: held.name.clone() })
+        }
+        names.push(held.name.clone())
+        at += 1
+    }
+    names.sort()
+    .Ok(move names)
+}
+
+priv fn auth_normalized(held: AuthModule) -> Result<AuthWiring, CompositionFault> {
+    let needs = auth_sorted_unique(held.required)
+    let offers = auth_sorted_unique(held.offered)
+    for service in needs {
+        if !auth_named(service) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "service",
+                value: service.clone() })
+        }
+    }
+    for service in offers {
+        if !auth_named(service) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "service",
+                value: service.clone() })
+        }
+    }
+    let tables: Vec<str> = []
+    for table in held.owned {
+        if !auth_named(table) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "table", value: table.clone() })
+        }
+        tables.push(table.clone())
+    }
+    let versions: Vec<AuthVersion> = []
+    for version in held.versions {
+        if !auth_named(version) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "migration",
+                value: version.clone() })
+        }
+        if auth_find_row(auth_version_names(versions), version) is .Some(at) {
+            let prior = versions[at]
+            return .Err(.DuplicateVersion { version: version.clone(), module: prior.owner.clone(),
+                other: held.name.clone() })
+        }
+        versions.push(AuthVersion { owner: held.name.clone(), version: version.clone() })
+    }
+    let routes: Vec<AuthRoute> = []
+    for route in held.routes {
+        if !auth_path(route.path) {
+            return .Err(.BadRoute { module: held.name.clone(), path: route.path.clone() })
+        }
+        for prior in routes {
+            if AuthRoute.key(prior) == AuthRoute.key(route) {
+                return .Err(.DuplicateRoute { method: auth_method_text(route.method), path: route.path.clone(),
+                    module: held.name.clone(), other: held.name.clone() })
+            }
+        }
+        routes.push(route.clone())
+    }
+    routes.sort_by_key { route => auth_route_sort(route) }
+    let events: Vec<str> = []
+    for event in held.events {
+        if !auth_named(event) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "event", value: event.clone() })
+        }
+        events.push(event.clone())
+    }
+    let settings: Vec<str> = []
+    for key in held.settings {
+        if !auth_named(key) {
+            return .Err(.BadDeclaration { module: held.name.clone(), kind: "setting", value: key.clone() })
+        }
+        settings.push(key.clone())
+    }
+    .Ok(AuthWiring { needs: move needs, offers: move offers, tables: auth_sorted_unique(tables),
+        versions: move versions, routes: move routes, events: auth_sorted_unique(events),
+        settings: auth_sorted_unique(settings) })
+}
+
+priv fn auth_sole_provider(claimed: std.Map<str, Vec<str>>) -> Result<std.Map<str, str>, CompositionFault> {
+    let providers: std.Map<str, str> = std.Map.new<str, str>()
+    for service in auth_sorted_unique(claimed.keys()) {
+        let .Some(owners) = claimed.get_view_str(service) else { continue }
+        if owners.len() > 1 {
+            return .Err(.AmbiguousProvider { service: service.clone(), modules: owners.to_owned() })
+        }
+        let holder = owners[0].clone()
+        providers.insert_str_view(service, move holder)
+    }
+    .Ok(move providers)
+}
+
+priv fn auth_satisfies(names: [str], wiring: std.Map<str, AuthWiring>,
+    providers: std.Map<str, str>) -> Result<Vec<str>, CompositionFault> {
+    let needed: Vec<str> = []
+    for want in names {
+        let .Some(declared) = wiring.get_view_str(want) else { continue }
+        for service in declared.needs {
+            if !providers.contains_str(service) {
+                return .Err(.MissingProvider { module: want.clone(), service: service.clone() })
+            }
+            if !needed.contains(service) { needed.push(service.clone()) }
+        }
+    }
+    needed.sort()
+    .Ok(move needed)
+}
+
+priv fn auth_dependencies(names: [str], wiring: std.Map<str, AuthWiring>,
+    providers: std.Map<str, str>) -> std.Map<str, Vec<str>> {
+    let deps: std.Map<str, Vec<str>> = std.Map.new<str, Vec<str>>()
+    for want in names {
+        let .Some(declared) = wiring.get_view_str(want) else { continue }
+        let ahead: Vec<str> = []
+        for service in declared.needs {
+            let holder = providers.lookup_str(service) ?? ""
+            if !holder.is_empty() && !ahead.contains(holder) { ahead.push(holder.clone()) }
+        }
+        ahead.sort()
+        deps.insert_str_view(want, move ahead)
+    }
+    move deps
+}
+
+priv fn auth_ordered(names: [str], deps: std.Map<str, Vec<str>>) -> Result<Vec<str>, CompositionFault> {
+    let order: Vec<str> = []
+    let placed = std.Set.new<str>()
+    for _ in 0..names.len() {
+        let .Some(want) = auth_next_ready(names, placed, deps) else { break }
+        order.push(want.clone())
+        placed.insert(want.clone())
+    }
+    if order.len() != names.len() {
+        let stuck = auth_unplaced(names, placed)
+        return .Err(.Cycle { modules: auth_traced(stuck, deps) })
+    }
+    .Ok(move order)
+}
+
+priv fn auth_next_ready(names: [str], placed: std.Set<str>,
+    deps: std.Map<str, Vec<str>>) -> Option<str> {
+    for want in names {
+        if placed.contains_str(want) { continue }
+        let .Some(ahead) = deps.get_view_str(want) else { return .Some(want.clone()) }
+        let waiting = for holder in ahead {
+            if !placed.contains_str(holder) { break true }
+        } else { false }
+        if !waiting { return .Some(want.clone()) }
+    }
+    .None
+}
+
+priv fn auth_unplaced(names: [str], placed: std.Set<str>) -> Vec<str> {
+    let stuck: Vec<str> = []
+    for want in names {
+        if !placed.contains_str(want) { stuck.push(want.clone()) }
+    }
+    move stuck
+}
+
+priv fn auth_traced(stuck: Vec<str>, deps: std.Map<str, Vec<str>>) -> Vec<str> {
+    let path: Vec<str> = []
+    if stuck.is_empty() { return move path }
+    let here = stuck[0].clone()
+    for _ in 0..stuck.len() + 1 {
+        if auth_find_row(path, here) is .Some(at) {
+            let ring = path.slice(at, path.len())
+            ring.push(here.clone())
+            return move ring
+        }
+        path.push(here.clone())
+        let .Some(next) = auth_stuck_dependency(here, stuck, deps) else { break }
+        here = move next
+    }
+    move path
+}
+
+priv fn auth_stuck_dependency(here: str, stuck: Vec<str>,
+    deps: std.Map<str, Vec<str>>) -> Option<str> {
+    let .Some(ahead) = deps.get_view_str(here) else { return .None }
+    for holder in ahead {
+        for name in stuck { if name == holder { return .Some(holder.clone()) } }
+    }
+    .None
+}
+
+priv fn auth_find_row(rows: [str], want: str) -> Option<u64> {
+    loop (at: u64 = 0) {
+        if at >= rows.len() { break .None }
+        if rows[at] == want { break .Some(at) }
+        continue(at + 1)
+    }
+}
+
+priv fn auth_version_names(versions: [AuthVersion]) -> Vec<str> {
+    let names: Vec<str> = []
+    for held in versions { names.push(held.version.clone()) }
+    move names
+}
+
+priv fn auth_sorted_unique(values: [str]) -> Vec<str> {
+    let kept: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for value in values {
+        if seen.insert(value.clone()) { kept.push(value.clone()) }
+    }
+    kept.sort()
+    move kept
+}
+
+priv fn auth_sorted_keys(providers: std.Map<str, str>) -> Vec<str> { auth_sorted_unique(providers.keys()) }
+
+priv fn auth_named(value: str) -> bool {
+    if value.is_empty() || value.len() > AUTH_NAME_MAX { return false }
+    let marks: u64 = 0
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        if std.text.is_ascii_alnum(byte) { marks += 1 }
+        else if !(byte == AUTH_UNDER || byte == AUTH_DASH || byte == AUTH_DOT) { return false }
+    }
+    marks > 0
+}
+
+priv fn auth_path(value: str) -> bool {
+    if value == "/" { return true }
+    if value.is_empty() || value.len() > AUTH_PATH_MAX { return false }
+    if !value.starts_with("/") || value.ends_with("/") || value.contains("//") { return false }
+    let brace = false
+    let inner: u64 = 0
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        let word = std.text.is_ascii_alnum(byte)
+        if brace {
+            if byte == AUTH_CLOSE {
+                if inner == 0 { return false }
+                brace = false
+                inner = 0
+            } else if !(word || byte == AUTH_UNDER || byte == AUTH_DASH || byte == AUTH_DOT) {
+                return false
+            } else { inner += 1 }
+        } else if byte == AUTH_OPEN {
+            brace = true
+            inner = 0
+        } else if !(word || byte == AUTH_SLASH || byte == AUTH_UNDER || byte == AUTH_DASH
+            || byte == AUTH_DOT || byte == AUTH_TILDE) {
+            return false
+        }
+    }
+    !brace
+}
+
+priv fn auth_route_sort(route: AuthRoute) -> str { "${route.path} ${AuthRoute.key(route)}" }
+
+priv fn auth_method_text(method: http.Method) -> str { http.method_name(method).clone() }
+
+pub fn Composition.routes(plan: Composition) -> Vec<AuthRoute> { plan.routes.clone() }
+
+pub fn Composition.public_routes(plan: Composition) -> Vec<AuthRoute> { plan.exposed.clone() }
+
+pub fn Composition.route_owner(plan: Composition, method: http.Method, path: str) -> Option<str> {
+    plan.route_owners.lookup_str(AuthRoute.key(AuthRoute { method, path: path.clone(), public: false }))
+}
+
+pub fn Composition.order(plan: Composition) -> Vec<str> { plan.order.clone() }
+
+pub fn Composition.holds(plan: Composition, module: str) -> bool { plan.order.contains(module) }
+
+pub fn Composition.required_services(plan: Composition) -> Vec<str> { plan.required.clone() }
+
+pub fn Composition.provided_services(plan: Composition) -> Vec<str> { plan.provided.clone() }
+
+pub fn Composition.provider(plan: Composition, service: str) -> Option<str> {
+    plan.providers.lookup_str(service)
+}
+
+pub fn Composition.tables(plan: Composition) -> Vec<str> { plan.tables.clone() }
+
+pub fn Composition.table_owner(plan: Composition, table: str) -> Option<str> {
+    plan.table_owners.lookup_str(table)
+}
+
+pub fn Composition.migrations(plan: Composition) -> Vec<AuthVersion> { plan.versions.clone() }
+
+pub fn Composition.events(plan: Composition) -> Vec<str> { plan.events.clone() }
+
+pub fn Composition.settings(plan: Composition) -> Vec<str> { plan.settings.clone() }
+
+pub fn Composition.render(plan: Composition) -> str {
+    let out = ""
+    out.push(auth_section("modules", plan.order))
+    let services: Vec<str> = []
+    for service in plan.provided {
+        let holder = plan.providers.lookup_str(service) ?? ""
+        services.push("$service -> $holder")
+    }
+    out.push(auth_section("services", services))
+    let routes: Vec<str> = []
+    for route in plan.routes {
+        let holder = plan.route_owners.lookup_str(AuthRoute.key(route)) ?? ""
+        routes.push("${AuthRoute.label(route)} $holder")
+    }
+    out.push(auth_section("routes", routes))
+    let exposed: Vec<str> = []
+    for route in plan.exposed {
+        let holder = plan.route_owners.lookup_str(AuthRoute.key(route)) ?? ""
+        exposed.push("${AuthRoute.label(route)} $holder")
+    }
+    out.push(auth_section("public policy (review)", exposed))
+    let tables: Vec<str> = []
+    for table in plan.tables {
+        let holder = plan.table_owners.lookup_str(table) ?? ""
+        tables.push("$table -> $holder")
+    }
+    out.push(auth_section("tables", tables))
+    let versions: Vec<str> = []
+    for version in plan.versions {
+        versions.push("${version.version} <- ${version.owner}")
+    }
+    out.push(auth_section("migrations (apply order)", versions))
+    out.push(auth_section("events", plan.events))
+    out.push(auth_section("settings", plan.settings))
+    move out
+}
+
+priv fn auth_section(title: str, rows: [str]) -> str {
+    let out = "$title\n"
+    if rows.is_empty() {
+        out.push(AUTH_NONE)
+        return out
+    }
+    for row in rows { out.push("  $row\n") }
+    out
+}
+
+pub struct AuthDiff {
+    priv added: Vec<AuthRoute>,
+    priv removed: Vec<AuthRoute>,
+    priv exposed: Vec<AuthRoute>,
+    priv new_tables: Vec<str>,
+    priv retained: Vec<str>,
+    priv pending: Vec<AuthVersion>,
+    priv gained: Vec<str>,
+    priv stale: Vec<str>,
+}
+
+pub fn AuthDiff.between(before: Composition, after: Composition) -> AuthDiff {
+    let added = auth_aside_routes(after.routes, before.routes)
+    let removed = auth_aside_routes(before.routes, after.routes)
+    let open_before = auth_public_flags(before)
+    let exposed: Vec<AuthRoute> = []
+    for route in after.routes {
+        let guarded = !(open_before.lookup_str(AuthRoute.key(route)) ?? false)
+        if route.public && guarded { exposed.push(route.clone()) }
+    }
+    let pending: Vec<AuthVersion> = []
+    for version in after.versions {
+        if !before.versions.contains(version) { pending.push(version.clone()) }
+    }
+    AuthDiff {
+        added: move added,
+        removed: move removed,
+        exposed: move exposed,
+        new_tables: auth_aside(after.tables, before.tables),
+        retained: auth_aside(before.tables, after.tables),
+        pending: move pending,
+        gained: auth_aside(after.settings, before.settings),
+        stale: auth_aside(before.settings, after.settings),
+    }
+}
+
+pub fn AuthDiff.added_routes(diff: AuthDiff) -> Vec<AuthRoute> { diff.added.clone() }
+
+pub fn AuthDiff.removed_routes(diff: AuthDiff) -> Vec<AuthRoute> { diff.removed.clone() }
+
+pub fn AuthDiff.public_additions(diff: AuthDiff) -> Vec<AuthRoute> { diff.exposed.clone() }
+
+pub fn AuthDiff.new_tables(diff: AuthDiff) -> Vec<str> { diff.new_tables.clone() }
+
+pub fn AuthDiff.retained_tables(diff: AuthDiff) -> Vec<str> { diff.retained.clone() }
+
+pub fn AuthDiff.pending_migrations(diff: AuthDiff) -> Vec<AuthVersion> { diff.pending.clone() }
+
+pub fn AuthDiff.new_settings(diff: AuthDiff) -> Vec<str> { diff.gained.clone() }
+
+pub fn AuthDiff.stale_settings(diff: AuthDiff) -> Vec<str> { diff.stale.clone() }
+
+pub fn AuthDiff.needs_review(diff: AuthDiff) -> bool {
+    !diff.exposed.is_empty() || !diff.retained.is_empty()
+}
+
+pub fn AuthDiff.empty(diff: AuthDiff) -> bool {
+    diff.added.is_empty() && diff.removed.is_empty() && diff.exposed.is_empty()
+        && diff.new_tables.is_empty() && diff.retained.is_empty() && diff.pending.is_empty()
+        && diff.gained.is_empty() && diff.stale.is_empty()
+}
+
+pub fn AuthDiff.render(diff: AuthDiff) -> str {
+    if AuthDiff.empty(diff) { return "no change\n" }
+    let out = ""
+    let added: Vec<str> = []
+    for route in diff.added { added.push(AuthRoute.label(route)) }
+    out.push(auth_section("routes added", added))
+    let removed: Vec<str> = []
+    for route in diff.removed { removed.push(AuthRoute.label(route)) }
+    out.push(auth_section("routes removed", removed))
+    let exposed: Vec<str> = []
+    for route in diff.exposed { exposed.push(AuthRoute.label(route)) }
+    out.push(auth_section("public additions (review)", exposed))
+    out.push(auth_section("tables to create", diff.new_tables))
+    out.push(auth_section("tables retained (data kept)", diff.retained))
+    let pending: Vec<str> = []
+    for version in diff.pending { pending.push("${version.version} <- ${version.owner}") }
+    out.push(auth_section("migrations pending", pending))
+    out.push(auth_section("settings required", diff.gained))
+    out.push(auth_section("settings unused", diff.stale))
+    move out
+}
+
+priv fn auth_aside(keep: [str], drop: [str]) -> Vec<str> {
+    let held = std.Set.new<str>()
+    for name in drop { held.insert_str_view(name) }
+    let kept: Vec<str> = []
+    for name in keep {
+        if !held.contains_str(name) { kept.push(name.clone()) }
+    }
+    move kept
+}
+
+priv fn auth_aside_routes(keep: [AuthRoute], drop: [AuthRoute]) -> Vec<AuthRoute> {
+    let held = std.Set.new<str>()
+    for route in drop { held.insert_str_view(AuthRoute.key(route)) }
+    let kept: Vec<AuthRoute> = []
+    for route in keep {
+        if !held.contains_str(AuthRoute.key(route)) { kept.push(route.clone()) }
+    }
+    move kept
+}
+
+priv fn auth_public_flags(plan: Composition) -> std.Map<str, bool> {
+    let flags: std.Map<str, bool> = std.Map.new<str, bool>()
+    for route in plan.routes { flags.insert_str_view(AuthRoute.key(route), route.public) }
+    move flags
+}

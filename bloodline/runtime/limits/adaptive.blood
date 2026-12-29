@@ -1,0 +1,234 @@
+namespace bloodline
+
+priv const ADAPTIVE_SAMPLE_MS: u64 = 250
+
+priv struct Window {
+    open: std.Map<i32, bool> = std.Map.new<i32, bool>(),
+    ceiling: u64,
+    limit: u64,
+    sampled: Option<u64> = .None,
+    pressure: Option<u64> = .None,
+    rejected: u64 = 0,
+    delay_ms: Option<u64> = .None,
+    last_tick: Option<u64> = .None,
+}
+
+pub struct ConnectionGate {
+    priv listener: i32,
+    priv memory: u64,
+    priv groups: Vec<MemoryGroup>,
+    priv enabled: bool,
+    priv tick_ms: u64,
+    priv state: std.sync.Shared<std.sync.Mutex<Window>>,
+}
+
+pub fn ConnectionGate.new(listener: std.os.Fd, settings: http.ServeOptions, budget: ConnectionBudget)
+    -> ConnectionGate needs { std.sys.Fs } {
+    let groups: Vec<MemoryGroup> = []
+    let detected = discover(mut groups)
+    gate_from_sample(listener, settings, budget, detected, move groups)
+}
+
+priv fn gate_from_sample(listener: std.os.Fd, settings: http.ServeOptions, budget: ConnectionBudget,
+    detected: Option<u64>, move groups: Vec<MemoryGroup>) -> ConnectionGate {
+    let mib = std.num.min(budget.memory_mib ?? 512, 512)
+    let fallback = if budget.memory_mib.is_some() { mib } else { 32 }
+    let memory = std.num.min(mib * MIB, detected ?? (fallback * MIB))
+    let limit = settings.max_conns
+    ConnectionGate { listener: listener.borrow().raw_fd(), memory, groups: move groups, enabled: budget.adaptive,
+        tick_ms: settings.tick_ms ?? 0, state: std.sync.Shared.new_mutex<Window>(Window { ceiling: limit, limit }) }
+}
+
+pub fn ConnectionGate.release(move gate: ConnectionGate) { std.sync.Shared.release_mutex(move gate.state) }
+
+pub fn ConnectionGate.share(gate: ConnectionGate) -> ConnectionGate {
+    let groups: Vec<MemoryGroup> = []
+    for group in gate.groups { groups.push(MemoryGroup { file: group.file.clone(), limit: group.limit }) }
+    ConnectionGate { listener: gate.listener, memory: gate.memory, groups: move groups, enabled: gate.enabled,
+        tick_ms: gate.tick_ms, state: gate.state.share() }
+}
+
+pub fn ConnectionGate.limit(gate: ConnectionGate) -> u64 {
+    std.sync.Shared.with_mutex(gate.state, { mut s => s.limit })
+}
+
+priv fn adjust(mut s: Window, pressure: u64) {
+    if pressure >= 90 { s.limit = 0 }
+    else if pressure >= 75 { s.limit = std.num.min(s.limit, s.ceiling / 2) }
+    else if pressure < 65 && s.limit < s.ceiling {
+        s.limit += std.num.min(s.ceiling - s.limit, std.num.max(1, s.ceiling / 16))
+    }
+}
+
+priv fn percentage(used: u64, limit: u64) -> u64 {
+    if used >= limit || limit < 100 { return 100 }
+    std.num.min(100, used / (limit / 100))
+}
+
+priv fn ratio_permille(used: u64, limit: u64) -> u64 {
+    if used >= limit || used > std.u64.MAX / 1000 { return percentage(used, limit) * 10 }
+    std.num.min(1000, used * 1000 / limit)
+}
+
+priv fn observe_tick(mut s: Window, now: u64, period: u64) {
+    if period == 0 { return }
+    if s.last_tick is .Some(last) {
+        let gap = if now > last { now - last } else { 0 }
+        s.delay_ms = .Some(if gap > period { gap - period } else { 0 })
+    }
+    s.last_tick = .Some(now)
+}
+
+priv fn apply_sample(mut s: Window, pressure: u64, ratio: u64) {
+    adjust(mut s, pressure)
+    s.pressure = .Some(ratio)
+}
+
+pub fn ConnectionGate.refresh(gate: ConnectionGate, now: u64) needs { std.sys.Fs } {
+    let sample = std.sync.Shared.with_mutex(gate.state, { mut s =>
+        observe_tick(mut s, now, gate.tick_ms)
+        if !gate.enabled { return false }
+        if s.sampled is .Some(last) && now >= last && now - last < ADAPTIVE_SAMPLE_MS { return false }
+        s.sampled = .Some(now)
+        true
+    })
+    if !sample { return }
+    let pressure: u64 = 0
+    let ratio: u64 = 0
+    let sampled = false
+    if std.perf.rss_bytes() is .Some(n) {
+        pressure = percentage(n, gate.memory)
+        ratio = ratio_permille(n, gate.memory)
+        sampled = true
+    }
+    for group in gate.groups {
+        let current = std.num.parse_u64(accounting(group.file).trim()) ?? continue
+        sampled = true
+        pressure = std.num.max(pressure, percentage(current, group.limit))
+        ratio = std.num.max(ratio, ratio_permille(current, group.limit))
+    }
+    if sampled { std.sync.Shared.with_mutex(gate.state, { mut s => apply_sample(mut s, pressure, ratio) }) }
+}
+
+priv fn admit_descriptor(mut s: Window, fd: i32) -> bool {
+    if s.open.len() >= s.limit {
+        if s.rejected < std.u64.MAX { s.rejected += 1 }
+        return false
+    }
+    s.open.insert(fd, true)
+    true
+}
+
+priv fn admit_socket(gate: ConnectionGate, fd: i32) -> bool {
+    std.sync.Shared.with_mutex(gate.state, { mut s => admit_descriptor(mut s, fd) })
+}
+
+priv fn retire_socket(gate: ConnectionGate, fd: i32) {
+    std.sync.Shared.with_mutex(gate.state, { mut s => let _ = s.open.remove(fd) })
+}
+
+@derive(Copy)
+pub struct AdmissionSnapshot {
+    pub pressure: Option<u64>,
+    pub limit: u64,
+    pub active: u64,
+    pub rejected: u64,
+    pub delay_ms: Option<u64>,
+}
+
+pub fn ConnectionGate.snapshot(gate: ConnectionGate) -> AdmissionSnapshot {
+    std.sync.Shared.with_mutex(gate.state, { mut s => window_snapshot(mut s) })
+}
+
+priv fn window_snapshot(mut s: Window) -> AdmissionSnapshot {
+    AdmissionSnapshot { pressure: s.pressure, limit: s.limit, active: s.open.len(), rejected: s.rejected,
+        delay_ms: s.delay_ms }
+}
+
+pub layer AdaptiveNet(gate: ConnectionGate): std.sys.Net needs { std.sys.Net } {
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        if gate.enabled && fd.borrow().raw_fd() == gate.listener { return .None }
+        std.sys.Net.native_fd(fd)
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        if gate.enabled && listener.borrow().raw_fd() == gate.listener && !admit_socket(gate, fd.borrow().raw_fd()) {
+            std.sys.Net.close(move fd) ?? ()
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "memory admission")
+        }
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if gate.enabled { retire_socket(gate, fd.borrow().raw_fd()) }
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv const ADAPTIVE_PRESSURE: str = "bloodline_memory_pressure_ratio"
+priv const ADAPTIVE_PRESSURE_HELP: str = "Memory pressure at the last sample, as a fraction of its ceiling."
+priv const ADAPTIVE_LIMIT: str = "bloodline_connection_limit"
+priv const ADAPTIVE_LIMIT_HELP: str = "Connections the admission gate accepts right now."
+priv const ADAPTIVE_ACTIVE: str = "bloodline_connections_active"
+priv const ADAPTIVE_ACTIVE_HELP: str = "Admitted sockets that have not closed yet."
+priv const ADAPTIVE_REJECTED: str = "bloodline_connections_rejected_total"
+priv const ADAPTIVE_REJECTED_HELP: str = "Connections the admission gate refused since it opened."
+priv const ADAPTIVE_DELAY: str = "bloodline_event_loop_delay_seconds"
+priv const ADAPTIVE_DELAY_HELP: str = "How far behind its tick period the last reactor tick ran."
+priv const ADAPTIVE_THOUSAND: u64 = 1000
+
+pub const ADAPTIVE_BODY_MAX: u64 = 1024
+
+priv fn scaled_text(value: Option<u64>, scale: u64) -> str {
+    let out = ""
+    if value is .Some(v) {
+        std.text.push_u64(mut out, v / scale)
+        out.push(".")
+        let frac = v % scale
+        loop (place: u64 = scale / 10) {
+            if place == 0 { break }
+            std.text.push_u64(mut out, (frac / place) % 10)
+            continue (place / 10)
+        }
+    } else { out.push("NaN") }
+    move out
+}
+
+priv fn admission_count_text(value: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, value)
+    move out
+}
+
+pub fn AdmissionSnapshot.expose(s: AdmissionSnapshot) -> str {
+    let pressure = scaled_text(s.pressure, ADAPTIVE_THOUSAND)
+    let limit = admission_count_text(s.limit)
+    let active = admission_count_text(s.active)
+    let rejected = admission_count_text(s.rejected)
+    let delay = scaled_text(s.delay_ms, ADAPTIVE_THOUSAND)
+    let out = ""
+    out.push("# HELP ${ADAPTIVE_PRESSURE} ${ADAPTIVE_PRESSURE_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_PRESSURE} gauge\n${ADAPTIVE_PRESSURE} $pressure\n")
+    out.push("# HELP ${ADAPTIVE_LIMIT} ${ADAPTIVE_LIMIT_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_LIMIT} gauge\n${ADAPTIVE_LIMIT} $limit\n")
+    out.push("# HELP ${ADAPTIVE_ACTIVE} ${ADAPTIVE_ACTIVE_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_ACTIVE} gauge\n${ADAPTIVE_ACTIVE} $active\n")
+    out.push("# HELP ${ADAPTIVE_REJECTED} ${ADAPTIVE_REJECTED_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_REJECTED} counter\n${ADAPTIVE_REJECTED} $rejected\n")
+    out.push("# HELP ${ADAPTIVE_DELAY} ${ADAPTIVE_DELAY_HELP}\n")
+    out.push("# TYPE ${ADAPTIVE_DELAY} gauge\n${ADAPTIVE_DELAY} $delay\n")
+    move out
+}
+
+pub fn AdmissionSnapshot.append(s: AdmissionSnapshot, mut out: str, max: u64) -> bool {
+    let block = expose(s)
+    if out.len() >= max || block.len() > max - out.len() { return false }
+    out.push(block)
+    true
+}
+
+pub fn ConnectionGate.expose(gate: ConnectionGate) -> str { snapshot(gate).expose() }
+
+pub fn ConnectionGate.response(gate: ConnectionGate) -> http.Response {
+    http.Response.text(200, expose(gate)).with_header("Content-Type", METRICS_CONTENT_TYPE)
+}

@@ -1,0 +1,104 @@
+namespace critical
+
+priv service GateTrace {
+    fn pauses() -> u64
+}
+
+priv fn expected_wait(index: u64) -> u64 {
+    let ms = BACKOFF_START_MS
+    for _ in 0..index { ms = std.num.min(ms * 2, BACKOFF_MAX_MS) }
+    ms
+}
+
+priv layer Gate(stop: bool): WorkerControl, GateTrace {
+    let waits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn stopping() -> bool { stop }
+    fn pause(ms: u64) {
+        let n: u64 = waits.fetch_add(1, .Relaxed)
+        assert ms >= BACKOFF_START_MS && ms <= BACKOFF_MAX_MS
+        assert ms == expected_wait(n)
+    }
+    fn pauses() -> u64 { waits.load(.Relaxed) }
+}
+
+priv fn tx_reads(calls: [sql.RecordedCall]) -> u64 {
+    let n: u64 = 0
+    for call in calls {
+        if call is .TxQuery { .. } { n += 1 }
+    }
+    n
+}
+
+priv fn tx_opens(calls: [sql.RecordedCall]) -> u64 {
+    let n: u64 = 0
+    for call in calls {
+        if call is .Begin { .. } { n += 1 }
+    }
+    n
+}
+
+test "shutdown before the first poll makes no claim" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true), Gate(true) } {
+        assert run_worker(3, 8)?.polls == 0
+        assert sql.RecorderCtrl.call_count() == 0 && GateTrace.pauses() == 0
+    }
+}
+
+test "an empty queue spends the poll bound with one read per pass" {
+    for n in [1u64, 3u64, 8u64] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true), Gate(false) } {
+            for _ in 0..n {
+                sql.RecorderCtrl.push_rows(sql.Rows { columns: ["event_id","tenant","operation","resource","expected","generation"], items: [] })
+            }
+            let report = run_worker(3, n)?
+            assert report == WorkerReport { polls: n, sent: 0, retried: 0, quarantined: 0, idle: n, lost: 0 }
+            assert report.sent + report.retried + report.quarantined + report.idle + report.lost == report.polls
+            assert GateTrace.pauses() == n - 1
+            let calls = sql.RecorderCtrl.calls()
+            assert tx_reads(calls) == n && tx_opens(calls) == n
+            let _ = tx_write_statements(calls, 0)
+            assert calls[calls.len()-1] is .Commit { .. }
+        }
+    }
+}
+
+priv layer StopAfterPublish: WorkerControl needs { Trace } {
+    fn stopping() -> bool { Trace.publishes() > 0 }
+    fn pause(ms: u64) { assert false }
+}
+
+test "shutdown drains acknowledgement without claiming another event" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true), StopAfterPublish } {
+        enqueue(1)
+        sql.RecorderCtrl.push_exec(1)
+        let report = run_worker(3, 8)?
+        assert report.sent == 1 && report.polls == 1
+        let _ = tx_write_statements(sql.RecorderCtrl.calls(), 2)
+    }
+}
+
+test "a saturated publisher takes no lease" {
+    let .Some(pool) = Publishers.new(1) else { fail sql.Error.Usage }
+    defer pool.release()
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true) } {
+        assert pool.pool.enter(0) == .Running
+        assert pool.deliver(3)? == .Busy
+        assert sql.RecorderCtrl.call_count() == 0
+        pool.pool.leave(0)
+    }
+}
+
+test "a bound outside its range fails before the queue is read" {
+    for bound in [0u64, MAX_POLLS + 1] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true), Gate(true) } {
+            assert (try { run_worker(3, bound)?; false } catch { sql.Error.Usage => true, _ => ? })
+            assert sql.RecorderCtrl.call_count() == 0
+            assert GateTrace.pauses() == 0
+        }
+    }
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), Sink(1000, 1000, 29000, true), Gate(true) } {
+        assert (try { run_worker(0, 3)?; false } catch { sql.Error.Usage => true, _ => ? })
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}

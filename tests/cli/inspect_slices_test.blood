@@ -1,0 +1,258 @@
+priv const SLICES: str = ".bloodline/slices"
+priv const INVOICES: str = "finance/invoices"
+priv const INVOICE_JSON: str = r#"{"slice":"finance/invoices","files":["api/finance_invoices_tests.blood","api/finance_invoices_handler.blood","api/finance_invoices_rules.blood"],"commands":["approve","dispatch"],"routes":[{"method":"POST","path":"/finance/invoices/{id}/approve"},{"method":"GET","path":"/finance/invoices"},{"method":"POST","path":"/finance/invoices"}],"test_filter":"finance invoices"}"#
+priv const HEALTH_JSON: str = r#"{"slice":"ops/health","files":["api/ops_health_rules.blood","api/ops_health_tests.blood"],"commands":[],"routes":[{"method":"GET","path":"/ops/health"}],"test_filter":"ops health","namespace":"api.ops_health","mount":"/ops/health","contracts":true}"#
+priv const INVOICE_ROUTES: str = "GET /finance/invoices  (finance/invoices)\nPOST /finance/invoices  (finance/invoices)\nPOST /finance/invoices/{id}/approve  (finance/invoices)\n"
+
+priv fn write(root: str, relative: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, relative)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.write_text(path, value)?
+}
+
+priv fn fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["finance_invoices_handler", "finance_invoices_rules", "finance_invoices_tests",
+                 "ops_health_rules", "ops_health_tests"] {
+        write(root, "api/$name.blood", "// $name\n")?
+    }
+}
+
+priv fn manifest(root: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write(root, "$SLICES/$name.json", body)?
+}
+
+priv fn snapshot(root: str, relative: str, mut files: Map<str, Vec<u8>>) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let directory = std.path.join(root, relative)
+    for entry in std.sys.Fs.list(directory)? {
+        let child = if relative == "." { entry.name.clone() } else { "$relative/${entry.name}" }
+        let path = std.path.join(root, child)
+        if entry.kind == .Dir {
+            snapshot(root, child, mut files)?
+        } else if entry.kind == .File {
+            files.insert(move child, std.sys.Fs.read(path)?)
+        } else if entry.kind == .Symlink {
+            files.insert(move child, std.bytes.of_str(std.sys.Fs.read_link(path)?))
+        }
+    }
+}
+
+priv fn invoke(script: str, cwd: str, tail: Vec<str>) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["blood", "run", script.clone(), "--"]
+    for arg in tail { args.push(arg.clone()) }
+    let command = std.sys.argv_command(args)
+    command.stdout = .Capture
+    std.sys.in_dir(mut command, cwd)
+    std.sys.run_bytes(command, 1000000)?
+}
+
+priv fn expect(script: str, cwd: str, args: Vec<str>, status: u8, expected: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let before: Map<str, Vec<u8>> = Map.new()
+    let after: Map<str, Vec<u8>> = Map.new()
+    snapshot(cwd, ".", mut before)?
+    let result = invoke(script, cwd, args)?
+    let stdout = result.stdout.to_str()?
+    let stderr = result.stderr.to_str()?
+    if result.status != (.Code { code: status }) || !stderr.contains(expected) {
+        std.sys.Stdio.eprintln("inspect ${std.text.join(args, " ")} expected $status '$expected':\n$stdout$stderr")
+        assert false
+    }
+    if status == 0 {
+        assert stderr.is_empty()
+    } else {
+        assert stdout.is_empty()
+        assert stderr.contains("inspect_slices.blood: ")
+    }
+    snapshot(cwd, ".", mut after)?
+    assert before == after
+    stdout
+}
+
+priv fn reports(script: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let empty = expect(script, root, [], 0, "")?
+    assert empty.contains("\"slice_count\": 0")
+    for mode in ["--routes", "--filter"] { assert (expect(script, root, [mode.clone()], 0, "")?).is_empty() }
+    fixture(root)?
+    manifest(root, "ops/health", HEALTH_JSON)?
+    manifest(root, INVOICES, INVOICE_JSON)?
+    let text = expect(script, root, [], 0, "")?
+    assert text == expect(script, root, [], 0, "")?
+    std.sys.Fs.remove_tree(std.path.join(root, SLICES))?
+    manifest(root, INVOICES, INVOICE_JSON)?
+    manifest(root, "ops/health", HEALTH_JSON)?
+    assert text == expect(script, root, [], 0, "")?
+    let report = std.json.Cursor.new(text)
+    assert report.field("schema")?.as_str()? == "bloodline-slices/1"
+    assert report.field("root")?.as_str()? == root
+    assert report.field("slice_count")?.as_u64()? == 2
+    let records = report.field("slices")?
+    let first = records.index(0)?
+    let second = records.index(1)?
+    assert first.field("slice")?.as_str()? == INVOICES
+    assert second.field("slice")?.as_str()? == "ops/health"
+    assert second.field("namespace")?.as_str()? == "api.ops_health"
+    assert second.field("mount")?.as_str()? == "/ops/health"
+    assert second.field("contracts")?.as_bool()?
+    assert first.field("manifest")?.as_str()? == "$SLICES/$INVOICES.json"
+    assert first.field("files")?.index(0)?.as_str()? == "api/finance_invoices_handler.blood"
+    assert first.field("files")?.index(1)?.as_str()? == "api/finance_invoices_rules.blood"
+    assert first.field("files")?.index(2)?.as_str()? == "api/finance_invoices_tests.blood"
+    assert (first.get_field("namespace")?).is_none()
+    assert (first.get_field("mount")?).is_none()
+    assert (first.get_field("contracts")?).is_none()
+    assert first.field("commands")?.index(0)?.as_str()? == "approve"
+    assert first.field("commands")?.index(1)?.as_str()? == "dispatch"
+    assert first.field("test_filter")?.as_str()? == "finance invoices"
+    let selected = expect(script, root, [INVOICES.clone()], 0, "")?
+    assert std.json.Cursor.new(selected).field("slice_count")?.as_u64()? == 1
+    let output = expect(script, root, ["--routes"], 0, "")?
+    assert output == "${INVOICE_ROUTES}GET /ops/health  (ops/health)\n"
+    assert expect(script, root, ["ops/health", "--routes"], 0, "")? == "GET /ops/health  (ops/health)\n"
+    assert expect(script, root, [INVOICES.clone(), "--filter"], 0, "")? == "finance invoices\n"
+    assert expect(script, root, ["--root", ".", "--filter"], 0, "")? == "finance invoices\nops health\n"
+    assert expect(script, root, ["--filter", "ops/health"], 0, "")? == "ops health\n"
+    assert expect(script, root, ["--help"], 0, "")?.contains("--root DIR")
+    expect(script, root, ["--routes", "--filter"], 2, "not allowed with argument")?
+    expect(script, root, ["--root", "api/ops_health_rules.blood"], 2, "is not a directory")?
+    expect(script, root, ["--root", "gone"], 2, "is not a directory")?
+    expect(script, root, ["finance/orders"], 1, "no manifest declares slice 'finance/orders'")?
+    for bad in ["invoices/extra/deeper/still", "Finance/invoices", "finance//x", "a/x", "", "finance/x y", "."] {
+        expect(script, root, [bad.clone()], 2, "1 to 3 path segments")?
+    }
+    for bad in ["api/invoices", "guard"] {
+        expect(script, root, [bad.clone()], 2, "reserved name")?
+    }
+    let text_only = "api/finance_invoices_handler.blood"
+    std.sys.Fs.write(std.path.join(root, text_only), [255, 0, 254])?
+    assert expect(script, root, [], 0, "")? == text
+    manifest(root, "ops/health", HEALTH_JSON.replace("true", "false"))?
+    let inactive = expect(script, root, ["ops/health"], 0, "")?
+    assert !std.json.Cursor.new(inactive).field("slices")?.index(0)?.field("contracts")?.as_bool()?
+    let minimal = r#"{"slice":"billing","files":[],"commands":[],"routes":[],"test_filter":"billing"}"#
+    manifest(root, "billing", minimal)?
+    manifest(root, "finance/invoices/eu", minimal.replace("billing", "finance/invoices/eu"))?
+    assert expect(script, root, ["--filter"], 0, "")? == "billing\nfinance invoices\nfinance/invoices/eu\nops health\n"
+    manifest(root, "billing", minimal.replace("\"routes\":[]", r#""routes":[{"method":"get","path":"/"},{"method":"OPTIONS","path":"/billing"}]"#))?
+    assert expect(script, root, ["billing", "--routes"], 0, "")? == "GET /  (billing)\nOPTIONS /billing  (billing)\n"
+}
+
+priv fn altered(script: str, root: str, old: str, new: str, error: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    assert INVOICE_JSON.contains(old)
+    manifest(root, INVOICES, INVOICE_JSON.replace(old, new))?
+    let _ = expect(script, root, [], 1, error)?
+}
+
+priv fn rejections(script: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    fixture(root)?
+    for field in ["slice", "files", "commands", "routes", "test_filter"] {
+        altered(script, root, "\"$field\":", "\"replacement\":", "missing $field")?
+    }
+    altered(script, root, r#""slice":"finance/invoices""#,
+        r#""slice":"finance/invoices","owners":["team-a"]"#, "unexpected owners")?
+    manifest(root, INVOICES, "[1, 2]")?
+    expect(script, root, [], 1, "must be a JSON object")?
+    manifest(root, INVOICES, "slice = finance/invoices")?
+    expect(script, root, [], 1, "unreadable manifest")?
+    altered(script, root, r#""slice":"finance/invoices""#, r#""slice":"finance/billing""#, "ambiguous with the slice name")?
+    for bad in ["finance/invoices/eu/x", "Finance/invoices", "finance/Invoices", "finance//x", "a/b", "api/invoices", "guard"] {
+        let message = if bad == "guard" || bad == "api/invoices" { "reserved name" } else { "path segments" }
+        altered(script, root, r#""slice":"finance/invoices""#, "\"slice\":\"$bad\"", message)?
+    }
+    for value in [r#","namespace":"api.invoices""#, r#","mount":"/invoices""#, r#","contracts":"yes""#] {
+        let body = "${INVOICE_JSON[0..INVOICE_JSON.len()-1]}$value}"
+        manifest(root, INVOICES, body)?
+        let error = if value.contains("contracts") { "contracts must be true or false" } else { "disagrees with slice" }
+        expect(script, root, [], 1, error)?
+    }
+    manifest(root, INVOICES, INVOICE_JSON)?
+    manifest(root, "finance/billing", INVOICE_JSON)?
+    expect(script, root, [], 1, "both claim slice 'finance/invoices'")?
+    std.sys.Fs.remove(std.path.join(root, "$SLICES/finance/billing.json"))?
+    manifest(root, "ops/health", HEALTH_JSON.replace("/ops/health\"}", "/finance/invoices\"}"))?
+    expect(script, root, [], 1, "both register GET /finance/invoices")?
+    manifest(root, "ops/health", HEALTH_JSON.replace("\"commands\":[]", "\"commands\":\"blood check\""))?
+    expect(script, root, [INVOICES.clone()], 1, "commands must be a list")?
+    std.sys.Fs.remove(std.path.join(root, "$SLICES/ops/health.json"))?
+    std.sys.Fs.remove(std.path.join(root, "$SLICES/$INVOICES.json"))?
+    for bad in ["finance/inner/deeper/beyond", "Billing/invoices", "finance/Invoices", "finance/x.bak"] {
+        manifest(root, bad, INVOICE_JSON)?
+        expect(script, root, [], 1, "must be .bloodline/slices/")?
+        std.sys.Fs.remove(std.path.join(root, "$SLICES/$bad.json"))?
+    }
+    let source = r#"["api/finance_invoices_tests.blood","api/finance_invoices_handler.blood","api/finance_invoices_rules.blood"]"#
+    for bad in ["api/gone.blood", "api", "/etc/hosts", "../outside.blood", "./api/invoices.blood",
+                "api//invoices.blood", "api/invoices.blood/", "api\\invoices.blood", "api/.hidden.blood", "api/in voices.blood"] {
+        let one: Vec<str> = [bad.clone()]
+        let detail = if bad == "api/gone.blood" || bad == "api" { "not a regular file" } else { "file path" }
+        altered(script, root, source, std.json.encode(one), detail)?
+    }
+    altered(script, root, source, "\"api/finance_invoices_handler.blood\"", "files must be a list")?
+    altered(script, root, source, r#"[{"path":"api/finance_invoices_handler.blood"}]"#, "must be a string")?
+    altered(script, root, source, r#"["api/finance_invoices_handler.blood","api/finance_invoices_handler.blood"]"#, "files repeats a path")?
+    let routes = r#"[{"method":"POST","path":"/finance/invoices/{id}/approve"},{"method":"GET","path":"/finance/invoices"},{"method":"POST","path":"/finance/invoices"}]"#
+    altered(script, root, routes, r#"{"GET":"/x"}"#, "routes must be a list")?
+    for bad in [r#"["GET /x"]"#, r#"[{"method":"GET"}]"#,
+                r#"[{"method":"GET","path":"/x","handler":"index"}]"#, r#"[[{"method":"GET","path":"/x"}]]"#] {
+        altered(script, root, routes, bad, "must be an object with exactly")?
+    }
+    for bad in [r#""FETCH""#, r#""TRACE""#, r#""post ""#, "7", r#""""#, r#""P OST""#] {
+        altered(script, root, routes, "[{\"method\":$bad,\"path\":\"/finance/invoices\"}]", "route method")?
+    }
+    for bad in ["finance/invoices", "//", "/finance//invoices", "/finance/invoices/", "/finance/{Id}",
+                "/finance/{id", "/finance/a b", "/finance/invoices?x=1", "/finance/invoices#top", "", "  "] {
+        altered(script, root, routes, "[{\"method\":\"GET\",\"path\":${std.json.encode(bad)}}]", "route path")?
+    }
+    altered(script, root, routes, r#"[{"method":"GET","path":"/a"},{"method":"get","path":"/a"}]"#,
+            "registers the same method and path twice")?
+    for bad in [r#"["approve\ndispatch"]"#, r#"["  approve"]"#, r#"[""]"#, "[7]", r#"["approve","approve"]"#] {
+        altered(script, root, r#"["approve","dispatch"]"#, bad, "command")?
+    }
+    for bad in [r#""""#, r#""-k""#, r#""  finance  ""#, r#""two\nlines""#, "4", "true",
+                std.json.encode(std.text.join(Vec.filled(129, "x"), ""))] {
+        altered(script, root, r#""finance invoices""#, bad, "test_filter")?
+    }
+    let leaf = std.path.join(root, "$SLICES/$INVOICES.json")
+    std.sys.Fs.remove(leaf)?
+    write(root, "elsewhere.json", INVOICE_JSON)?
+    std.sys.Fs.symlink(std.path.join(root, "elsewhere.json"), leaf)?
+    expect(script, root, [], 1, "a symlinked manifest is not a slice record")?
+    std.sys.Fs.remove_tree(std.path.join(root, SLICES))?
+    write(root, SLICES, "not a directory\n")?
+    let _ = expect(script, root, [], 1, "exists and is not a directory")?
+}
+
+priv fn verify() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let checkout = std.sys.Env.var("BLOODLINE_ROOT") ?? std.sys.Fs.resolve(".")?
+    let script = std.path.join(checkout, "tools/skills/bloodline/scripts/inspect_slices.blood")
+    let tests = std.r#test.TempDir.with_prefix("bloodline-inspect")?
+    defer { tests.close_quiet() }
+    let valid = tests.join("valid")?
+    let invalid = tests.join("invalid")?
+    std.sys.Fs.make_dir_all(valid)?
+    std.sys.Fs.make_dir_all(invalid)?
+    reports(script, valid)?
+    rejections(script, invalid)?
+    std.sys.Stdio.write_out("Verified slice inventory, deterministic output, CLI modes and manifest refusals\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            verify()?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("inspect_slices_test: I/O error at $path")
+              1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("inspect_slices_test: malformed UTF-8")
+              1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("inspect_slices_test: invalid JSON")
+              1 },
+        }
+    }
+}

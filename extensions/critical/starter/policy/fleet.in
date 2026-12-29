@@ -1,0 +1,54 @@
+namespace critical
+
+@derive(Copy)
+priv enum Refusal { Full }
+
+priv fn spend(s: bf_transactions.Scope, key: QuotaKey, window: i64, units: i64, capacity: i64)
+    needs { Window, bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error, Refusal } {
+    if Window.expired() { fail sql.Error.Timeout }
+    let seeded = s.exec(quota_seed(key)?)?
+    if seeded != 0 && seeded != 1 { fail sql.Error.Usage }
+    if Window.expired() { fail sql.Error.Timeout }
+    let locked = s.locked(quota_read(key)?, bf_transactions.Lock.update())?
+    let .Some(row) = s.query_opt<QuotaRow>(move locked)? else { fail sql.Error.NotFound }
+    if row.window_id < 0 || row.window_id > window || row.used < 0 || row.version < 1 { fail sql.Error.Usage }
+    let used = if row.window_id == window { row.used } else { 0 }
+    if used > capacity - units { fail Refusal.Full }
+    if Window.expired() { fail sql.Error.Timeout }
+    if s.exec(quota_update(key, window, used + units, row.version)?)? != 1 { fail sql.Error.Transaction }
+}
+
+priv fn fleet_charge(cmd: Command, write: bool, epoch_ms: i64) -> Decision
+    needs { Window, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    if epoch_ms <= 0 || cmd.subject.is_empty() || Window.expired() { return .Unavailable }
+    let lane: i64 = if write { 0 } else { 1 }
+    let units: i64 = if write { WRITE_UNITS.to_i64() } else { STATUS_UNITS.to_i64() }
+    let cap: i64 = if write { WRITE_CAPACITY.to_i64() } else { STATUS_CAPACITY.to_i64() }
+    let window = epoch_ms / WINDOW_MS.to_i64()
+    debit_fleet(cmd, window, lane, units, cap) ?? .Unavailable
+}
+
+priv fn debit_fleet(cmd: Command, window: i64, lane: i64, units: i64, cap: i64) -> Decision
+    needs { Window, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        spend(s, QuotaKey { tenant: cmd.tenant.clone(), subject: "", lane }, window, units, cap * TENANT_FACTOR.to_i64())?
+        spend(s, QuotaKey { tenant: cmd.tenant.clone(), subject: cmd.subject.clone(), lane }, window, units, cap)?
+        if Window.expired() { fail sql.Error.Timeout }
+        Decision.Applied
+    }) catch {
+        Refusal.Full => .Limited,
+        _ => ?,
+    }
+}
+
+pub fn require_quota() needs { bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        let query = quota_read(QuotaKey { tenant: "startup", subject: "", lane: 0 })?
+        let locked = s.locked(move query, bf_transactions.Lock.update())?
+        let _ = s.query_opt<QuotaRow>(move locked)?
+    })?
+}

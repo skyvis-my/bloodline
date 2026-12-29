@@ -1,0 +1,272 @@
+priv struct TestFailure { message: str }
+
+priv struct Fixture {
+    checkout: str,
+    root: str,
+    compiler: str,
+}
+
+priv const RECORDER: str = r###"#!/bin/sh
+if [ "$1" = run ] && [ "${2-}" = "$BLOODLINE_ROOT/tools/cli.blood" ]; then
+    exec "$REAL_BLOOD" "$@"
+fi
+{
+    printf 'cwd=%s\n' "$(pwd -P)"
+    for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
+    printf 'end\n'
+} >> "$TRACE"
+if [ "$1" = run ] && [ "${2##*/}" = policy.blood ]; then
+    cat
+elif [ -n "$FAKE_OUT" ]; then
+    printf '%s\n' "$FAKE_OUT"
+fi
+exit "$FAKE_RC"
+"###
+
+priv fn require(value: bool, message: str) fails { TestFailure } {
+    if !value { fail TestFailure { message: message.clone() } }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn fixture(scratch: str, source: str, starter: bool) -> Fixture
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { TestFailure, std.sys.IoError, std.Malformed } {
+    let root = if starter { "$scratch/starter" } else { "$scratch/repository" }
+    let checkout = "$root/checkout"
+    let app = if starter { "api" } else { "sample" }
+    let members = if starter { "\"bloodline\", \"api\"" } else { "\"bloodline\", \"examples/sample\", \"examples/plain\"" }
+    let port: u64 = if starter { 18486 } else { 18481 }
+    write("$checkout/workspace.blood", "Workspace { toolchain: \"0.0.25\", members: [$members] }\n")?
+    write("$checkout/package.lock", "Lock { deps: [\nLockedDep {\nname: \"http\"\n}\n] }\n")?
+    let app_dir = if starter { "api" } else { "examples/sample" }
+    for member in ["bloodline", app_dir.clone()] {
+        let package_name = std.path.file_name(member) ?? member.clone()
+        write("$checkout/$member/package.blood", "Package { name: \"$package_name\" }\n")?
+    }
+    write("$checkout/bloodline/main.blood", "namespace bloodline\n")?
+    write("$checkout/$app_dir/main.blood", "namespace $app\npub fn main() { http.serve($port)? }\n")?
+    for name in ["inventory", "contract"] {
+        write("$checkout/$app_dir/$name.blood", "namespace $app\n")?
+    }
+    for name in ["new", "dev", "add", "slice", "inspect_slices", "extensions"] {
+        write("$checkout/tools/skills/bloodline/scripts/$name.blood", "")?
+    }
+    for name in ["policy", "explain", "openapi_diff", "contract_cases", "model", "smoke", "size"] {
+        let folder = if name == "openapi_diff" || name == "contract_cases" { "contracts/" } else { "" }
+        write("$checkout/tools/$folder$name.blood", "")?
+    }
+    if !starter {
+        write("$checkout/examples/plain/package.blood", "Package { name: \"plain\" }\n")?
+        for name in ["bench/build.sh", "bench/run.sh", "bench/report.sh", "tests/verify.sh"] {
+            write("$checkout/$name", "")?
+        }
+        write("$checkout/bench/elysia/node_modules/elysia/package.json", "{}\n")?
+        for name in ["bloodline", "plain", "bloodline-scale", "plain-scale", "allocations", "payload"] {
+            write("$checkout/bin/$name", "")?
+        }
+    }
+    write("$checkout/bloodline-cli", std.sys.Fs.read_text("$source/bloodline-cli")?)?
+    write("$checkout/tools/cli.blood", std.sys.Fs.read_text("$source/tools/cli.blood")?)?
+    for name in ["blood", "bun", "wrk"] {
+        write("$root/bin/$name", RECORDER)?
+    }
+    let mode = std.sys.argv_command(["chmod", "+x", "$checkout/bloodline-cli", "$root/bin/blood", "$root/bin/bun", "$root/bin/wrk"])
+    require(std.sys.Process.run_status(mode)?.status == (.Code { code: 0 }), "make fixtures executable")?
+    let compiler = std.sys.which("blood", .AllowScripts) ?? ""
+    require(!compiler.is_empty(), "Blood compiler required")?
+    Fixture { checkout, root, compiler }
+}
+
+priv fn call(fx: Fixture, cwd: str, args: Vec<str>, want: u8, fake_out: str, fake_rc: u8, bare: bool = false) -> std.sys.Output
+    needs { std.sys.Process } fails { TestFailure, std.sys.IoError } {
+    let path = if bare { "/usr/bin:/bin" } else { "${fx.root}/bin:/usr/bin:/bin" }
+    let argv: Vec<str> = [
+        "/usr/bin/env", "PATH=$path", "REAL_BLOOD=${fx.compiler}", "TRACE=${fx.root}/calls",
+        "FAKE_OUT=$fake_out", "FAKE_RC=$fake_rc", "${fx.checkout}/bloodline-cli",
+    ]
+    for arg in args { argv.push(arg.clone()) }
+    let process = std.sys.argv_command(argv)
+    process.stdout = .Capture
+    std.sys.in_dir(mut process, cwd)
+    let run = std.sys.Process.run_status(process)?
+    require(run.status == (.Code { code: want }),
+            "${std.text.join(args, " ")} expected $want, got ${std.text.show(run.status)}\n${run.stdout}${run.stderr}")?
+    run
+}
+
+priv fn record(fx: Fixture) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${fx.root}/calls") ?? ""
+}
+
+priv fn clear(fx: Fixture) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${fx.root}/calls", "")?
+}
+
+priv fn compiler_and_entry_points(repo: Fixture, starter: Fixture)
+    needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError } {
+    let root = repo.checkout
+    let help = call(repo, repo.root, ["--help"], 0, "", 0)?
+    for verb in ["new", "dev", "add", "doctor", "routes", "test", "openapi", "bench", "inspect", "extensions", "policy", "model", "size"] {
+        require(help.stdout.contains(verb), "missing help for $verb")?
+    }
+    let _ = call(repo, root, [], 2, "", 0)?
+    let _ = call(repo, root, ["routes", "--dev"], 0, "", 0)?
+    require(record(repo) == "cwd=$root\narg=run\narg=--dev\narg=sample.inventory.main\nend\n", "repository inventory target")?
+    clear(repo)?
+    let outside = call(repo, repo.root, ["routes"], 3, "", 0)?
+    require(outside.stderr.contains("No workspace.blood above") && record(repo).is_empty(), "workspace discovery stops outside a workspace")?
+    let new = call(repo, repo.root, ["--dry-run", "new", "../api", "--with", "cache", "--source", root.clone()], 0, "", 0)?
+    require(new.stdout.contains("new.blood -- ../api --with cache --source $root    # in ${repo.root}"), "new uses caller directory and forwards starter options")?
+    require(record(repo).is_empty() && new.stderr.is_empty(), "dry-run new does not invoke child")?
+
+    let nested = "${starter.checkout}/api/deep"
+    std.sys.Fs.make_dir_all(nested)?
+    let _ = call(starter, nested, ["openapi"], 0, "", 0)?
+    let _ = call(starter, nested, ["test", "guard", "route", "--", "--release"], 0, "", 0)?
+    let calls = record(starter)
+    require(calls.starts_with("cwd=${starter.checkout}\narg=run\narg=api.contract.main\nend\n"), "starter contract target")?
+    require(calls.ends_with("cwd=${starter.checkout}\narg=test\narg=-k\narg=guard\narg=-k\narg=route\narg=--release\nend\n"), "test filters and workspace directory")?
+    clear(starter)?
+
+    let plan = call(repo, root, ["--dry-run", "routes"], 0, "", 0)?
+    require(plan.stdout.contains("blood run sample.inventory.main") && plan.stderr.is_empty() && record(repo).is_empty(), "dry-run routes does not invoke child")?
+    let _ = call(repo, root, ["test", "--", "x; touch pwn", "$(touch pwn2)", "a b", "*", "ñé\"\\", "-k=--help"], 7, "", 7)?
+    let expected = "cwd=$root\narg=test\narg=x; touch pwn\narg=$(touch pwn2)\narg=a b\narg=*\narg=ñé\"\\\narg=-k=--help\nend\n"
+    require(record(repo) == expected, "forwarded arguments reach the child byte-for-byte")?
+    require(!(std.sys.Fs.exists("$root/pwn")?) && !(std.sys.Fs.exists("$root/pwn2")?), "shell syntax was not executed")?
+    clear(repo)?
+}
+
+priv fn scaffolding(repo: Fixture) needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError } {
+    let root = repo.checkout
+    let scripts = "$root/tools/skills/bloodline/scripts"
+    let _ = call(repo, root, ["add", "feature", "notes", "--root", root.clone()], 0, "", 0)?
+    require(record(repo).contains("arg=$scripts/add.blood\narg=--\narg=--root\narg=$root\narg=feature\narg=notes"), "feature helper gets options before its subcommand")?
+    let _ = call(repo, root, ["add", "command", "finance/invoices", "approve"], 0, "", 0)?
+    require(record(repo).contains("arg=$scripts/slice.blood\narg=--\narg=--root\narg=$root\narg=command\narg=finance/invoices\narg=approve"), "slice helper gets the workspace and command")?
+    let _ = call(repo, root, ["routes", "finance/invoices", "--", "--json"], 0, "", 0)?
+    require(record(repo).contains("arg=$scripts/inspect_slices.blood\narg=--\narg=--root\narg=$root\narg=--json\narg=finance/invoices\narg=--routes"), "routes delegates to the slice inspector")?
+    let _ = call(repo, root, ["dev", "api", "--once"], 0, "", 0)?
+    require(record(repo).contains("arg=$scripts/dev.blood\narg=--\narg=api\narg=--once"), "dev passes through options")?
+    clear(repo)?
+
+    let filter = call(repo, root, ["--dry-run", "test", "finance/invoices"], 0, "{\"test_filter\":[\"approve invoice\"]}", 0)?
+    require(filter.stdout.contains("inspect_slices.blood") && filter.stdout.contains("test -k 'approve invoice'"), "test slice uses the inspector's JSON filter")?
+    require(!record(repo).contains("arg=test\n"), "dry-run test slice only invokes inspector")?
+    let failure = call(repo, root, ["test", "finance/invoices"], 3, "read error", 4)?
+    require(failure.stderr.contains("failed for `bloodline-cli test`: read error"), "slice inspector errors are reported")?
+    let empty = call(repo, root, ["test", "finance/invoices"], 3, "{}", 0)?
+    require(empty.stderr.contains("no test substring"), "empty JSON filter stops test")?
+    clear(repo)?
+
+    for args in [["add", "slice", "finance"], ["routes", "../invoices", ""], ["test", "finance/invoices", "extra"]] {
+        let terms: Vec<str> = []
+        for term in args { if !term.is_empty() { terms.push(term.clone()) } }
+        let invalid = call(repo, root, terms, 2, "", 0)?
+        require(invalid.stderr.contains("finance/invoices"), "invalid slice usage lists example")?
+    }
+    std.sys.Fs.remove("$scripts/dev.blood")?
+    let absent = call(repo, root, ["dev"], 3, "", 0)?
+    require(absent.stderr.contains("dev.blood is not present yet") && record(repo).is_empty(), "missing helper stops before execution")?
+    write("$scripts/dev.blood", "")?
+    std.sys.Fs.remove("$root/examples/sample/inventory.blood")?
+    let inventory = call(repo, root, ["routes"], 3, "", 0)?
+    require(inventory.stderr.contains("examples/sample/inventory.blood is missing") && record(repo).is_empty(), "missing inventory stops before execution")?
+    write("$root/examples/sample/inventory.blood", "")?
+}
+
+priv fn diagnostics_and_bench(repo: Fixture, starter: Fixture)
+    needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError } {
+    let root = repo.checkout
+    let result = call(repo, root, ["policy", "check"], 0, "{\"openapi\":\"3.1.0\"}", 0)?
+    require(result.stdout == "{\"openapi\":\"3.1.0\"}\n", "policy received the contract on stdin")?
+    require(record(repo).contains("arg=run\narg=sample.contract.main\n") &&
+            record(repo).contains("arg=$root/tools/policy.blood\narg=--\narg=--allowlist\narg=$root/tests/public-allowlist.txt"), "policy exporter and allowlist")?
+    clear(repo)?
+    let inspect = call(repo, root, ["inspect", "get", "/users/42", "--dry-run"], 0, "", 0)?
+    require(inspect.stdout.contains("explain.blood -- - GET /users/42"), "inspect HTTP method is normalized")?
+    let named = call(repo, root, ["inspect", "users.show", "--dry-run"], 0, "", 0)?
+    require(named.stdout.contains("--name=users.show"), "named inspection uses the operation id")?
+    let made = call(starter, starter.checkout, ["make", "input", "CreateInvoice"], 0, "", 0)?
+    require(made.stdout.contains("/api/input_createinvoice.blood"), "scaffold belongs in the application package")?
+    let _ = call(starter, starter.checkout, ["make", "input", "CreateInvoice"], 2, "", 0)?
+    let _ = call(starter, starter.checkout, ["make", "policy", "../Other"], 2, "", 0)?
+    let cases = call(repo, root, ["test", "--contracts", "--dry-run"], 0, "", 0)?
+    require(cases.stdout.contains("blood test -k contract") && cases.stdout.contains("contract_cases.blood -- -"), "contract test plan includes native check and offline cases")?
+    let _ = call(repo, root, ["openapi", "diff"], 2, "", 0)?
+    let _ = call(repo, root, ["test", "--contracts", "extra"], 2, "", 0)?
+    let stacked = call(repo, root, ["--dry-run", "bench", "--build", "--summary", "--scale", "--out", "bench/local/manual"], 0, "", 0)?
+    require(stacked.stdout.contains("bench/build.sh") && stacked.stdout.contains("bench/run.sh bench/local/manual --scale") &&
+            stacked.stdout.contains("bench/report.sh experiments bench/local/manual"), "benchmark plans build, run, and summary")?
+    let automatic = call(repo, root, ["--dry-run", "bench", "--check"], 0, "", 0)?
+    require(automatic.stdout.contains("run.sh bench/local/") && automatic.stdout.contains(" --check"), "default benchmark output uses a new directory")?
+    let invalid = call(repo, root, ["--dry-run", "bench", "--scale", "--payload"], 2, "", 0)?
+    require(invalid.stderr.contains("one experiment"), "benchmark lane conflict")?
+    let summary = call(repo, root, ["--dry-run", "bench", "--summary", "--check"], 2, "", 0)?
+    require(summary.stderr.contains("--summary needs a load run"), "benchmark summary requires timings")?
+    let generated = call(starter, starter.checkout, ["bench"], 3, "", 0)?
+    require(generated.stderr.contains("generated workspace"), "load harness only runs in checkout")?
+    let smoke = call(starter, starter.checkout, ["--dry-run", "bench", "--smoke"], 0, "", 0)?
+    require(smoke.stdout.contains("smoke.blood -- --entry api.main --port 18486 --path /health"), "starter smoke target")?
+    std.sys.Fs.remove("$root/bin/bloodline")?
+    let blocked = call(repo, root, ["bench"], 3, "", 0)?
+    require(blocked.stderr.contains("bin/bloodline is not built") && record(repo).is_empty(), "benchmark fixture preflight stops before running")?
+    std.sys.Fs.make_dir_all("$root/bench/local/used")?
+    let existing = call(repo, root, ["bench", "--out", "bench/local/used"], 3, "", 0)?
+    require(existing.stderr.contains("already exists"), "benchmark never reuses a results directory")?
+}
+
+priv fn doctor_checks(repo: Fixture, starter: Fixture)
+    needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError } {
+    let root = repo.checkout
+    let version = "blood 0.0.25 (store vintage #fake)"
+    let check = call(repo, root, ["doctor"], 0, version, 0)?
+    require(check.stdout.contains("repository · sample") && check.stdout.contains("0 fail"), "doctor repository checks")?
+    let starter_check = call(starter, starter.checkout, ["doctor"], 0, version, 0)?
+    require(starter_check.stdout.contains("starter · api") && starter_check.stdout.contains("18486"), "doctor starter checks")?
+    clear(repo)?
+    let _ = call(repo, root, ["doctor", "--full"], 0, version, 0)?
+    require(record(repo).ends_with("arg=check\nend\ncwd=$root\narg=lint\nend\n"), "doctor --full runs check and lint")?
+    clear(repo)?
+    let dry = call(repo, root, ["doctor", "--full", "--dry-run"], 0, version, 0)?
+    require(dry.stdout.contains("blood check") && dry.stdout.contains("blood lint") &&
+            !record(repo).contains("arg=check\n") && !record(repo).contains("arg=lint\n"), "dry doctor skips check and lint")?
+    let failed = call(repo, root, ["doctor", "--full"], 1, "error", 4)?
+    require(failed.stdout.contains("FAIL  blood check") && failed.stdout.contains("FAIL  blood lint"), "doctor surfaces both compiler failures")?
+    let no_compiler = call(repo, root, ["doctor"], 1, "", 0, true)?
+    require(no_compiler.stdout.contains("FAIL  blood") && no_compiler.stdout.contains("Install Blood"), "doctor explains the missing compiler")?
+    std.sys.Fs.remove("$root/examples/plain/package.blood")?
+    std.sys.Fs.remove("$root/package.lock")?
+    let absent = call(repo, root, ["doctor"], 1, version, 0)?
+    require(absent.stdout.contains("FAIL  members") && absent.stdout.contains("FAIL  dependencies"), "doctor reports missing members and lockfile")?
+    let _ = call(repo, root, ["doctor", "now"], 2, "", 0)?
+}
+
+priv fn verify(root: str, source: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { TestFailure, std.sys.IoError, std.Malformed } {
+    let repo = fixture(root, source, false)?
+    let starter = fixture(root, source, true)?
+    compiler_and_entry_points(repo, starter)?
+    scaffolding(repo)?
+    diagnostics_and_bench(repo, starter)?
+    doctor_checks(repo, starter)?
+    std.sys.Stdio.write_out("CLI launcher, workspace discovery, forwarding, diagnostics, benchmark checks, and doctor passed.\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let source = std.sys.Env.var("BLOODLINE_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+        let scratch = std.r#test.TempDir.with_prefix("bloodline-cli-test-") catch { std.sys.IoError { .. } => return 1 }
+        defer { std.r#test.TempDir.close_quiet(move scratch) }
+        verify(scratch.path(), source) catch {
+            TestFailure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in fixture"); return 1 },
+        }
+        0
+    }
+}

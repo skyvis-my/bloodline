@@ -1,0 +1,123 @@
+namespace bloodline
+
+pub const MAX_POOL_WORKERS: u64 = 63
+
+priv const MAX_LISTED_CPUS: u64 = 4096
+priv const MAX_GROUP_DIRS: u64 = 16
+priv const DEFAULT_PERIOD_US: u64 = 100_000
+priv const FALLBACK_WORKERS: u64 = 4
+
+priv fn cpu_list_count(list: str) -> u64 {
+    let total: u64 = 0
+    for entry in list.split(",") {
+        let token = entry.trim()
+        if token.is_empty() { continue }
+        let bits = token.split("-")
+        if bits.len() > 2 { return 0 }
+        let low = std.num.parse_i64(bits[0].trim()) ?? return 0
+        let high = std.num.parse_i64(bits[bits.len() - 1].trim()) ?? return 0
+        if low < 0 || high < low || (high - low).to_u64() >= MAX_LISTED_CPUS { return 0 }
+        total += (high - low).to_u64() + 1
+        if total > MAX_LISTED_CPUS { return 0 }
+    }
+    total
+}
+
+priv fn quota_cores(quota_us: u64, period_us: u64) -> u64 {
+    if quota_us == 0 || period_us == 0 { return 0 }
+    std.num.max(1, quota_us / period_us)
+}
+
+priv fn v1_quota_us(text: str) -> u64 {
+    let quota = std.num.parse_i64(text.trim()) ?? return 0
+    if quota <= 0 { return 0 }
+    quota.to_u64()
+}
+
+priv fn cpus_allowed(status: str) -> u64 {
+    let head = "Cpus_allowed_list:"
+    for line in status.split("\n") {
+        if !line.starts_with(head) { continue }
+        return cpu_list_count(line[head.len()..line.len()])
+    }
+    0
+}
+
+priv fn dir_cpus(dir: str) -> u64 needs { std.sys.Fs } {
+    let (quota, period) = std.sys.parse_cgroup_cpu_max(accounting("$dir/cpu.max"))
+    let found = narrower(.None, quota_cores(quota, period))
+    let quota_us = v1_quota_us(accounting("$dir/cpu.cfs_quota_us"))
+    let stated = std.num.parse_u64(accounting("$dir/cpu.cfs_period_us").trim()) ?? DEFAULT_PERIOD_US
+    let period_us = if stated == 0 { DEFAULT_PERIOD_US } else { stated }
+    found = narrower(found, quota_cores(quota_us, period_us))
+    found = narrower(found, cpu_list_count(accounting("$dir/cpuset.cpus.effective")))
+    found = narrower(found, cpu_list_count(accounting("$dir/cpuset.cpus")))
+    found ?? 0
+}
+
+priv fn group_mount(line: str) -> str {
+    let fields = line.split(":")
+    if fields.len() < 3 { return "" }
+    let base = "/sys/fs/cgroup"
+    if fields[0] == "0" && fields[1].is_empty() { return base }
+    for controller in fields[1].split(",") {
+        if controller == "cpu" { return "$base/cpu" }
+        if controller == "cpuset" { return "$base/cpuset" }
+    }
+    ""
+}
+
+priv fn group_member(line: str) -> str {
+    let fields = line.split(":")
+    if fields.len() < 3 { return "" }
+    let path = line[fields[0].len() + fields[1].len() + 2..line.len()]
+    if !path.starts_with("/") || path.len() > 4096 { return "" }
+    path
+}
+
+priv fn group_dirs(members: str) -> Vec<str> {
+    let base = "/sys/fs/cgroup"
+    let dirs: Vec<str> = [base, "$base/cpu", "$base/cpuset"]
+    for line in members.split("\n") {
+        let mount = group_mount(line)
+        if mount.is_empty() { continue }
+        let path = group_member(line).clone()
+        if path.is_empty() { continue }
+        let dir = mount.clone()
+        for part in path.split("/") {
+            if part.is_empty() { continue }
+            if part == "." || part == ".." { break }
+            if dirs.len() >= MAX_GROUP_DIRS { break }
+            dir = "$dir/$part"
+            dirs.push(dir.clone())
+        }
+    }
+    dirs
+}
+
+priv fn narrower(current: Option<u64>, added: u64) -> Option<u64> {
+    if added == 0 { return current }
+    match current {
+        .Some(n) => .Some(std.num.min(n, added)),
+        .None => .Some(added),
+    }
+}
+
+pub fn detected_cpus() -> Option<u64> needs { std.sys.Fs } {
+    let found: Option<u64> = .None
+    for dir in group_dirs(accounting("/proc/self/cgroup")) {
+        found = narrower(found, dir_cpus(dir))
+    }
+    found = narrower(found, cpus_allowed(accounting("/proc/self/status")))
+    narrower(found, cpu_list_count(accounting("/sys/devices/system/cpu/online")))
+}
+
+pub fn recommended_workers(ceiling: u64) -> u64 needs { std.sys.Fs } {
+    workers_for(ceiling, detected_cpus(), FALLBACK_WORKERS)
+}
+
+priv fn workers_for(ceiling: u64, detected: Option<u64>, fallback: u64) -> u64 {
+    let usable = detected ?? fallback
+    if ceiling > 0 { usable = std.num.min(usable, ceiling) }
+    std.num.max(1, std.num.min(usable, MAX_POOL_WORKERS))
+}

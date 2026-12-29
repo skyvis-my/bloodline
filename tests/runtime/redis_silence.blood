@@ -1,0 +1,194 @@
+priv const PHASE_TIMEOUT_NS: u64 = 5000000000
+priv const POLL_NS: u64 = 2000000
+priv const SUBSCRIBER: u64 = 1
+priv const SUBSCRIBER_REPLY: u64 = 2 + SUBSCRIBER * 2
+
+priv linear struct Relay {
+    client: std.os.Fd,
+    upstream: std.os.Fd,
+}
+
+priv fn require(ok: bool, message: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(std.sys.IoKind.Invalid, message) }
+}
+
+priv fn listen_to(mut poller: std.sys.Poller, fd: std.os.Fd, token: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn accept_relay(listener: std.os.Fd, redis_port: u16, mut poller: std.sys.Poller, mut relays: Vec<Relay>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move client)
+    require(relays.len_linear() < 2, "Redis worker opened an unexpected third connection")?
+    let upstream = std.sys.Net.connect(std.sys.SocketAddr.localhost(redis_port),
+        .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move upstream)
+    let token = 1 + relays.len_linear() * 2
+    listen_to(mut poller, client, token)?
+    listen_to(mut poller, upstream, token + 1)?
+    relays.push_linear(Relay { client: move client, upstream: move upstream })
+}
+
+priv fn forward(source: std.os.Fd, target: std.os.Fd, mut poller: std.sys.Poller, mut bytes: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    bytes.clear()
+    if std.sys.Net.recv_upto(source, mut bytes, 65536)? == 0 {
+        std.sys.Poll.deregister_fd(mut poller, source.borrow())?
+        std.sys.Net.shutdown_write(target) ?? ()
+        return
+    }
+    std.sys.Net.send(target, bytes.view_of())?
+}
+
+priv linear struct Proxy {
+    listener: std.os.Fd,
+    poller: std.sys.Poller,
+    relays: Vec<Relay>,
+    events: Vec<std.sys.PollEvent>,
+    bytes: std.bytes.Bytes,
+    redis_port: u16,
+}
+
+priv fn pump(mut proxy: Proxy) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut proxy.poller, mut proxy.events, .Some(POLL_NS))?
+    for event in proxy.events {
+        let token = event.token.raw
+        if token == 0 {
+            accept_relay(proxy.listener, proxy.redis_port, mut proxy.poller, mut proxy.relays)?
+        } else {
+            let relay = proxy.relays.view_linear()[(token - 1) / 2]
+            if token % 2 == 1 {
+                forward(relay.client, relay.upstream, mut proxy.poller, mut proxy.bytes)?
+            } else {
+                forward(relay.upstream, relay.client, mut proxy.poller, mut proxy.bytes)?
+            }
+        }
+    }
+}
+
+priv fn wait_line(mut proxy: Proxy, mut child: std.sys.IoChild, mut stderr: std.bytes.Bytes, offset: u64, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + PHASE_TIMEOUT_NS
+    while std.sys.Clock.now() < deadline {
+        pump(mut proxy)?
+        let read = child.read_stderr_within(mut stderr, 0) catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .TimedOut { continue }
+                fail std.sys.IoError { kind, path: path.clone() }
+            },
+        }
+        let text = stderr.to_str()?
+        let newline = text.find_from("\n", offset) ?? text.len()
+        if newline < text.len() {
+            require(text[offset..newline] == expected, "Redis worker did not report $expected")?
+            require(proxy.relays.len_linear() == 2, "Redis worker did not open two connections")?
+            return
+        }
+        require(read != 0, "Redis worker exited before reporting $expected")?
+    }
+    fail std.sys.io(std.sys.IoKind.TimedOut, "Redis worker did not report $expected")
+}
+
+priv fn redis_one(args: Vec<str>)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.timeout_ns = PHASE_TIMEOUT_NS
+    let result = std.sys.Process.run_status(cmd)?
+    require(result.status == .Code { code: 0 } && result.stdout.trim() == "1",
+        "Redis mutation did not affect exactly one target: ${result.stdout} ${result.stderr}")?
+}
+
+priv fn verify(mut proxy: Proxy, mut child: std.sys.IoChild, mut stderr: std.bytes.Bytes, port: str, folder: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    wait_line(mut proxy, mut child, mut stderr, 0, "ready")?
+    let feed = proxy.relays.view_linear()[SUBSCRIBER].upstream.borrow()
+    std.sys.Poll.deregister_fd(mut proxy.poller, feed)?
+    redis_one(["redis-cli", "-p", port.clone(), "del", "bl:4:test:d:silent"])?
+    redis_one(["redis-cli", "-p", port.clone(), "publish", "bl:0:bl:4:test:events",
+        "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbbksilent"])?
+    std.sys.write_text(std.path.join(folder, "deleted"), "")?
+    wait_line(mut proxy, mut child, mut stderr, "ready\n".len(), "validated")?
+    listen_to(mut proxy.poller, proxy.relays.view_linear()[SUBSCRIBER].upstream, SUBSCRIBER_REPLY)?
+
+    let deadline = std.sys.Clock.now() + PHASE_TIMEOUT_NS
+    while std.sys.Clock.now() < deadline {
+        if child.try_wait()? is .Some(status) {
+            require(status == .Code { code: 0 }, "Redis worker failed after resuming the subscriber")?
+            return
+        }
+        pump(mut proxy)?
+    }
+    fail std.sys.io(std.sys.IoKind.TimedOut, "Redis worker did not finish after resuming the subscriber")
+}
+
+priv fn close_proxy(move proxy: Proxy) needs { std.sys.Poll, std.sys.Net } {
+    let Proxy { listener, poller, relays, events: _, bytes: _, redis_port: _ } = move proxy
+    std.sys.Poll.close(mut poller) ?? ()
+    relays.drain_with { move relay =>
+        let Relay { client, upstream } = move relay
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move upstream)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn open_proxy(redis_port: u16) -> Proxy needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    listen_to(mut poller, listener, 0)?
+    Proxy { listener: move listener, poller: move poller, relays: Vec.new_linear(),
+        events: [], bytes: std.bytes.Bytes.new(), redis_port }
+}
+
+priv fn run()
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    require(args.len() == 3, "usage: redis_silence WORKER PORT FOLDER")?
+    let redis_port = std.num.parse_u64(args[1])?
+    require(redis_port > 0 && redis_port <= 65535, "invalid Redis port")?
+    std.sys.Process.ignore_sigpipe()
+    let proxy = open_proxy(redis_port.to_u16())?
+    defer close_proxy(move proxy)
+    let socket = std.sys.Net.local_port(proxy.listener)?
+    let command = std.sys.argv_command([args[0].clone(), "redis://127.0.0.1:$socket/0", "silence", args[2].clone()])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Capture, own_group: false, reset_sigpipe: false,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let stderr = std.bytes.Bytes.new()
+    errdefer {
+        let _ = child.read_stderr_within(mut stderr, POLL_NS) ?? 0
+        if !stderr.is_empty() {
+            std.sys.Stdio.eprintln(stderr.to_str() ?? "Could not decode Redis worker stderr")
+        }
+    }
+    verify(mut proxy, mut child, mut stderr, args[1], args[2])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run() catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Malformed Redis port or worker output")
+                return 1
+            },
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("Redis port is out of range")
+                return 1
+            },
+        }
+        0
+    }
+}

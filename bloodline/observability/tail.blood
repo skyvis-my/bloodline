@@ -1,0 +1,240 @@
+namespace bloodline
+
+
+@derive(Copy)
+pub struct TailOptions {
+    pub max_ns: u64 = 60_000_000_000,
+    pub precision_bits: u64 = 7,
+}
+
+priv const TAIL_MIN_CEILING: u64 = 64
+priv const TAIL_MAX_CEILING: u64 = 3_600_000_000_000
+priv const TAIL_MIN_BITS: u64 = 1
+priv const TAIL_MAX_BITS: u64 = 12
+priv const TAIL_MAX_CELLS: u64 = 65_536
+
+priv const TAIL_P50: u64 = 500
+priv const TAIL_P90: u64 = 900
+priv const TAIL_P99: u64 = 990
+priv const TAIL_P999: u64 = 999
+
+priv const TAIL_PERMILLE: u64 = 1000
+
+priv const TAIL_FIXED: u64 = 4
+priv const TAIL_WINDOW: u64 = 0
+priv const TAIL_SUM: u64 = 1
+priv const TAIL_PEAK: u64 = 2
+priv const TAIL_OVER: u64 = 3
+
+@derive(Copy)
+priv struct TailGrid {
+    bits: u64,
+    span: u64,
+    head: u64,
+    max_ns: u64,
+    cells: u64,
+}
+
+priv fn tail_floor_log2(ns: u64) -> u64 { 63 - std.u64.leading_zeros(ns) }
+
+priv fn tail_octaves(ceiling: u64, bits: u64) -> u64 {
+    let top = tail_floor_log2(ceiling)
+    if top > bits { top - bits } else { 0 }
+}
+
+priv fn tail_cells_for(ceiling: u64, bits: u64) -> u64 {
+    let head: u64 = 1 << (bits + 1)
+    let span: u64 = 1 << bits
+    head + tail_octaves(ceiling, bits) * span
+}
+
+priv fn tail_grid(opts: TailOptions) -> TailGrid {
+    let ceiling = std.num.clamp(opts.max_ns, TAIL_MIN_CEILING, TAIL_MAX_CEILING)
+    let bits = tail_fit_bits(std.num.clamp(opts.precision_bits, TAIL_MIN_BITS, TAIL_MAX_BITS), ceiling)
+    TailGrid { bits, span: 1 << bits, head: 1 << (bits + 1), max_ns: ceiling, cells: tail_cells_for(ceiling, bits) }
+}
+
+priv fn tail_fit_bits(want: u64, ceiling: u64) -> u64 {
+    let bits = want
+    loop {
+        if bits == TAIL_MIN_BITS { break }
+        if tail_cells_for(ceiling, bits) <= TAIL_MAX_CELLS { break }
+        bits -= 1
+    }
+    bits
+}
+
+pub struct Tail {
+    priv grid: TailGrid,
+    priv cells: Vec<std.sync.Atomic<u64>>,
+    priv fixed: Vec<std.sync.Atomic<u64>>,
+}
+
+pub fn Tail.new(opts: TailOptions) -> Tail {
+    let grid = tail_grid(opts)
+    let cells: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(grid.cells)
+    for _ in 0..grid.cells { cells.push(std.sync.Atomic.new<u64>(0)) }
+    let fixed: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(TAIL_FIXED)
+    for _ in 0..TAIL_FIXED { fixed.push(std.sync.Atomic.new<u64>(0)) }
+    Tail { grid, cells, fixed }
+}
+
+pub fn tail(opts: TailOptions = TailOptions {}) -> Tail { Tail.new(opts) }
+
+priv fn tail_index(g: TailGrid, ns: u64) -> u64 {
+    if ns < g.head { return ns }
+    let shift = tail_floor_log2(ns) - g.bits
+    let octave = shift - 1
+    let sub = (ns >> shift) - g.span
+    let last = g.cells - 1
+    let at = g.head + octave * g.span + sub
+    std.num.min(at, last)
+}
+
+priv fn tail_high(g: TailGrid, at: u64) -> u64 {
+    if at < g.head { return at }
+    let band = at - g.head
+    let shift = band / g.span + 1
+    let sub = band % g.span
+    let top = ((g.span + sub + 1) << shift) - 1
+    std.num.min(top, g.max_ns)
+}
+
+priv fn tail_rank(total: u64, permille: u64) -> u64 {
+    if permille >= TAIL_PERMILLE { return total }
+    let whole = (total / TAIL_PERMILLE) * permille
+    whole + ((total % TAIL_PERMILLE) * permille + TAIL_PERMILLE - 1) / TAIL_PERMILLE
+}
+
+priv fn tail_cut(g: TailGrid, cells: [std.sync.Atomic<u64>], total: u64, permille: u64) -> u64 {
+    if total == 0 { return 0 }
+    let want = tail_rank(total, std.num.clamp(permille, 1, TAIL_PERMILLE))
+    let seen: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= cells.len() { break }
+        seen += cells[i].load(.Acquire)
+        if seen >= want { return tail_high(g, i) }
+        continue (i + 1)
+    }
+    g.max_ns
+}
+
+priv fn tail_raise(cell: std.sync.Atomic<u64>, ns: u64) {
+    loop {
+        let seen = cell.load(.Relaxed)
+        if seen >= ns { return }
+        let (_, won) = cell.compare_exchange(seen, ns, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+priv fn tail_accumulate(cell: std.sync.Atomic<u64>, ns: u64) {
+    loop {
+        let seen = cell.load(.Relaxed)
+        let next = std.u64.saturating_add(seen, ns)
+        if next == seen { return }
+        let (_, won) = cell.compare_exchange(seen, next, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+pub fn Tail.record(tail: Tail, ns: u64) {
+    let at = tail_index(tail.grid, std.num.min(ns, tail.grid.max_ns))
+    let _ = tail.cells[at].fetch_add(1, .Relaxed)
+    tail_accumulate(tail.fixed[TAIL_SUM], ns)
+    tail_raise(tail.fixed[TAIL_PEAK], ns)
+    if ns > tail.grid.max_ns { let _ = tail.fixed[TAIL_OVER].fetch_add(1, .Relaxed) }
+    let _ = tail.fixed[TAIL_WINDOW].fetch_add(1, .Release)
+}
+
+pub fn Tail.count(tail: Tail) -> u64 { tail.fixed[TAIL_WINDOW].load(.Acquire) }
+
+pub fn Tail.percentile(tail: Tail, permille: u64) -> u64 {
+    tail_cut(tail.grid, tail.cells.view_of(), tail.count(), permille)
+}
+
+pub fn Tail.p99(tail: Tail) -> u64 { Tail.percentile(tail, TAIL_P99) }
+
+pub fn Tail.p999(tail: Tail) -> u64 { Tail.percentile(tail, TAIL_P999) }
+
+pub fn Tail.mean_ns(tail: Tail) -> u64 {
+    let total = tail.count()
+    if total == 0 { return 0 }
+    tail.fixed[TAIL_SUM].load(.Relaxed) / total
+}
+
+pub fn Tail.max_ns(tail: Tail) -> u64 { tail.fixed[TAIL_PEAK].load(.Acquire) }
+
+pub fn Tail.clamped(tail: Tail) -> u64 { tail.fixed[TAIL_OVER].load(.Relaxed) }
+
+@derive(std.Json)
+pub struct Tail.Report {
+    pub observations: u64,
+    pub p50_ns: u64,
+    pub p90_ns: u64,
+    pub p99_ns: u64,
+    pub p999_ns: u64,
+    pub mean_ns: u64,
+    pub max_ns: u64,
+    pub clamped: u64,
+    pub ceiling_ns: u64,
+    pub cells: u64,
+    pub error_permille: u64,
+    pub stable: bool,
+}
+
+pub fn Tail.report(tail: Tail) -> Tail.Report {
+    let cells = tail.cells.view_of()
+    let total = tail.count()
+    let mean = if total == 0 { 0 } else { tail.fixed[TAIL_SUM].load(.Relaxed) / total }
+    let p50 = tail_cut(tail.grid, cells, total, TAIL_P50)
+    let p90 = tail_cut(tail.grid, cells, total, TAIL_P90)
+    let p99 = tail_cut(tail.grid, cells, total, TAIL_P99)
+    let p999 = tail_cut(tail.grid, cells, total, TAIL_P999)
+    let g = tail.grid
+    Tail.Report { observations: total, p50_ns: p50, p90_ns: p90, p99_ns: p99, p999_ns: p999,
+        mean_ns: mean, max_ns: tail.max_ns(), clamped: tail.clamped(), ceiling_ns: g.max_ns,
+        cells: g.cells, error_permille: (1_000 + g.span - 1) / g.span, stable: total == tail.count() }
+}
+
+pub fn Tail.summary(tail: Tail) -> str {
+    let read = tail.report()
+    let line = "observations=${read.observations}"
+    line.push(" p50_ms=${tail_millis(read.p50_ns)}")
+    line.push(" p90_ms=${tail_millis(read.p90_ns)}")
+    line.push(" p99_ms=${tail_millis(read.p99_ns)}")
+    line.push(" p999_ms=${tail_millis(read.p999_ns)}")
+    line.push(" max_ms=${tail_millis(read.max_ns)}")
+    if read.clamped > 0 { line.push(" clamped=${read.clamped}") }
+    line.push(" error=${read.error_permille}permille stable=${read.stable}\n")
+    move line
+}
+
+priv fn tail_millis(ns: u64) -> str {
+    let text = ""
+    std.text.push_u64(mut text, ns / 1_000_000)
+    text.push(".")
+    let frac = (ns % 1_000_000) / 1_000
+    if frac < 10 { text.push("00") } else if frac < 100 { text.push("0") }
+    std.text.push_u64(mut text, frac)
+    move text
+}
+
+pub fn Tail.reset(tail: Tail) {
+    for at in 0..tail.cells.len() { tail.cells[at].store(0, .Relaxed) }
+    tail.fixed[TAIL_WINDOW].store(0, .Relaxed)
+    tail.fixed[TAIL_SUM].store(0, .Relaxed)
+    tail.fixed[TAIL_PEAK].store(0, .Relaxed)
+    tail.fixed[TAIL_OVER].store(0, .Relaxed)
+}
+
+pub layer Tailed(tail: Tail): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        let elapsed = std.sys.Clock.now()
+        tail.record(if elapsed >= start { elapsed - start } else { 0 })
+        move res
+    }
+}

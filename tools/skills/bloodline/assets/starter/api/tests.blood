@@ -1,0 +1,151 @@
+namespace api
+
+priv fn fixture(req: http.Request) -> Result<projects.Member, bloodline.Fault> {
+    .Ok(projects.Member { project_id: 7 })
+}
+
+test "only the health endpoint is public" {
+    provide { bloodline.Unconfigured, Live(site(deny)) } {
+        assert http.call_req(http.TestReq.get("/health")).body_text()? == "ready"
+        assert http.call_req(http.TestReq.get("/openapi.json")).status == 404
+        let denied = http.call_req(http.TestReq.post("/projects/7/preview").body_json("{}"))
+        assert denied.status == 403
+        assert denied.header("Cache-Control") == .Some("no-store")
+        assert denied.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "resource authorization precedes JSON validation" {
+    provide { bloodline.Unconfigured, Live(site(fixture)) } {
+        assert http.call_req(http.TestReq.post("/projects/8/preview").body_json("{}")).status == 403
+        assert http.call_req(http.TestReq.post("/projects/7/preview").body_json(r#"{"name":" "}"#)).status == 422
+        let data = r#"{"name":"Example"}"#
+        let ok = http.call_req(http.TestReq.post("/projects/7/preview").body_json(data))
+        assert ok.status == 200
+        assert ok.body_text()? == data
+        assert ok.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "the draft rejects extra properties and keeps the response schema closed" {
+    provide { bloodline.Unconfigured, Live(site(fixture)) } {
+        let input = r#"{"name":"Example","extra":true}"#
+        let res = http.call_req(http.TestReq.post("/projects/7/preview").body_json(input))
+        assert res.status == 422
+    }
+    let doc = std.json.Doc.parse(application().openapi())?
+    let op = doc.root().get("paths").get()?.get("/projects/{id}/preview").get()?.get("post").get()?
+    let reply = op.get("responses").get()?.get("2XX").get()?.get("content").get()?
+    let schema = reply.get("application/json").get()?.get("schema").get()?
+    assert schema.get("additionalProperties").get()?.as_bool() is .Some(false)
+}
+
+priv fn contract_member(req: http.Request) -> Result<projects.Member, bloodline.Fault> {
+    if req.pattern.ends_with("/{item}") { return fixture(req) }
+    .Ok(projects.Member { project_id: 1 })
+}
+
+priv fn property(row: std.json.Value, key: str) -> std.json.Value { row.get(key) ?? .Null }
+priv fn string_field(row: std.json.Value, key: str) -> str { property(row, key).as_str() ?? "" }
+
+priv fn exercise(row: std.json.Value) -> bloodline.Reply needs { http.App } {
+    let request = property(row, "request")
+    let client = bloodline.Client.new()
+    let path = string_field(request, "path")
+    let draft = match string_field(request, "method") {
+        "GET" => client.get(path),
+        "DELETE" => client.delete(path),
+        "PATCH" => client.patch(path),
+        "PUT" => client.put(path),
+        "HEAD" => client.head(path),
+        "OPTIONS" => client.options(path),
+        _ => client.post(path),
+    }
+    let headers = property(request, "headers")
+    for i in 0..headers.len() {
+        let h = headers.at(i) ?? .Null
+        draft = draft.extra(string_field(h, "name"), string_field(h, "value"))
+    }
+    if property(request, "body").as_str() is .Some(body) { draft = draft.body(body) }
+    draft.send()
+}
+
+test "generated contract fixture" {
+    provide { std.sys.Host } {
+        let source = if std.sys.Env.var("BLOODLINE_CONTRACT_CASES") is .Some(file) {
+            std.sys.Fs.read_text(file)?
+        } else {
+            r#"{"cases":[{"id":"preview","request":{"credentials":"credentialed","method":"POST","path":"/projects/1/preview","headers":[{"name":"Content-Type","value":"application/json"}],"body":"{\"name\":\"Example\"}"},"expect":{"status":200,"body":{"name":"Example"}}}]}"#
+        }
+        let rows = property(std.json.Value.parse(source)?, "cases")
+        assert rows.len() > 0
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? .Null
+            let expected = property(row, "expect")
+            let id = string_field(row, "id")
+            let app = if string_field(property(row, "request"), "credentials") == "credentialed" {
+                site(contract_member)
+            } else { site(deny) }
+            provide { bloodline.Unconfigured, Live(move app) } {
+                let reply = exercise(row)
+                let status = std.json.encode(property(expected, "status"))
+                let ok = if status == r#""2xx""# { reply.ok() } else { status == "${reply.status()}" }
+                std.test.assert_msg(ok, "$id: expected $status, got ${reply.status()}")
+                let body = property(expected, "body")
+                if !body.is_null() { reply.expect_body(std.json.encode(body)) }
+                let headers = property(expected, "headers")
+                for j in 0..headers.len() {
+                    let h = headers.at(j) ?? .Null
+                    let name = string_field(h, "name")
+                    let value = string_field(h, "value")
+                    if string_field(h, "match") == "prefix" {
+                        assert (reply.header(name) ?? "").starts_with(value)
+                    } else { reply.expect_header(name, value) }
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("Verified ${rows.len()} generated cases in memory")
+    }
+}
+
+@derive(std.Json)
+priv struct TraceInput { method: str, path: str, fixture: str, body: Option<str> }
+
+test "trace one local request" {
+    provide { std.sys.Host } {
+        let file = std.sys.Env.var("BLOODLINE_TRACE_FILE")
+        let input = if file is .Some(path) {
+            std.json.decode<TraceInput>(std.sys.Fs.read_text(path)?)?
+        } else {
+            TraceInput { method: "GET", path: "/projects/7/preview", fixture: "anonymous", body: .None }
+        }
+        assert input.fixture == "owner" || input.fixture == "anonymous"
+        let app = if input.fixture == "owner" { site(fixture) } else { site(deny) }
+        let client = bloodline.Client.new()
+        let request = match input.method {
+            "GET" => client.get(input.path),
+            "POST" => client.post(input.path),
+            "PATCH" => client.patch(input.path),
+            "PUT" => client.put(input.path),
+            "DELETE" => client.delete(input.path),
+            "HEAD" => client.head(input.path),
+            "OPTIONS" => client.options(input.path),
+            _ => { assert false; client.get("/") },
+        }
+        if input.body is .Some(body) { request = request.json(body) }
+        provide { bloodline.Unconfigured, Live(move app) } {
+            let reply = request.send()
+            let status = reply.status()
+            if file.is_none() { reply.expect_status(405) }
+            let reason = match status {
+                403 => "access denied (check the verifier and project ownership)",
+                404 => "no matching route or resource",
+                405 => "method not allowed",
+                413 => "request exceeded the body limit",
+                422 => "validation failed",
+                _ => "application response",
+            }
+            std.sys.Stdio.eprintln("Fixture ${input.fixture} · ${input.method} ${input.path} · HTTP $status · $reason")
+        }
+    }
+}

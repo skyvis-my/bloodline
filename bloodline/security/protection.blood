@@ -1,0 +1,174 @@
+namespace bloodline
+
+
+priv const QUOTA_NANOS_PER_MS: u64 = 1_000_000
+priv const MIN_SUBJECT_BYTES: u64 = 1
+priv const MAX_SUBJECT_BYTES: u64 = 256
+priv const MAX_WINDOW_MS: u64 = 86_400_000
+priv const MAX_CAPACITY: u64 = 1_000_000
+priv const MAX_TRACKED: u64 = 1_000_000
+
+@derive(Eq, Copy)
+pub struct Limits {
+    priv window_ms: u64,
+    priv capacity: u64,
+    priv max_subjects: u64,
+    priv max_subject_bytes: u64,
+}
+
+pub fn Limits.new(window_ms: u64, capacity: u64, max_subjects: u64, max_subject_bytes: u64 = 256) -> Result<Limits, ProtectionFault> {
+    if window_ms == 0 || window_ms > MAX_WINDOW_MS { return .Err(.Unconfigured) }
+    if capacity == 0 || capacity > MAX_CAPACITY { return .Err(.Unconfigured) }
+    if max_subjects == 0 || max_subjects > MAX_TRACKED { return .Err(.Unconfigured) }
+    if max_subject_bytes < MIN_SUBJECT_BYTES || max_subject_bytes > MAX_SUBJECT_BYTES { return .Err(.Unconfigured) }
+    .Ok(Limits { window_ms, capacity, max_subjects, max_subject_bytes })
+}
+
+pub fn Limits.default() -> Result<Limits, ProtectionFault> { Limits.new(60_000, 60, 10_000, 128) }
+
+@derive(Eq)
+pub struct Subject { priv id: str }
+
+pub fn Subject.verify(id: str, max_bytes: u64) -> Result<Subject, ProtectionFault> {
+    if max_bytes > MAX_SUBJECT_BYTES || id.is_empty() || id.len() > max_bytes { return .Err(.Subject) }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b <= ' ' || b >= 127 { return .Err(.Subject) }
+    }
+    .Ok(Subject { id: id.clone() })
+}
+
+pub fn Subject.as_str(s: Subject) -> str { s.id.clone() }
+
+@derive(Eq, Copy, Show)
+pub struct Verdict {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub retry_after_ms: u64,
+    pub reset_at_ms: u64,
+    pub tracked: u64,
+}
+
+@derive(Eq, Copy, Show)
+pub struct Deadline { pub at_ms: u64 }
+
+pub fn Deadline.after(now_ms: u64, budget_ms: u64) -> Deadline { Deadline { at_ms: std.u64.saturating_add(now_ms, budget_ms) } }
+
+pub fn Deadline.remaining(d: Deadline, now_ms: u64) -> u64 { std.u64.saturating_sub(d.at_ms, now_ms) }
+
+pub fn Deadline.expired(d: Deadline, now_ms: u64) -> bool { now_ms >= d.at_ms }
+
+pub struct Ledger {
+    priv limits: Limits,
+    priv window: u64 = 0,
+    priv cells: std.Map<str, u64>,
+}
+
+pub fn Ledger.new(move limits: Limits) -> Ledger { Ledger { limits: move limits, cells: std.Map.new<str, u64>() } }
+
+pub fn Ledger.tracked(ledger: Ledger) -> u64 { ledger.cells.len() }
+
+pub fn Ledger.check(mut ledger: Ledger, subject: Subject, now_ms: u64) -> Verdict {
+    let limits = ledger.limits
+    let window = now_ms / limits.window_ms
+    if window > ledger.window {
+        ledger.cells = std.Map.new<str, u64>()
+        ledger.window = window
+    }
+    let reset = std.u64.saturating_add(std.u64.saturating_mul(ledger.window, limits.window_ms), limits.window_ms)
+    let count = ledger.cells.get_cloned_str(subject.id) ?? 0
+    if window != ledger.window || subject.id.len() > limits.max_subject_bytes ||
+        count >= limits.capacity || (count == 0 && ledger.cells.len() >= limits.max_subjects) {
+        return Verdict { allowed: false, remaining: 0, retry_after_ms: std.u64.saturating_sub(reset, now_ms),
+            reset_at_ms: reset, tracked: ledger.cells.len() }
+    }
+    ledger.cells.insert_str_view(subject.id, count + 1)
+    Verdict { allowed: true, remaining: limits.capacity - count - 1, retry_after_ms: 0,
+        reset_at_ms: reset, tracked: ledger.cells.len() }
+}
+
+pub fn Ledger.enforce(mut ledger: Ledger, subject: Subject, now_ms: u64, limit: Deadline) -> Result<Verdict, ProtectionFault> {
+    if limit.expired(now_ms) { return .Err(.Deadline) }
+    let verdict = ledger.check(subject, now_ms)
+    if !verdict.allowed { return .Err(.Throttled) }
+    .Ok(verdict)
+}
+
+@derive(Eq, Show, Copy)
+pub enum ProtectionFault {
+    Throttled,
+    Deadline,
+    Subject,
+    Unconfigured,
+}
+
+pub fn ProtectionFault.status(fault: ProtectionFault) -> u16 {
+    match fault { .Throttled => 429, .Deadline => 408, .Subject => 422, .Unconfigured => 500 }
+}
+
+pub fn ProtectionFault.code(fault: ProtectionFault) -> str {
+    match fault { .Throttled => "rate_limited", .Deadline => "deadline", .Subject => "invalid_subject", .Unconfigured => "unconfigured" }
+}
+
+pub fn ProtectionFault.to_fault(fault: ProtectionFault) -> Fault {
+    match fault { .Throttled | .Deadline => .Denied, .Subject => .Invalid, .Unconfigured => .Internal }
+}
+
+@derive(std.Json)
+priv struct ProtectionBody { error: str }
+
+priv fn retry_seconds(ms: u64) -> u64 {
+    if ms == 0 { return 1 }
+    let whole = ms / 1000
+    if ms % 1000 == 0 { whole } else { whole + 1 }
+}
+
+pub fn blocked(fault: ProtectionFault, retry_after_ms: u64) -> http.Response {
+    let reply = http.Response.json(fault.status(), ProtectionBody { error: fault.code() })
+    reply.headers = if fault == .Throttled {
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nRetry-After: ${retry_seconds(retry_after_ms)}\r\n"
+    } else { "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" }
+    move reply
+}
+
+pub fn throttled(verdict: Verdict) -> http.Response { blocked(.Throttled, verdict.retry_after_ms) }
+
+pub fn timed_out() -> http.Response { blocked(.Deadline, 0) }
+
+pub fn stamp(mut res: http.Response, limits: Limits, verdict: Verdict) {
+    if res.headers.is_empty() {
+        res.headers = "X-RateLimit-Limit: ${limits.capacity}\r\nX-RateLimit-Remaining: ${verdict.remaining}\r\nX-RateLimit-Reset: ${verdict.reset_at_ms}\r\n"
+        return
+    }
+    header(mut res, "X-RateLimit-Limit", "${limits.capacity}")
+    header(mut res, "X-RateLimit-Remaining", "${verdict.remaining}")
+    header(mut res, "X-RateLimit-Reset", "${verdict.reset_at_ms}")
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let tick = std.sys.Clock.now()
+    if tick == 0 { return 0 }
+    tick / QUOTA_NANOS_PER_MS
+}
+
+pub struct Throttle {
+    priv limits: Limits,
+    priv shared: std.sync.Shared<std.sync.Mutex<Ledger>>,
+}
+
+pub fn Throttle.new(move limits: Limits) -> Throttle {
+    let ledger = Ledger.new(limits)
+    Throttle { limits: move limits, shared: std.sync.Shared.new_mutex<Ledger>(move ledger) }
+}
+
+pub fn Throttle.check(t: Throttle, subject: Subject, now_ms: u64) -> Verdict {
+    std.sync.Shared.with_mutex(t.shared, { mut ledger => ledger.check(subject, now_ms) })
+}
+
+pub fn Throttle.authorize(t: Throttle, subject: Subject) -> Verdict needs { std.sys.Clock } {
+    t.check(subject, now_ms())
+}
+
+pub fn Throttle.share(t: Throttle) -> Throttle { Throttle { limits: t.limits, shared: t.shared.share() } }
+
+pub fn Throttle.release(move t: Throttle) { std.sync.Shared.release_mutex(move t.shared) }

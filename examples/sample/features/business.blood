@@ -1,0 +1,155 @@
+namespace sample.business
+
+@derive(Copy)
+priv struct Member { tenant: u64, actor: u64, deal: u64 }
+
+@derive(std.Json)
+priv struct Approval { note: str }
+
+@derive(Copy, Eq)
+priv enum DealNode { Deals, Approvals }
+
+@derive(Copy, Eq)
+priv enum DealAccess { View, Edit }
+
+priv fn node_key(node: DealNode) -> str {
+    match node {
+        .Deals => "sales.deals",
+        .Approvals => "sales.deals.approvals",
+    }
+}
+
+priv fn level_key(level: DealAccess) -> str {
+    match level {
+        .View => "view",
+        .Edit => "edit",
+    }
+}
+
+priv fn allows(who: Member, node: str, level: str) -> bool {
+    who.tenant == 1 && who.actor == 42 && node == node_key(.Approvals) && level == level_key(.Edit)
+}
+
+priv fn principal(req: http.Request) -> Result<u64, bloodline.Fault> {
+    if bloodline.unique_wire_header(req.head, req.rx.view_of(), "X-Demo-Role") != .Some("member") {
+        return .Err(.Denied)
+    }
+    .Ok(42)
+}
+
+priv fn membership(req: http.Request, principal_id: u64) -> Result<Member, bloodline.Fault> {
+    .Ok(Member { tenant: 1, actor: principal_id, deal: 7 })
+}
+
+priv fn authenticate(req: http.Request) -> Result<Member, bloodline.Fault> {
+    bloodline.Identity.new(principal, membership).run(req)
+}
+
+priv fn owns(req: http.Request, who: Member) -> Result<(), bloodline.Fault> {
+    if bloodline.number(req, "id")? != who.deal { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn approve(req: http.Request, who: Member, env: bloodline.Envelope) -> Result<bloodline.Decision, bloodline.Fault> {
+    let draft = env.decode<Approval>()?
+    if draft.note.trim().is_empty() { return .Err(.Invalid) }
+    .Ok(.Revise(bloodline.CommandScope {
+        tenant: "${who.tenant}", actor: "${who.actor}", resource: "deal/${who.deal}" }))
+}
+
+@derive(Copy)
+priv struct ApproveDeal {}
+
+impl bloodline.Permission<Member> for ApproveDeal {
+    fn rule() -> bloodline.AccessRule<Member> {
+        let catalog = bloodline.AccessPolicy<Member, DealNode, DealAccess> {
+            node: node_key, level: level_key, allows: allows
+        }
+        catalog.need(.Approvals, .Edit)
+    }
+}
+
+priv fn approval_routes() -> bloodline.Feature<Member> {
+    let note = bloodline.Shape.new().text("note", 1, 128)
+    bloodline.guard("/api/deals", authenticate)
+        .commands("/{id}").named("deals.approve").require(owns)
+        .revise_as<Member, ApproveDeal>("approve", move note, approve).finish()
+        .alias("/api", "/v1")
+}
+
+priv fn site() -> bloodline.Locked<Member> {
+    let app = bloodline.locked(approval_routes())
+    app.map_errors(bloodline.business_error)
+    move app
+}
+
+priv layer Live(move app: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { app.handle(req) }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let store = bloodline.ReplayStore.new(512, 60000)
+    defer bloodline.ReplayStore.release(move store)
+    let metrics = bloodline.Workflow.new()
+    let gate = bloodline.VersionGate.new(1)
+    defer bloodline.VersionGate.release(move gate)
+    provide { std.sys.Host, bloodline.RevisionBackend(store, gate, metrics), Live(site()), bloodline.MonitorCommands(metrics) } {
+        http.serve(18520)?
+    }
+}
+
+test "the versioned command exposes both aliases and observable decisions" {
+    let store = bloodline.ReplayStore.new(8, 60000)
+    defer bloodline.ReplayStore.release(move store)
+    let gate = bloodline.VersionGate.new(1)
+    defer bloodline.VersionGate.release(move gate)
+    let metrics = bloodline.Workflow.new()
+    let app = site()
+    let spec = app.openapi()
+    let _ = std.json.Doc.parse(spec)?
+    assert spec.contains("/api/deals/{id}") && spec.contains("/v1/deals/{id}")
+    assert spec.contains("Idempotency-Key") && spec.contains("If-Match") && spec.contains("oneOf")
+    provide { std.sys.Host, bloodline.RevisionBackend(store, gate, metrics), Live(move app), bloodline.MonitorCommands(metrics) } {
+        let client = bloodline.Client.new()
+        let path = "/api/deals/7"
+        client.post(path).json("{}").send().expect_status(403)
+        let draft = Approval { note: "ok" }
+        for i in 0..2u64 {
+            let reply = client.post(path).header("X-Demo-Role", "member")
+                .match_etag("1").idempotent("attempt").command("approve", draft).send()
+            reply.expect_status(200)
+            reply.expect_header("ETag", "\"2\"")
+            assert reply.header("Idempotent-Replayed").is_some() == (i == 1)
+        }
+    }
+    assert gate.current() == 2
+    let summary = metrics.expose()
+    for outcome in ["applied", "denied", "replay"] {
+        assert summary.contains("bloodline_workflow_outcomes_total{outcome=\"$outcome\"} 1")
+    }
+    assert !summary.contains("attempt") && !summary.contains("deals/7")
+}
+
+test "approval spec, domain rule and ownership check refuse independently before any revision" {
+    let store = bloodline.ReplayStore.new(8, 60000)
+    defer bloodline.ReplayStore.release(move store)
+    let gate = bloodline.VersionGate.new(1)
+    defer bloodline.VersionGate.release(move gate)
+    let metrics = bloodline.Workflow.new()
+    let app = site()
+    provide { std.sys.Host, bloodline.RevisionBackend(store, gate, metrics), Live(move app), bloodline.MonitorCommands(metrics) } {
+        let client = bloodline.Client.new()
+        client.post("/v1/deals/9").header("X-Demo-Role", "member")
+            .match_etag("1").idempotent("other-deal")
+            .command("approve", Approval { note: "ok" }).send().expect_status(403)
+        client.post("/api/deals/7").header("X-Demo-Role", "member")
+            .command("approve", Approval { note: "" }).send().expect_status(422)
+        client.post("/api/deals/7").header("X-Demo-Role", "member")
+            .match_etag("1").idempotent("blank-note")
+            .command("approve", Approval { note: "   " }).send().expect_status(422)
+    }
+    assert gate.current() == 1
+    let summary = metrics.expose()
+    assert summary.contains("bloodline_workflow_outcomes_total{outcome=\"applied\"} 0")
+}

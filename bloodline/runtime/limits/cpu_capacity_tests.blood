@@ -1,0 +1,182 @@
+namespace bloodline
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.path.parent(path) ?? ""
+    if !head.is_empty() { std.sys.Fs.make_dir_all(head)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "cpu lists count inclusive ranges and refuse what was not fully read" {
+    assert cpu_list_count("0") == 1
+    assert cpu_list_count("0-3") == 4
+    assert cpu_list_count("0-3,8,10-11") == 7
+    assert cpu_list_count(" 0-1 , 4 ") == 3
+    assert cpu_list_count("2-2") == 1
+    assert cpu_list_count("") == 0
+    assert cpu_list_count(",") == 0
+    assert cpu_list_count("3-1") == 0
+    assert cpu_list_count("a") == 0
+    assert cpu_list_count("0-") == 0
+    assert cpu_list_count("-1") == 0
+    assert cpu_list_count("0--1") == 0
+    assert cpu_list_count("0-9999") == 0
+    assert cpu_list_count("0-18446744073709551614") == 0
+    assert cpu_list_count("0-4094") == 4095
+    assert cpu_list_count("0-4095") == 4096
+}
+
+test "CFS quotas become cores and only the unlimited markers report nothing" {
+    assert quota_cores(0, 100_000) == 0
+    assert quota_cores(100_000, 0) == 0
+    assert quota_cores(100_000, 100_000) == 1
+    assert quota_cores(250_000, 100_000) == 2
+    assert quota_cores(1_000_000, 100_000) == 10
+    assert quota_cores(50_000, 100_000) == 1
+    assert quota_cores(1, 100_000) == 1
+    assert v1_quota_us("-1\n") == 0
+    assert v1_quota_us("0\n") == 0
+    assert v1_quota_us("-7") == 0
+    assert v1_quota_us("150000\n") == 150_000
+    assert v1_quota_us("") == 0
+    assert v1_quota_us("max") == 0
+    assert v1_quota_us("-99999999999999") == 0
+}
+
+test "affinity lists are found by their own key" {
+    assert cpus_allowed("Cpus_allowed:\tf\nCpus_allowed_list:\t0-3\n") == 4
+    assert cpus_allowed("Cpus_allowed_list: 0,8\n") == 2
+    assert cpus_allowed("Cpus_allowed_list:\t\n") == 0
+    assert cpus_allowed("Cpus_allowed:\tffffffff\n") == 0
+    assert cpus_allowed("") == 0
+    assert cpus_allowed("Name:\tedge\nCpus_allowed_list:\t2-5\n") == 4
+}
+
+test "cgroup members pick their mount and their own path" {
+    assert group_mount("0::/kubepods/besteffort/pod0") == "/sys/fs/cgroup"
+    assert group_mount("0::/") == "/sys/fs/cgroup"
+    assert group_mount("3:cpu,cpuacct:/docker/abc") == "/sys/fs/cgroup/cpu"
+    assert group_mount("5:cpuset:/docker/abc") == "/sys/fs/cgroup/cpuset"
+    assert group_mount("1:memory:/docker/abc") == ""
+    assert group_mount("1:cpuhp,cpu:0") == "/sys/fs/cgroup/cpu"
+    assert group_mount("2:pids:/slice") == ""
+    assert group_mount("cpu") == ""
+    assert group_mount("") == ""
+
+    assert group_member("0::/kubepods/besteffort/pod0") == "/kubepods/besteffort/pod0"
+    assert group_member("0::/") == "/"
+    assert group_member("0::/a:b/c") == "/a:b/c"
+    assert group_member("0:/docker/abc") == ""
+    assert group_member("0::relative/path") == ""
+    assert group_member("0::") == ""
+    assert group_member("") == ""
+}
+
+test "member chains walk each ancestor and stop at an escape" {
+    let dirs = group_dirs("0::/kubepods/burstable/pod123/c\n1:memory:/ignored\n")
+    assert dirs.len() == 7
+    assert dirs[3] == "/sys/fs/cgroup/kubepods"
+    assert dirs[6] == "/sys/fs/cgroup/kubepods/burstable/pod123/c"
+    assert group_dirs("0::/../escape").len() == 3
+    assert group_dirs("0::/./x").len() == 3
+    assert group_dirs("3:cpu:/a/../b").len() == 4
+    assert group_dirs("").len() == 3
+    let wide = ""
+    for i in 0..40 { wide.push("/d$i") }
+    assert group_dirs("0::$wide").len() == MAX_GROUP_DIRS
+}
+
+test "worker counts take the narrowest source and never leave one to sixty-three" {
+    assert workers_for(0, .None, 8) == 8
+    assert workers_for(4, .None, 8) == 4
+    assert workers_for(16, .None, 8) == 8
+    assert workers_for(0, .Some(2), 8) == 2
+    assert workers_for(8, .Some(2), 4) == 2
+    assert workers_for(1, .Some(64), 64) == 1
+    assert workers_for(0, .Some(1), 32) == 1
+    assert workers_for(std.u64.MAX, .Some(std.u64.MAX), std.u64.MAX) == MAX_POOL_WORKERS
+    assert workers_for(0, .None, 128) == MAX_POOL_WORKERS
+    assert workers_for(200, .Some(96), 128) == MAX_POOL_WORKERS
+    assert workers_for(std.u64.MAX, .Some(64), std.u64.MAX) == MAX_POOL_WORKERS
+    assert workers_for(0, .Some(4), 0) == 4
+    assert workers_for(0, .None, 0) == 1
+    assert workers_for(std.u64.MAX, .None, 0) == 1
+    assert workers_for(0, .None, FALLBACK_WORKERS) == FALLBACK_WORKERS
+}
+
+test "unreadable accounting leaves detection empty and the fallback conservative" {
+    provide { std.sys.MemFs } {
+        assert detected_cpus().is_none()
+        assert recommended_workers(std.u64.MAX) == FALLBACK_WORKERS
+        assert recommended_workers(0) == FALLBACK_WORKERS
+        assert recommended_workers(3) == 3
+        assert recommended_workers(1) == 1
+    }
+}
+
+test "a cgroup v2 quota narrows the fallback and the operator ceiling" {
+    provide { std.sys.MemFs } {
+        put("/sys/fs/cgroup/cpu.max", "250000 100000\n")?
+        assert detected_cpus() == .Some(2)
+        assert recommended_workers(std.u64.MAX) == 2
+        assert recommended_workers(12) == 2
+        assert recommended_workers(1) == 1
+    }
+}
+
+test "the narrower of quota and cpuset wins" {
+    provide { std.sys.MemFs } {
+        put("/sys/fs/cgroup/cpu.max", "800000 100000\n")?
+        put("/sys/fs/cgroup/cpuset.cpus.effective", "0,1\n")?
+        assert detected_cpus() == .Some(2)
+        put("/sys/fs/cgroup/cpuset.cpus.effective", "0-15\n")?
+        assert detected_cpus() == .Some(8)
+    }
+}
+
+test "unlimited markers and unreadable numbers state no ceiling" {
+    provide { std.sys.MemFs } {
+        put("/sys/fs/cgroup/cpu.max", "max 100000\n")?
+        put("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "-1\n")?
+        put("/sys/fs/cgroup/cpuset/cpuset.cpus", "\n")?
+        assert detected_cpus().is_none()
+
+        put("/sys/fs/cgroup/cpu.max", "nonsense\n")?
+        put("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "0\n")?
+        assert detected_cpus().is_none()
+    }
+}
+
+test "a v1 quota without a period uses the default period" {
+    provide { std.sys.MemFs } {
+        put("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "400000\n")?
+        assert detected_cpus() == .Some(4)
+        put("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "200000\n")?
+        assert detected_cpus() == .Some(2)
+    }
+}
+
+test "present and permitted CPUs cap an over-generous quota" {
+    provide { std.sys.MemFs } {
+        put("/sys/fs/cgroup/cpu.max", "8000000 100000\n")?
+        assert detected_cpus() == .Some(80)
+        put("/sys/devices/system/cpu/online", "0-7\n")?
+        assert detected_cpus() == .Some(8)
+        put("/proc/self/status", "Cpus_allowed_list:\t0-3\n")?
+        assert detected_cpus() == .Some(4)
+        assert recommended_workers(std.u64.MAX) == 4
+    }
+}
+
+test "ancestor cgroups narrow the leaf" {
+    provide { std.sys.MemFs } {
+        put("/proc/self/cgroup", "0::/kubepods/burstable/pod123/c\n")?
+        put("/sys/fs/cgroup/kubepods/burstable/pod123/cpu.max", "100000 100000\n")?
+        assert detected_cpus() == .Some(1)
+
+        put("/sys/fs/cgroup/kubepods/burstable/pod123/c/cpu.max", "800000 100000\n")?
+        assert detected_cpus() == .Some(1)
+
+        put("/sys/fs/cgroup/kubepods/burstable/pod123/cpu.max", "max 100000\n")?
+        assert detected_cpus() == .Some(8)
+    }
+}

@@ -1,0 +1,164 @@
+namespace critical
+
+
+priv const MARK_MAX: u64 = 63
+
+pub struct Listing {
+    pub tenant: str,
+    pub key: str,
+    pub order: str,
+    pub body: str,
+    pub binds: Vec<str>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+pub fn page(list: Listing) -> Option<bf_pg_tx.Bound> {
+    if !identity_shape_ok(list.tenant,96) || list.body.is_empty() { return .None }
+    if list.key == "count" || list.key == "offset" || list.key == "limit" { return .None }
+    if !ident_ok(list.key) || !ident_ok(list.order) { return .None }
+    let top = std.i64.MAX.to_u64()
+    if list.limit > top { return .None }
+    if list.offset > top { return .None }
+    if list.limit > top - list.offset { return .None }
+    let after = list.binds.len() + 2
+    let wide = bf_mutations.Dialect.Postgres.placeholder(after)
+    let back = bf_mutations.Dialect.Postgres.placeholder(after + 1)
+    let column = "\"${list.order}\""
+    let params: Vec<pg.Param> = [pg.Param.text(list.tenant)]
+    for at in 0..list.binds.len() { params.push(pg.Param.text(list.binds[at].clone())) }
+    params.push(pg.Param.text("${list.limit}"))
+    params.push(pg.Param.text("${list.offset}"))
+    let sql = """
+        WITH filtered AS (${list.body})
+        SELECT json_build_object('${list.key}', COALESCE((SELECT json_agg(doc ORDER BY ${column}) FROM
+                (SELECT ${column}, doc FROM filtered WHERE tenant = $1
+                    ORDER BY ${column} LIMIT ${wide}::bigint OFFSET ${back}::bigint) kept), '[]'::json),
+            'count', (SELECT count(*) FROM filtered WHERE tenant = $1),
+            'limit', ${wide}::bigint, 'offset', ${back}::bigint)
+        """
+    .Some(bf_pg_tx.Bound { sql, params })
+}
+
+priv fn ident_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > MARK_MAX { return false }
+    let head = value.byte(0)
+    if head != '_' && !(head >= 'a' && head <= 'z') { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        let kept = (b >= 'a' && b <= 'z') || b == '_' || (b >= '0' && b <= '9')
+        if !kept { return false }
+    }
+    true
+}
+
+priv const SHELL: str = """
+    SELECT cap.tenant AS tenant, cap.key AS id, json_build_object('id', cap.key) AS doc
+    FROM market.tenant_capabilities cap
+    WHERE cap.tenant = $1 AND cap.kind = 'provider'
+        AND ($2::jsonb = '[]'::jsonb OR cap.key IN
+            (SELECT f.id FROM jsonb_array_elements_text($2::jsonb) AS f (id)))
+        AND ($3 = '' OR cap.enabled = ($3 = 'true'))
+    """
+
+priv fn cut(limit: u64, offset: u64) -> Listing {
+    Listing { tenant: "demo", key: "tax_providers", order: "id", body: SHELL,
+        binds: ["[]", "true"], limit, offset }
+}
+
+priv fn spaced(marks: u64) -> Listing {
+    let binds: Vec<str> = []
+    for at in 0..marks { binds.push("x${at}") }
+    Listing { tenant: "demo", key: "labels", order: "made", body: SHELL, binds, limit: 20, offset: 0 }
+}
+
+priv fn under(key: str) -> Listing {
+    Listing { tenant: "demo", key: key.clone(), order: "id", body: SHELL, binds: [], limit: 20, offset: 0 }
+}
+
+priv fn by(order: str) -> Listing {
+    Listing { tenant: "demo", key: "modules", order: order.clone(), body: SHELL, binds: [], limit: 20, offset: 0 }
+}
+
+priv fn filled(width: u64) -> str { std.text.repeat("a", width) }
+
+test "the total is counted before the window cuts" {
+    let stmt = page(cut(20, 0)).get()?
+    assert stmt.sql.contains("WITH filtered AS (")
+    let scoped = stmt.sql.find("WHERE tenant = $1")?
+    let again = stmt.sql.find_from("WHERE tenant = $1", scoped + 1)?
+    assert again > scoped
+    assert stmt.sql.contains("'count', (SELECT count(*) FROM filtered WHERE tenant = $1)")
+    assert stmt.sql.contains("LIMIT $4::bigint OFFSET $5::bigint")
+}
+
+test "a page past the end keeps the total it stepped past" {
+    let stepped = page(cut(20, 4_000)).get()?
+    assert stepped.params.len() == 5
+    assert !stepped.sql.contains("count(*) OVER") && !stepped.sql.contains("max(")
+    assert stepped.sql.contains("COALESCE((SELECT json_agg(doc ORDER BY \"id\")")
+    let alone = page(cut(0, 0)).get()?
+    assert alone.sql.contains("'[]'::json") && alone.sql.contains("LIMIT $4::bigint")
+}
+
+test "the window continues the body's numbering" {
+    let two = page(spaced(2)).get()?
+    assert two.params.len() == 5
+    assert two.sql.contains("LIMIT $4::bigint OFFSET $5::bigint") && !two.sql.contains("$6")
+    let four = page(spaced(4)).get()?
+    assert four.params.len() == 7
+    assert four.sql.contains("LIMIT $6::bigint OFFSET $7::bigint") && !four.sql.contains("$8")
+}
+
+test "no bound value reaches the statement text" {
+    let stmt = page(Listing { tenant: "private-tenant", key: "tax_providers", order: "id", body: SHELL,
+        binds: ["[\"private-handle\"]", "false"], limit: 3, offset: 9_000 }).get()?
+    assert stmt.params.len() == 5
+    assert !stmt.sql.contains("private-") && !stmt.sql.contains("9000") && !stmt.sql.contains("false")
+    assert stmt.sql.contains("$1") && stmt.sql.contains("$5")
+}
+
+test "a name that could end its own literal is refused" {
+    for reserved in ["count","offset","limit"] { assert page(under(reserved)).is_none() }
+    for mark in ["", "Tax_Providers", "tax providers", "a'b", "a\"b", "a--b", "a;b", "a$$b", "$1", "a%b",
+        "-", "9lives", "_ x", filled(MARK_MAX + 1)] {
+        assert !ident_ok(mark)
+        assert page(under(mark)).is_none()
+        assert page(by(mark)).is_none()
+    }
+    for mark in ["tax_providers", "modules", "_9", "a0", filled(MARK_MAX)] {
+        assert ident_ok(mark)
+        assert page(under(mark)).is_some()
+        assert page(by(mark)).is_some()
+    }
+}
+
+test "the window is refused whole when it will not fit the cast" {
+    let top = std.i64.MAX.to_u64()
+    assert page(cut(0, 0)).is_some()
+    assert page(cut(top, 0)).is_some()
+    assert page(cut(0, top)).is_some()
+    assert page(cut(1, top)).is_none()
+    assert page(cut(top, 1)).is_none()
+    assert page(cut(top + 1, 0)).is_none()
+    assert page(cut(0, top + 1)).is_none()
+    assert page(Listing { tenant: "", key: "modules", order: "key", body: SHELL, binds: [],
+        limit: 20, offset: 0 }).is_none()
+}
+
+pub fn stable_order(raw: str, allowed: Vec<str>, unique: str) -> Option<str> {
+    if !ident_ok(unique) || !allowed.contains(unique) { return .None }
+    let desc = raw.starts_with("-")
+    let field = if raw.is_empty() { unique.clone() } else if desc { raw[1..raw.len()].clone() } else { raw.clone() }
+    if !ident_ok(field) || !allowed.contains(field) { return .None }
+    let direction = if desc { "DESC" } else { "ASC" }
+    let tie = if field==unique { "" } else { ", \"$unique\" ASC" }
+    .Some("\"$field\" $direction$tie")
+}
+
+test "descending nonunique order keeps a unique tie breaker and rejects SQL expressions" {
+    assert stable_order("-name",["code","name"],"code").get()? == "\"name\" DESC, \"code\" ASC"
+    assert stable_order("name desc",["code","name desc"],"code").is_none()
+    assert stable_order("-private",["code"],"code").is_none()
+    assert stable_order("",["code"],"code").get()? == "\"code\" ASC"
+}

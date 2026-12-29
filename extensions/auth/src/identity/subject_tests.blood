@@ -1,0 +1,330 @@
+namespace bloodline
+
+
+priv const AUTH_NOW: u64 = 1_700_000_000
+priv const AUTH_WINDOW: u64 = 3_600
+priv const AUTH_LABEL: str = "email-code"
+priv const AUTH_LONG: str = "abcdefghijklmnopqrstuvwxyzabcdef"
+
+priv struct AuthScope {
+    pub subject: AuthSubject,
+    pub tenant: u64,
+    pub order: u64,
+    pub stages: u64,
+}
+
+priv fn auth_membership(subject: AuthSubject) -> Option<u64> {
+    if subject.id == 42 { return .Some(7) }
+    if subject.id == 44 { return .Some(9) }
+    .None
+}
+
+priv fn auth_order(id: u64) -> Option<u64> {
+    if id == 1 || id == 2 { return .Some(7) }
+    if id == 3 { return .Some(9) }
+    .None
+}
+
+priv fn auth_nobody(ext: str) -> Option<u64> { .None }
+
+priv fn auth_directory(ext: str) -> Option<u64> {
+    if ext == "ext-42" { return .Some(42) }
+    if ext == "99" { return .Some(44) }
+    .None
+}
+
+priv fn auth_outcome(verdict: Result<AuthSubject, SubjectFault>) -> str {
+    match verdict { .Ok(_) => "ok", .Err(fault) => fault.code() }
+}
+
+priv fn auth_pipeline(verdict: Result<AuthSubject, SubjectFault>) -> Result<AuthSubject, Fault> {
+    match verdict { .Ok(subject) => .Ok(subject.clone()), .Err(fault) => .Err(fault.to_fault()) }
+}
+
+priv fn auth_member(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.of(Actor.Principal { id: 42 }, AUTH_LABEL, AUTH_NOW, auth_nobody))
+}
+
+priv fn auth_operator(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.new(42, "service-key", AUTH_NOW))
+}
+
+priv fn auth_linked(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.of(Actor.Opaque { id: "ext-42" }, AUTH_LABEL, AUTH_NOW, auth_directory))
+}
+
+priv fn auth_aged(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.new(42, AUTH_LABEL, AUTH_NOW - (AUTH_WINDOW * 2)))
+}
+
+priv fn auth_anonymous(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.new(0, AUTH_LABEL, AUTH_NOW))
+}
+
+priv fn auth_unlabelled(req: http.Request) -> Result<AuthSubject, Fault> {
+    auth_pipeline(AuthSubject.new(42, "email code", AUTH_NOW))
+}
+
+priv fn auth_scope(req: http.Request, subject: AuthSubject) -> Result<AuthScope, Fault> {
+    let id = number(req, "id")?
+    let .Some(tenant) = auth_order(id) else { return .Err(.Missing) }
+    .Ok(AuthScope { subject: subject.clone(), tenant, order: id, stages: 0 })
+}
+
+priv fn auth_recent(req: http.Request, subject: AuthSubject, mut scope: AuthScope) -> Result<(), Fault> {
+    if !subject.fresh(AUTH_NOW, AUTH_WINDOW) { return .Err(.Denied) }
+    scope.stages += 1
+    .Ok(())
+}
+
+priv fn auth_home(req: http.Request, subject: AuthSubject, mut scope: AuthScope) -> Result<(), Fault> {
+    let .Some(tenant) = auth_membership(subject) else { return .Err(.Denied) }
+    if tenant != scope.tenant { return .Err(.Denied) }
+    scope.stages += 1
+    .Ok(())
+}
+
+priv fn auth_show(req: http.Request, ctx: AuthScope) -> Result<http.Response, Fault> {
+    let who = "${ctx.subject.id}/${ctx.subject.method}/${ctx.subject.authenticated_at}"
+    .Ok(http.Response.text(200, "${who}/${ctx.tenant}/${ctx.order}/${ctx.stages}"))
+}
+
+priv fn auth_who(req: http.Request, subject: AuthSubject) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200, "${subject.id}/${subject.method}/${subject.authenticated_at}"))
+}
+
+priv fn auth_recent_then_home(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_member, auth_scope).verify_with(auth_linked).require(auth_recent)
+        .require(auth_home).run(req)
+}
+
+priv fn auth_home_then_recent(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_member, auth_scope).verify_with(auth_linked).require(auth_home)
+        .require(auth_recent).run(req)
+}
+
+priv fn auth_aged_gate(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_aged, auth_scope).require(auth_recent).require(auth_home).run(req)
+}
+
+priv fn auth_anonymous_gate(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_anonymous, auth_scope).require(auth_recent).require(auth_home).run(req)
+}
+
+priv fn auth_unlabelled_gate(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_unlabelled, auth_scope).require(auth_recent).require(auth_home).run(req)
+}
+
+priv fn auth_service_gate(req: http.Request) -> Result<AuthScope, Fault> {
+    Identity.new(auth_anonymous, auth_scope).verify_with(auth_operator).require(auth_recent)
+        .require(auth_home).run(req)
+}
+
+priv fn auth_subject_only(req: http.Request) -> Result<AuthSubject, Fault> {
+    Identity.new(auth_member, auth_scope).subject(req)
+}
+
+priv layer AuthScoped(move site: Locked<AuthScope>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv layer AuthSubjects(move site: Locked<AuthSubject>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn auth_site(gate: fn(http.Request) -> Result<AuthScope, Fault>) -> Locked<AuthScope> {
+    let api = guarded<AuthScope>("orders", "/api", gate)
+    api.add(.Get, "/orders/{id}", auth_show)
+    locked(move api)
+}
+
+priv fn auth_read_order(id: u64, wanted: str) needs { http.App } fails { std.Malformed } {
+    let answer = http.call_req(http.TestReq.get("/api/orders/$id"))
+    assert answer.status == 200
+    assert answer.body_text()? == wanted
+}
+
+priv fn auth_denied(id: u64, status: u16, code: str) needs { http.App } fails { std.Malformed } {
+    let answer = http.call_req(http.TestReq.get("/api/orders/$id"))
+    assert answer.status == status
+    assert answer.body_text()? == "{\"error\":\"$code\"}"
+    assert answer.header("Cache-Control") == .Some("no-store")
+}
+
+test "a verified subject carries its id, method and instant" {
+    let .Ok(subject) = AuthSubject.new(42, AUTH_LABEL, AUTH_NOW) else { assert false }
+    assert subject.id == 42
+    assert subject.method == AUTH_LABEL
+    assert subject.authenticated_at == AUTH_NOW
+}
+
+test "an unassigned subject id is refused at construction" {
+    assert auth_outcome(AuthSubject.new(0, AUTH_LABEL, AUTH_NOW)) == "anonymous"
+    let .Ok(subject) = AuthSubject.new(1, AUTH_LABEL, AUTH_NOW) else { assert false }
+    assert subject.id == 1
+}
+
+test "a method label accepts one bare token and refuses anything else" {
+    for accepted in ["email-code", "email_code", "email.code", "EMAIL1", "oidc"] {
+        assert auth_outcome(AuthSubject.new(42, accepted, AUTH_NOW)) == "ok"
+    }
+    for refused in ["", "email code", "email\tcode", "email\ncode", "email=code", "email/code",
+        "email,code", "email;code", " email-code", "email-code ", "ünicode"] {
+        assert auth_outcome(AuthSubject.new(42, refused, AUTH_NOW)) == "invalid_method"
+    }
+}
+
+test "a method label is bounded at both ends" {
+    assert auth_outcome(AuthSubject.new(42, "x", AUTH_NOW)) == "ok"
+    assert auth_outcome(AuthSubject.new(42, AUTH_LONG, AUTH_NOW)) == "ok"
+    assert auth_outcome(AuthSubject.new(42, "${AUTH_LONG}g", AUTH_NOW)) == "invalid_method"
+}
+
+test "a second method does not rewrite the subject it belongs to" {
+    let .Ok(member) = AuthSubject.new(42, AUTH_LABEL, AUTH_NOW) else { assert false }
+    let .Ok(operator) = AuthSubject.new(42, "service-key", AUTH_NOW + 60) else { assert false }
+    assert member.id == operator.id
+    assert member != operator
+    assert member.method != operator.method
+    assert member.authenticated_at < operator.authenticated_at
+    assert auth_membership(member) == auth_membership(operator)
+}
+
+test "a principal is already a subject id and never consults the directory" {
+    let .Ok(subject) = AuthSubject.of(Actor.Principal { id: 42 }, AUTH_LABEL, AUTH_NOW, auth_nobody)
+        else { assert false }
+    assert subject.id == 42
+    assert subject.method == AUTH_LABEL
+    assert subject.authenticated_at == AUTH_NOW
+}
+
+test "an opaque identity becomes a subject only when the directory vouches for it" {
+    let .Ok(mapped) = AuthSubject.of(Actor.Opaque { id: "ext-42" }, AUTH_LABEL, AUTH_NOW, auth_directory)
+        else { assert false }
+    let .Ok(direct) = AuthSubject.new(42, AUTH_LABEL, AUTH_NOW) else { assert false }
+    assert mapped == direct
+    assert auth_outcome(AuthSubject.of(Actor.Opaque { id: "ext-new" }, AUTH_LABEL, AUTH_NOW,
+        auth_directory)) == "unknown_subject"
+    assert auth_outcome(AuthSubject.of(Actor.Opaque { id: "ext-42" }, AUTH_LABEL, AUTH_NOW,
+        auth_nobody)) == "unknown_subject"
+}
+
+test "decimal opaque text is never read as a subject id" {
+    let .Ok(subject) = AuthSubject.of(Actor.Opaque { id: "99" }, AUTH_LABEL, AUTH_NOW, auth_directory)
+        else { assert false }
+    assert subject.id == 44
+    assert auth_outcome(AuthSubject.of(Actor.Opaque { id: "99" }, AUTH_LABEL, AUTH_NOW, auth_nobody))
+        == "unknown_subject"
+}
+
+test "freshness ends at the injected limit and a clock behind the subject is stale" {
+    let .Ok(subject) = AuthSubject.new(42, AUTH_LABEL, AUTH_NOW) else { assert false }
+    assert subject.fresh(AUTH_NOW, AUTH_WINDOW)
+    assert subject.fresh(AUTH_NOW + AUTH_WINDOW, AUTH_WINDOW)
+    assert !subject.fresh(AUTH_NOW + AUTH_WINDOW + 1, AUTH_WINDOW)
+    assert !subject.fresh(AUTH_NOW - 1, AUTH_WINDOW)
+    assert subject.fresh(AUTH_NOW, 0)
+    let .Ok(ahead) = AuthSubject.new(42, AUTH_LABEL, AUTH_NOW + 1) else { assert false }
+    assert !ahead.fresh(AUTH_NOW, AUTH_WINDOW)
+}
+
+test "each refusal names one bounded status, code and pipeline fault" {
+    assert SubjectFault.status(.Anonymous) == 401
+    assert SubjectFault.status(.Method) == 422
+    assert SubjectFault.status(.Unknown) == 401
+    assert SubjectFault.status(.Stale) == 401
+    assert SubjectFault.code(.Anonymous) == "anonymous"
+    assert SubjectFault.code(.Method) == "invalid_method"
+    assert SubjectFault.code(.Unknown) == "unknown_subject"
+    assert SubjectFault.code(.Stale) == "stale"
+    assert SubjectFault.to_fault(.Anonymous) == .Denied
+    assert SubjectFault.to_fault(.Method) == .Invalid
+    assert SubjectFault.to_fault(.Unknown) == .Denied
+    assert SubjectFault.to_fault(.Stale) == .Denied
+}
+
+test "Identity hands the verified subject to a handler as its typed context" {
+    let sealed = auth_site(auth_recent_then_home)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        auth_read_order(1, "42/$AUTH_LABEL/$AUTH_NOW/7/1/2")?
+        let answer = http.call_req(http.TestReq.get("/api/orders/1"))
+        assert answer.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "a directory mapping reaches the handler as the subject id" {
+    let api = guarded<AuthSubject>("who", "", auth_subject_only)
+    api.add(.Get, "/who", auth_who)
+    provide { Unconfigured, AuthSubjects(locked(move api)) } {
+        let answer = http.call_req(http.TestReq.get("/who"))
+        assert answer.status == 200
+        assert answer.body_text()? == "42/$AUTH_LABEL/$AUTH_NOW"
+    }
+}
+
+test "a service subject stands behind an absent member subject" {
+    let sealed = auth_site(auth_service_gate)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        auth_read_order(1, "42/service-key/$AUTH_NOW/7/1/2")?
+    }
+}
+
+test "an authentication older than the window is denied whichever stage follows it" {
+    let stale = auth_site(auth_aged_gate)
+    provide { Unconfigured, AuthScoped(move stale) } {
+        auth_denied(1, 403, "denied")?
+    }
+    let ordered = auth_site(auth_home_then_recent)
+    provide { Unconfigured, AuthScoped(move ordered) } {
+        auth_read_order(2, "42/$AUTH_LABEL/$AUTH_NOW/7/2/2")?
+    }
+}
+
+test "a subject outside the record tenant is denied in either stage order" {
+    let recent_first = auth_site(auth_recent_then_home)
+    provide { Unconfigured, AuthScoped(move recent_first) } {
+        auth_denied(3, 403, "denied")?
+    }
+    let home_first = auth_site(auth_home_then_recent)
+    provide { Unconfigured, AuthScoped(move home_first) } {
+        auth_denied(3, 403, "denied")?
+    }
+}
+
+test "a record the seed cannot resolve is refused before any stage runs" {
+    let sealed = auth_site(auth_recent_then_home)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        auth_denied(4, 404, "missing")?
+    }
+}
+
+test "an absent subject is denied without naming an id" {
+    let sealed = auth_site(auth_anonymous_gate)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        auth_denied(1, 403, "denied")?
+        let answer = http.call_req(http.TestReq.get("/api/orders/1"))
+        assert !answer.body_text()?.contains("42")
+    }
+}
+
+test "a method label the application cannot name is invalid rather than denied" {
+    let sealed = auth_site(auth_unlabelled_gate)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        auth_denied(1, 422, "invalid")?
+    }
+}
+
+test "request headers cannot choose the subject, the method or the instant" {
+    let sealed = auth_site(auth_recent_then_home)
+    provide { Unconfigured, AuthScoped(move sealed) } {
+        let forged = http.call_req(http.TestReq.get("/api/orders/1").header("x-subject", "44")
+            .header("x-authenticated-at", "1").header("x-method", "service-key")
+            .header("cookie", "sid=42.email-code"))
+        assert forged.status == 200
+        assert forged.body_text()? == "42/$AUTH_LABEL/$AUTH_NOW/7/1/2"
+        let claim = http.call_req(http.TestReq.get("/api/orders/3").header("x-subject", "42"))
+        assert claim.status == 403
+    }
+}

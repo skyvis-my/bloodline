@@ -1,5 +1,4 @@
 #!/bin/sh
-# One synthetic application at a time. All validation is in contracts.blood.
 set -eu
 out=${1:?usage: run.sh NEW_OUTPUT [--bloodline-only]}
 mkdir "$out"
@@ -33,7 +32,7 @@ esac
     if [ "$apps" != bloodline ]; then node --version; fi
     case "$apps" in *elysia*) bun --version ;; esac
 } >"$out/environment.txt"
-blood run skills/bloodline/scripts/new.blood -- "$tmp/workspace"
+blood run tools/skills/bloodline/scripts/new.blood -- "$tmp/workspace"
 (
     cd "$tmp/workspace"
     for file in api/*.blood; do
@@ -49,9 +48,9 @@ for app in $apps; do
     case "$app" in
         bloodline) set -- "$tmp/server" ;;
         adonis) set -- node "$here/../adonis/orders.mjs" ;;
-        elysia) set -- bun "$here/$app.mjs" ;;
-        express|fastify|hono|koa) set -- node "$here/$app.mjs" ;;
-        *) set -- node "$here/peers.mjs" "$app" ;;
+        elysia) set -- bun "$here/servers/$app.mjs" ;;
+        express|fastify|hono|koa) set -- node "$here/servers/$app.mjs" ;;
+        *) set -- node "$here/servers/peers.mjs" "$app" ;;
     esac
     "$@" >"$out/$app.log" 2>&1 &
     pid=$!
@@ -67,7 +66,7 @@ for app in $apps; do
     if [ "$app" = bloodline ]; then
         curl -qfsS --noproxy '*' "$url/openapi.json" >"$out/openapi.json"
         blood run "$here/contracts.blood" -- --schema "$out/openapi.json"
-        blood run tools/contract_cases.blood -- "$out/openapi.json" --format json >"$out/vectors.json"
+        blood run tools/contracts/contract_cases.blood -- "$out/openapi.json" --format json >"$out/vectors.json"
         blood run "$here/contracts.blood" -- --generated "$out/vectors.json" >"$out/generated.jsonl"
     fi
     stop

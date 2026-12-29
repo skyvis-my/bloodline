@@ -1,0 +1,133 @@
+namespace sample.catalog
+
+@derive(std.Json)
+priv struct Item { id: u64, name: str }
+
+@derive(std.Json)
+priv struct Draft { name: str }
+
+@derive(Copy)
+priv struct Catalog {}
+
+impl bloodline.Lookup<bloodline.Public, Item> for Catalog {
+    fn find(ctx: bloodline.Public, id: u64) -> Result<Item, bloodline.Fault> {
+        if id != 42 { return .Err(.Missing) }
+        .Ok(Item { id, name: "Ada" })
+    }
+}
+
+impl bloodline.Create<bloodline.Public, Draft, Item> for Catalog {
+    fn create(ctx: bloodline.Public, move draft: Draft) -> Result<Item, bloodline.Fault> {
+        .Ok(Item { id: 42, name: move draft.name })
+    }
+}
+
+impl bloodline.List<bloodline.Public, Item> for Catalog {
+    fn page(ctx: bloodline.Public, window: bloodline.PageWindow) -> Result<Vec<Item>, bloodline.Fault> {
+        let items: Vec<Item> = []
+        if window.offset == 0 { items.push(Item { id: 42, name: "Ada" }) }
+        .Ok(items)
+    }
+}
+
+pub fn site() -> bloodline.Pair<bloodline.Public> {
+    let routes = bloodline.public_group("catalog", "/items").crud<
+        bloodline.Public, Draft, Item, Catalog>(bloodline.Crud {
+            output: bloodline.Shape.new().uint("id", 1, std.u64.MAX).text("name", 1, 64),
+            input: bloodline.Shape.new().text("name", 1, 64),
+        })
+    let ready = bloodline.health("/health/ready")
+    ready.limit_body(1024)
+    bloodline.pair(move ready, move routes)
+}
+
+priv const ITEM: bloodline.RouteName = bloodline.RouteName { method: .Get, pattern: "/items/{id}" }
+priv const APPEND: bloodline.RouteName = bloodline.RouteName { method: .Post, pattern: "/items" }
+
+impl bloodline.StaticRoutes<bloodline.Public> for Catalog {
+    fn select_validated(index: u64, method: http.Method, req: http.Request, ctx: bloodline.Public, capture: Option<u64>)
+        -> Option<Result<http.Response, bloodline.Fault>> {
+        bloodline.crud_select<bloodline.Public, Draft, Item, Catalog>(ITEM, APPEND, method, req, ctx, capture)
+    }
+
+    fn select(index: u64, method: http.Method, req: http.Request, ctx: bloodline.Public)
+        -> Option<Result<http.Response, bloodline.Fault>> {
+        bloodline.StaticRoutes.select_validated<Catalog>(index, method, req, ctx, .None)
+    }
+}
+
+priv layer Live(move app: bloodline.Pair<bloodline.Public>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        app.handle_static<bloodline.Public, Catalog>(req)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, bloodline.Unconfigured, Live(site()) } {
+        let args = std.os.args()
+        let port = std.num.parse_u16(args.get_cloned(0) ?? "18670") ?? 0
+        if port == 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "expected a numeric listener port")
+        }
+        let memory = args.get_cloned(1) ?? "auto"
+        let requested = args.get_cloned(2) ?? "auto"
+        let budget = bloodline.ConnectionBudget {}
+        if memory != "auto" { budget.memory_mib = .Some(std.num.parse_u64(memory) ?? 0) }
+        if requested != "auto" { budget.max_connections = .Some(std.num.parse_u64(requested) ?? 0) }
+        let options = budget.apply(http.ServeOptions {
+            drain_ms: 3000,
+            config: http.Config {
+                max_body: 1024, max_chunked_wire: 8192, max_head: 16384, max_headers: 64,
+                idle_ms: 10000, read_progress_ms: 2000, write_ms: 5000,
+                linger_ms: 250, linger_max_bytes: 8192,
+            },
+        })?
+        let bind = args.get_cloned(3) ?? "loopback"
+        if bind != "loopback" && bind != "pod" {
+            fail std.sys.io(std.sys.IoKind.Invalid, "expected loopback or pod bind mode")
+        }
+        let listener = if bind == "pod" { http.listen_on(http.ANY_ADDR, port)? } else { http.listen(port)? }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let gate = bloodline.ConnectionGate.new(listener, options, budget)
+        defer gate.release()
+        provide { bloodline.AdaptiveNet(gate) } {
+            http.serve_on_signals(listener, signals, options,
+                |ms: u64| -> http.TickAction { gate.refresh(ms); .Continue })?
+        }
+    }
+}
+
+test "catalog typed endpoints validate and map failures" {
+    provide { bloodline.Unconfigured, Live(site()) } {
+        let client = bloodline.Client.new()
+        client.get("/items/42").send().expect_body(r#"{"id":42,"name":"Ada"}"#)
+        client.get("/items/43").send().expect_status(404)
+        client.get("/items/0").send().expect_status(422)
+        client.get("/items?limit=0").send().expect_status(422)
+        client.get("/items?offset=2").send().expect_body("[]")
+        client.get("/items?limit=2&limit=1").send().expect_status(422)
+        client.post("/items").json(r#"{"name":"Ada"}"#).send().expect_status(201)
+        client.post("/items").json(r#"{"name":""}"#).send().expect_status(422)
+    }
+}
+
+test "catalog static and ordinary writers preserve contract and fallback behavior" {
+    provide { bloodline.Unconfigured, bloodline.ServePair(site()) } { catalog_cases() }
+    provide { bloodline.Unconfigured, Live(site()) } { catalog_cases() }
+}
+
+priv fn catalog_cases() needs { http.App, std.test.Asserts } {
+    let client = bloodline.Client.new()
+    client.get("/health/ready").send().expect_body("ready")
+    client.get("/items/42").send().expect_body(r#"{"id":42,"name":"Ada"}"#)
+    client.get("/items/0").send().expect_status(422)
+    client.get("/items/43").send().expect_status(404)
+    client.get("/items?limit=1").send().expect_body(r#"[{"id":42,"name":"Ada"}]"#)
+    client.post("/items").json(r#"{"name":"Ada"}"#).send().expect_body(r#"{"id":42,"name":"Ada"}"#)
+    client.post("/items").json(r#"{"name":"a","\u006eame":"b"}"#).send().expect_status(422)
+    client.post("/items").json(r#"{"name":"a","extra":true}"#).send().expect_status(422)
+    client.get("/missing").send().expect_status(404)
+}

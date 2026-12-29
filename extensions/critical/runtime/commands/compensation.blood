@@ -1,0 +1,294 @@
+namespace critical
+
+
+pub struct Compensation {
+    pub schema: str
+    pub table: str
+    pub ledger: str
+    pub tenant: str
+    pub workflow: str
+    pub execution: str
+    pub step: str
+    pub effect: str
+    pub ordinal: i64
+    pub reverse: i64
+    pub attempts: i64
+    pub expected: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LocalEffect {
+    Applied
+    Replayed
+    Conflict
+}
+
+pub fn undo_scope(tenant: str, workflow: str, execution: str) -> bool {
+    identity_shape_ok(tenant, 96) && identity_shape_ok(workflow, 150)
+        && identity_shape_ok(execution, 150)
+}
+
+pub fn undo_position(lowest: i64, queued: i64, ordinal: i64) -> Option<i64> {
+    if ordinal < 1 || ordinal > 32767 { return .None }
+    if queued < 0 || queued >= 32767 { return .None }
+    if queued > 0 && ordinal >= lowest { return .None }
+    .Some(queued + 1)
+}
+
+pub fn undo_bounds(schema: str, table: str, tenant: str, workflow: str, execution: str) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) || !undo_scope(tenant,workflow,execution) { return .None }
+    .Some(bf_pg_tx.Bound {
+        sql: "SELECT coalesce(min(ordinal),0),count(*) FROM $schema.$table WHERE tenant=$1 AND workflow_id=$2 AND execution_id=$3",
+        params: [pg.Param.text(tenant),pg.Param.text(workflow),pg.Param.text(execution)]
+    })
+}
+
+pub fn undo_queue(c: Compensation) -> Option<bf_pg_tx.Bound> {
+    if !row_ok(c) { return .None }
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: obligations(c.clone()),
+        cols: ["tenant","workflow_id","execution_id","ordinal","reverse","step_id","effect"],
+        rows: [[.Text(c.tenant.clone()),.Text(c.workflow.clone()),.Text(c.execution.clone()),
+                .Int(c.ordinal),.Int(c.reverse),.Text(c.step.clone()),.Text(c.effect.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","execution_id","step_id"])))
+    })
+}
+
+pub fn undo_next(c: Compensation, after: i64) -> Option<bf_pg_tx.Bound> {
+    if !row_ok(c) || after < 0 { return .None }
+    let scope = tenant_filter(c.tenant.clone(), [
+        bf_select.compare(bf_select.column<str>("execution_id"),.Eq,.Text(c.execution.clone())),
+        bf_select.compare(bf_select.column<str>("workflow_id"),.Eq,.Text(c.workflow.clone())),
+        bf_select.in_values(bf_select.column<str>("state"),[.Text("pending"),.Text("refused"),.Text("running")]),
+        bf_select.compare(bf_select.column<i64>("reverse"),.Gt,.I64(after)),
+        bf_select.Fragment.sql(undo_before(c.clone()))
+    ]) ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row7(bf_select.column<str>("step_id"),
+            bf_select.column<i64>("ordinal"),bf_select.column<str>("effect"),
+            bf_select.column<str>("state"),bf_select.column<i64>("version"),
+            bf_select.column<i64>("reverse"),bf_select.column<i64>("attempts")))
+        .from_table("${c.schema}.${c.table}")
+        .r#where(scope)
+        .order(bf_select.Order.asc(bf_select.column<i64>("reverse")))
+        .limit(1))
+}
+
+pub fn undo_claim(c: Compensation) -> Option<bf_pg_tx.Bound> {
+    if !row_ok(c) { return .None }
+    bf_pg_tx.update(bf_mutations.Update {
+        table: obligations(c.clone()),
+        sets: [
+            bf_mutations.Assignment.set("state",.Text("running")),
+            bf_mutations.Assignment.set("attempts",.Int(c.attempts + 1)),
+            bf_mutations.Assignment.set("version",.Int(c.expected + 1))
+        ],
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(c.tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"execution_id",.Text(c.execution.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"reverse",.Int(c.reverse)),
+            bf_mutations.Predicate.cmp(.Eq,"workflow_id",.Text(c.workflow.clone())),
+            bf_mutations.Predicate.list(.In,"state",[.Text("pending"),.Text("refused")]),
+            bf_mutations.Predicate.raw(undo_before(c.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"version",.Int(c.expected)),
+            bf_mutations.Predicate.cmp(.Eq,"step_id",.Text(c.step.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"effect",.Text(c.effect.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"ordinal",.Int(c.ordinal))
+        ]
+    })
+}
+
+pub fn undo_effect(c: Compensation) -> Option<bf_pg_tx.Bound> {
+    if !row_ok(c) { return .None }
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table {
+            schema: .Some(c.schema.clone()),
+            name: c.ledger.clone(),
+            columns: [
+                bf_mutations.Column { name: "tenant", kind: .Text },
+                bf_mutations.Column { name: "execution_id", kind: .Text },
+                bf_mutations.Column { name: "step_id", kind: .Text },
+                bf_mutations.Column { name: "effect", kind: .Text },
+                bf_mutations.Column { name: "applied_at", kind: .Text, has_default: true }
+            ]
+        },
+        cols: ["tenant","execution_id","step_id","effect"],
+        rows: [[.Text(c.tenant.clone()),.Text(c.execution.clone()),.Text(c.step.clone()),
+                .Text(c.effect.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","execution_id","step_id","effect"])))
+    })
+}
+
+pub fn effect_outcome(written: u64) -> LocalEffect {
+    if written == 1 { return .Applied }
+    if written == 0 { return .Replayed }
+    .Conflict
+}
+
+pub fn undo_settle(c: Compensation, ok: bool, why: str) -> Option<bf_pg_tx.Bound> {
+    if !row_ok(c) { return .None }
+    let next: str = if ok { "undone" } else { "refused" }
+    let sets: Vec<bf_mutations.Assignment> = [bf_mutations.Assignment.set("state",.Text(next.clone()))]
+    if !ok {
+        if why.trim().is_empty() || why.len() > 512 { return .None }
+        sets.push(bf_mutations.Assignment.set("last_error",.Text(why.clone())))
+    }
+    sets.push(bf_mutations.Assignment.set("version",.Int(c.expected + 1)))
+    bf_pg_tx.update(bf_mutations.Update {
+        table: obligations(c.clone()),
+        sets,
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(c.tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"execution_id",.Text(c.execution.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"reverse",.Int(c.reverse)),
+            bf_mutations.Predicate.cmp(.Eq,"workflow_id",.Text(c.workflow.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"state",.Text("running")),
+            bf_mutations.Predicate.cmp(.Eq,"version",.Int(c.expected)),
+            bf_mutations.Predicate.cmp(.Eq,"step_id",.Text(c.step.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"effect",.Text(c.effect.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"ordinal",.Int(c.ordinal))
+        ]
+    })
+}
+
+priv fn undo_before(c: Compensation) -> str {
+    let open = "\"${c.schema}\".\"${c.table}\""
+    let sql: str = "NOT EXISTS (SELECT 1 FROM ${open} \"prior\" WHERE "
+    sql.push("\"prior\".\"tenant\" = \"${c.table}\".\"tenant\" AND ")
+    sql.push("\"prior\".\"execution_id\" = \"${c.table}\".\"execution_id\" AND ")
+    sql.push("\"prior\".\"reverse\" < \"${c.table}\".\"reverse\" AND ")
+    sql.push("\"prior\".\"state\" <> 'undone')")
+    sql
+}
+
+priv fn obligations(c: Compensation) -> bf_mutations.Table {
+    bf_mutations.Table {
+        schema: .Some(c.schema.clone()),
+        name: c.table.clone(),
+        columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "workflow_id", kind: .Text },
+            bf_mutations.Column { name: "execution_id", kind: .Text },
+            bf_mutations.Column { name: "ordinal", kind: .Int },
+            bf_mutations.Column { name: "reverse", kind: .Int },
+            bf_mutations.Column { name: "step_id", kind: .Text },
+            bf_mutations.Column { name: "effect", kind: .Text },
+            bf_mutations.Column { name: "state", kind: .Text, has_default: true },
+            bf_mutations.Column { name: "last_error", kind: .Text, nullable: true },
+            bf_mutations.Column { name: "attempts", kind: .Int, has_default: true },
+            bf_mutations.Column { name: "version", kind: .Int, has_default: true }
+        ]
+    }
+}
+
+priv fn row_ok(c: Compensation) -> bool {
+    if !bf_pg_tx.simple_ident(c.schema) || !bf_pg_tx.simple_ident(c.table) || !bf_pg_tx.simple_ident(c.ledger) { return false }
+    if !undo_scope(c.tenant,c.workflow,c.execution) { return false }
+    if !identity_shape_ok(c.step,64) || !identity_shape_ok(c.effect,64) { return false }
+    if c.ordinal < 1 || c.reverse < 1 || c.ordinal > 32767 || c.reverse > 32767 { return false }
+    if c.attempts < 0 || c.attempts >= 2147483647 { return false }
+    if c.expected < 1 || c.expected == std.i64.MAX { return false }
+    true
+}
+
+test "a queued obligation carries the workflow it is addressed by and can be queued again" {
+    let stmt = undo_queue(queued()).get()?
+    assert stmt.params.len() == 7
+    assert stmt.sql.contains("ON CONFLICT (\"tenant\", \"execution_id\", \"step_id\") DO NOTHING")
+    assert stmt.sql.contains("\"workflow_id\"")
+    assert !stmt.sql.contains("private-tenant") && !stmt.sql.contains("order-review")
+}
+
+test "the undo walk reads open positions of one run from the lowest, with the cursor bound" {
+    let stmt = undo_next(queued(),41).get()?
+    assert stmt.params.len() == 7
+    assert stmt.sql.contains(r#""version", "reverse", "attempts""#)
+    assert stmt.sql.contains("ORDER BY \"reverse\" ASC") && stmt.sql.contains("LIMIT 1")
+    assert stmt.sql.contains("\"tenant\" = $1") && stmt.sql.contains(" AND ")
+    assert stmt.sql.contains("IN ($4, $5, $6)")
+    assert stmt.sql.contains("NOT EXISTS (SELECT 1 FROM \"market\".\"compensations\" \"prior\"")
+    assert stmt.sql.contains("\"prior\".\"reverse\" < \"compensations\".\"reverse\"")
+    assert !stmt.sql.contains("41") && !stmt.sql.contains("private-tenant")
+}
+
+test "a claim guards the version and state it read without moving the workflow or the order" {
+    let stmt = undo_claim(queued()).get()?
+    assert stmt.params.len() == 13
+    assert stmt.sql.contains(r#"SET "state" = $1, "attempts" = $2, "version" = $3"#)
+    assert stmt.sql.contains("\"workflow_id\" = $7") && stmt.sql.contains("\"version\" = $10")
+    assert stmt.sql.contains("\"prior\".\"execution_id\" = \"compensations\".\"execution_id\"")
+    assert stmt.sql.contains("\"prior\".\"state\" <> 'undone'")
+    assert !stmt.sql.contains("private-")
+}
+
+test "the order clause follows the addressed table and adds no bind" {
+    let mapped = Compensation { schema: "custom", table: "UndoQueue", ledger: "compensation_effects",
+        tenant: "private-tenant", workflow: "order-review", execution: "wf-1", step: "reserve",
+        effect: "stock_release", ordinal: 3, reverse: 2, attempts: 0, expected: 1 }
+    let claim = undo_claim(mapped.clone()).get()?
+    assert claim.params.len() == 13 && !claim.sql.contains("$14")
+    assert claim.sql.contains("FROM \"custom\".\"UndoQueue\" \"prior\"")
+    assert claim.sql.contains("\"prior\".\"reverse\" < \"UndoQueue\".\"reverse\"")
+    let walk = undo_next(mapped,0).get()?
+    assert walk.params.len() == 7 && walk.sql.contains("\"prior\".\"tenant\" = \"UndoQueue\".\"tenant\"")
+}
+
+test "the effect is owned by the attempt that records it" {
+    let stmt = undo_effect(queued()).get()?
+    assert stmt.params.len() == 4
+    assert stmt.sql.contains("DO NOTHING") && !stmt.sql.contains("private-effect")
+    assert effect_outcome(1) == .Applied && effect_outcome(0) == .Replayed
+    assert effect_outcome(2) == .Conflict
+}
+
+test "settling writes a refusal reason and an accepted undo writes nothing else" {
+    let blocked = undo_settle(queued(),false,"dependent review is open").get()?
+    assert blocked.params.len() == 12
+    assert blocked.sql.contains("\"last_error\"") && blocked.sql.contains("\"state\" = $1")
+    assert !blocked.sql.contains("dependent")
+    let clear = undo_settle(queued(),true,"").get()?
+    assert clear.params.len() == 11 && !clear.sql.contains("\"last_error\"")
+    assert undo_settle(queued(),false," ").is_none()
+    assert undo_settle(queued(),false,"x".repeat(513)).is_none()
+}
+
+test "reverse order joins behind everything already queued" {
+    assert undo_position(0,0,4) == .Some(1)
+    assert undo_position(4,1,3) == .Some(2)
+    assert undo_position(4,1,4).is_none()
+    assert undo_position(4,1,9).is_none()
+    assert undo_position(4,-1,2).is_none()
+    assert undo_position(0,0,0).is_none()
+}
+
+test "an incomplete address never reaches the store" {
+    assert !undo_scope("","order-review","wf-1")
+    assert !undo_scope("private-tenant","","wf-1")
+    assert !undo_scope("private-tenant","order-review","")
+    assert undo_scope("private-tenant","order-review","wf-1")
+    let wide = ""
+    for at in 0..200 { wide.push("t") }
+    assert !undo_scope(wide.clone(),"order-review","wf-1")
+    let lost = Compensation { schema: "market", table: "compensations", ledger: "compensation_effects",
+        tenant: "", workflow: "order-review", execution: "wf-1", step: "reserve", effect: "stock_release",
+        ordinal: 1, reverse: 1, attempts: 0, expected: 1 }
+    assert undo_queue(lost).is_none() && undo_next(lost,0).is_none() && undo_claim(lost).is_none()
+    assert undo_effect(lost).is_none() && undo_settle(lost,true,"").is_none()
+    let moved = Compensation { schema: "market", table: "compensations", ledger: "compensation_effects",
+        tenant: "private-tenant", workflow: "order-review", execution: "wf-1", step: "reserve",
+        effect: "stock_release", ordinal: 1, reverse: 0, attempts: 0, expected: 1 }
+    assert undo_queue(moved).is_none() && undo_claim(moved).is_none()
+    let stale = Compensation { schema: "market", table: "compensations", ledger: "compensation_effects",
+        tenant: "private-tenant", workflow: "order-review", execution: "wf-1", step: "reserve",
+        effect: "stock_release", ordinal: 1, reverse: 1, attempts: 0, expected: 0 }
+    assert undo_claim(stale).is_none() && undo_settle(stale,true,"").is_none()
+    let spent = Compensation { schema: "market", table: "compensations", ledger: "compensation_effects",
+        tenant: "private-tenant", workflow: "order-review", execution: "wf-1", step: "reserve",
+        effect: "stock_release", ordinal: 1, reverse: 1, attempts: std.i64.MAX, expected: 1 }
+    assert undo_claim(spent).is_none()
+}
+
+priv fn queued() -> Compensation {
+    Compensation { schema: "market", table: "compensations", ledger: "compensation_effects",
+        tenant: "private-tenant", workflow: "order-review", execution: "wf-1", step: "reserve",
+        effect: "private-effect", ordinal: 2, reverse: 1, attempts: 3, expected: 7 }
+}

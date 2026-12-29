@@ -1,17 +1,32 @@
 # Bloodline guides
 
-Start with the [quickstart](../site/start.md) or [choose a deployment level](../site/levels.md).
+## Learn Bloodline
 
-| I want to… | Read |
+- [Run your first API](site/guides/start.md).
+- [Add and test a protected route](site/guides/workshop.md).
+- [Choose a deployment level](site/guides/levels.md).
+
+## Build an API
+
+| Task | Guide |
 | --- | --- |
-| Find the framework module that owns a change | [Framework source map](../bloodline/README.md) |
 | Generate a feature or reload a handler | [Development workflows](DX_WORKFLOWS.md) |
-| Inspect routes, contracts or service lifecycle | [CLI and contracts](DEVELOPMENT.md) |
 | Compose checks and response hooks | [Middleware](MIDDLEWARE.md) |
 | Model commands, retries and ownership | [Business APIs](BUSINESS.md) and [authorization](AUTHORIZATION.md) |
 | Handle forms, uploads, cookies and CSRF | [Files and sessions](FILES.md) |
 | Configure local or Redis caching | [Application cache](CACHE.md) |
-| Run and deploy the sample | [Operations](OPERATIONS.md) and [Kubernetes](../deploy/kubernetes/README.md) |
-| Review defaults, logs and traces | [Security](../SECURITY.md) |
 
-For implementation work see the [repository map](../AGENTS.md). For measurements see the [benchmark guide](../bench/README.md) and [earlier reports](../bench/reports/README.md).
+## Run and troubleshoot an API
+
+| Task | Guide |
+| --- | --- |
+| Run or deploy the sample | [Operations](OPERATIONS.md) and [Kubernetes](../examples/kubernetes/README.md) |
+| Inspect routes, contracts or service lifecycle | [CLI and contracts](DEVELOPMENT.md) |
+| Review defaults, logs and traces | [Security](../SECURITY.md) |
+| Investigate a failure | [Troubleshooting](site/guides/diagnose.md) |
+
+## Work on Bloodline itself
+
+- [Find code by task](../README.md#find-code-by-task).
+- [Verify a change](../CONTRIBUTING.md).
+- [Reproduce a benchmark](../bench/README.md) or [find earlier reports](../bench/reports/README.md).

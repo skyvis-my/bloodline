@@ -1,0 +1,134 @@
+namespace bloodline
+
+
+priv const CACHE_MAX_AGE: u64 = 31_536_000
+priv const CACHE_TAG_HEX: u64 = 32
+
+@derive(Copy)
+pub struct CacheRules {
+    pub max_age: u64,
+    pub shared_max_age: u64,
+    pub must_revalidate: bool,
+    pub derive_tag: bool,
+}
+
+pub fn CacheRules.public(max_age: u64 = 300) -> CacheRules {
+    CacheRules { max_age, shared_max_age: 0, must_revalidate: false, derive_tag: true }
+}
+
+pub struct Cacheable {
+    priv directive: str,
+    priv derive_tag: bool,
+}
+
+@derive(Eq, Show, Copy)
+pub enum CacheFault {
+    Empty,
+    LongAge { limit: u64 },
+}
+
+pub fn Cacheable.new(move rules: CacheRules) -> Result<Cacheable, CacheFault> {
+    if rules.max_age > CACHE_MAX_AGE || rules.shared_max_age > CACHE_MAX_AGE {
+        return .Err(.LongAge { limit: CACHE_MAX_AGE })
+    }
+    if rules.max_age == 0 && !rules.derive_tag { return .Err(.Empty) }
+    .Ok(Cacheable { directive: directive_text(rules), derive_tag: rules.derive_tag })
+}
+
+pub fn Cacheable.public(max_age: u64 = 300) -> Result<Cacheable, CacheFault> {
+    Cacheable.new(CacheRules.public(max_age))
+}
+
+pub fn Cacheable.directive(c: Cacheable) -> str { c.directive.clone() }
+
+priv fn directive_text(rules: CacheRules) -> str {
+    if rules.max_age == 0 { return "" }
+    let text = "public, max-age="
+    text.push_u64(rules.max_age)
+    if rules.shared_max_age > 0 {
+        text.push(", s-maxage=")
+        text.push_u64(rules.shared_max_age)
+    }
+    if rules.must_revalidate { text.push(", must-revalidate") }
+    move text
+}
+
+pub fn credential_free(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    for name in ["Authorization", "Proxy-Authorization", "Cookie"] {
+        if !cache_values(rx, req.head, name).is_empty() { return false }
+    }
+    true
+}
+
+priv fn cache_refuses(values: [str]) -> bool {
+    for field in values {
+        for part in field.split(",") {
+            if part.trim().eq_ignore_ascii_case("no-store") { return true }
+        }
+    }
+    false
+}
+
+pub fn Cacheable.admits(c: Cacheable, req: http.Request, res: http.Response) -> bool {
+    if !conditional_method(req.method()) || res.status != 200 { return false }
+    if !credential_free(req) || varies_on_everything(res.headers) { return false }
+    let rx = req.rx.view_of()
+    if cache_refuses(cache_values(rx, req.head, "Cache-Control")) { return false }
+    if !reply_values(res.headers, "Set-Cookie").is_empty() { return false }
+    !cache_refuses(reply_values(res.headers, "Cache-Control"))
+}
+
+priv fn stampable(c: Cacheable, res: http.Response) -> bool {
+    if c.directive.is_empty() { return false }
+    if !reply_values(res.headers, "Cache-Control").is_empty() { return false }
+    !varies_on_everything(res.headers)
+}
+
+pub fn Cacheable.advertises(c: Cacheable, req: http.Request, res: http.Response) -> bool {
+    c.admits(req, res) && stampable(c, res)
+}
+
+pub fn representation_tag(res: http.Response) -> Option<str> {
+    if res.body is .SizedEmpty(_) { return .None }
+    let digest = std.hash.Blake3.new()
+    let typed: [u8] = res.content_type
+    digest.update(typed)
+    digest.update("\x00")
+    digest.update(res.body.as_bytes())
+    let hex = std.enc.hex_32(digest.finish())
+    .Some("\"blake3-${hex[..CACHE_TAG_HEX]}\"")
+}
+
+pub fn Cacheable.answer(c: Cacheable, req: http.Request, mut res: http.Response) needs { std.sys.Clock } {
+    if !c.admits(req, res) { return }
+    if stampable(c, res) {
+        header(mut res, "Cache-Control", c.directive)
+        ensure_vary_on(mut res, "Cookie")
+        ensure_vary_on(mut res, "Authorization")
+    }
+    if c.derive_tag && lone_reply_value(res, "ETag").is_none() {
+        if representation_tag(res) is .Some(tag) { header(mut res, "ETag", tag) }
+    }
+    if !validators_match(req, res, cache_now()) { return }
+    let prior = std.mem.replace(mut res, http.Response.empty(304))
+    res = not_modified(prior)
+}
+
+priv fn cache_now() -> std.time.Timestamp needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns < 0 { return std.time.Timestamp { ns: 0 } }
+    move stamp
+}
+
+pub layer Cached(move policy: Cacheable): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = http.App.handle(mut req)
+        policy.answer(req, mut answer)
+        move answer
+    }
+}

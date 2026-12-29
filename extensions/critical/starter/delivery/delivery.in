@@ -1,0 +1,136 @@
+namespace critical
+
+pub struct Event { pub id: str, pub tenant: str, pub operation: str, pub resource: str, pub expected: i64 }
+
+priv const LEASE_MS: i64 = 30000
+priv const PUBLISH_MARGIN_MS: i64 = 1000
+
+pub service Destination {
+    fn now_ms() -> i64
+    fn publish(event: Event, timeout_ms: u64) -> bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Delivery { Idle, Lost, Sent, Retry, Quarantined, Busy }
+
+priv const PUBLISH_LANE: u64 = 0
+priv const MAX_PUBLISHERS: u64 = 64
+
+pub struct Publishers {
+    priv pool: bloodline.Pressure
+}
+
+pub fn Publishers.new(limit: u64) -> Option<Publishers> {
+    if limit < 1 || limit > MAX_PUBLISHERS { return .None }
+    .Some(Publishers { pool: bloodline.Pressure.new(limit, []) })
+}
+
+pub fn Publishers.share(publishers: Publishers) -> Publishers { Publishers { pool: publishers.pool.share() } }
+
+pub fn Publishers.release(move publishers: Publishers) { publishers.pool.release() }
+
+@derive(sql.Row)
+priv struct Candidate {
+    pub event_id: str, pub tenant: str, pub operation: str,
+    pub resource: str, pub expected: i64, pub generation: i64,
+}
+
+priv fn pending(now: i64) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    let query = bf_select.Select.new(bf_select.row6(
+        bf_select.column<str>("event_id"), bf_select.column<str>("tenant"),
+        bf_select.column<str>("operation"), bf_select.column<str>("resource"),
+        bf_select.column<i64>("expected"), bf_select.column<i64>("generation")))
+        .from_table("hp.outbox")
+        .r#where(bf_select.compare(bf_select.column<bool>("delivered"), .Eq, .Bool(false)))
+        .r#where(bf_select.compare(bf_select.column<bool>("quarantined"), .Eq, .Bool(false)))
+        .r#where(bf_select.compare(bf_select.column<str>("event_id"), .Ne, .Text("")))
+        .r#where(bf_select.compare(bf_select.column<i64>("lease_until"), .Le, .I64(now)))
+        .order(bf_select.Order.asc(bf_select.column<i64>("lease_until")))
+        .order(bf_select.Order.asc(bf_select.column<str>("event_id")))
+        .limit(1)
+    bloodline_borm.read(query)?
+}
+
+@derive(Copy)
+priv enum Transition { Claim, Ack, Quarantine }
+
+priv fn transition(id: str, generation: i64, now: i64, step: Transition) -> bool
+    needs { bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    if id.len() != 32 || generation < 0 || generation == std.i64.MAX || now < 1 || now > std.i64.MAX - LEASE_MS { fail sql.Error.Usage }
+    let table = bf_mutations.Table {
+        name: "outbox", schema: .Some("hp"),
+        columns: [
+            bf_mutations.Column { name: "event_id", kind: .Text },
+            bf_mutations.Column { name: "generation", kind: .Int },
+            bf_mutations.Column { name: "lease_until", kind: .Int },
+            bf_mutations.Column { name: "delivered", kind: .Bool },
+            bf_mutations.Column { name: "quarantined", kind: .Bool },
+        ]
+    }
+    let sets: Vec<bf_mutations.Assignment> = match step {
+        .Claim => [bf_mutations.Assignment.set("generation", .Int(generation + 1)),
+                   bf_mutations.Assignment.set("lease_until", .Int(now + LEASE_MS))],
+        .Ack => [bf_mutations.Assignment.set("delivered", .Bool(true))],
+        .Quarantine => [bf_mutations.Assignment.set("quarantined", .Bool(true))],
+    }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq, "event_id", .Text(id.clone())),
+        bf_mutations.Predicate.cmp(.Eq, "generation", .Int(generation)),
+        bf_mutations.Predicate.cmp(.Eq, "delivered", .Bool(false)),
+        bf_mutations.Predicate.cmp(.Eq, "quarantined", .Bool(false)),
+    ]
+    if step is .Ack { filters.push(bf_mutations.Predicate.cmp(.Gt, "lease_until", .Int(now))) }
+    else { filters.push(bf_mutations.Predicate.cmp(.Le, "lease_until", .Int(now))) }
+    let stmt = bf_mutations.Update { table: move table, sets: move sets, filters: move filters }
+    bf_transactions.transaction(|mut tx| {
+        let n = tx.scope().exec(bloodline_borm.update(stmt)?)?
+        if n != 0 && n != 1 { fail sql.Error.Usage }
+        n == 1
+    })?
+}
+
+priv fn publish_budget(expires_at: i64, published_at: i64) -> Option<u64> {
+    let remaining = expires_at - published_at - PUBLISH_MARGIN_MS
+    if remaining < 1 { return .None }
+    .Some(std.num.min(remaining, LEASE_MS - PUBLISH_MARGIN_MS).to_u64())
+}
+
+pub fn Publishers.deliver(publishers: Publishers, max_attempts: i64) -> Delivery
+    needs { Destination, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    if publishers.pool.enter(PUBLISH_LANE) != .Running { return .Busy }
+    defer publishers.pool.leave(PUBLISH_LANE)
+    deliver_one(max_attempts)?
+}
+
+pub fn deliver_one(max_attempts: i64) -> Delivery
+    needs { Destination, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    let scanned = Destination.now_ms()
+    if scanned <= 0 || max_attempts < 1 || max_attempts > 100 { fail sql.Error.Usage }
+    let candidate: Option<Candidate> = bf_transactions.transaction(|mut tx| {
+        tx.scope().query_opt<Candidate>(pending(scanned)?)?
+    })?
+    let .Some(row) = candidate else { return .Idle }
+    let claimed = Destination.now_ms()
+    if claimed <= 0 { fail sql.Error.Usage }
+    if claimed < scanned { return .Lost }
+    if row.generation >= max_attempts {
+        if transition(row.event_id, row.generation, claimed, .Quarantine)? { return .Quarantined }
+        return .Lost
+    }
+    if !transition(row.event_id, row.generation, claimed, .Claim)? { return .Lost }
+    let expires_at = claimed + LEASE_MS
+    let issued = Destination.now_ms()
+    if issued <= 0 { fail sql.Error.Usage }
+    if issued < claimed { return .Lost }
+    let .Some(timeout) = publish_budget(expires_at, issued) else { return .Lost }
+    let event = Event { id: row.event_id.clone(), tenant: row.tenant.clone(), operation: row.operation.clone(),
+                        resource: row.resource.clone(), expected: row.expected }
+    if !Destination.publish(event, timeout) { return .Retry }
+    let acknowledged = Destination.now_ms()
+    if acknowledged < issued || acknowledged >= expires_at { return .Lost }
+    if transition(row.event_id, row.generation + 1, acknowledged, .Ack)? { return .Sent }
+    .Lost
+}

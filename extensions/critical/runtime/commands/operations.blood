@@ -1,0 +1,336 @@
+namespace critical
+
+pub fn execute_actions(mut db: pg.Conn, cmd: Intent, actions: [bf_pg_tx.Action], budget_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, InputError } {
+    if db.tx_status() != .Idle { return .Internal }
+    let started = std.sys.Clock.now()
+    let _ = bf_pg_tx.counted(actions) ?? fail .InvalidIntent
+    errdefer { bf_pg_tx.rollback(mut db) }
+    let reserved = begin_with_budget(mut db,cmd,.Write,budget_ms)?
+    if reserved != .Applied {
+        if db.tx_status() != .Idle { bf_pg_tx.rollback(mut db) }
+        return reserved
+    }
+    let ceiling = if budget_ms > 5000 { 5000u64 } else { budget_ms }
+    let applied = bf_pg_tx.batch_with_budget(mut db,actions,started,ceiling) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => { bf_pg_tx.rollback(mut db); return .Unavailable },
+    }
+    match applied {
+        .Stale => return .Stale,
+        .Conflict => return .Conflict,
+        .Internal => return .Internal,
+        .Applied => {},
+    }
+    if (std.sys.Clock.now() - started) / 1_000_000 >= ceiling {
+        bf_pg_tx.rollback(mut db)
+        return .Unavailable
+    }
+    let outcome = finish(mut db,cmd,.Write)?
+    if outcome != .Applied && db.tx_status() != .Idle { bf_pg_tx.rollback(mut db) }
+    outcome
+}
+
+pub fn tenant_join(left: str, right: str, key: bf_select.Fragment) -> Option<bf_select.Fragment> {
+    if !bf_pg_tx.simple_ident(left) || !bf_pg_tx.simple_ident(right) || left == right { return .None }
+    .Some(bf_select.all_of([bf_select.equal(bf_select.column<str>("${left}.tenant"),
+        bf_select.column<str>("${right}.tenant")),key.clone()]))
+}
+
+pub fn tenant_read<T>(tenant: str, alias: str, move query: bf_select.Select<T>) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(alias) || !identity_shape_ok(tenant,96) { return .None }
+    if query.query.from.len() != 1 || !query.query.set_ops.is_empty() { return .None }
+    for join in query.query.joins {
+        if join.kind != .Inner && join.kind != .Left { return .None }
+    }
+    bf_pg_tx.read(query.r#where(bf_select.compare(bf_select.column<str>("${alias}.tenant"),.Eq,.Text(tenant.clone()))))
+}
+
+pub fn tenant_update(tenant: str, move query: bf_mutations.Update, expected: u64) -> Option<bf_pg_tx.Action> {
+    if !identity_shape_ok(tenant,96) || query.filters.is_empty() || query.all_rows { return .None }
+    for assignment in query.sets { if assignment.column == "tenant" { return .None } }
+    query.filters.push(bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(tenant.clone())))
+    bf_pg_tx.revise(query,expected)
+}
+
+pub fn tenant_delete(tenant: str, move query: bf_mutations.Delete, expected: u64) -> Option<bf_pg_tx.Action> {
+    if !identity_shape_ok(tenant,96) || query.filters.is_empty() || query.all_rows { return .None }
+    query.filters.push(bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(tenant.clone())))
+    bf_pg_tx.remove(query,expected)
+}
+
+test "tenant join constrains both aliases without exposing the tenant in SQL" {
+    let keys = bf_select.equal(bf_select.column<str>("a.id"),bf_select.column<str>("b.parent"))
+    let on = tenant_join("a","b",keys).get()?
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("a.id")))
+        .from_aliased("parents","a").inner_join("b",on)
+    let stmt = tenant_read("demo-private","a",move query).get()?
+    assert stmt.sql.contains("b") && stmt.sql.contains("tenant") && !stmt.sql.contains("demo-private")
+    assert stmt.params.len() == 1
+}
+
+pub enum OwnerLock { Share, Update }
+
+pub fn owned_state(schema: str, table: str, column: str, tenant: str, subject: str,
+                   id: str, mode: OwnerLock) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) ||
+        !bf_pg_tx.simple_ident(column) || subject.trim().is_empty() || id.trim().is_empty() { return .None }
+    let filters = tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(subject.clone())),
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))]) ?? return .None
+    lock_state(schema,table,column,filters,mode)
+}
+
+pub fn child_state(schema: str, table: str, column: str, tenant: str, parent_key: str,
+                   parent: str, mode: OwnerLock) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) ||
+        !bf_pg_tx.simple_ident(column) || !bf_pg_tx.simple_ident(parent_key) ||
+        parent_key=="tenant" || parent.trim().is_empty() { return .None }
+    let filters = tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>(parent_key),.Eq,.Text(parent.clone()))]) ?? return .None
+    lock_state(schema,table,column,filters,mode)
+}
+
+test "child locks qualify the parent key by tenant and bind the parent separately" {
+    let child = child_state("market","sessions","id","demo","collection_id","pay-one",.Update).get()?
+    assert child.params.len()==2 && child.sql.contains("FOR UPDATE") && child.sql.contains("collection_id")
+    assert child.sql.contains("tenant") && !child.sql.contains("pay-one")
+    assert child_state("market","sessions","id","demo","x.id","pay-one",.Share).is_none()
+    assert child_state("market","sessions","id","demo","tenant","pay-one",.Share).is_none()
+}
+
+priv fn lock_state(schema: str, table: str, column: str, filters: bf_select.Fragment,
+                   mode: OwnerLock) -> Option<bf_pg_tx.Bound> {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>(column)))
+        .from_table("$schema.$table").r#where(filters)
+    let bound = bf_pg_tx.read(query) ?? return .None
+    let clause = match mode { .Share => "FOR SHARE", .Update => "FOR UPDATE" }
+    .Some(bf_pg_tx.Bound {
+        sql:"SELECT state_value::text FROM (${bound.sql} $clause) AS locked(state_value)",
+        params:bound.params.clone()
+    })
+}
+
+test "owner locks bind all identity predicates and reject qualified column paths" {
+    let stmt = owned_state("market","orders","status","tenant-one","buyer-one","order-one",.Update).get()?
+    assert stmt.params.len() == 3 && stmt.sql.contains("FOR UPDATE") && stmt.sql.contains("subject")
+    assert !stmt.sql.contains("buyer-one") && !stmt.sql.contains("tenant-one") && !stmt.sql.contains("order-one")
+    assert owned_state("market","orders","other.status","tenant","buyer","id",.Share).is_none()
+    assert owned_state("market","orders","status","tenant","","id",.Share).is_none()
+}
+
+pub fn positive_decimal(raw: str, limit: u64, scale: u64) -> Option<str> {
+    decimal_count(raw,limit,scale,false)
+}
+
+pub fn decimal_count(raw: str, limit: u64, scale: u64, allow_zero: bool) -> Option<str> {
+    let parts = raw.split(".")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let units = bf_pg_tx.whole(parts[0]) ?? return .None
+    if units > limit { return .None }
+    let fraction = 0u64
+    if parts.len() == 2 {
+        if parts[1].len() > scale { return .None }
+        fraction = bf_pg_tx.whole(parts[1]) ?? return .None
+    }
+    if (!allow_zero && units == 0 && fraction == 0) || (units == limit && fraction > 0) { return .None }
+    .Some(raw.clone())
+}
+
+test "fixed point respects both the fractional scale and inclusive ceiling" {
+    assert positive_decimal("0.001",10,3).get()? == "0.001"
+    assert positive_decimal("10.000",10,3).is_some()
+    assert positive_decimal("10.001",10,3).is_none()
+    assert positive_decimal("0.000",10,3).is_none()
+    assert positive_decimal("1.0001",10,3).is_none()
+}
+
+pub fn projection(raw: str, defaults: Vec<str>, allowed: Vec<str>) -> Option<Vec<str>> {
+    for field in defaults { if !allowed.contains(field) { return .None } }
+    if raw.is_empty() { return .Some(defaults.clone()) }
+    let additive = raw.starts_with("+") || raw.starts_with(" ")
+    let paths = if additive { raw[1..raw.len()].clone() } else { raw.clone() }
+    if !field_selection(paths,allowed) { return .None }
+    let selected: Vec<str> = []
+    if additive { selected = defaults.clone() }
+    for field in paths.split(",") {
+        if !selected.contains(field) { selected.push(field.clone()) }
+    }
+    .Some(selected)
+}
+
+test "projection distinguishes requested columns from additive expansion" {
+    assert projection("price",["id"],["id","price"]).get()?.len()==1
+    assert projection("+price",["id"],["id","price"]).get()?.len()==2
+    assert projection(" price",["id"],["id","price"]).get()?.len()==2
+    assert projection("+id",["id"],["id"]).get()?.len()==1
+    assert projection("id,id",["id"],["id"]).is_none()
+    assert projection("+internal",["id"],["id"]).is_none()
+    assert projection("",["internal"],["id"]).is_none()
+}
+
+pub fn empty_command(body: [u8]) -> Option<bool> {
+    if body.len == 0 { return .Some(false) }
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 0 { return .None }
+    .Some(true)
+}
+
+test "empty command preserves explicit objects and rejects other empty JSON values" {
+    assert !(empty_command([]) ?? true)
+    assert empty_command([123,32,125]) ?? false
+    assert empty_command([91,93]).is_none()
+    assert empty_command([32]).is_none()
+}
+
+test "a tenant predicate cannot protect an independent union branch" {
+    let left = bf_select.Select.new(bf_select.row1(bf_select.column<str>("id"))).from_aliased("items","i")
+    let right = bf_select.Select.new(bf_select.row1(bf_select.column<str>("id"))).from_table("items")
+    assert tenant_read("demo","i",left.union_all(right)).is_none()
+}
+
+pub fn tenant_keys(tenant: str, schema: str, table: str, alias: str, key: str) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) ||
+       !bf_pg_tx.simple_ident(alias) || !bf_pg_tx.simple_ident(key) { return .None }
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("${alias}.${key}")))
+        .from_aliased("${schema}.${table}",alias)
+    tenant_read(tenant,alias,move query)
+}
+
+test "tenant keys accept a non-id column but reject a qualified key or table" {
+    let bound = tenant_keys("demo","market","customers","c","subject").get()?
+    assert bound.params.len()==1
+    assert tenant_keys("demo","market","customers","c","other.subject").is_none()
+    assert tenant_keys("demo","market","other.customers","c","subject").is_none()
+}
+
+pub fn owned_keys(tenant: str, subject: str, schema: str, table: str) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) || !identity_shape_ok(subject,150) {
+        return .None
+    }
+    let filters = tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(subject.clone()))]) ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<str>("id")))
+        .from_table("$schema.$table").r#where(filters))
+}
+
+test "owned key lists require a subject and bind both identities" {
+    assert owned_keys("demo","","market","addresses").is_none()
+    let bound = owned_keys("demo","alice","market","addresses").get()?
+    assert bound.params.len()==2 && !bound.sql.contains("alice") && !bound.sql.contains("demo")
+}
+
+pub fn owned_parent(schema: str, parent: str, child: str, foreign_key: str,
+                    tenant: str, subject: str, child_id: str) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(parent) ||
+       !bf_pg_tx.simple_ident(child) || !bf_pg_tx.simple_ident(foreign_key) ||
+       !identity_shape_ok(tenant,96) || !identity_shape_ok(subject,150) || child_id.trim().is_empty() {
+        return .None
+    }
+    let link = tenant_join("p","c",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("c.$foreign_key"))) ?? return .None
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("p.id")))
+        .from_aliased("$schema.$parent","p")
+        .join(.Inner,bf_select.Source.aliased("$schema.$child","c"),.Some(link))
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("p.tenant"),.Eq,.Text(tenant.clone())),
+            bf_select.compare(bf_select.column<str>("p.subject"),.Eq,.Text(subject.clone())),
+            bf_select.compare(bf_select.column<str>("c.id"),.Eq,.Text(child_id.clone()))]))
+    let bound = bf_pg_tx.read(query) ?? return .None
+    .Some(bf_pg_tx.Bound { sql:"${bound.sql} FOR UPDATE OF p",params:bound.params.clone() })
+}
+
+test "child lookup joins both tenants while locking only the owned parent" {
+    let lock = owned_parent("demo","carts","claims","cart_id","shop-a","buyer-b","claim-c").get()?
+    assert lock.params.len()==3 && lock.sql.ends_with("FOR UPDATE OF p")
+    assert !lock.sql.contains("claim-c") && !lock.sql.contains("buyer-b")
+    assert lock.sql.contains("\"c\".\"tenant\"") && lock.sql.contains("\"p\".\"subject\"")
+    assert owned_parent("demo","carts","claims","c.cart_id","shop-a","buyer-b","claim-c").is_none()
+}
+
+pub enum Assignment { Applied, Taken(u64), Invalid }
+
+pub fn exclusive_members(mut db: pg.Conn, links: bf_pg_tx.Membership, tenant: str, parent: str,
+                         members: Vec<str>) -> Assignment
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status()!=.InTx || !links.valid() || !identity_shape_ok(tenant,96) ||
+       !identity_shape_ok(parent,128) || members.len()>512 { return .Invalid }
+    let seen: Vec<str> = []
+    for member in members {
+        if !identity_shape_ok(member,128) || seen.contains(member) { return .Invalid }
+        seen.push(member.clone())
+    }
+    let table = "\"${links.schema}\".\"${links.table}\""
+    let owner = "\"${links.owner}\""
+    let key = "\"${links.member}\""
+    let params = [pg.Param.text(tenant),pg.Param.text(parent),pg.Param.text(std.json.encode(members))]
+    let result = db.query("""
+        WITH asked AS (SELECT * FROM jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS x(token,n)),
+        held AS (
+            INSERT INTO ${table} AS target (tenant,${owner},${key})
+            SELECT $1,$2,token FROM asked ORDER BY token
+            ON CONFLICT(tenant,${key}) DO UPDATE SET ${owner}=excluded.${owner}
+              WHERE target.${owner}=excluded.${owner}
+            RETURNING ${key} AS token
+        )
+        SELECT coalesce(min(n),0)::text FROM asked WHERE NOT EXISTS
+            (SELECT FROM held WHERE held.token=asked.token)
+        """,params,0,.None)?
+    let missing = bf_pg_tx.whole(bf_pg_tx.cell(result,0,0) ?? return .Invalid) ?? return .Invalid
+    if missing>0 { return .Taken(missing-1) }
+    let _ = db.exec("""
+        DELETE FROM ${table} WHERE tenant=$1 AND ${owner}=$2 AND NOT ($3::jsonb ? ${key})
+        """,params,0,.None)?
+    .Applied
+}
+
+pub fn reference_check(schema: str, table: str, key: str, values: Vec<str>) -> Option<bf_pg_tx.Bound> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) ||
+       !bf_pg_tx.simple_ident(key) || values.len()>512 { return .None }
+    let sql = """
+        SELECT (a.n-1)::text FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS a(value,n)
+        WHERE NOT EXISTS (SELECT FROM "${schema}"."${table}" r WHERE r."${key}"=a.value)
+        ORDER BY a.n LIMIT 1
+        """
+    .Some(bf_pg_tx.Bound { sql,params:[pg.Param.text(std.json.encode(values))] })
+}
+
+test "reference lookup binds the whole collection and rejects qualified keys" {
+    let check = reference_check("market","country_catalog","iso_2",["us","neverland"]).get()?
+    assert check.params.len()==1 && !check.sql.contains("neverland")
+    assert reference_check("market","country_catalog","r.iso_2",["us"]).is_none()
+}
+
+pub fn alpha_key(value: str, width: u64) -> Option<str> {
+    if width==0 || value.len()!=width { return .None }
+    let bytes: Vec<u8> = []
+    for i in 0..width {
+        let b = value.byte(i)
+        if b>=65 && b<=90 { bytes.push(b+32) }
+        else if b>=97 && b<=122 { bytes.push(b) }
+        else { return .None }
+    }
+    .Some(std.text.from_utf8(bytes) ?? return .None)
+}
+
+test "reference keys fold ASCII letters without admitting digits or Unicode" {
+    assert alpha_key("UsD",3).get()?=="usd"
+    assert alpha_key("U1",2).is_none()
+    assert alpha_key("é",2).is_none()
+    assert alpha_key("usd",2).is_none()
+}
+
+pub fn unexpected_fields(body: [u8], allowed: Vec<str>) -> Vec<str> {
+    let extras: Vec<str> = []
+    let doc = std.json.Value.parse_bytes(body) ?? return extras
+    let .Object { keys, .. } = doc else { return extras }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys[i]) { extras.push(keys[i].clone()) }
+    }
+    extras
+}
+
+test "unexpected fields ignore nested keys and preserve input order" {
+    let raw = std.bytes.of_str(r#"{"z":1,"metadata":{"private":1},"a":2}"#)
+    assert std.text.join(unexpected_fields(raw.view_of(),["metadata"]),",")=="z,a"
+}

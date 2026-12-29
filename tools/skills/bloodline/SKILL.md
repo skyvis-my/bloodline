@@ -1,0 +1,47 @@
+---
+name: bloodline
+description: Build, extend, debug and test Bloodline HTTP APIs in Blood. Use for Bloodline workspaces, feature registration, typed guards, validation, service layers, request telemetry, framework changes or performance comparisons. For general Blood language and compiler work use the blood skill.
+---
+
+# Bloodline development
+
+Start from the project's declared Blood version, package dependencies and actual framework surface. This skill targets the typed-feature API on Blood 0.0.25. The original v0.1.0 release has a different API. A package version alone may not distinguish them.
+
+```sh
+blood --version
+blood map --sig 'bloodline.*'
+```
+
+If dependencies are missing, run `blood pkg fetch` from the workspace root. If `public_group`, `guarded`, `Mounted` or `commands` is absent, inspect the local definitions before adapting examples. Preserve the project's chosen version unless an upgrade is requested. Use the Blood skill when available for language diagnostics, ownership and service wiring. Otherwise use `blood guide effects`, `blood guide packages` and `blood show`.
+
+## HTTP changes
+
+Use `inspect GET /path` and `routes --explain` to find the owner and resolved policy. Review contract edits with `openapi diff BASELINE.json`, `policy check` and `test --contracts`. Run `bench --smoke` with the application port free. Use `size --json` for release artifacts. See [managed service](../../../examples/sample/transport/managed.blood) for `StrictTimedServe`, `Shutdown` and `serve_managed`. A route timeout needs a timed site. A late response cannot undo a side effect. Keep forwarding headers untrusted unless a transport supplies the actual peer.
+
+## Choose the shortest appropriate path
+
+- **New application** — Run `blood run <skill-dir>/scripts/new.blood -- <new-directory>` with an existing parent. It copies a local library snapshot, lockfile, license and [starter](assets/starter/api/main.blood). If installed separately, supply `--source /path/to/bloodline-checkout`. Run `blood pkg fetch`, `blood test`, then `blood run api.main` in the new workspace. GET /health returns ready on 127.0.0.1 port 18486. POST /projects/7/preview returns 403 until the application supplies a verified guard. The test identity exists only in [tests](assets/starter/api/tests.blood).
+- **Existing application** — Find the program's `provide` block, then follow `pair` or `App.mount` to the owning feature. Prefer adding a route there. Keep input types, validation, authorization and handlers together. For a new feature, follow [the typed slice](assets/starter/api/projects.blood) and [composition notes](references/development.md).
+- **Optional modules** — Run `bloodline-cli extensions list` first. New apps exclude email-code sign-in, proxy trust, conditional caching, compression, route metrics, sensitive values, weighted quotas, audited receipts and webhooks. Use `extensions enable NAME` or repeat `--with NAME` on `new`. Webhooks also require explicit receipt selection. See [extension guidance](references/business.md#operations-and-recovery).
+- **Database-free business slice** — State held in the application instead of a database: workflows and counters. One POST route carries many named actions through an explicit `{"action", "data"}` envelope, each with its own permission check, ordered authorize → bounded in-process replay → stale revision, with nothing durable. Follow [business slices](references/business.md) for the CLI scaffold and the `commands`/`versioned` surface; [examples/sample/features/business.blood](../../../examples/sample/features/business.blood) and [guides/BUSINESS.md](../../../guides/BUSINESS.md) carry the confirmed names. Generated protected POST operations reuse the existing starter guard — `add slice` appends `.scope()` to the projects chain instead of installing a second verifier, and a command set with no verifier refuses to register.
+- **Guard or telemetry change** — Read [defaults and observability](references/defaults.md). Keep the distinction between application responses and rejections before dispatch.
+- **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
+- **Nested routes, cookies or uploads** — Read `guides/FILES.md` in the framework checkout. Follow `examples/sample/features/nested.blood` and `examples/sample/transport/files.blood`. Check inherited limits, denial before parsing, no-store headers and sibling isolation. Keep storage authorization explicit on the separate streaming listener. Use `Sessions.authorize` or the `Guarded` layer for session cookies. Verify CSRF and expiry with the injected clock.
+
+## Generate and verify changes
+
+Use the checkout's `bloodline-cli` from the target workspace. Run `doctor` to verify the toolchain, `routes` for ownership and `openapi` for machine-readable contracts. Preserve the existing feature layout. In a REST starter, `make feature invoices` creates `api/features/invoices/routes.blood` and `invoices_tests.blood`. The flat equivalent is `add feature invoices`. Both accept `add route invoices deliver`. Inspect the generated guard and run `test invoices`.
+
+For a folder feature, `make controller invoices`, `make validator invoices.create` and `make policy invoices` move unchanged generated functions into separate files. Keep `namespace api.invoices` for those files and `namespace api` for the shared test fixtures. Preserve customized functions if extraction refuses. Uppercase `make policy EditInvoice` creates a standalone permission type and needs explicit wiring.
+
+An in-process business slice instead uses `add slice finance/invoices`, `add command finance/invoices approve`, `inspect finance/invoices` for JSON, then `routes` and `test finance/invoices` ([business slices](references/business.md)). Use `dev --fast --once` for a single check or `dev` for a watched REST server. Use `dev --reload --full` to exercise ordinary builds. Do not treat a cached local check as release qualification.
+
+The [development guide](../../../guides/DEVELOPMENT.md) explains locked, typed composition, request and response contracts, and the in-process client. Use `tools/policy.blood` with a reviewed allowlist in CI. Generic middleware alone does not count as a verifier. Review new public paths and the implementation of each guard separately.
+
+## Preserve the feature contract
+
+Choose explicit public exposure with `public_group` only for intended public operations. For one policy-only GET use `guarded_get` and `permit`. For user or tenant data use `guarded<C>` with a verified context and authorize the requested resource. Keep unknown identities denied. The peer benchmark's role header is a test fixture.
+
+Use named captures, typed JSON validation and stable faults. Verify success, missing authorization, wrong resource, invalid input and public-sibling isolation with `http.call_req`. Check response headers and returned fields. Update route snapshots only after reviewing the policy changes.
+
+During iteration run `blood test`. Finish with `blood check`, `blood lint` and a release build of the actual entry point. Tests may skip an unreachable main. Report which behavior ran and which integrations remain unverified.

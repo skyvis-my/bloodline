@@ -1,0 +1,162 @@
+namespace bloodline
+
+pub struct Problem {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    pub retryable: bool = false,
+    pub request_id: str = "",
+    pub retry_after: u64 = 0,
+}
+
+priv const CODE_LIMIT: u64 = 40
+priv const REQUEST_ID_LIMIT: u64 = 64
+priv const RETRY_LIMIT: u64 = 3600
+priv const BLANK_TYPE: str = "about:blank"
+
+priv struct Manner { code: str, title: str, retryable: bool }
+
+priv fn manner(status: u16) -> Manner {
+    match status {
+        401 => Manner { code: "unauthenticated", title: "Unauthorized", retryable: false },
+        403 => Manner { code: "denied", title: "Forbidden", retryable: false },
+        404 => Manner { code: "missing", title: "Not Found", retryable: false },
+        409 => Manner { code: "conflict", title: "Conflict", retryable: false },
+        412 => Manner { code: "precondition_failed", title: "Precondition Failed", retryable: false },
+        415 => Manner { code: "unsupported_media", title: "Unsupported Media Type", retryable: false },
+        422 => Manner { code: "invalid", title: "Unprocessable Content", retryable: false },
+        428 => Manner { code: "precondition_required", title: "Precondition Required", retryable: false },
+        429 => Manner { code: "rate_limited", title: "Too Many Requests", retryable: true },
+        503 => Manner { code: "unavailable", title: "Service Unavailable", retryable: true },
+        500 => Manner { code: "internal", title: "Internal Server Error", retryable: false },
+        _ => Manner { code: "error", title: if status >= 500 { "Server Error" } else { "Client Error" }, retryable: false },
+    }
+}
+
+priv fn wire_status(status: u16) -> u16 {
+    if status >= 400 && status <= 599 { status } else { 500 }
+}
+
+priv fn token(raw: str, fallback: str) -> str {
+    let bytes: [u8] = raw
+    if bytes.len() == 0 || bytes.len() > CODE_LIMIT { return fallback.clone() }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        let keeps = lower == '_' || lower == '.' || lower == '-' ||
+            (lower >= '0' && lower <= '9') || (lower >= 'a' && lower <= 'z')
+        if !keeps { return fallback.clone() }
+        out.push_byte(lower)
+    }
+    out.to_str() ?? fallback.clone()
+}
+
+priv fn correlation(raw: str) -> str {
+    let bytes: [u8] = raw
+    if bytes.len() == 0 || bytes.len() > REQUEST_ID_LIMIT { return "" }
+    for b in bytes {
+        let keeps = b == '_' || b == '-' || b == ':' ||
+            (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !keeps { return "" }
+    }
+    raw.clone()
+}
+
+priv struct Viewed {
+    status: u16, code: str, title: str, message: str, request_id: str,
+    retry_after: Option<u64>, retryable: bool,
+}
+
+priv fn viewed(p: Problem) -> Viewed {
+    let status = wire_status(p.status)
+    let style = manner(status)
+    let window: Option<u64> = if p.retry_after > 0 { .Some(std.num.clamp(p.retry_after, 1, RETRY_LIMIT)) } else { .None }
+    Viewed { status, code: token(p.code, style.code), title: style.title.clone(),
+        message: p.message.clone(), request_id: correlation(p.request_id), retry_after: window,
+        retryable: p.retryable || p.retry_after > 0 }
+}
+
+priv fn seal(move reply: http.Response, v: Viewed) -> http.Response {
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    header(mut reply, "X-Error-Code", v.code)
+    if !v.request_id.is_empty() { header(mut reply, "X-Request-Id", v.request_id) }
+    if v.retry_after is .Some(seconds) { header(mut reply, "Retry-After", "${seconds}") }
+    move reply
+}
+
+@derive(std.Json)
+priv struct EnvelopeBody {
+    code: str,
+    status: u16,
+    message: str,
+    retryable: bool,
+    @std.Json(omit_empty: true) request_id: str,
+    @std.Json(omit_empty: true) retry_after: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct ProblemBody {
+    @std.Json(rename: "type") kind: str,
+    title: str,
+    status: u16,
+    detail: str,
+    code: str,
+    retryable: bool,
+    @std.Json(omit_empty: true) request_id: str,
+    @std.Json(omit_empty: true) retry_after: Option<u64>,
+}
+
+pub fn Problem.json(p: Problem) -> http.Response {
+    let v = viewed(p)
+    let body = EnvelopeBody { code: v.code.clone(), status: v.status, message: v.message.clone(),
+        retryable: v.retryable, request_id: v.request_id.clone(), retry_after: v.retry_after }
+    let reply = http.Response.json(v.status, body)
+    seal(move reply, v)
+}
+
+pub fn Problem.details(p: Problem) -> http.Response {
+    let v = viewed(p)
+    let body = ProblemBody { kind: BLANK_TYPE.clone(), title: v.title.clone(), status: v.status,
+        detail: v.message.clone(), code: v.code.clone(), retryable: v.retryable,
+        request_id: v.request_id.clone(), retry_after: v.retry_after }
+    let reply = http.Response.problem_json(v.status, body)
+    seal(move reply, v)
+}
+
+pub fn Problem.html(p: Problem) -> http.Response {
+    let v = viewed(p)
+    let heading = "${v.status} ${html_escape(v.title)}"
+    let page = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<title>${heading}</title>\n"
+    page.push("<h1>${heading}</h1>\n<p>${html_escape(v.message)}</p>\n")
+    page.push("<p><code>${html_escape(v.code)}</code>")
+    if !v.request_id.is_empty() { page.push(" id ${html_escape(v.request_id)}") }
+    page.push("</p>\n")
+    if v.retry_after is .Some(seconds) { page.push("<p>Try again in ${seconds} seconds.</p>\n") }
+    page.push("</html>\n")
+    let reply = http.Response.text(v.status, move page).with_content_type("text/html; charset=utf-8")
+    seal(move reply, v)
+}
+
+priv fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub fn problem(status: u16, code: str, message: str) -> Problem {
+    let kept = wire_status(status)
+    let style = manner(kept)
+    Problem { status: kept, code: token(code, style.code), message: message.clone(),
+        retryable: style.retryable }
+}
+
+pub fn Problem.with_retry_after(move p: Problem, seconds: u64) -> Problem {
+    p.retry_after = std.num.clamp(seconds, 1, RETRY_LIMIT)
+    p.retryable = true
+    move p
+}
+
+pub fn Problem.with_request_id(move p: Problem, request_id: str) -> Problem {
+    p.request_id = correlation(request_id)
+    move p
+}

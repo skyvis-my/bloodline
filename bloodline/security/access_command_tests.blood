@@ -1,0 +1,151 @@
+namespace bloodline
+
+
+@derive(Copy, Eq)
+priv enum CmdNode { Orders, Reports }
+
+@derive(Copy, Eq)
+priv enum CmdLevel { View, Edit, Manage }
+
+priv fn cmd_node_key(node: CmdNode) -> str {
+    match node { .Orders => "orders", .Reports => "reports" }
+}
+
+priv fn cmd_level_rank(level: CmdLevel) -> str {
+    match level { .View => "view", .Edit => "edit", .Manage => "manage" }
+}
+
+priv struct CmdSeat { node: str, level: str }
+
+priv fn cmd_allows(ctx: CmdSeat, node: str, level: str) -> bool {
+    if ctx.node != node { return false }
+    if ctx.level == level { return true }
+    if ctx.level == "edit" { return level == "view" }
+    if ctx.level == "manage" { return level == "view" || level == "edit" }
+    false
+}
+
+priv fn cmd_policy() -> AccessPolicy<CmdSeat, CmdNode, CmdLevel> {
+    AccessPolicy<CmdSeat, CmdNode, CmdLevel> {
+        node: cmd_node_key, level: cmd_level_rank, allows: cmd_allows }
+}
+
+priv fn cmd_seat(req: http.Request) -> Result<CmdSeat, Fault> {
+    let .Some(role) = req.header("x-seat") else { return .Err(.Denied) }
+    if role == "clerk" { return .Ok(CmdSeat { node: "orders", level: "view" }) }
+    if role == "editor" { return .Ok(CmdSeat { node: "orders", level: "edit" }) }
+    if role == "owner" { return .Ok(CmdSeat { node: "orders", level: "manage" }) }
+    if role == "auditor" { return .Ok(CmdSeat { node: "reports", level: "view" }) }
+    if role == "stranger" { return .Ok(CmdSeat { node: "", level: "" }) }
+    .Err(.Denied)
+}
+
+priv fn cmd_spec(action: str) -> CommandSpec {
+    CommandSpec { action: action.clone(), input: Shape.new().text("note", 1, 12),
+        output: .Some(Shape.new().text("note", 1, 12)) }
+}
+
+priv fn cmd_echo(req: http.Request, who: CmdSeat, env: Envelope) -> Result<Decision, Fault> {
+    .Ok(.Reply(http.Response.ok(env.data.clone()).with_content_type("application/json")))
+}
+
+priv fn cmd_reached(req: http.Request, who: CmdSeat, env: Envelope) -> Result<Decision, Fault> {
+    .Ok(.Reply(http.Response.ok("{}").with_content_type("application/json")))
+}
+
+priv fn cmd_refuse(req: http.Request, who: CmdSeat) -> Result<(), Fault> { .Err(.Denied) }
+
+priv layer CmdServed(move site: Locked<CmdSeat>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn cmd_status(role: str, body: str) -> u16 needs { http.App } {
+    http.call_req(http.TestReq.post("/api/notes").header("x-seat", role).body_json(body)).status
+}
+
+priv fn cmd_denied(role: str, body: str) needs { http.App } fails { std.Malformed } {
+    let answer = http.call_req(http.TestReq.post("/api/notes").header("x-seat", role).body_json(body))
+    assert answer.status == 403
+    assert answer.body_text()? == r#"{"error":"denied"}"#
+    assert answer.header("cache-control") == .Some("no-store")
+}
+
+test "an action rule is judged against the seat before the action data is validated" {
+    let policy = cmd_policy()
+    let routes = guard("/api", cmd_seat).commands("/notes")
+        .command_with(cmd_spec("edit"), policy.need(.Orders, .Edit), cmd_reached)
+        .finish()
+    provide { Unconfigured, CmdServed(locked(move routes)) } {
+        cmd_denied("clerk", r#"{"action":"edit","data":{"note":"ok"}}"#)?
+        cmd_denied("clerk", r#"{"action":"edit","data":{}}"#)?
+        cmd_denied("clerk", r#"{"action":"edit","data":{"note":"longer than the shape allows"}}"#)?
+        cmd_denied("stranger", r#"{"action":"edit","data":{}}"#)?
+        assert cmd_status("editor", r#"{"action":"edit","data":{}}"#) == 422
+        assert cmd_status("editor", r#"{"action":"edit","data":{"note":"ok"}}"#) == 500
+    }
+}
+
+test "a body that names no action is refused as a body, not as a caller" {
+    let policy = cmd_policy()
+    let routes = guard("/api", cmd_seat).commands("/notes")
+        .command_with(cmd_spec("edit"), policy.need(.Orders, .Edit), cmd_reached)
+        .finish()
+    provide { Unconfigured, CmdServed(locked(move routes)) } {
+        assert cmd_status("clerk", r#"{"action":"edit"}"#) == 422
+        assert cmd_status("clerk", r#"{"data":{"note":"ok"}}"#) == 422
+        assert cmd_status("clerk", r#"{"action":"edit","data":4}"#) == 422
+        assert cmd_status("editor", r#"{"action":"edit","data":{"note":"ok"},"extra":1}"#) == 422
+        assert http.call_req(http.TestReq.post("/api/notes").header("x-seat", "clerk")
+            .body_text("not json")).status == 415
+    }
+}
+
+test "an action rule gates its own action and leaves the allowed sibling open" {
+    let policy = cmd_policy()
+    let routes = guard("/api", cmd_seat).commands("/notes")
+        .command_with(cmd_spec("edit"), policy.need(.Orders, .Edit), cmd_echo)
+        .command_with(cmd_spec("seal"), policy.need(.Orders, .Manage), cmd_reached)
+        .finish()
+    provide { Unconfigured, CmdServed(locked(move routes)) } {
+        assert cmd_status("editor", r#"{"action":"edit","data":{"note":"ok"}}"#) == 200
+        assert cmd_status("editor", r#"{"action":"edit","data":{}}"#) == 422
+        cmd_denied("editor", r#"{"action":"seal","data":{"note":"ok"}}"#)?
+        cmd_denied("editor", r#"{"action":"seal","data":{}}"#)?
+        assert cmd_status("owner", r#"{"action":"seal","data":{}}"#) == 422
+        assert cmd_status("owner", r#"{"action":"seal","data":{"note":"ok"}}"#) == 500
+        cmd_denied("auditor", r#"{"action":"edit","data":{"note":"ok"}}"#)?
+        cmd_denied("auditor", r#"{"action":"seal","data":{"note":"ok"}}"#)?
+        assert cmd_status("editor", r#"{"action":"other","data":{}}"#) == 422
+    }
+}
+
+test "a callback permit and a compiled rule gate their own actions in one set" {
+    let policy = cmd_policy()
+    let routes = guard("/api", cmd_seat).commands("/notes")
+        .command_with(cmd_spec("edit"), policy.need(.Orders, .Edit), cmd_echo)
+        .command(cmd_spec("archive"), cmd_refuse, cmd_reached)
+        .finish()
+    provide { Unconfigured, CmdServed(locked(move routes)) } {
+        assert cmd_status("editor", r#"{"action":"edit","data":{"note":"ok"}}"#) == 200
+        cmd_denied("owner", r#"{"action":"archive","data":{"note":"ok"}}"#)?
+        cmd_denied("owner", r#"{"action":"archive","data":{}}"#)?
+        assert cmd_status("owner", r#"{"action":"edit","data":{"note":"ok"}}"#) == 200
+    }
+}
+
+test "an alias carries the action rule it was registered with" {
+    let policy = cmd_policy()
+    let routes = guard("/api", cmd_seat).commands("/notes")
+        .command_with(cmd_spec("edit"), policy.need(.Orders, .Edit), cmd_reached)
+        .finish().alias("/api/notes", "/v1/notes")
+    provide { Unconfigured, CmdServed(locked(move routes)) } {
+        for path in ["/api/notes", "/v1/notes"] {
+            let answer = http.call_req(http.TestReq.post(path).header("x-seat", "clerk")
+                .body_json(r#"{"action":"edit","data":{}}"#))
+            assert answer.status == 403
+            assert http.call_req(http.TestReq.post(path).header("x-seat", "editor")
+                .body_json(r#"{"action":"edit","data":{"note":"ok"}}"#)).status == 500
+        }
+    }
+}

@@ -1,0 +1,218 @@
+namespace cachebench
+
+@derive(Copy)
+priv struct ProbeCounts { reads: u64 = 0, stale: u64 = 0, errors: u64 = 0 }
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+}
+
+priv fn request(fd: std.os.Fd, port: u16, key: str, write: bool = false) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Failure, std.Malformed } {
+    let method = if write { "POST" } else { "GET" }
+    let tail = if write { "/bump HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 1\r\n\r\n1" }
+        else { " HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n" }
+    std.sys.Net.send(fd, std.bytes.of_str("$method /projects/$key$tail"))?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let data = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while data.len() < 16_384 {
+        let remaining = deadline - std.num.min(deadline, std.sys.Clock.now())
+        require(remaining > 0, "probe timed out on project $key")?
+        require(std.sys.Poll.wait(mut poller, mut events, .Some(remaining))? > 0, "probe timed out on project $key")?
+        require(std.sys.Net.recv_upto(fd, mut data, 16_384 - data.len())? > 0, "probe connection closed on project $key")?
+        let text = data.to_str()?
+        if (try text.find("\r\n\r\n")) is .Ok(end) {
+            let headers = text[0..end].clone().split("\r\n")
+            let length: Option<u64> = .None
+            for line in headers {
+                if std.text.ascii_lower_str(line).starts_with("content-length:") {
+                    length = .Some(integer(line[15..line.len()].clone().trim(), "probe Content-Length")?)
+                }
+            }
+            let size = length ?? fail Failure { message: "probe response missing Content-Length" }
+            if text.len() - (end + 4) >= size {
+                if !headers[0].starts_with("HTTP/1.1 200 ") { return .None }
+                let body = text[end + 4..text.len()]
+                require(!write || body.starts_with("W"), "probe write acknowledgement has no version marker")?
+                return .Some(integer(if write { body[1..body.len()].clone() } else { body.clone() }, "probe version")?)
+            }
+        }
+    }
+    fail Failure { message: "probe response exceeded 16 KiB" }
+}
+
+priv fn system_load() -> f64 needs { std.os.Libc } fails { Failure } {
+    std.perf.host_loadavg_1m() ?? fail Failure { message: "could not read host load" }
+}
+
+priv fn wait_for_load(limit: f64) -> f64 needs { std.sys.Clock, std.os.Libc } fails { Failure } {
+    let before = system_load()?
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    while before > limit && std.sys.Clock.now() < deadline {
+        pause(2_000)
+        before = system_load()?
+    }
+    before
+}
+
+priv fn add_snapshot(mut totals: Map<str, u64>, key: str, value: std.json.Value) fails { Failure } {
+    let count = value.as_u64() ?? fail Failure { message: "cache snapshot field $key is not an integer" }
+    totals.insert(key.clone(), (totals.get(key) ?? 0) + count)
+}
+
+priv fn snapshot(url: str, mode: str) -> Map<str, u64> needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let totals: Map<str, u64> = Map.new()
+    if mode == "pg" { return move totals }
+    let raw = checked(capture(["curl", "-qfs", "--noproxy", "*", "--max-time", "5", "$url/projects/bench_stats"]))?
+    let data = std.json.Value.parse(raw)?
+    let .List { items } = data else { fail Failure { message: "cache snapshot is not a list" } }
+    if mode == "local" {
+        let names: Vec<str> = ["hits", "misses", "invalidations", "lookup_ns", "invalidate_ns"]
+        require(items.len() == names.len(), "unexpected local cache snapshot size")?
+        for i in 0..names.len() { add_snapshot(mut totals, names[i], items[i])? }
+        return move totals
+    }
+    for index in 0..items.len() {
+        let cell = items[index]
+        let .Object { keys, values } = cell else { fail Failure { message: "worker snapshot is not an object" } }
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if values[i] is .Object { keys: fields, values: counts } {
+                for j in 0..fields.len() { add_snapshot(mut totals, "${name}_${fields[j]}", counts[j])? }
+            } else {
+                add_snapshot(mut totals, name, values[i])?
+            }
+        }
+    }
+    move totals
+}
+
+priv fn write_snapshot(path: str, before: Map<str, u64>, after: Map<str, u64>, load_before: f64, trial: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let profile: Map<str, std.json.Value> = Map.new()
+    for key in after.keys_view() {
+        let first = before.get(key) ?? fail Failure { message: "missing initial counter $key" }
+        let last = after.get(key) ?? fail Failure { message: "missing final counter $key" }
+        require(last >= first, "cache counter $key reset during the trial")?
+        profile.insert(key.clone(), std.json.Value.from_u64(last - first))
+    }
+    profile.insert("load_before", std.json.Value.from_f64(load_before))
+    profile.insert("load_after", std.json.Value.from_f64(system_load()?))
+    profile.insert("trial", std.json.Value.from_u64(trial))
+    let formatted = std.json.format_pretty(std.json.encode(profile))?
+    std.sys.write_text(path, "$formatted\n")?
+}
+
+priv fn probes(run: Run, cmd: std.sys.Command, name: str, port: u16, mut clients: Vec<std.os.Fd>, seconds: u64) -> ProbeCounts
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let trace = std.sys.Fs.open("${run.out}/$name-probes.csv", .Append)?
+    defer { let _ = try std.sys.Fs.close(move trace) }
+    row(trace, "version,connection,observed,elapsed_us")?
+    let bench = start(cmd, "${run.out}/$name.txt")?
+    defer bench.abort()
+    let counts = ProbeCounts {}
+    let deadline = std.sys.Clock.now() + (seconds + 15) * 1_000_000_000
+    while bench.try_wait()?.is_none() {
+        require(std.sys.Clock.now() < deadline, "$name: wrk did not finish")?
+        let version = request(clients[0], port, "65", true)?
+        let acknowledged = std.sys.Clock.now()
+        if version is .Some(expected) {
+            for i in 1..5 {
+                if i == clients.len_linear() { clients.push_linear(dial(port)?) }
+                let value = request(clients[i], port, "65")?
+                let elapsed = (std.sys.Clock.now() - acknowledged) / 1000
+                let observed = if value is .Some(v) { "$v" } else { "" }
+                row(trace, "$expected,${i-1},$observed,$elapsed")?
+                if value is .Some(v) {
+                    counts.reads += 1
+                    if v != expected { counts.stale += 1 }
+                } else { counts.errors += 1 }
+            }
+        } else { counts.errors += 1 }
+        pause(150)
+    }
+    require(bench.try_wait()? == .Some(.Code { code: 0 }), "$name: wrk failed")?
+    counts
+}
+
+priv fn final_mismatches(run: Run, port: u16, mut clients: Vec<std.os.Fd>) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let truth = sql(run, "SELECT id,title FROM hp.projects WHERE id::int <= 65 ORDER BY id::int")?
+    let mismatches: u64 = 0
+    for line in truth.lines() {
+        let fields = line.split("|")
+        require(fields.len() == 2, "invalid PostgreSQL version row")?
+        let expected = integer(fields[1], "PostgreSQL version")?
+        for i in 1..5 {
+            if i == clients.len_linear() { clients.push_linear(dial(port)?) }
+            if request(clients[i], port, fields[0])? != .Some(expected) { mismatches += 1 }
+        }
+    }
+    mismatches
+}
+
+priv fn mixed_trial(run: Run, pct: u64, mode: str, trial: u64, seconds: u64, matrix: bool, limit: f64, csv: std.os.Fd)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let name = if matrix { "$pct-$mode-$trial" } else { "$pct-$mode" }
+    let before_load = if matrix { wait_for_load(limit)? } else { 0.0 }
+    let port = free_port()?
+    let url = "http://127.0.0.1:$port"
+    let child = server(run, name, mode, port, true)?
+    defer child.abort()
+    ready(mut child, url, name, true)?
+    let clients = Vec.new_linear<std.os.Fd>()
+    defer { clients.drain_with { move client => std.sys.Net.close_quiet(move client) } }
+    clients.push_linear(dial(port)?)
+    require(request(clients[0], port, "65", true)?.is_some(), "$name: initial probe write failed")?
+    let _ = checked(load(run, "mixed", url, pct, 3))?
+    let before: Map<str, u64> = if matrix { snapshot(url, mode)? } else { Map.new() }
+    let evals_before = evals(run)?
+    let counts = probes(run, load(run, "mixed", url, pct, seconds), name, port, mut clients, seconds)?
+    let evals_after = evals(run)?
+    require(evals_after >= evals_before, "$name: Redis counters reset during load")?
+    let delta = evals_after - evals_before
+    if matrix { write_snapshot("${run.out}/$name.json", before, snapshot(url, mode)?, before_load, trial)? }
+    let raw = std.sys.Fs.read_text("${run.out}/$name.txt")?
+    let v = result(raw, 10, name)?
+    require(v[5] > 0 && v[6] > 0 && v[0] == v[5] + v[6] + v[7] + v[8], "$name: invalid wrk request totals")?
+    pause(300)
+    let wrong = final_mismatches(run, port, mut clients)?
+    let prefix = "$pct,$mode,${rate(v[5] + v[6], v[1])},${v[1].to_f64() / 1_000_000.0},${v[2]},${v[3]},${v[4]}"
+    report_row(csv, "$prefix,${v[5]},${v[6]},${v[7]},${v[8]},${v[9]},$delta,${counts.reads},${counts.stale},${counts.errors},$wrong")?
+}
+
+priv fn measure(run: Run, matrix: bool, diagnose: bool)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let seconds = integer(std.sys.Env.var("MIX_SECONDS") ?? "75", "MIX_SECONDS")?
+    require(seconds > 0, "MIX_SECONDS must be positive")?
+    let rounds = if matrix { integer(std.sys.Env.var("MIX_ROUNDS") ?? "2", "MIX_ROUNDS")? } else { 1 }
+    let limit = if matrix {
+        if std.sys.Env.var("MIX_MAX_LOAD") is .Some(configured) {
+            number(configured, "MIX_MAX_LOAD")?
+        } else {
+            std.os.cpu_count().to_f64()
+        }
+    } else { 0.0 }
+    let csv = std.sys.Fs.open("${run.out}/mixed.csv", .Append)?
+    defer { let _ = try std.sys.Fs.close(move csv) }
+    row(csv, "write_pct,mode,good_rps,seconds,p50_us,p95_us,p99_us,reads,writes,unavailable,bad,socket_errors,evals,probes,stale,probe_errors,final_mismatches")?
+    let percentages: Vec<u64> = [10, 30]
+    for n in 0..rounds {
+        for pct in percentages {
+            let forward = (n + pct / 30) % 2 == 0
+            let modes: Vec<str> = if matrix { ["pg", "local", "redis", "tiered", "adaptive"] } else { ["pg", "tiered"] }
+            for i in 0..modes.len() {
+                let mode = modes[if forward { i } else { modes.len() - 1 - i }]
+                if !(diagnose && mode == "pg") { mixed_trial(run, pct, mode, n + 1, seconds, matrix, limit, csv)? }
+            }
+        }
+    }
+}

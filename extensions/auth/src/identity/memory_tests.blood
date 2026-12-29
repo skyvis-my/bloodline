@@ -1,0 +1,630 @@
+namespace bloodline
+
+
+priv const MEMORY_KEY_BYTES: u64 = 32
+priv const MEMORY_MIN_TTL_SECS: u64 = 30
+priv const MEMORY_MAX_TTL_SECS: u64 = 3_600
+priv const MEMORY_TTL_SECS: u64 = 300
+priv const MEMORY_MIN_CODE: u64 = 6
+priv const MEMORY_MAX_CODE: u64 = 8
+priv const MEMORY_MAX_ATTEMPTS: u64 = 5
+priv const MEMORY_WINDOW_SECS: u64 = 300
+priv const MEMORY_ISSUE_LIMIT: u64 = 3
+priv const MEMORY_VERIFY_LIMIT: u64 = 10
+priv const MEMORY_MAX_ACCOUNTS: u64 = 1_024
+priv const MEMORY_MAX_HISTORY: u64 = 8
+priv const MEMORY_DIGEST_CHARS: u64 = 64
+priv const MEMORY_FIRST_SEQ: u64 = 1
+priv const MEMORY_NANOS_PER_SEC: i64 = 1_000_000_000
+priv const MEMORY_SECS_PER_DAY: u64 = 86_400
+
+@derive(Eq, Copy, Show)
+priv enum MemoryPhase { Issued, Consumed, Superseded, Voided }
+
+@derive(Eq, Copy, Show)
+priv enum MemoryFault {
+    Unknown,
+    Mismatch,
+    Exhausted,
+    Expired,
+    Superseded,
+    Consumed,
+    Limited,
+    Offline,
+    Invalid,
+    Full,
+}
+
+@derive(Eq)
+priv struct MemoryChallenge {
+    priv seq: u64,
+    priv subject: str,
+    priv mac: str,
+    priv issued_at: u64,
+    priv expires_at: u64,
+    priv settled_at: u64,
+    priv phase: MemoryPhase,
+}
+
+@derive(Eq, Copy)
+priv struct MemoryFailure {
+    priv seq: u64,
+    priv at: u64,
+}
+
+@derive(Eq)
+priv struct MemorySession {
+    priv subject: str,
+    priv csrf: str,
+    priv expires_at: u64,
+    priv revoked_at: Option<u64>,
+}
+
+@derive(Eq)
+priv struct MemoryMailbox {
+    priv seq: u64,
+    priv email: str,
+    priv code: str,
+}
+
+@derive(Copy, Eq)
+priv struct MemoryWindow {
+    priv window: u64,
+    priv count: u64,
+}
+
+priv struct MemoryTable {
+    priv key: Vec<u8>,
+    priv ttl_secs: u64,
+    priv next_seq: u64 = MEMORY_FIRST_SEQ,
+    priv offline: bool = false,
+    priv accounts: std.Map<str, str> = std.Map.new<str, str>(),
+    priv challenges: std.Map<str, Vec<MemoryChallenge>> = std.Map.new<str, Vec<MemoryChallenge>>(),
+    priv sessions: std.Map<str, MemorySession> = std.Map.new<str, MemorySession>(),
+    priv failures: Vec<MemoryFailure> = [],
+    priv outbox: Vec<MemoryMailbox> = [],
+    priv limits: std.Map<str, MemoryWindow> = std.Map.new<str, MemoryWindow>(),
+}
+
+pub struct MemoryChallenges {
+    priv ttl_secs: u64,
+    priv table: std.sync.Shared<std.sync.Mutex<MemoryTable>>,
+}
+
+pub fn MemoryChallenges.new(key: Vec<u8>, ttl_secs: u64 = MEMORY_TTL_SECS) -> Result<MemoryChallenges, MemoryFault> {
+    if key.len() < MEMORY_KEY_BYTES { return .Err(.Invalid) }
+    if ttl_secs < MEMORY_MIN_TTL_SECS || ttl_secs > MEMORY_MAX_TTL_SECS { return .Err(.Invalid) }
+    let table = MemoryTable { key: key.clone(), ttl_secs }
+    .Ok(MemoryChallenges { ttl_secs, table: std.sync.Shared.new_mutex<MemoryTable>(move table) })
+}
+
+pub fn MemoryChallenges.ttl(store: MemoryChallenges) -> u64 { store.ttl_secs }
+
+pub fn MemoryChallenges.share(store: MemoryChallenges) -> MemoryChallenges {
+    MemoryChallenges { ttl_secs: store.ttl_secs, table: store.table.share() }
+}
+
+pub fn MemoryChallenges.release(move store: MemoryChallenges) { std.sync.Shared.release_mutex(move store.table) }
+
+pub fn MemoryChallenges.go_offline(store: MemoryChallenges, offline: bool) {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.offline = offline })
+}
+
+pub fn MemoryChallenges.seed(store: MemoryChallenges, subject: str, address: str) -> Result<(), MemoryFault> {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.seed(subject, address) })
+}
+
+pub fn MemoryChallenges.issue(store: MemoryChallenges, code: str, address: str, now: u64) -> Result<u64, MemoryFault> {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.issue(code, address, now) })
+}
+
+pub fn MemoryChallenges.verify(store: MemoryChallenges, address: str, code: str, digest: str,
+    csrf: str, expires_at: u64, now: u64) -> Result<str, MemoryFault> {
+    std.sync.Shared.with_mutex(store.table, { mut table =>
+        table.verify(address, code, digest, csrf, expires_at, now) })
+}
+
+pub fn MemoryChallenges.resolve(store: MemoryChallenges, digest: str, now: u64) -> Result<str, MemoryFault> {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.resolve(digest, now) })
+}
+
+pub fn MemoryChallenges.revoke(store: MemoryChallenges, digest: str, now: u64) -> Result<(), MemoryFault> {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.revoke(digest, now) })
+}
+
+pub fn MemoryChallenges.delivered(store: MemoryChallenges, address: str) -> Option<str> {
+    std.sync.Shared.with_mutex(store.table, { mut table => {
+        let .Some(bound) = canonical_email(address) else { return .None }
+        let latest: Option<str> = .None
+        for i in 0..table.outbox.len() {
+            if table.outbox[i].email == bound { latest = .Some(table.outbox[i].code.clone()) }
+        }
+        latest
+    } })
+}
+
+pub fn MemoryChallenges.attempts(store: MemoryChallenges, seq: u64) -> Vec<u64> {
+    std.sync.Shared.with_mutex(store.table, { mut table => {
+        let stamps: Vec<u64> = []
+        for i in 0..table.failures.len() { if table.failures[i].seq == seq { stamps.push(table.failures[i].at) } }
+        stamps
+    } })
+}
+
+pub fn MemoryChallenges.stored(store: MemoryChallenges, address: str) -> u64 {
+    std.sync.Shared.with_mutex(store.table, { mut table => {
+        let .Some(bound) = canonical_email(address) else { return 0 }
+        match table.challenges.get_view_str(bound) { .Some(rows) => rows.len(), .None => 0 }
+    } })
+}
+
+pub fn MemoryChallenges.open(store: MemoryChallenges, address: str, now: u64) -> u64 {
+    std.sync.Shared.with_mutex(store.table, { mut table => {
+        let .Some(bound) = canonical_email(address) else { return 0 }
+        let .Some(rows) = table.challenges.get_view_str(bound) else { return 0 }
+        let live: u64 = 0
+        for i in 0..rows.len() {
+            if rows[i].phase != .Issued || now < rows[i].issued_at || now >= rows[i].expires_at { continue }
+            if table.counted(rows[i].seq) >= MEMORY_MAX_ATTEMPTS { continue }
+            live += 1
+        }
+        live
+    } })
+}
+
+pub fn MemoryChallenges.sessions(store: MemoryChallenges) -> u64 {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.sessions.len() })
+}
+
+pub fn MemoryChallenges.purge(store: MemoryChallenges, now: u64, limit: u64, keep_secs: u64) -> u64 {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.purge(now, limit, keep_secs) })
+}
+
+pub fn MemoryChallenges.queued(store: MemoryChallenges) -> u64 {
+    std.sync.Shared.with_mutex(store.table, { mut table => table.outbox.len() })
+}
+
+priv fn MemoryTable.seed(mut table: MemoryTable, subject: str, address: str) -> Result<(), MemoryFault> {
+    let .Some(bound) = canonical_email(address) else { return .Err(.Invalid) }
+    if subject.is_empty() { return .Err(.Invalid) }
+    if !table.accounts.contains_str(bound) && table.accounts.len() >= MEMORY_MAX_ACCOUNTS { return .Err(.Full) }
+    table.accounts.insert_str_view(bound, subject.clone())
+    .Ok(())
+}
+
+priv fn MemoryTable.issue(mut table: MemoryTable, code: str, address: str, now: u64) -> Result<u64, MemoryFault> {
+    if table.offline { return .Err(.Offline) }
+    let .Some(bound) = canonical_email(address) else { return .Err(.Invalid) }
+    if !memory_digits(code) { return .Err(.Invalid) }
+    if !table.allowed("issue", bound, now, MEMORY_ISSUE_LIMIT) { return .Err(.Limited) }
+    let .Some(subject) = table.accounts.get_cloned_str(bound) else { return .Err(.Unknown) }
+    let rows = table.challenges.get_cloned_str(bound) ?? []
+    for i in 0..rows.len() {
+        if rows[i].phase != .Issued { continue }
+        rows[i].phase = .Superseded
+        rows[i].settled_at = std.num.max(now, rows[i].issued_at)
+    }
+    let seq = table.next_seq
+    table.next_seq += 1
+    rows.push(MemoryChallenge { seq, subject: subject.clone(), mac: code_digest(table.key, bound, code),
+        issued_at: now, expires_at: std.u64.saturating_add(now, table.ttl_secs), settled_at: 0, phase: .Issued })
+    if rows.len() > MEMORY_MAX_HISTORY { rows.drop_front(rows.len() - MEMORY_MAX_HISTORY) }
+    table.challenges.insert_str_view(bound, move rows)
+    table.outbox.push(MemoryMailbox { seq, email: bound.clone(), code: code.clone() })
+    .Ok(seq)
+}
+
+priv fn MemoryTable.verify(mut table: MemoryTable, address: str, code: str, digest: str,
+    csrf: str, expires_at: u64, now: u64) -> Result<str, MemoryFault> {
+    if table.offline { return .Err(.Offline) }
+    let .Some(bound) = canonical_email(address) else { return .Err(.Invalid) }
+    if !memory_digits(code) || !memory_digest_ok(digest) || !memory_digest_ok(csrf) { return .Err(.Invalid) }
+    if expires_at <= now { return .Err(.Invalid) }
+    if !table.allowed("verify", bound, now, MEMORY_VERIFY_LIMIT) { return .Err(.Limited) }
+    if table.accounts.get_view_str(bound).is_none() { return .Err(.Unknown) }
+    let mac = code_digest(table.key, bound, code)
+    let rows = table.challenges.get_cloned_str(bound) ?? []
+    let open: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i].phase == .Issued { open = .Some(i) } }
+    let .Some(index) = open else {
+        let fault: Option<MemoryFault> = .None
+        for i in 0..rows.len() {
+            if rows[i].phase == .Issued || !std.crypto.ct_eq(mac, rows[i].mac) { continue }
+            fault = .Some(memory_phase_fault(rows[i].phase))
+        }
+        return match fault { .Some(reason) => .Err(reason), .None => .Err(.Unknown) }
+    }
+    if now < rows[index].issued_at || now >= rows[index].expires_at {
+        return .Err(.Expired)
+    }
+    let counted = table.counted(rows[index].seq)
+    if counted >= MEMORY_MAX_ATTEMPTS { return .Err(.Exhausted) }
+    if !std.crypto.ct_eq(mac, rows[index].mac) {
+        table.failures.push(MemoryFailure { seq: rows[index].seq, at: now })
+        if counted + 1 >= MEMORY_MAX_ATTEMPTS {
+            rows[index].phase = .Voided
+            rows[index].settled_at = now
+        }
+        table.challenges.insert_str_view(bound, move rows)
+        return .Err(.Mismatch)
+    }
+    let subject = rows[index].subject.clone()
+    rows[index].phase = .Consumed
+    rows[index].settled_at = now
+    table.challenges.insert_str_view(bound, move rows)
+    table.sessions.insert(digest.clone(), MemorySession { subject: subject.clone(), csrf: csrf.clone(), expires_at, revoked_at: .None })
+    .Ok(subject)
+}
+
+priv fn MemoryTable.resolve(mut table: MemoryTable, digest: str, now: u64) -> Result<str, MemoryFault> {
+    if table.offline { return .Err(.Offline) }
+    if !memory_digest_ok(digest) { return .Err(.Invalid) }
+    let .Some(session) = table.sessions.get_view_str(digest) else { return .Err(.Unknown) }
+    if session.revoked_at.is_some() || now >= session.expires_at { return .Err(.Expired) }
+    .Ok(session.subject.clone())
+}
+
+priv fn MemoryTable.revoke(mut table: MemoryTable, digest: str, now: u64) -> Result<(), MemoryFault> {
+    if table.offline { return .Err(.Offline) }
+    if !memory_digest_ok(digest) { return .Err(.Invalid) }
+    let .Some(held) = table.sessions.get_cloned_str(digest) else { return .Err(.Unknown) }
+    let session = held
+    if session.revoked_at.is_none() { session.revoked_at = .Some(now) }
+    table.sessions.insert(digest.clone(), move session)
+    .Ok(())
+}
+
+priv fn MemoryTable.counted(table: MemoryTable, seq: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..table.failures.len() { if table.failures[i].seq == seq { seen += 1 } }
+    seen
+}
+
+priv fn MemoryTable.allowed(mut table: MemoryTable, scope: str, bound: str, now: u64, capacity: u64) -> bool {
+    let bucket = "$scope|$bound"
+    let current = now / MEMORY_WINDOW_SECS
+    let used = table.limits.get_cloned_str(bucket) ?? MemoryWindow { window: current, count: 0 }
+    if used.window != current { used.window = current; used.count = 0 }
+    let admitted = used.count < capacity
+    if admitted { used.count += 1 }
+    table.limits.insert_str_view(bucket, move used)
+    admitted
+}
+
+priv fn MemoryTable.purge(mut table: MemoryTable, now: u64, limit: u64, keep_secs: u64) -> u64 {
+    if limit == 0 { return 0 }
+    let removed: u64 = 0
+    let kept: Vec<MemoryFailure> = []
+    for i in 0..table.failures.len() {
+        let aged = keep_secs > 0 && now >= std.u64.saturating_add(table.failures[i].at, keep_secs)
+        if aged && removed < limit { removed += 1; continue }
+        kept.push(table.failures[i])
+    }
+    table.failures = move kept
+    let slots = table.challenges.entries()
+    for i in 0..slots.len() {
+        if removed >= limit { break }
+        let bound = slots[i].0.clone()
+        let rows = table.challenges.get_cloned_str(bound) ?? []
+        let live: Vec<MemoryChallenge> = []
+        for j in 0..rows.len() {
+            let closed = rows[j].phase != .Issued || now >= rows[j].expires_at
+            let aged = keep_secs > 0 && now >= std.u64.saturating_add(rows[j].expires_at, keep_secs)
+            let stranded = table.counted(rows[j].seq) > 0
+            if closed && aged && !stranded && removed < limit { removed += 1; continue }
+            live.push(rows[j].clone())
+        }
+        if live.is_empty() { let _ = table.challenges.remove(bound) }
+        else { table.challenges.insert_str_view(bound, move live) }
+    }
+    removed
+}
+
+priv fn memory_now() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns <= 0 { return 0 }
+    (stamp.ns / MEMORY_NANOS_PER_SEC).to_u64()
+}
+
+priv layer MemoryLogins(store: MemoryChallenges): LoginStore needs { std.sys.Clock, std.sys.Random } {
+    fn request(email: str) -> Result<(), LoginFailure> {
+        let .Some(code) = email_code() else { return .Err(.Unavailable) }
+        match store.issue(code, email, memory_now()) {
+            .Ok(_) | .Err(.Unknown) => .Ok(()),
+            .Err(.Limited) => .Err(.Limited),
+            .Err(_) => .Err(.Unavailable),
+        }
+    }
+
+    fn consume(email: str, code: str, digest: str, csrf: str, expiry: u64) -> Result<str, LoginFailure> {
+        match store.verify(email, code, digest, csrf, expiry, memory_now()) {
+            .Ok(subject) => .Ok(subject.clone()),
+            .Err(.Limited) => .Err(.Limited),
+            .Err(.Offline) => .Err(.Unavailable),
+            .Err(_) => .Err(.Rejected),
+        }
+    }
+
+    fn resolve(digest: str) -> Result<str, LoginFailure> {
+        match store.resolve(digest, memory_now()) {
+            .Ok(subject) => .Ok(subject.clone()),
+            .Err(.Offline) => .Err(.Unavailable),
+            .Err(_) => .Err(.Rejected),
+        }
+    }
+
+    fn revoke(digest: str) -> Result<(), LoginFailure> {
+        match store.revoke(digest, memory_now()) {
+            .Ok(_) => .Ok(()),
+            .Err(.Offline) => .Err(.Unavailable),
+            .Err(_) => .Err(.Rejected),
+        }
+    }
+}
+
+priv fn memory_digits(text: str) -> bool {
+    if text.len() < MEMORY_MIN_CODE || text.len() > MEMORY_MAX_CODE { return false }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn memory_digest_ok(text: str) -> bool { text.len() == MEMORY_DIGEST_CHARS && std.enc.is_lower_hex(text) }
+
+priv fn memory_phase_fault(phase: MemoryPhase) -> MemoryFault {
+    match phase { .Consumed => .Consumed, .Superseded => .Superseded, .Voided => .Exhausted, .Issued => .Unknown }
+}
+
+priv fn memory_store(key: Vec<u8>, ttl_secs: u64 = MEMORY_TTL_SECS) -> MemoryChallenges fails { MemoryFault } {
+    MemoryChallenges.new(key, ttl_secs)?
+}
+
+priv fn memory_handle(seed: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(seed))) }
+
+priv fn memory_account() -> Result<MemoryChallenges, MemoryFault> {
+    let store = MemoryChallenges.new(secret())?
+    if store.seed("member", "ada@example.com").is_err() { store.release(); return .Err(.Invalid) }
+    .Ok(move store)
+}
+
+priv fn memory_invalid(key: Vec<u8>, ttl: u64) -> bool {
+    match move MemoryChallenges.new(key, ttl) {
+        .Ok(value) => { value.release(); false },
+        .Err(reason) => reason == .Invalid,
+    }
+}
+
+test "the memory challenge store refuses a key or lifetime it cannot bound" {
+    assert memory_invalid(std.bytes.of_str("short-key"), MEMORY_TTL_SECS)
+    assert memory_invalid(secret(), 0)
+    assert memory_invalid(secret(), MEMORY_MIN_TTL_SECS - 1)
+    assert memory_invalid(secret(), MEMORY_MAX_TTL_SECS + 1)
+    let store = memory_store(secret())?
+    defer MemoryChallenges.release(move store)
+    assert store.ttl() == MEMORY_TTL_SECS
+    assert store.issue("123456", "not an address", 1_000) == .Err(.Invalid)
+    assert store.issue("1234a6", "ada@example.com", 1_000) == .Err(.Invalid)
+    assert store.issue("123456", "ada@EXAMPLE.com", 1_000) == .Err(.Unknown)
+    assert store.seed("", "ada@example.com") == .Err(.Invalid)
+}
+
+test "a failed code attempt is recorded before the refusal returns" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    let seq = store.issue("123456", "ada@EXAMPLE.com", 1_000)?
+    for guess in 0..3 {
+        assert store.verify("ada@example.com", "65432${guess}", memory_handle("h${guess}"),
+            memory_handle("c${guess}"), 2_000, 1_010) == .Err(.Mismatch)
+    }
+    let stamps = store.attempts(seq)
+    assert stamps.len() == 3
+    assert stamps == [1_010, 1_010, 1_010]
+    assert store.verify("ada@example.com", "123456", memory_handle("live"), memory_handle("csrf"),
+        2_000, 1_011) == .Ok("member")
+    assert store.attempts(seq) == [1_010, 1_010, 1_010]
+}
+
+test "the fifth failed attempt voids the challenge and stops the counting" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    let seq = store.issue("123456", "ada@example.com", 1_000)?
+    for guess in 0..MEMORY_MAX_ATTEMPTS {
+        assert store.verify("ada@example.com", "99999${guess}", memory_handle("guess-${guess}"),
+            memory_handle("csrf-${guess}"), 2_000, 1_001) == .Err(.Mismatch)
+    }
+    assert store.attempts(seq).len() == MEMORY_MAX_ATTEMPTS
+    assert store.verify("ada@example.com", "123456", memory_handle("late"), memory_handle("csrf"),
+        2_000, 1_002) == .Err(.Exhausted)
+    assert store.attempts(seq).len() == MEMORY_MAX_ATTEMPTS
+    assert store.open("ada@example.com", 1_002) == 0
+    let next = store.issue("654321", "ada@example.com", 1_003)?
+    assert next != seq
+    assert store.open("ada@example.com", 1_003) == 1
+    assert store.verify("ada@example.com", "654321", memory_handle("fresh"), memory_handle("csrf"),
+        2_000, 1_004) == .Ok("member")
+}
+
+test "an expired code denies at its deadline and costs no attempt" {
+    let store = memory_store(secret(), MEMORY_MIN_TTL_SECS)?
+    defer MemoryChallenges.release(move store)
+    store.seed("member", "ada@example.com")?
+    let seq = store.issue("123456", "ada@example.com", 1_000)?
+    let last = 1_000 + MEMORY_MIN_TTL_SECS - 1
+    assert store.open("ada@example.com", last) == 1
+    assert store.verify("ada@example.com", "123456", memory_handle("late"), memory_handle("csrf"),
+        9_000, last) == .Ok("member")
+    let reopened = store.issue("123456", "ada@example.com", 5_000)?
+    assert reopened != seq
+    assert store.open("ada@example.com", 5_000 + MEMORY_MIN_TTL_SECS) == 0
+    assert store.verify("ada@example.com", "123456", memory_handle("after"), memory_handle("csrf"),
+        9_000, 5_000 + MEMORY_MIN_TTL_SECS) == .Err(.Expired)
+    assert store.attempts(reopened) == []
+    assert store.verify("ada@example.com", "123456", memory_handle("before"), memory_handle("csrf"),
+        9_000, 4_999) == .Err(.Expired)
+    assert store.attempts(reopened) == []
+}
+
+test "resending supersedes the earlier code and leaves exactly one open" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    let first = store.issue("111111", "ada@example.com", 1_000)?
+    assert store.open("ada@example.com", 1_001) == 1
+    let second = store.issue("222222", "ada@example.com", 1_002)?
+    assert store.open("ada@example.com", 1_003) == 1
+    assert store.stored("ada@example.com") == 2
+    assert store.delivered("ada@EXAMPLE.COM") == .Some("222222")
+    assert store.queued() == 2
+    assert store.verify("ada@example.com", "111111", memory_handle("replay"), memory_handle("csrf"),
+        2_000, 1_004) == .Err(.Mismatch)
+    assert store.attempts(second) == [1_004u64]
+    assert store.open("ada@example.com", 1_005) == 1
+    assert store.verify("ada@example.com", "222222", memory_handle("second"), memory_handle("csrf"),
+        2_000, 1_006) == .Ok("member")
+    assert store.open("ada@example.com", 1_007) == 0
+    assert first == MEMORY_FIRST_SEQ
+}
+
+test "one code redeems once and creates one session" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    let seq = store.issue("123456", "ada@example.com", 1_000)?
+    let handle = memory_handle("session-1")
+    assert store.verify("ada@example.com", "123456", handle, memory_handle("csrf-1"), 9_000, 1_001) == .Ok("member")
+    assert store.sessions() == 1
+    assert store.resolve(handle, 1_002) == .Ok("member")
+    assert store.verify("ada@example.com", "123456", memory_handle("session-2"), memory_handle("csrf-2"),
+        9_000, 1_003) == .Err(.Consumed)
+    assert store.sessions() == 1
+    assert store.resolve(memory_handle("session-2"), 1_004).is_err()
+    assert store.attempts(seq) == []
+    assert store.verify("ada@example.com", "123456", memory_handle("session-3"), memory_handle("csrf-3"),
+        9_000, 1_004) == .Err(.Consumed)
+    assert store.sessions() == 1
+    let next = store.issue("654321", "ada@example.com", 1_005)?
+    assert store.verify("ada@example.com", "654321", memory_handle("session-4"), memory_handle("csrf-4"),
+        9_000, 1_006) == .Ok("member")
+    assert store.sessions() == 2
+    assert next == seq + 1
+}
+
+test "a revoked session resolves no more and revoking twice is one answer" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    store.issue("123456", "ada@example.com", 1_000)?
+    let handle = memory_handle("revoked")
+    store.verify("ada@example.com", "123456", handle, memory_handle("csrf"), 9_000, 1_001)?
+    assert store.resolve(handle, 1_002) == .Ok("member")
+    assert store.revoke(handle, 1_003) == .Ok(())
+    assert store.revoke(handle, 1_004) == .Ok(())
+    assert store.resolve(handle, 1_005) == .Err(.Expired)
+    assert store.sessions() == 1
+    assert store.revoke(memory_handle("never-issued"), 1_006) == .Err(.Unknown)
+    let other = memory_handle("expiring")
+    store.issue("654321", "ada@example.com", 2_000)?
+    store.verify("ada@example.com", "654321", other, memory_handle("csrf-2"), 3_000, 2_001)?
+    assert store.resolve(other, 2_999) == .Ok("member")
+    assert store.resolve(other, 3_000) == .Err(.Expired)
+}
+
+test "an unknown address answers a code request exactly like a known one" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    provide { AtTime(1_000), std.sys.Random.Fixed, MemoryLogins(store) } {
+        assert LoginStore.request("ada@example.com").is_ok()
+        assert LoginStore.request("nobody@example.com").is_ok()
+    }
+    assert store.delivered("nobody@example.com").is_none()
+    assert store.stored("nobody@example.com") == 0
+    assert store.delivered("ada@example.com").is_some()
+    assert store.stored("ada@example.com") == 1
+    provide { AtTime(1_001), std.sys.Random.Fixed, MemoryLogins(store) } {
+        assert LoginStore.consume("nobody@example.com", "123456", memory_handle("ghost"),
+            memory_handle("csrf"), 9_000) == .Err(.Rejected)
+        assert LoginStore.resolve(memory_handle("ghost")) == .Err(.Rejected)
+    }
+}
+
+test "one recipient shares the resend and guess windows" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    store.seed("mate", "bob@example.com")?
+    for i in 0..MEMORY_ISSUE_LIMIT { assert store.issue("12345${i}", "ada@example.com", 1_000).is_ok() }
+    assert store.issue("123456", "ada@EXAMPLE.com", 1_100) == .Err(.Limited)
+    assert store.issue("654321", "bob@example.com", 1_100).is_ok()
+    assert store.issue("123456", "ada@example.com", 1_000 + MEMORY_WINDOW_SECS).is_ok()
+    let seq = store.issue("222222", "carol@example.com", 1_200)
+    assert seq == .Err(.Unknown)
+    for i in 0..MEMORY_VERIFY_LIMIT {
+        if i == MEMORY_MAX_ATTEMPTS { store.issue("123456", "ada@example.com", 1_300)? }
+        assert store.verify("ada@example.com", "00000${i}", memory_handle("win-${i}"),
+            memory_handle("csrf-${i}"), 9_000, 1_300) == .Err(.Mismatch)
+    }
+    assert store.verify("ada@example.com", "123456", memory_handle("win-last"), memory_handle("csrf-last"),
+        9_000, 1_301) == .Err(.Limited)
+}
+
+test "an unreachable store denies instead of falling back" {
+    let store = memory_account()?
+    defer MemoryChallenges.release(move store)
+    let seq = store.issue("123456", "ada@example.com", 1_000)?
+    store.go_offline(true)
+    assert store.issue("654321", "ada@example.com", 1_001) == .Err(.Offline)
+    assert store.verify("ada@example.com", "123456", memory_handle("outage"), memory_handle("csrf"),
+        9_000, 1_002) == .Err(.Offline)
+    assert store.resolve(memory_handle("outage"), 1_002) == .Err(.Offline)
+    assert store.revoke(memory_handle("outage"), 1_002) == .Err(.Offline)
+    provide { AtTime(1_003), std.sys.Random.Fixed, MemoryLogins(store) } {
+        assert LoginStore.request("ada@example.com") == .Err(.Unavailable)
+        assert LoginStore.consume("ada@example.com", "123456", memory_handle("outage"),
+            memory_handle("csrf"), 9_000) == .Err(.Unavailable)
+    }
+    store.go_offline(false)
+    assert store.attempts(seq) == []
+    assert store.verify("ada@example.com", "123456", memory_handle("back"), memory_handle("csrf"),
+        9_000, 1_004) == .Ok("member")
+}
+
+test "replaying one script yields the same rows and refusals" {
+    let outcomes: Vec<str> = []
+    let stamps: Vec<u64> = []
+    for run in 0..2 {
+        let store = memory_account()?
+        let script: Vec<(str, str, u64)> = [
+            ("123456", "ada@example.com", 1_000), ("123456", "ada@EXAMPLE.com", 1_000),
+            ("654321", "ada@example.com", 1_001), ("000000", "ada@example.com", 1_002),
+            ("654321", "ada@example.com", 1_003), ("654321", "ada@example.com", 1_004),
+        ]
+        for step in script {
+            let answer = match store.issue(step.0, step.1, step.2) {
+                .Ok(seq) => "issue-${seq}",
+                .Err(reason) => "issue-${reason}",
+            }
+            outcomes.push(answer.clone())
+            let checked = store.verify(step.1, step.0, memory_handle("handle-${run}-${step.2}"),
+                memory_handle("csrf"), 9_000, step.2 + 1)
+            outcomes.push("verify-$checked")
+            stamps.push(store.stored(step.1))
+        }
+        outcomes.push("open-${store.open("ada@example.com", 1_005)}")
+        outcomes.push("attempts-${store.attempts(MEMORY_FIRST_SEQ).len()}")
+        MemoryChallenges.release(move store)
+
+    }
+    assert outcomes.len() == 28
+    for i in 0..14 { assert outcomes[i] == outcomes[i + 14] }
+    for i in 0..6 { assert stamps[i] == stamps[i + 6] }
+}
+
+test "expiry cleanup drains closed rows in bounded batches" {
+    let store = memory_store(secret(), MEMORY_MIN_TTL_SECS)?
+    defer MemoryChallenges.release(move store)
+    store.seed("member", "ada@example.com")?
+    for i in 0..MEMORY_ISSUE_LIMIT { store.issue("11111${i}", "ada@example.com", 1_000 + i)? }
+    assert store.stored("ada@example.com") == MEMORY_ISSUE_LIMIT
+    assert store.purge(1_000, 2, MEMORY_SECS_PER_DAY) == 0
+    let horizon = 1_000 + MEMORY_ISSUE_LIMIT + MEMORY_MIN_TTL_SECS + MEMORY_SECS_PER_DAY
+    assert store.purge(horizon, 2, MEMORY_SECS_PER_DAY) == 2
+    assert store.purge(horizon, 2, MEMORY_SECS_PER_DAY) == 1
+    assert store.stored("ada@example.com") == 0
+    assert store.purge(horizon, 0, MEMORY_SECS_PER_DAY) == 0
+    assert store.issue("222222", "ada@example.com", horizon).is_ok()
+}

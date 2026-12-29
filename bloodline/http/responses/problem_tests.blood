@@ -1,0 +1,122 @@
+namespace bloodline
+
+@derive(std.Json)
+priv struct AnswerProbe {
+    code: str,
+    status: u16,
+    message: str,
+    retryable: bool,
+    @std.Json(omit_empty: true) request_id: str,
+    @std.Json(omit_empty: true) retry_after: Option<u64>,
+}
+
+priv fn payload(res: http.Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(res.body.as_bytes())?
+}
+
+priv fn canonical(status: u16) -> str {
+    match status {
+        401 => "unauthenticated", 403 => "denied", 404 => "missing", 409 => "conflict",
+        412 => "precondition_failed", 415 => "unsupported_media", 422 => "invalid",
+        428 => "precondition_required", 429 => "rate_limited", 503 => "unavailable",
+        500 => "internal", _ => "error",
+    }
+}
+
+priv fn refuses(res: http.Response, code: str) -> str fails { std.Malformed } {
+    assert res.header("Cache-Control") == .Some("no-store")
+    assert res.header("X-Content-Type-Options") == .Some("nosniff")
+    assert res.header("X-Error-Code") == .Some(code.clone())
+    payload(res)?
+}
+
+test "json carries the stable envelope in a fixed order" {
+    let reply = problem(409, "conflict", "Revision 4 already exists.").json()
+    assert reply.status == 409
+    assert reply.content_type == "application/json"
+    let text = refuses(reply, "conflict")?
+    assert text.starts_with("{\"code\":\"conflict\",\"status\":409,\"message\":\"Revision 4 already exists.\",\"retryable\":false}")
+    let got = std.json.decode<AnswerProbe>(text)?
+    assert got.code == "conflict"
+    assert got.status == 409
+    assert got.message == "Revision 4 already exists."
+    assert !got.retryable
+    assert got.request_id == ""
+    assert got.retry_after.is_none()
+}
+
+test "the eleven designed statuses keep their code and retry default" {
+    for status in [401u16, 403, 404, 409, 412, 415, 422, 428, 429, 503, 500] {
+        let reply = problem(status, "", "").json()
+        assert reply.status == status
+        let text = refuses(reply, canonical(status))?
+        let got = std.json.decode<AnswerProbe>(text)?
+        assert got.code == canonical(status)
+        assert got.retryable == (status == 429 || status == 503)
+    }
+}
+
+test "a retry window is advertised once, never silently dropped" {
+    let soon = problem(429, "rate_limited", "Window spent.").with_retry_after(2).json()
+    assert soon.header("Retry-After") == .Some("2")
+    let text = payload(soon)?
+    assert text.contains("\"retryable\":true")
+    assert text.contains("\"retry_after\":2")
+    let tight = problem(429, "", "").with_retry_after(0).json()
+    assert tight.header("Retry-After") == .Some("1")
+    let wide = problem(503, "", "").with_retry_after(99999).json()
+    assert wide.header("Retry-After") == .Some("3600")
+    let idle = problem(500, "", "").json()
+    assert idle.header("Retry-After").is_none()
+    assert !std.json.decode<AnswerProbe>(payload(idle)?)?.retryable
+}
+
+test "details renders problem+json with the rfc members first" {
+    let reply = problem(404, "", "No such widget.").with_request_id("7f3a-2").details()
+    assert reply.status == 404
+    assert reply.content_type == "application/problem+json"
+    let text = refuses(reply, "missing")?
+    assert text.starts_with("{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"No such widget.\",\"code\":\"missing\",\"retryable\":false,\"request_id\":\"7f3a-2\"}")
+    assert reply.header("X-Request-Id") == .Some("7f3a-2")
+    assert payload(problem(422, "", "").details())?.contains("\"title\":\"Unprocessable Content\"")
+    assert payload(problem(503, "", "Busy").details())?.contains("\"title\":\"Service Unavailable\"")
+}
+
+test "html escapes every caller field" {
+    let reply = problem(422, "invalid", "<script>alert('x')</script> & \"co\"").with_request_id("a1").html()
+    assert reply.content_type == "text/html; charset=utf-8"
+    let page = refuses(reply, "invalid")?
+    assert page.starts_with("<!doctype html>")
+    assert page.contains("<p>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;co&quot;</p>")
+    assert page.contains("<code>invalid</code> id a1")
+    assert !page.contains("<script>")
+    assert payload(problem(429, "", "m").with_retry_after(30).html())?.contains("Try again in 30 seconds.")
+}
+
+test "an unsafe code, id or status is carried into the safe shape" {
+    let forged = problem(404, "x\r\nSet-Cookie: a=b", "gone").with_request_id("1<script>")
+    let text = refuses(forged.json(), "missing")?
+    assert !text.contains("Set-Cookie")
+    assert !text.contains("request_id")
+    assert forged.json().header("X-Request-Id").is_none()
+    assert forged.details().header("X-Error-Code") == .Some("missing")
+    assert problem(200, "", "").json().status == 500
+    assert problem(0, "", "").details().status == 500
+    let hand = Problem { status: 201, code: "Secret-Key", message: "written", request_id: "no space", retry_after: 9 }
+    let carried = refuses(hand.html(), "secret-key")?
+    assert hand.json().status == 500
+    assert hand.json().header("X-Request-Id").is_none()
+    assert hand.json().header("Retry-After") == .Some("9")
+    assert carried.contains("<code>secret-key</code>")
+}
+
+test "all three answers agree on the safe fields" {
+    let p = problem(429, "rate_limited", "Slow down.").with_request_id("abc-123").with_retry_after(30)
+    refuses(p.json(), "rate_limited")?
+    refuses(p.details(), "rate_limited")?
+    refuses(p.html(), "rate_limited")?
+    assert p.json().header("X-Request-Id") == .Some("abc-123")
+    assert p.details().header("X-Request-Id") == .Some("abc-123")
+    assert p.html().header("X-Request-Id") == .Some("abc-123")
+    assert payload(p.details())?.contains("\"retry_after\":30")
+}

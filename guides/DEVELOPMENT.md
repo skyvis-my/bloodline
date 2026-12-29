@@ -29,7 +29,7 @@ The generator targets the starter's projects feature. It adds an invoices module
 ```sh
 ./bloodline-cli openapi > bin/sample.json
 blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi bin/sample.json
-blood run tools/contract_cases.blood -- bin/sample.json --format md
+blood run tools/contracts/contract_cases.blood -- bin/sample.json --format md
 ```
 
 The access gate treats a registered verifier as evidence that a guard is present. It cannot establish that the verifier implements your application's authorization rules. Generic middleware alone does not count as an identity verifier. Generated cases are offline test inputs. Supply application-specific values and an authorized fixture for cases that should reach validation.
@@ -38,7 +38,7 @@ The access gate treats a registered verifier as evidence that a guard is present
 
 Start with `.handle(fn)` for ordinary requests. Choose `.input<C, Draft, Handler>()` for a JSON body or `.typed<C, Model, Handler>()` to combine body, path, header and query slots. Commands add action permissions, revision checks and replay handling. Use `.write` and static routes when profiling shows response copying or dispatch costs matter.
 
-The [REST starter](../skills/bloodline/assets/starter/api/projects.blood) implements `Representation` on its JSON draft. Its `schema()` returns `Shape.new().text("name", 1, 100).nonblank("name")`. Text limits count Unicode code points. Nonblank rejects strings made entirely of ASCII whitespace and exports the equivalent JSON Schema pattern. The `blank` issue is visible with detailed validation. Keep business checks that need the verified identity in the handler.
+The [REST starter](../tools/skills/bloodline/assets/starter/api/projects.blood) implements `Representation` on its JSON draft. Its `schema()` returns `Shape.new().text("name", 1, 100).nonblank("name")`. Text limits count Unicode code points. Nonblank rejects strings made entirely of ASCII whitespace and exports the equivalent JSON Schema pattern. The `blank` issue is visible with detailed validation. Keep business checks that need the verified identity in the handler.
 
 ```blood
 bloodline.guard("/projects", guard)
@@ -55,11 +55,11 @@ The terminal `input` installs the request schema and calls `TypedRoute.call` wit
 
 ### Load and present a resource
 
-An `AuthorizedLoader<C, Record>` receives the request and verified identity. Scope the lookup to that identity and return a fault on failure. `.load<C, Record, Loader, Handler>()` passes the owned result to `LoadedRoute.call_loaded`. For a read endpoint, `.show_loaded<C, Record, View, Loader, Presenter>()` projects it to a JSON `Representation` and checks the output after response hooks. The stored record can contain private fields and needs no JSON implementation. See the [working examples](../bloodline/endpoints_tests.blood).
+An `AuthorizedLoader<C, Record>` receives the request and verified identity. Scope the lookup to that identity and return a fault on failure. `.load<C, Record, Loader, Handler>()` passes the owned result to `LoadedRoute.call_loaded`. For a read endpoint, `.show_loaded<C, Record, View, Loader, Presenter>()` projects it to a JSON `Representation` and checks the output after response hooks. The stored record can contain private fields and needs no JSON implementation. See the [working examples](../bloodline/contracts/endpoints_tests.blood).
 
 Loading runs once at the handler boundary after contract checks. Use `.require` for ownership checks that must precede body validation. `bloodline.context(req, member)` optionally pairs a cloned identity with the unique caller-supplied request ID. Treat that ID as untrusted metadata.
 
-Implement `Permission<Member>.rule()` with your feature's catalog and use `.allow<Member, EditProject>()` or `.revise_as<Member, ApproveDeal>(...)`. The [approval example](../sample/business.blood) combines the permission with an ownership check. Registration still requires a verifier.
+Implement `Permission<Member>.rule()` with your feature's catalog and use `.allow<Member, EditProject>()` or `.revise_as<Member, ApproveDeal>(...)`. The [approval example](../examples/sample/features/business.blood) combines the permission with an ownership check. Registration still requires a verifier.
 
 ### Select resource operations
 
@@ -72,7 +72,7 @@ This creates `projects.index` and `projects.store` on the collection, and `proje
 
 ## Write a typed endpoint
 
-The [users feature](../sample/users.blood) binds a path value once and returns JSON directly.
+The [users feature](../examples/sample/features/users.blood) binds a path value once and returns JSON directly.
 
 ```blood
 priv fn find(ctx: bloodline.Public, id: u64) -> Result<http.Response, bloodline.Fault> {
@@ -86,13 +86,13 @@ pub fn routes() -> bloodline.Feature<bloodline.Public> {
 }
 ```
 
-- Use `.path_uint("id", 1, 100)` for inclusive bounds. Omitting both accepts the entire unsigned 64-bit range. Declare that argument once. Other arguments in the contract are still checked. A handler receives the verified context and the selected number. Use `.write` to fill a mutable response directly, as in `sample/orders.blood`. Returning a fault discards any partial response. Use `.lookup` on the bound path to return a model through the existing `Lookup` trait.
+- Use `.path_uint("id", 1, 100)` for inclusive bounds. Omitting both accepts the entire unsigned 64-bit range. Declare that argument once. Other arguments in the contract are still checked. A handler receives the verified context and the selected number. Use `.write` to fill a mutable response directly, as in `examples/sample/features/orders.blood`. Returning a fault discards any partial response. Use `.lookup` on the bound path to return a model through the existing `Lookup` trait.
 - After mounting, `site.links().url("users.show", [("id", "42")])?` renders the canonical path. Aliases remain callable. Registration rejects invalid and duplicate names. Explicit `Links.bind` remains available.
-- For a large JSON response, use `.write` and assign the response to the handler’s `mut reply` parameter. The [user creation handler](../sample/users.blood) writes its 201 response this way to avoid copying the body on return.
+- For a large JSON response, use `.write` and assign the response to the handler’s `mut reply` parameter. The [user creation handler](../examples/sample/features/users.blood) writes its 201 response this way to avoid copying the body on return.
 - Return `ok(value)`, `created(value)` or `accepted(value)` for JSON with status 200, 201 or 202. Use `no_content()` for an empty 204.
-- Use [create_checked](../bloodline/created_tests.blood) with a shape and one type implementing `Domain` and `Create`. The shape checks the wire body, the domain rule checks the decoded draft, and creation receives the verified context. A successful model becomes JSON with status 201.
-- Use [Feature.crud](../sample/catalog.blood) when you want all three operations together. It registers a single-item GET, a paginated collection GET and a collection POST. The same body limit applies to each. Use individual registrations for subsets.
-- Use [on_fault](../bloodline/fault_override_tests.blood) to replace one fault kind. All other kinds use the configured mapper. To expose field names, pass an explicit allowlist to [field_error](../bloodline/field_faults_tests.blood) in the field callback. The default 422 response stays generic.
+- Use [create_checked](../bloodline/http/responses/created_tests.blood) with a shape and one type implementing `Domain` and `Create`. The shape checks the wire body, the domain rule checks the decoded draft, and creation receives the verified context. A successful model becomes JSON with status 201.
+- Use [Feature.crud](../examples/sample/catalog.blood) when you want all three operations together. It registers a single-item GET, a paginated collection GET and a collection POST. The same body limit applies to each. Use individual registrations for subsets.
+- Use [on_fault](../bloodline/http/responses/fault_override_tests.blood) to replace one fault kind. All other kinds use the configured mapper. To expose field names, pass an explicit allowlist to [field_error](../bloodline/validation/field_faults_tests.blood) in the field callback. The default 422 response stays generic.
 
 ## Choose a route adapter
 
@@ -103,13 +103,13 @@ pub fn routes() -> bloodline.Feature<bloodline.Public> {
 
 ## Limits and uploads
 
-The [quota sample](../sample/quota.blood) shows a process-local fixed window after identity verification. A full window refuses new subjects until reset. Share one throttle across workers and release every handle. Distributed quotas require shared external enforcement. `Deadline` checks an injected monotonic time at admission. It does not interrupt a running handler.
+The [quota sample](../examples/sample/features/quota.blood) shows a process-local fixed window after identity verification. A full window refuses new subjects until reset. Share one throttle across workers and release every handle. Distributed quotas require shared external enforcement. `Deadline` checks an injected monotonic time at admission. It does not interrupt a running handler.
 
-The [private storage sample](../sample/store_files.blood) runs a separate authorization application on the incoming head using `AdmitUploads`. Only a matched route returning 204 permits the receiver to continue. This application sees headers and an empty body. Its hooks run on the admission decision. The receiver owns the final upload response and cleanup. Use a dedicated policy for this purpose. The sample's role header is a loopback fixture.
+The [private storage sample](../extensions/file-storage/example/main.in) runs a separate authorization application on the incoming head using `AdmitUploads`. Only a matched route returning 204 permits the receiver to continue. This application sees headers and an empty body. Its hooks run on the admission decision. The receiver owns the final upload response and cleanup. Use a dedicated policy for this purpose. The sample's role header is a loopback fixture.
 
 ## Describe input and output once
 
-The [starter](../skills/bloodline/assets/starter/api/projects.blood) attaches a contract to a route after its ownership check. It uses the same closed object for the body and the successful response.
+The [starter](../tools/skills/bloodline/assets/starter/api/projects.blood) attaches a contract to a route after its ownership check. It uses the same closed object for the body and the successful response.
 
 ```blood
 let draft = bloodline.Shape.new().text("name", 1, 100)
@@ -128,11 +128,11 @@ A failed input contract returns 422. A successful reply that violates its output
 
 Use `locked(move feature)` for the starter shape with one public health route. For an explicit list of public routes start with `secure(prefix, verifier)`, add protected operations with `.get` and `.post`, and finish with `.seal()`. Every public route needs a matching declaration. Review `.report()` before starting the server.
 
-For independently typed feature groups, `compose3` and `compose4` keep each context with its own routes. See the [sample site](../sample/main.blood). Blood still needs a concrete HTTP layer for each application. Use `App.mount` for larger sets. The general composition API does not automatically enforce a public allowlist. Run the access review in CI.
+For independently typed feature groups, `compose3` and `compose4` keep each context with its own routes. See the [sample site](../examples/sample/main.blood). Blood still needs a concrete HTTP layer for each application. Use `App.mount` for larger sets. The general composition API does not automatically enforce a public allowlist. Run the access review in CI.
 
 ## Test without a listener
 
-Within a test that provides your application layer, use the [client](../bloodline/client.blood) to build a request and inspect the response.
+Within a test that provides your application layer, use the [client](../bloodline/testing/client.blood) to build a request and inspect the response.
 
 ```blood
 let client = bloodline.Client.new()
@@ -147,7 +147,7 @@ Supply a fixture guard or backend through the application's normal layer wiring.
 
 Wrap an application in `Measure(meter)` to count requests and latency. Register route templates with `MetricsBuilder.declare` before calling `.finish()`. Use `meter.response()` behind an operator-only route, and release owned handles on shutdown. No scrape endpoint is opened automatically. See the [layer test](../bloodline/observability/meter_tests.blood). Use [Timing](../bloodline/observability/timing_tests.blood) around specific layers to measure inclusive times. Nested durations overlap.
 
-For access events and sampled OTLP/JSON, see the [buffered sample](../sample/queued.blood) and [local Collector bridge](../tools/OTEL.md). `serve_async_counted` accepts a shared atomic counter for records dropped from the 1,024-entry queue. Read it with `.load(.Relaxed)`. It measures queue saturation only. Collector delivery can fail separately.
+For access events and sampled OTLP/JSON, see the [buffered sample](../examples/sample/transport/queued.blood) and [local Collector bridge](../tools/OTEL.md). `serve_async_counted` accepts a shared atomic counter for records dropped from the 1,024-entry queue. Read it with `.load(.Relaxed)`. It measures queue saturation only. Collector delivery can fail separately.
 
 Custom instrumentation can use `begin_span` and `RequestSpan.finish`. For downstream calls, pass the active span's `.trace` to code that creates a request with `trace.request(method, url, scope)`. Start with `Trust.none()` and add only approved origins. Disable redirects or check and stamp each final target separately. Stamping removes existing traceparent and tracestate values. It does not remove unrelated credentials or baggage. Prefer a fresh request.
 
@@ -203,11 +203,12 @@ For a body-only model, review the generated handler before adding the file to yo
 
 ## Opt-in HTTP modules
 
-Enable modules individually with `bloodline-cli addons enable NAME` in the target workspace. Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
+Enable modules individually with `bloodline-cli extensions enable NAME` in the target workspace. Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
 
 | Module | Where to use it | Boundary |
 | --- | --- | --- |
-| `observability` | Call `site.instruments(MetricsOptions {})` before moving the site. Share a handle for scraping, then wrap the app with `Instrumented`. | Route labels come from the registered table. Keep the same route order. Expose metrics on an explicitly protected endpoint and release retained handles. Logs and sampled spans still use `Observe`. |
-| `proxy` | Pass a trusted CIDR list and a hop bound to `Proxy.trust`. Pass the real peer and TLS state in `Transport` to `client`. | Blood HTTP requests lack the original socket address. Use a transport that supplies it. Never populate the peer from a header. |
+| `instrumentation` | Call `site.instruments(MetricsOptions {})` before moving the site. Share a handle for scraping, then wrap the app with `Instrumented`. | Route labels come from the registered table. Keep the same route order. Expose metrics on an explicitly protected endpoint and release retained handles. Logs and sampled spans still use `Observe`. |
+| `trusted-proxy` | Pass a trusted CIDR list and a hop bound to `Proxy.trust`. Pass the real peer and TLS state in `Transport` to `client`. | Blood HTTP requests lack the original socket address. Use a transport that supplies it. Never populate the peer from a header. |
 | `compression` | Call `encode_reply` for bounded in-process gzip, or `serve_artifact` for prebuilt identity, gzip and Brotli variants. | Use only for public content. Supply Brotli assets at build time. |
-| `cache` | Wrap a public app with `Cached` or call `Cacheable.answer` on a selected response. Use `last_modified` for known modification times. | Choose the final encoded representation before computing an ETag. Test GET, HEAD, conditional 304s and cache exclusions together. |
+| `response-cache` | Wrap a public app with `Cached` or call `Cacheable.answer` on a selected response. Use `last_modified` for known modification times. | Choose the final encoded representation before computing an ETag. Test GET, HEAD, conditional 304s and cache exclusions together. |
+| `auth` | Mount `email_routes(prefix, origin)` and `session_routes(prefix, verify)` on one site, then bind the account, challenge, session and mail ports the flow reads. `new DEST --with auth` also copies the numbered migrations to `sql/`. | The account directory stores the canonical email address. Challenges store code digests and sessions store handle digests. The two email routes are public and origin-checked: the trusted origin, the separate secrets and a real delivery sink come from the application, and a development fixture fails production checks. Read the migrations before any of them runs. |

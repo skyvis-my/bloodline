@@ -1,0 +1,165 @@
+namespace bloodline
+
+priv const AUTH_ARMS: [AuthFault; 6] = [AuthFault.Unauthenticated, AuthFault.Csrf, AuthFault.Denied,
+    AuthFault.Throttled, AuthFault.Unavailable, AuthFault.Unconfigured]
+
+@derive(std.Json)
+priv struct AuthProbe { actor: str, expires_at: u64, csrf: str }
+
+priv fn auth_probe() -> AuthProbe {
+    AuthProbe { actor: "reader@example", expires_at: 1_800_000_000, csrf: "tok-9f3a" }
+}
+
+priv fn auth_body(res: http.Response) -> str fails { std.Malformed } { std.text.from_utf8_slice(res.body.as_bytes())? }
+
+priv fn auth_hits(block: str, needle: str) -> u64 {
+    let found: u64 = 0
+    let at: u64 = 0
+    let more = true
+    while more {
+        let hit = block.find_from(needle, at) ?? block.len()
+        if hit >= block.len() {
+            more = false
+        } else {
+            found += 1
+            at = hit + needle.len()
+        }
+    }
+    found
+}
+
+test "an auth refusal body is only its code" {
+    assert auth_body(AuthFault.Unauthenticated.reply())? == r#"{"error":"unauthenticated"}"#
+    assert auth_body(AuthFault.Csrf.reply())? == r#"{"error":"csrf"}"#
+    assert auth_body(AuthFault.Denied.reply())? == r#"{"error":"denied"}"#
+    assert auth_body(AuthFault.Throttled.reply())? == r#"{"error":"throttled"}"#
+    assert auth_body(AuthFault.Unavailable.reply())? == r#"{"error":"unavailable"}"#
+    assert auth_body(AuthFault.Unconfigured.reply())? == r#"{"error":"unconfigured"}"#
+    for fault in AUTH_ARMS {
+        std.test.assert_msg(auth_body(fault.reply())?.len() <= 40,
+            "$fault carries ${auth_body(fault.reply())?.len()} bytes of reason")
+    }
+}
+
+test "auth refusals are uncached JSON that never advertises a window on its own" {
+    for fault in AUTH_ARMS {
+        let reply = fault.reply()
+        assert reply.status == fault.status()
+        assert reply.content_type == "application/json"
+        assert reply.header("Cache-Control") == .Some("no-store")
+        assert reply.header("X-Content-Type-Options") == .Some("nosniff")
+        assert reply.header("Retry-After").is_none()
+        assert auth_hits(reply.headers, "Cache-Control:") == 1
+        assert auth_hits(reply.headers, "X-Content-Type-Options:") == 1
+    }
+    assert AuthFault.Unauthenticated.status() == 401
+    assert AuthFault.Csrf.status() == 403 && AuthFault.Denied.status() == 403
+    assert AuthFault.Throttled.status() == 429
+    assert AuthFault.Unavailable.status() == 503
+    assert AuthFault.Unconfigured.status() == 500
+}
+
+test "a refusal names no account, cookie, code or token" {
+    let held = auth_probe()
+    for fault in AUTH_ARMS {
+        let reply = fault.reply_after(900_000)
+        let carried = auth_body(reply)?
+        std.test.assert_msg(!carried.contains(held.actor), "$fault echoed an address")
+        std.test.assert_msg(!carried.contains(held.csrf), "$fault echoed a CSRF token")
+        std.test.assert_msg(!reply.headers.contains(held.csrf), "$fault put a token in a header")
+        assert reply.header("Set-Cookie").is_none()
+    }
+    assert AuthFault.Csrf.status() == AuthFault.Denied.status()
+    assert AuthFault.Csrf.code() != AuthFault.Denied.code()
+    let denied: u64 = 0
+    for fault in AUTH_ARMS { if fault.status() == 401 { denied += 1 } }
+    assert denied == 1
+}
+
+test "a retry window is rounded up, floored at one second and capped" {
+    assert auth_retry_seconds(0) == 1
+    assert auth_retry_seconds(1) == 1
+    assert auth_retry_seconds(1_000) == 1
+    assert auth_retry_seconds(1_001) == 2
+    assert auth_retry_seconds(AUTH_RETRY_MAX_S * 1_000) == AUTH_RETRY_MAX_S
+    assert auth_retry_seconds(std.u64.MAX) == AUTH_RETRY_MAX_S
+    let far = AuthFault.Throttled.reply_after(std.u64.MAX)
+    assert far.header("Retry-After") == .Some("${AUTH_RETRY_MAX_S}")
+    assert far.header("Cache-Control") == .Some("no-store")
+}
+
+test "only a throttle or an outage carries the window it was given" {
+    assert AuthFault.Throttled.retries() && AuthFault.Unavailable.retries()
+    for fault in AUTH_ARMS {
+        let reply = fault.reply_after(45_000)
+        if fault.retries() {
+            assert reply.header("Retry-After") == .Some("45")
+        } else {
+            assert reply.header("Retry-After").is_none()
+            assert reply.status == fault.status()
+        }
+    }
+    assert auth_hits(AuthFault.Unavailable.reply_after(45_000).headers, "Retry-After:") == 1
+}
+
+test "a known and an unknown address leave the same accepted answer" {
+    let first = auth_accepted()
+    let second = auth_accepted()
+    assert first.status == 202 && second.status == 202
+    assert first.content_type == "application/json"
+    assert auth_body(first)? == auth_body(second)?
+    assert first.headers == second.headers
+    assert auth_body(first)? == r#"{"status":"accepted"}"#
+    assert first.header("Cache-Control") == .Some("no-store")
+    assert !auth_body(first)?.contains("example")
+}
+
+test "a sign-out confirms with no body to hold" {
+    let reply = auth_revoked()
+    assert reply.status == 204
+    assert reply.body.as_bytes().is_empty()
+    assert reply.content_type.is_empty()
+    assert reply.header("Cache-Control") == .Some("no-store")
+    assert reply.header("X-Content-Type-Options") == .Some("nosniff")
+}
+
+test "auth JSON keeps the payload and writes the policy once" {
+    let reply = auth_json(200, auth_probe())
+    assert reply.status == 200
+    assert reply.content_type == "application/json"
+    assert auth_body(reply)? == r#"{"actor":"reader@example","expires_at":1800000000,"csrf":"tok-9f3a"}"#
+    assert auth_hits(reply.headers, "Cache-Control:") == 1
+    assert auth_hits(reply.headers, "X-Content-Type-Options:") == 1
+    let twice = auth_uncached(auth_uncached(reply))
+    assert twice.header("Cache-Control") == .Some("no-store")
+    assert auth_hits(twice.headers, "Cache-Control:") == 1
+    assert auth_body(twice)? == r#"{"actor":"reader@example","expires_at":1800000000,"csrf":"tok-9f3a"}"#
+}
+
+test "the policy leaves a cookie a session layer already attached" {
+    let issued = http.Response.json(200, auth_probe())
+    add_header(mut issued, "Set-Cookie", "auth=one; Path=/; HttpOnly")
+    add_header(mut issued, "Set-Cookie", "auth=two; Path=/; HttpOnly")
+    assert auth_hits(issued.headers, "Set-Cookie:") == 2
+    let held = auth_uncached(issued)
+    assert auth_hits(held.headers, "Set-Cookie:") == 2
+    assert held.header("Cache-Control") == .Some("no-store")
+    assert held.header("X-Content-Type-Options") == .Some("nosniff")
+    assert auth_hits(held.headers, "Cache-Control:") == 1
+    let stored = auth_json(200, auth_probe())
+    header(mut stored, "Cache-Control", "public, max-age=60")
+    let fixed = auth_uncached(stored)
+    assert fixed.header("Cache-Control") == .Some("no-store")
+    assert auth_hits(fixed.headers, "Cache-Control:") == 1
+}
+
+test "auth faults reduce to the coarsest pipeline fault" {
+    assert AuthFault.Unauthenticated.to_fault() == .Denied
+    assert AuthFault.Throttled.to_fault() == .Denied
+    assert AuthFault.Unavailable.to_fault() == .Internal
+    assert AuthFault.Unconfigured.to_fault() == .Internal
+    for fault in AUTH_ARMS {
+        let kind = fault.to_fault()
+        assert kind == .Denied || kind == .Internal
+    }
+}

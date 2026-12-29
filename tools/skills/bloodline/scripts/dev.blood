@@ -1,0 +1,1147 @@
+priv const TOOLCHAIN: str = "0.0.25"
+priv const HELP: str = """
+Usage: bloodline-cli dev [PATH...] [OPTIONS]
+  --workspace DIR       start manifest discovery from DIR
+  --client LANG         refresh typescript or blood SDK under .blood/bloodline
+  --once                run one pass and exit
+  --blood PATH          compiler (default: $$BLOOD, else blood)
+  --scope MODE          package (default), reach, or full
+  --all                 run all workspace tests
+  --fast                incremental focused pass with per-stage timings
+  --max-targets N       widen above N changed files (default: 8)
+  --no-check            skip check
+  --no-lint             skip lint
+  --no-test             skip tests
+  --build ENTRY         build an entry with --dev (repeatable)
+  --starter             generate and verify the starter
+  --no-starter          disable the starter lane
+  --starter-template DIR
+                        watch this starter template
+  --interval MS         watch interval (default: 400, fast: 35)
+  --debounce MS         quiet period before a pass (default: 250, fast: 25)
+  --timeout SEC         command timeout (default: 600)
+  --tail N              failure lines to show, 0 for all (default: 40)
+  --state DIR           verdict cache and starter workspace
+  --fresh               ignore cached verdicts
+  --no-cohort           leave the test cohort unset
+  --dry-run             print planned commands
+  -v, --verbose         show passing command output
+  -q, --quiet           show only failures and pass summaries
+  --color MODE          auto (default), always, or never
+  -V, --version         show runner version
+
+Package scope follows manifest dependents and widens when the graph changes.
+Reach scope asks the compiler for test cones and falls back to package targets.
+Fast scope narrows check and lint to the changed .blood files, skips build and
+starter lanes untouched by the change, stops at the first failing lane, prints a
+per-stage timing line, and lists error locations as path:line:column. Fast and
+--all or --scope=full cannot be combined; run a full pass as the finish gate.
+Exit status is 1 for a failed lane, 2 for invalid arguments, 3 for an environment
+problem, and 130 when interrupted.
+"""
+
+priv struct Usage { message: str }
+priv struct Problem { message: str }
+
+priv struct Options {
+    blood: str,
+    workspace: str = ".",
+    focus: Vec<str> = [],
+    scope: str = "package",
+    fast: bool = false,
+    max_targets: u64 = 8,
+    client: str = "",
+    once: bool = false,
+    check: bool = true,
+    lint: bool = true,
+    tests: bool = true,
+    builds: Vec<str> = [],
+    starter: bool = false,
+    starter_set: bool = false,
+    no_starter: bool = false,
+    template: str = "",
+    interval: f64 = 400.0,
+    debounce: f64 = 250.0,
+    timeout: f64 = 600.0,
+    tail: u64 = 40,
+    state: str = "",
+    fresh: bool = false,
+    cohort: bool = true,
+    dry: bool = false,
+    verbose: bool = false,
+    quiet: bool = false,
+    color: str = "auto",
+    version: bool = false,
+    help: bool = false,
+}
+
+priv struct Package { name: str, directory: str, dependencies: Vec<str>, sources: Vec<str> }
+
+priv struct Workspace {
+    root: str,
+    toolchain: str,
+    members: Vec<str>,
+    packages: Vec<Package>,
+    problems: Vec<str>,
+    sources: Vec<str>,
+}
+
+priv struct Step { argv: Vec<str>, cwd: str, label: str = "" }
+
+priv struct Stage { name: str, ns: u64 }
+
+priv struct Lane {
+    name: str,
+    steps: Vec<Step> = [],
+    inputs: Vec<str> = [],
+    note: str = "",
+    retry: Vec<str> = [],
+    skip: str = "",
+}
+
+@derive(std.Json)
+priv struct Verdict { key: str, ok: bool }
+
+@derive(std.Json)
+priv struct State { root: str, lanes: Map<str, Verdict> }
+
+priv struct Context {
+    opts: Options,
+    workspace: Workspace,
+    label: str,
+    cli: str,
+    generator: str,
+    runner: str,
+    snapshot_members: Vec<str>,
+    env: Vec<str>,
+    color: bool,
+    log: str,
+}
+
+priv struct Outcome { ok: bool, text: str, detail: str, took: u64 = 0, interrupted: bool = false }
+
+priv fn integer(name: str, value: str) -> u64 fails { Usage } {
+    std.num.parse_u64(value) ?? fail Usage { message: "$name requires a nonnegative integer" }
+}
+
+priv fn duration(name: str, value: str) -> f64 fails { Usage } {
+    let n = std.num.parse_f64(value) ?? fail Usage { message: "$name requires a number" }
+    if !(n >= 0.0 && n <= 86_400_000.0) || (name == "--timeout" && n == 0.0) {
+        fail Usage { message: "$name is outside the supported range" }
+    }
+    n
+}
+
+priv fn arguments(args: Vec<str>) -> Options needs { std.sys.Env } fails { Usage } {
+    let opts = Options { blood: std.sys.Env.var("BLOOD") ?? "blood" }
+    let index: u64 = 0
+    let operands = false
+    let all = false
+    let interval_set = false
+    let debounce_set = false
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if !operands && arg == "--" { operands = true }
+        else if operands || !arg.starts_with("-") { opts.focus.push(arg.clone()) }
+        else {
+            match arg {
+                "--once" => { opts.once = true }
+                "--all" => { all = true }
+                "--fast" => { opts.fast = true }
+                "--no-check" => { opts.check = false }
+                "--no-lint" => { opts.lint = false }
+                "--no-test" => { opts.tests = false }
+                "--starter" => { opts.starter = true; opts.starter_set = true }
+                "--no-starter" => { opts.no_starter = true }
+                "--fresh" => { opts.fresh = true }
+                "--no-cohort" => { opts.cohort = false }
+                "--dry-run" => { opts.dry = true }
+                "-v" => { opts.verbose = true }
+                "--verbose" => { opts.verbose = true }
+                "-q" => { opts.quiet = true }
+                "--quiet" => { opts.quiet = true }
+                "-V" => { opts.version = true }
+                "--version" => { opts.version = true }
+                "-h" => { opts.help = true }
+                "--help" => { opts.help = true }
+                _ => {
+                    let split = arg.find("=") ?? arg.len()
+                    let name = arg[0..split]
+                    let value = if split < arg.len() {
+                        arg[split + 1..arg.len()].clone()
+                    } else {
+                        if index == args.len() || args[index].starts_with("--") {
+                            fail Usage { message: "$name requires a value or is unknown" }
+                        }
+                        let next = args[index].clone()
+                        index += 1
+                        move next
+                    }
+                    match name {
+                        "--workspace" => { opts.workspace = move value }
+                        "--blood" => { opts.blood = move value }
+                        "--scope" => { opts.scope = move value }
+                        "--max-targets" => { opts.max_targets = integer(name, value)? }
+                        "--client" => {
+                            if value != "typescript" && value != "blood" { fail Usage { message: "--client requires typescript or blood" } }
+                            opts.client = move value
+                        }
+                        "--build" => { opts.builds.push(move value) }
+                        "--starter-template" => { opts.template = move value }
+                        "--interval" => { opts.interval = duration(name, value)?; interval_set = true }
+                        "--debounce" => { opts.debounce = duration(name, value)?; debounce_set = true }
+                        "--timeout" => { opts.timeout = duration(name, value)? }
+                        "--tail" => { opts.tail = integer(name, value)? }
+                        "--state" => { opts.state = move value }
+                        "--color" => { opts.color = move value }
+                        _ => fail Usage { message: "unexpected argument $name" },
+                    }
+                }
+            }
+        }
+    }
+    if opts.starter && opts.no_starter { fail Usage { message: "--starter and --no-starter cannot be combined" } }
+    if opts.scope != "package" && opts.scope != "reach" && opts.scope != "full" {
+        fail Usage { message: "--scope requires package, reach, or full" }
+    }
+    if opts.color != "auto" && opts.color != "always" && opts.color != "never" {
+        fail Usage { message: "--color requires auto, always, or never" }
+    }
+    if opts.fast && (all || opts.scope == "full") {
+        fail Usage { message: "--fast narrows the pass; it cannot be combined with --all or --scope=full" }
+    }
+    if opts.fast && !interval_set { opts.interval = 35.0 }
+    if opts.fast && !debounce_set { opts.debounce = 25.0 }
+    if all { opts.scope = "full" }
+    move opts
+}
+
+priv fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    .Some(stat.kind)
+}
+
+priv fn inside(path: str, parent: str) -> bool {
+    let prefix = if parent.ends_with("/") { parent.clone() } else { "$parent/" }
+    path == parent || path.starts_with(prefix)
+}
+
+priv fn discover(start: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let current = std.sys.Fs.resolve(start) ?? start.clone()
+    if file_kind(current) != .Some(.Dir) { fail Problem { message: "no such directory: $current" } }
+    let original = current.clone()
+    let fallback = ""
+    loop {
+        if file_kind("$current/workspace.blood") == .Some(.File) { return move current }
+        if fallback.is_empty() && file_kind("$current/package.blood") == .Some(.File) { fallback = current.clone() }
+        current = std.path.parent(current) ?? break
+    }
+    if !fallback.is_empty() { return move fallback }
+    fail Problem { message: "no workspace.blood or package.blood above $original; run this inside a Blood workspace" }
+}
+
+priv fn path_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+priv fn manifest_input(path: str) -> bool {
+    let name = path_name(path)
+    name == "workspace.blood" || name == "package.blood" || name == "package.lock" || name == "blood-lint.json"
+}
+
+priv fn field(body: str, key: str) -> str {
+    let at = body.find("$key:") ?? return ""
+    body[at + key.len() + 1..body.len()].trim()
+}
+
+priv fn quoted(value: str) -> str {
+    if !value.starts_with("\"") { return "" }
+    let end = value.find_from("\"", 1) ?? return ""
+    value[1..end].clone()
+}
+
+priv fn member_list(body: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let raw = field(body, "members")
+    if !raw.starts_with("[") { return move result }
+    let end = raw.find("]") ?? return move result
+    let parts = raw[1..end].clone().split("\"")
+    let index: u64 = 1
+    while index + 1 < parts.len() {
+        if !parts[index].is_empty() { result.push(parts[index].clone()) }
+        index += 2
+    }
+    move result
+}
+
+priv fn dependencies(body: str) -> Vec<str> {
+    let deps: Vec<str> = []
+    let pieces = body.split("Dep")
+    for i in 1..pieces.len() {
+        let segment = pieces[i].trim()
+        if segment.starts_with("{") {
+            let rest = segment[1..segment.len()].trim()
+            if rest.starts_with("name:") {
+                let value = quoted(field(rest, "name"))
+                if !value.is_empty() { deps.push(move value) }
+            }
+        }
+    }
+    move deps
+}
+
+priv fn pruned(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    for skip in ["__pycache__", "build", "dist", "logs", "node_modules", "out", "target", "venv"] {
+        if name == skip { return true }
+    }
+    false
+}
+
+priv fn scan(directory: str, mut files: Vec<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(directory) ?? [] {
+        let path = "$directory/${entry.name}"
+        if entry.kind == .Dir {
+            if !pruned(entry.name) { scan(path, mut files) }
+        } else if entry.name.ends_with(".blood") {
+            files.push(move path)
+        }
+    }
+}
+
+priv fn unique(files: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let sorted: Vec<str> = []
+    for file in files {
+        if seen.insert(file.clone()) { sorted.push(file.clone()) }
+    }
+    sorted.sort()
+    move sorted
+}
+
+priv fn add_package(directory: str, mut ws: Workspace) needs { std.sys.Fs } {
+    let path = "$directory/package.blood"
+    let body = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { ws.problems.push("member ${path_name(directory)} has no package.blood"); return },
+        std.Malformed { .. } => { ws.problems.push("$path is not valid UTF-8"); return },
+    }
+    let name = quoted(field(body, "name"))
+    if name.is_empty() {
+        ws.problems.push("$path declares no package name")
+        return
+    }
+    let sources: Vec<str> = []
+    scan(directory, mut sources)
+    if sources.is_empty() { ws.problems.push("package $name has no .blood files") }
+    for src in sources { ws.sources.push(src.clone()) }
+    ws.packages.push(Package { name: move name, directory: directory.clone(), dependencies: dependencies(body), sources: move sources })
+}
+
+priv fn load(root: str) -> Workspace needs { std.sys.Fs } fails { Problem } {
+    let ws = Workspace { root: root.clone(), toolchain: "", members: [], packages: [], problems: [], sources: [] }
+    let workspace = "$root/workspace.blood"
+    if file_kind(workspace) == .Some(.File) {
+        let body = std.sys.Fs.read_text(workspace) ?? fail Problem { message: "cannot read $workspace" }
+        ws.toolchain = quoted(field(body, "toolchain"))
+        ws.members = member_list(body)
+        if ws.members.is_empty() { ws.problems.push("workspace.blood declares no members") }
+    }
+    if ws.members.is_empty() {
+        if file_kind("$root/package.blood") != .Some(.File) {
+            fail Problem { message: "no workspace.blood or package.blood in $root" }
+        }
+        add_package(root, mut ws)
+    } else {
+        let members = ws.members.clone()
+        for member in members {
+            let candidate = std.path.join(root, member)
+            let directory = std.sys.Fs.resolve(candidate) ?? std.path.normalize(candidate)
+            if inside(directory, root) { add_package(directory, mut ws) }
+            else { ws.problems.push("member $member escapes the workspace") }
+        }
+        if ws.packages.is_empty() { ws.problems.push("no member has a readable package.blood") }
+    }
+    for name in ["workspace.blood", "package.lock", "blood-lint.json"] {
+        let path = "$root/$name"
+        if file_kind(path) == .Some(.File) { ws.sources.push(move path) }
+    }
+    ws.sources = unique(ws.sources)
+    move ws
+}
+
+priv fn owner(ws: Workspace, path: str) -> str needs { std.sys.Fs } {
+    let name = ""
+    let longest: u64 = 0
+    for pkg in ws.packages {
+        if pkg.directory != ws.root && pkg.directory.len() > longest && inside(path, pkg.directory) {
+            name = pkg.name.clone()
+            longest = pkg.directory.len()
+        }
+    }
+    if longest == 0 && file_kind(path) == .Some(.File) {
+        for pkg in ws.packages {
+            if pkg.directory == ws.root { return pkg.name.clone() }
+        }
+    }
+    move name
+}
+
+priv fn has_tests(pkg: Package) -> bool needs { std.sys.Fs } {
+    for path in pkg.sources {
+        let body = std.sys.Fs.read_text(path) ?? continue
+        for line in body.lines() {
+            let clean = line.trim()
+            if clean.starts_with("test") && clean.len() > 4 && (clean.byte(4) == ' ' || clean.byte(4) == '\t') {
+                if clean[4..clean.len()].trim().starts_with("\"") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn focus_files(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for path in paths {
+        if file_kind(path) == .Some(.Dir) { scan(path, mut files) }
+        else { files.push(path.clone()) }
+    }
+    unique(files)
+}
+
+priv fn snapshot_members(ws: Workspace, template: str, enabled: bool) -> Vec<str> needs { std.sys.Fs } {
+    let copied: Vec<str> = []
+    if enabled {
+        let path = "$template/workspace.blood"
+        let members: Vec<str> = if file_kind(path) == .Some(.File) { member_list(std.sys.Fs.read_text(path) ?? "") } else { ["bloodline"] }
+        for name in members {
+            for pkg in ws.packages {
+                if pkg.name == name && file_kind("$template/$name/package.blood") != .Some(.File) { copied.push(name.clone()) }
+            }
+        }
+    }
+    move copied
+}
+
+priv fn starter_inputs(ctx: Context) -> Vec<str> needs { std.sys.Fs } {
+    let inputs: Vec<str> = [ctx.generator.clone()]
+    scan(ctx.opts.template, mut inputs)
+    for package in ctx.workspace.packages {
+        if ctx.snapshot_members.contains(package.name) {
+            for file in package.sources { inputs.push(file.clone()) }
+        }
+    }
+    for name in ["workspace.blood", "package.lock"] {
+        let file = "${ctx.workspace.root}/$name"
+        if file_kind(file) == .Some(.File) { inputs.push(move file) }
+    }
+    unique(inputs)
+}
+
+priv fn watch_files(ctx: Context) -> Vec<str> needs { std.sys.Fs } {
+    let files = ctx.workspace.sources.clone()
+    for path in focus_files(ctx.opts.focus) { files.push(path.clone()) }
+    if !ctx.opts.template.is_empty() { scan(ctx.opts.template, mut files) }
+    if file_kind(ctx.generator) == .Some(.File) { files.push(ctx.generator.clone()) }
+    unique(files)
+}
+
+priv fn digits_only(text: str) -> bool {
+    if text.is_empty() { return false }
+    for code in text.chars() {
+        if code < '0' || code > '9' { return false }
+    }
+    true
+}
+
+priv fn trimmed(token: str) -> str {
+    let out = token.clone()
+    while !out.is_empty() {
+        let last = out.byte(out.len() - 1)
+        if last == ',' || last == ';' || last == ':' || last == ')' || last == ']' || last == '}' || last == '"' || last == '\'' || last == '.' {
+            out = out[0..out.len() - 1].clone()
+        } else { break }
+    }
+    move out
+}
+
+priv fn site(token: str, root: str) -> str needs { std.sys.Fs } {
+    let parts = trimmed(token).split(":")
+    if parts.len() < 2 || parts.len() > 3 || !digits_only(parts[1]) { return "" }
+    let head = parts[0]
+    if !head.contains("/") && !head.contains(".") { return "" }
+    let path = if head.starts_with("/") { head.clone() } else { std.path.join(root, head) }
+    if file_kind(path) != .Some(.File) { return "" }
+    let shown = if inside(path, root) { std.path.relative(root, path) } else { path.clone() }
+    if parts.len() == 3 && digits_only(parts[2]) { "$shown:${parts[1]}:${parts[2]}" } else { "$shown:${parts[1]}" }
+}
+
+priv fn sites(text: str, root: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let seen = Set.new<str>()
+    for row in text.lines() {
+        for token in row.replace("\t", " ").split(" ") {
+            let value = site(token, root)
+            if value.is_empty() || !seen.insert(value.clone()) { continue }
+            found.push(move value)
+            if found.len() >= limit { return move found }
+        }
+    }
+    move found
+}
+
+priv fn touched(inputs: Vec<str>, changed: Vec<str>) -> bool {
+    let names = Set.new<str>()
+    for path in inputs { let _ = names.insert(path.clone()) }
+    for path in changed {
+        if names.contains(path) { return true }
+    }
+    false
+}
+
+priv fn basic_lane(ctx: Context, name: str, note: str) -> Lane {
+    Lane { name: name.clone(), note: note.clone(), inputs: ctx.workspace.sources.clone(),
+        steps: [Step { argv: [ctx.opts.blood.clone(), name.clone()], cwd: ctx.workspace.root.clone() }] }
+}
+
+priv fn quick_lane(ctx: Context, name: str, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let inputs: Vec<str> = []
+    for path in changed {
+        if !path.ends_with(".blood") || !inside(path, ctx.workspace.root) || manifest_input(path) || file_kind(path) != .Some(.File) {
+            return basic_lane(ctx, name, "$name runs workspace-wide")
+        }
+        files.push(std.path.relative(ctx.workspace.root, path))
+        inputs.push(path.clone())
+    }
+    if files.is_empty() || files.len() > ctx.opts.max_targets { return basic_lane(ctx, name, "$name runs workspace-wide") }
+    let argv: Vec<str> = [ctx.opts.blood.clone(), name.clone()]
+    for file in files { argv.push(file.clone()) }
+    for extra in ["workspace.blood", "package.lock", "blood-lint.json"] {
+        let path = "${ctx.workspace.root}/$extra"
+        if file_kind(path) == .Some(.File) { inputs.push(move path) }
+    }
+    Lane { name: name.clone(), note: "${files.len()} changed file(s)", inputs: unique(inputs),
+        steps: [Step { argv: move argv, cwd: ctx.workspace.root.clone() }] }
+}
+
+priv fn heavy_lane(name: str) -> bool { name == "starter" || name.starts_with("build:") }
+
+priv fn gate_lane(ctx: Context, name: str, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    if ctx.opts.fast { quick_lane(ctx, name, changed) } else { basic_lane(ctx, name, "workspace") }
+}
+
+priv fn test_lane(ctx: Context, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    let ws = ctx.workspace
+    if ctx.opts.scope == "full" { return basic_lane(ctx, "test", "scope=full") }
+    if !ws.problems.is_empty() { return basic_lane(ctx, "test", "unparsed manifest") }
+    if changed.is_empty() { return basic_lane(ctx, "test", "baseline") }
+    if changed.len() > ctx.opts.max_targets {
+        return basic_lane(ctx, "test", "${changed.len()} changed files exceed --max-targets")
+    }
+    let names = Set.new<str>()
+    for path in changed {
+        if manifest_input(path) { return basic_lane(ctx, "test", "manifest change") }
+        let package = owner(ws, path)
+        if package.is_empty() { return basic_lane(ctx, "test", "change outside a package") }
+        let _ = names.insert(move package)
+    }
+    loop {
+        let previous = names.len()
+        for pkg in ws.packages {
+            for dependency in pkg.dependencies {
+                if names.contains(dependency) {
+                    let _ = names.insert(pkg.name.clone())
+                    break
+                }
+            }
+        }
+        if previous == names.len() { break }
+    }
+    let total: u64 = 0
+    let targets: Vec<str> = []
+    let inputs: Vec<str> = []
+    for pkg in ws.packages {
+        let covered = names.contains(pkg.name)
+        if has_tests(pkg) {
+            total += 1
+            if covered { targets.push(pkg.name.clone()) }
+        }
+        if covered {
+            for path in pkg.sources { inputs.push(path.clone()) }
+        }
+    }
+    if targets.is_empty() {
+        let sorted: Vec<str> = []
+        for name in names.items_view() { sorted.push(name.clone()) }
+        sorted.sort()
+        return Lane { name: "test", skip: "packages ${std.text.join(sorted, ", ")} declare no test blocks" }
+    }
+    if total == targets.len() { return basic_lane(ctx, "test", "scope covers every package") }
+    targets.sort()
+    let package_argv: Vec<str> = [ctx.opts.blood.clone(), "test"]
+    for target in targets { package_argv.push(target.clone()) }
+    let lane = Lane { name: "test", inputs: unique(inputs), note: "targets ${std.text.join(targets, " ")}",
+        steps: [Step { argv: package_argv.clone(), cwd: ws.root.clone() }] }
+    if ctx.opts.scope == "reach" {
+        let reach: Vec<str> = [ctx.opts.blood.clone(), "test", "--all-reaching"]
+        for path in changed {
+            if !path.ends_with(".blood") || file_kind(path) != .Some(.File) { return move lane }
+            reach.push(std.path.relative(ws.root, path))
+        }
+        lane.steps = [Step { argv: move reach, cwd: ws.root.clone() }]
+        lane.retry = move package_argv
+        lane.note = "reach cone of ${changed.len()} file(s)"
+    }
+    move lane
+}
+
+priv fn safe_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for code in name.chars() {
+        if (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == '.' || code == '_' || code == '-' {
+            out.push_byte(code.to_u8())
+        } else { out.push_byte('_') }
+    }
+    let value = out.to_str() ?? "_"
+    if value.is_empty() || value == "." || value == ".." { "_" } else { move value }
+}
+
+priv fn starter_lane(ctx: Context, changed: Vec<str>) -> Lane needs { std.sys.Fs } {
+    let touched = changed.is_empty()
+    let root = ctx.workspace.root
+    for path in changed {
+        let name = path_name(path)
+        if inside(path, ctx.opts.template) || path == ctx.generator || ctx.snapshot_members.contains(owner(ctx.workspace, path)) ||
+            name == "workspace.blood" || name == "package.blood" || name == "package.lock" {
+            touched = true
+            break
+        }
+    }
+    if !touched { return Lane { name: "starter", skip: "unrelated changes" } }
+    let dest = "${ctx.opts.state}/starter"
+    let blood = ctx.opts.blood
+    Lane { name: "starter", note: "generated workspace", inputs: starter_inputs(ctx), steps: [
+        Step { argv: [ctx.runner.clone(), "run", ctx.generator.clone(), "--", dest.clone(), "--source", root.clone()], cwd: root.clone(), label: "generate" },
+        Step { argv: [blood.clone(), "pkg", "fetch"], cwd: dest.clone(), label: "fetch" },
+        Step { argv: [blood.clone(), "test"], cwd: dest.clone(), label: "test" },
+        Step { argv: [blood.clone(), "check"], cwd: dest.clone(), label: "check" },
+        Step { argv: [blood.clone(), "lint"], cwd: move dest, label: "lint" },
+    ] }
+}
+
+priv fn plan(ctx: Context, changed: Vec<str>) -> Vec<Lane> needs { std.sys.Fs } {
+    let lanes: Vec<Lane> = []
+    if ctx.opts.fast && ctx.opts.tests { lanes.push(test_lane(ctx, changed)) }
+    if ctx.opts.check { lanes.push(gate_lane(ctx, "check", changed)) }
+    if ctx.opts.lint { lanes.push(gate_lane(ctx, "lint", changed)) }
+    if !ctx.opts.fast && ctx.opts.tests { lanes.push(test_lane(ctx, changed)) }
+    for entry in ctx.opts.builds {
+        let target = "${ctx.opts.state}/bin/${safe_name(entry)}"
+        lanes.push(Lane { name: "build:$entry", note: "dev build", inputs: ctx.workspace.sources.clone(),
+            steps: [Step { argv: [ctx.opts.blood.clone(), "build", entry.clone(), "--dev", "-o", move target], cwd: ctx.workspace.root.clone() }] })
+    }
+    if ctx.opts.starter { lanes.push(starter_lane(ctx, changed)) }
+    if !ctx.opts.client.is_empty() {
+        lanes.push(Lane { name: "client", note: ".blood/bloodline", inputs: ctx.workspace.sources.clone(),
+            steps: [Step { argv: [ctx.opts.blood.clone(), "run", ctx.cli.clone(), "--", "client", "refresh", "--lang", ctx.opts.client.clone()],
+                cwd: ctx.workspace.root.clone() }] })
+    }
+    move lanes
+}
+
+priv fn line(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+priv fn paint(ctx: Context, label: str, code: str) -> str {
+    if ctx.color { "\x1b[${code}m$label\x1b[0m" } else { label.clone() }
+}
+
+priv fn note(ctx: Context, s: str) needs { std.sys.Stdio } {
+    if !ctx.opts.quiet { line(s) }
+}
+
+priv fn pad(name: str) -> str {
+    let text = name.clone()
+    let len = text.len()
+    if len < 9 {
+        for _ in len..9 { text.push(" ") }
+    }
+    move text
+}
+
+priv fn mark(ctx: Context, name: str, status: str, code: str, detail: str) needs { std.sys.Stdio } {
+    line("  ${pad(name)}${paint(ctx, status, code)}      $detail")
+}
+
+priv fn verdict(ctx: Context, name: str, status: str, code: str, detail: str) needs { std.sys.Stdio } {
+    if !ctx.opts.quiet { mark(ctx, name, status, code, detail) }
+}
+
+priv fn elapsed(nanos: u64) -> str {
+    if nanos < 10_000_000_000 {
+        "${(nanos + 500_000) / 1_000_000}ms"
+    } else {
+        "${std.text.fmt_f64_fixed(nanos.to_f64() / 1_000_000_000.0, 1)}s"
+    }
+}
+
+priv fn millis(nanos: u64) -> str {
+    if nanos < 1_000_000 { "${std.num.max(nanos / 1000, 1)}µs" } else { elapsed(nanos) }
+}
+
+priv fn stage_summary(stages: Vec<Stage>, total: u64) -> str {
+    let parts: Vec<str> = []
+    let best: u64 = 0
+    let slowest = ""
+    for stage in stages {
+        parts.push("${stage.name} ${millis(stage.ns)}")
+        if stage.ns > best { best = stage.ns; slowest = stage.name.clone() }
+    }
+    if best >= 100_000_000 && !slowest.is_empty() { parts.push("slowest $slowest") }
+    parts.push("total ${millis(total)}")
+    std.text.join(parts, " · ")
+}
+
+priv fn fmt_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let local = std.sys.Clock.zone_offset(now) ?? 0
+    let seconds = (now.ns / 1_000_000_000 + local) % 86_400
+    let hours = seconds / 3600
+    let minutes = (seconds / 60) % 60
+    let secs = seconds % 60
+    let h = if hours < 10 { "0$hours" } else { "$hours" }
+    let m = if minutes < 10 { "0$minutes" } else { "$minutes" }
+    let s = if secs < 10 { "0$secs" } else { "$secs" }
+    "$h:$m:$s"
+}
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn cache_key(ctx: Context, lane: Lane, command: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    for path in lane.inputs {
+        let content = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    bytes.push_str("$path:absent\n")
+                    continue
+                }
+                fail Problem { message: "cannot hash $path: $kind" }
+            },
+        }
+        bytes.push_str("$path:${digest(content)}\n")
+    }
+    bytes.push_str("${ctx.label} $command")
+    digest(bytes.view_of())
+}
+
+priv fn read_state(ctx: Context) -> State needs { std.sys.Fs } {
+    let root = ctx.workspace.root
+    let empty = State { root: root.clone(), lanes: Map.new() }
+    if ctx.opts.dry || ctx.opts.fresh { return move empty }
+    let stored = std.sys.Fs.read_text("${ctx.opts.state}/state.json") ?? return move empty
+    let decoded = std.json.decode<State>(stored) ?? return move empty
+    if decoded.root != root { return move empty }
+    move decoded
+}
+
+priv fn save_state(ctx: Context, state: State) needs { std.sys.Fs } fails { Problem } {
+    if ctx.opts.dry { return }
+    let path = "${ctx.opts.state}/state.json"
+    let filename = std.path.file_name(ctx.log) ?? "run"
+    let scratch = "${ctx.opts.state}/state.$filename.tmp"
+    errdefer { let _ = try std.sys.Fs.remove(scratch) }
+    std.sys.write_text(scratch, std.json.encode(state)) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot write $path: $kind" },
+    }
+    std.sys.Fs.rename(scratch, path) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot write $path: $kind" },
+    }
+}
+
+priv fn status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit $code",
+        .Signal { number } => "exit -$number",
+        .Unknown => "unknown exit",
+    }
+}
+
+priv fn command_run(step: Step, ctx: Context, watcher: std.sys.SignalWatcher, timeout: f64) -> Outcome
+needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } {
+    let cmd = std.sys.argv_command(step.argv)
+    std.sys.in_dir(mut cmd, step.cwd)
+    cmd.env = .Some(ctx.env.clone())
+    let began = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: "${ctx.log}/child.log" }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind, .. } => return Outcome { ok: false, text: "", detail: "cannot launch $kind", took: std.sys.Clock.now() - began },
+    }
+    let deadline = std.sys.Clock.now() + (timeout * 1_000_000_000.0).to_u64()
+    let detail = ""
+    let interrupted = false
+    let ok = false
+    loop {
+        let status = child.try_wait() catch {
+            std.sys.IoError { kind, .. } => { detail = "cannot wait for command: $kind"; break },
+        }
+        if status is .Some(exit) {
+            let _ = try std.sys.IoChild.wait(move child)
+            ok = exit == (.Code { code: 0 })
+            if !ok { detail = status_text(exit) }
+            let text = std.sys.Fs.read_text("${ctx.log}/child.log") ?? ""
+            return Outcome { ok, detail: move detail, text: move text, took: std.sys.Clock.now() - began }
+        }
+        if std.sys.Clock.now() >= deadline {
+            detail = "timed out after ${timeout}s"
+            break
+        }
+        if (std.sys.Signals.wait(watcher, .Some(25_000_000)) ?? .None).is_some() {
+            detail = "interrupted"
+            interrupted = true
+            break
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    Outcome { ok: false, detail: move detail, interrupted, took: std.sys.Clock.now() - began, text: std.sys.Fs.read_text("${ctx.log}/child.log") ?? "" }
+}
+
+priv fn summary(text: str) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    let lines = text.lines()
+    let index = lines.len()
+    while index > 0 {
+        index -= 1
+        if !lines[index].contains("listed=") { continue }
+        for word in lines[index].split(" ") {
+            if (try word.find("=")) is .Ok(at) {
+                let value = std.num.parse_u64(word[at + 1..word.len()]) ?? continue
+                counts.insert(word[0..at].clone(), value)
+            }
+        }
+        break
+    }
+    move counts
+}
+
+priv fn echo_output(ctx: Context, output: str, tail: u64) needs { std.sys.Stdio } {
+    let lines: Vec<str> = []
+    for item in output.lines() {
+        if !item.trim().is_empty() { lines.push(item.clone()) }
+    }
+    let start = if tail > 0 && tail < lines.len() { lines.len() - tail } else { 0 }
+    for i in start..lines.len() { line("    ${lines[i]}") }
+    if start > 0 { line(paint(ctx, "    ... $start earlier line(s); pass --tail 0 to see all", "2")) }
+}
+
+priv fn execute_lane(ctx: Context, lane: Lane, mut state: State, mut stages: Vec<Stage>, watcher: std.sys.SignalWatcher) -> (bool, bool, bool)
+needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let parts: Vec<str> = []
+    for step in lane.steps { parts.push(std.text.join(step.argv, " ")) }
+    let command = std.text.join(parts, " | ")
+    let hashing = std.sys.Clock.now()
+    let key = cache_key(ctx, lane, command)?
+    if ctx.opts.fast { stages.push(Stage { name: "${lane.name} hash", ns: std.sys.Clock.now() - hashing }) }
+    if state.lanes.get_view(lane.name) is .Some(saved) {
+        if lane.name != "client" && saved.ok && saved.key == key {
+            stages.push(Stage { name: "${lane.name} cached", ns: 0 })
+            verdict(ctx, lane.name, "ok", "32", "inputs unchanged")
+            return (true, true, false)
+        }
+    }
+    if ctx.opts.dry {
+        verdict(ctx, lane.name, "plan", "36", command)
+        return (true, false, false)
+    }
+    if lane.name == "starter" { let _ = try std.sys.Fs.remove_tree("${ctx.opts.state}/starter") }
+    if lane.name.starts_with("build:") {
+        std.sys.Fs.make_dir_all("${ctx.opts.state}/bin") ?? fail Problem { message: "cannot create build output directory" }
+    }
+    let started = std.sys.Clock.now()
+    let detail = lane.note.clone()
+    let counts = Map.new<str, u64>()
+    let from = stages.len()
+    for step in lane.steps {
+        let result = command_run(step, ctx, watcher, ctx.opts.timeout)
+        let spent = result.took
+        counts = summary(result.text)
+        if !result.ok && !result.interrupted && !lane.retry.is_empty() && (counts.lookup("picked") ?? 0) == 0 {
+            line(paint(ctx, "  ${pad(lane.name)}widen      ${lane.note} · ${result.detail}; falling back to package targets", "33"))
+            result = command_run(Step { argv: lane.retry.clone(), cwd: step.cwd.clone() }, ctx, watcher, ctx.opts.timeout)
+            spent += result.took
+            detail = "package targets"
+            counts = summary(result.text)
+        }
+        let stage_name = if step.label.is_empty() { lane.name.clone() } else { "${lane.name}:${step.label}" }
+        stages.push(Stage { name: move stage_name, ns: spent })
+        if !result.ok {
+            let stage = if step.label.is_empty() { "" } else { " at ${step.label}" }
+            line("  ${lane.name}  ${paint(ctx, "FAIL ${result.detail}$stage", "31")}")
+            echo_output(ctx, result.text, ctx.opts.tail)
+            let hits = sites(result.text, ctx.workspace.root, if ctx.opts.fast { 4 } else { 2 })
+            if !hits.is_empty() { mark(ctx, lane.name, "loc", "36", std.text.join(hits, " · ")) }
+            let _ = state.lanes.remove(lane.name)
+            return (false, false, result.interrupted)
+        }
+        if ctx.opts.verbose && !ctx.opts.quiet { echo_output(ctx, result.text, 0) }
+    }
+    let message = elapsed(std.sys.Clock.now() - started)
+    if lane.steps.len() > 1 {
+        let spent: Vec<str> = []
+        for i in from..stages.len() { spent.push("${stages[i].name} ${millis(stages[i].ns)}") }
+        message.push(" · ${std.text.join(spent, " · ")}")
+    }
+    if !counts.is_empty() {
+        let chosen = counts.lookup("picked") ?? 0
+        let picked = if chosen > 0 { chosen } else { counts.lookup("executed") ?? 0 }
+        message.push(" · $picked test(s)")
+        let passed = counts.lookup("passed") ?? 0
+        if passed > 0 { message.push(" · $passed passed") }
+        let cached = counts.lookup("cached") ?? 0
+        if cached > 0 { message.push(" · $cached cached") }
+    }
+    if !detail.is_empty() { message.push(" · $detail") }
+    verdict(ctx, lane.name, "ok", "32", message)
+    state.lanes.insert(lane.name.clone(), Verdict { key: move key, ok: true })
+    (true, false, false)
+}
+
+priv fn pass(ctx: Context, changed: Vec<str>, label: str, reload: str, mut state: State, watcher: std.sys.SignalWatcher) -> u8
+needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let started = std.sys.Clock.now()
+    let head = "── ${fmt_time()} $label"
+    if !changed.is_empty() {
+        let list: Vec<str> = []
+        for i in 0..std.num.min(changed.len(), 5) {
+            let path = changed[i]
+            list.push(if inside(path, ctx.workspace.root) { std.path.relative(ctx.workspace.root, path) } else { path_name(path) })
+        }
+        head.push(" · ${std.text.join(list, ", ")}")
+        if changed.len() > 5 { head.push(" (+${changed.len() - 5} more)") }
+    } else if !reload.is_empty() { head.push(" · $reload") }
+    line("")
+    line(paint(ctx, head, "1"))
+    let blocked = false
+    let failed: Vec<str> = []
+    let ran: u64 = 0
+    let began = std.sys.Clock.now()
+    let lanes = plan(ctx, changed)
+    let stages: Vec<Stage> = [Stage { name: "plan", ns: std.sys.Clock.now() - began }]
+    for lane in lanes {
+        if !lane.skip.is_empty() { verdict(ctx, lane.name, "skip", "2", lane.skip) }
+        else if lane.name == "client" && !failed.is_empty() { verdict(ctx, lane.name, "skip", "2", "previous stage failed") }
+        else if blocked { verdict(ctx, lane.name, "skip", "2", "check failed") }
+        else if ctx.opts.fast && !failed.is_empty() { verdict(ctx, lane.name, "skip", "2", "fast pass stops after ${failed[0]}") }
+        else if ctx.opts.fast && !changed.is_empty() && heavy_lane(lane.name) && !touched(lane.inputs, changed) {
+            verdict(ctx, lane.name, "skip", "2", "fast pass skips unchanged heavy inputs")
+        }
+        else {
+            let (ok, cached, interrupted) = execute_lane(ctx, lane, mut state, mut stages, watcher)?
+            if interrupted { return 130 }
+            if !cached { ran += 1 }
+            if !ok {
+                failed.push(lane.name.clone())
+                if lane.name == "check" { blocked = true }
+            }
+        }
+    }
+    let took = elapsed(std.sys.Clock.now() - started)
+    if ctx.opts.fast { note(ctx, "  ${paint(ctx, "timings", "36")} ${stage_summary(stages, std.sys.Clock.now() - started)}") }
+    if !failed.is_empty() { line(paint(ctx, "→ FAIL ${std.text.join(failed, ", ")} · $took", "31")) }
+    else if ran == 0 { line(paint(ctx, "→ up to date · $took", "2")) }
+    else { line(paint(ctx, "→ pass · $ran lane(s) in $took", "32")) }
+    save_state(ctx, state)?
+    if failed.is_empty() { 0 } else { 1 }
+}
+
+priv fn marks(ctx: Context) -> Map<str, std.sys.Stat> needs { std.sys.Fs } {
+    let result = Map.new<str, std.sys.Stat>()
+    for path in watch_files(ctx) {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) { result.insert(path.clone(), info) }
+    }
+    move result
+}
+
+priv fn watch(mut ctx: Context, mut state: State, watcher: std.sys.SignalWatcher) -> u8
+needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let baseline = marks(ctx)
+    let changed = focus_files(ctx.opts.focus)
+    let first = pass(ctx, changed, "initial pass", "", mut state, watcher)?
+    if ctx.opts.once || first == 130 { return first }
+    note(ctx, paint(ctx, "  watching ${baseline.len()} source(s) every ${ctx.opts.interval}ms · Ctrl-C to stop", "2"))
+    let pending: Vec<str> = []
+    let quiet_at: u64 = 0
+    let interval = (std.num.max(ctx.opts.interval, 20.0) * 1_000_000.0).to_u64()
+    loop {
+        if (std.sys.Signals.wait(watcher, .Some(interval)) ?? .None).is_some() { return 130 }
+        let current = Map.new<str, std.sys.Stat>()
+        let files = focus_files(ctx.opts.focus)
+        for pkg in ctx.workspace.packages { scan(pkg.directory, mut files) }
+        for name in ["workspace.blood", "package.lock", "blood-lint.json"] {
+            files.push("${ctx.workspace.root}/$name")
+        }
+        if !ctx.opts.template.is_empty() { scan(ctx.opts.template, mut files) }
+        files.push(ctx.generator.clone())
+        for path in unique(files) {
+            if (try std.sys.Fs.stat(path)) is .Ok(info) { current.insert(path.clone(), info) }
+        }
+        let found = false
+        for path in current.keys_view() {
+            let info = current.get_view(path) ?? continue
+            let old = baseline.get_view(path)
+            if old.is_none() || (old is .Some(previous) && (previous.len != info.len || previous.modified != info.modified)) {
+                pending.push(path.clone())
+                found = true
+            }
+        }
+        for path in baseline.keys_view() {
+            if !current.contains(path) {
+                pending.push(path.clone())
+                found = true
+            }
+        }
+        baseline = move current
+        if found { quiet_at = std.sys.Clock.now() + (ctx.opts.debounce * 1_000_000.0).to_u64() }
+        else if !pending.is_empty() && std.sys.Clock.now() >= quiet_at {
+            let changed = unique(pending)
+            pending.clear()
+            let reload = ""
+            let full = false
+            for path in changed {
+                if manifest_input(path) { full = true; break }
+            }
+            if full {
+                ctx.workspace = load(ctx.workspace.root)?
+                ctx.snapshot_members = snapshot_members(ctx.workspace, ctx.opts.template, ctx.opts.starter)
+                baseline = marks(ctx)
+                reload = "manifest change · reloaded ${ctx.workspace.packages.len()} package(s)"
+            } else {
+                ctx.workspace = load(ctx.workspace.root)?
+            }
+            if pass(ctx, if full { [] } else { move changed }, "changed", reload, mut state, watcher)? == 130 {
+                return 130
+            }
+        }
+    }
+}
+
+priv fn env_for(opts: Options, color: bool, checkout: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for item in std.sys.Env.vars_bytes() {
+        let key = item.key.to_str() ?? continue
+        let value = item.value.to_str() ?? continue
+        if key != "BLOODLINE_ROOT" {
+            env.push("$key=$value")
+        }
+    }
+    env.push("BLOODLINE_ROOT=$checkout")
+    if std.sys.Env.var("BLOOD").is_none() { env.push("BLOOD=${opts.blood}") }
+    if opts.fast && std.sys.Env.var("BLOOD_DAEMON").is_none() { env.push("BLOOD_DAEMON=1") }
+    if opts.cohort && std.sys.Env.var("BLOOD_TEST_COHORT").is_none() { env.push("BLOOD_TEST_COHORT=1") }
+    if !color && std.sys.Env.var("NO_COLOR").is_none() { env.push("NO_COLOR=1") }
+    move env
+}
+
+priv fn run(move opts: Options) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let root = discover(opts.workspace)?
+    let checkout = std.sys.Env.var("BLOODLINE_ROOT") ?? std.sys.Fs.resolve(".")?
+    let generator = "$checkout/tools/skills/bloodline/scripts/new.blood"
+    if opts.template.is_empty() {
+        let default_template = "$checkout/tools/skills/bloodline/assets/starter"
+        if file_kind(default_template) == .Some(.Dir) { opts.template = move default_template }
+    } else {
+        opts.template = std.sys.Fs.resolve(opts.template) ?? opts.template.clone()
+        if file_kind(opts.template) != .Some(.Dir) { fail Problem { message: "no such starter template: ${opts.template}" } }
+    }
+    let auto = file_kind("$root/tests/verify.sh") == .Some(.File) && file_kind("$root/bloodline/package.blood") == .Some(.File)
+    let auto_lane = auto && !opts.fast && !opts.template.is_empty() && file_kind(generator) == .Some(.File)
+    opts.starter = !opts.no_starter && (opts.starter_set || auto_lane)
+    if opts.starter && (opts.template.is_empty() || file_kind(generator) != .Some(.File)) {
+        fail Problem { message: "the starter lane needs a starter template and new.blood; pass --no-starter or --starter-template" }
+    }
+    let focus: Vec<str> = []
+    for item in opts.focus {
+        let first = std.path.join(root, item)
+        let candidate = if file_kind(first).is_some() { first.clone() } else { item.clone() }
+        let path = std.sys.Fs.resolve(candidate) ?? candidate.clone()
+        if file_kind(path).is_none() { fail Problem { message: "no such path: $first" } }
+        if !inside(path, root) && (opts.template.is_empty() || !inside(path, opts.template)) {
+            fail Problem { message: "$path is outside the workspace $root or starter template" }
+        }
+        focus.push(move path)
+    }
+    opts.focus = move focus
+    if opts.state.is_empty() {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let hash = digest(root)
+        opts.state = std.path.join(tmp, "bloodline-dev/${hash[0..12]}")
+    } else {
+        opts.state = std.sys.Fs.resolve(opts.state) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "cannot create state directory ${opts.state}: $kind" },
+        }
+    }
+    if !opts.dry {
+        std.sys.Fs.make_dir_all(opts.state) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "cannot create state directory ${opts.state}: $kind" },
+        }
+    }
+    let color = opts.color == "always" || (opts.color == "auto" && std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none())
+    let env = env_for(opts, color, checkout)
+    let workspace = load(root)?
+    if workspace.sources.is_empty() { fail Problem { message: "no .blood files under the workspace members of $root" } }
+    let copied = snapshot_members(workspace, opts.template, opts.starter)
+    let runner = std.sys.which("blood", .AllowScripts) ?? "blood"
+    let log = std.r#test.TempDir.with_prefix("bloodline-dev-")?
+    defer { std.r#test.TempDir.close_quiet(move log) }
+    let signals: Vec<std.sys.Signal> = [.Int, .Term]
+    let watcher = std.sys.Signals.open(signals)?
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    let ctx = Context { cli: "$checkout/tools/cli.blood", opts: move opts, workspace: move workspace, label: "", generator: move generator,
+        runner: move runner, snapshot_members: move copied, env: move env, color, log: log.path() }
+    let identification = command_run(Step { argv: [ctx.opts.blood.clone(), "--version"], cwd: root.clone() }, ctx, watcher, 120.0)
+    if identification.interrupted { return 130 }
+    if !identification.ok {
+        let first = identification.text.trim().lines().get_cloned(0) ?? "no output"
+        fail Problem { message: "'${ctx.opts.blood}' ${identification.detail}: $first; install Blood $TOOLCHAIN or pass --blood PATH" }
+    }
+    ctx.label = identification.text.trim().lines().get_cloned(0) ?? ctx.opts.blood.clone()
+    let pinned = ctx.workspace.toolchain
+    let reported = ctx.label.split(" ").get_cloned(1) ?? ""
+    if !pinned.is_empty() && pinned != TOOLCHAIN {
+        line(paint(ctx, "  warning: workspace.blood asks for toolchain $pinned, this runner targets $TOOLCHAIN", "33"))
+    }
+    if !pinned.is_empty() && !reported.is_empty() && reported != pinned {
+        line(paint(ctx, "  warning: blood reports $reported but workspace.blood asks for $pinned", "33"))
+    }
+    if ctx.opts.starter {
+        let names = if ctx.snapshot_members.is_empty() { "template only" } else { std.text.join(ctx.snapshot_members, ", ") }
+        note(ctx, "  starter lane copies [$names] into ${ctx.opts.state}/starter")
+    }
+    let names: Vec<str> = []
+    for pkg in ctx.workspace.packages { names.push(pkg.name.clone()) }
+    names.sort()
+    let members = if ctx.workspace.members.is_empty() { "." } else { std.text.join(ctx.workspace.members, ", ") }
+    let mode = if ctx.opts.fast { " (fast)" } else { "" }
+    let dry = if ctx.opts.dry { " · dry run" } else { "" }
+    note(ctx, "dev · $root")
+    note(ctx, "  ${ctx.label} · members [$members] · packages [${std.text.join(names, ", ")}] · ${ctx.workspace.sources.len()} source(s)")
+    note(ctx, "  scope ${ctx.opts.scope} · state ${ctx.opts.state}$dry$mode")
+    for problem in ctx.workspace.problems { line(paint(ctx, "  warning: $problem · using the full workspace test scope", "33")) }
+    let state = read_state(ctx)
+    watch(mut ctx, mut state, watcher)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let opts = arguments(std.os.args()) catch {
+            Usage { message } => { std.sys.Stdio.eprintln("dev: $message"); return 2 },
+        }
+        if opts.help { line(HELP); return 0 }
+        if opts.version { line("bloodline-dev 1.0 · targets Blood $TOOLCHAIN"); return 0 }
+        run(move opts) catch {
+            Problem { message } => { line("dev: $message"); 3 },
+            std.sys.IoError { path, kind } => { line("dev: $path: $kind"); 3 },
+        }
+    }
+}

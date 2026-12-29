@@ -1,0 +1,151 @@
+namespace bloodline
+
+pub service Receipts {
+    fn claim(scope: str, key: str, fingerprint: str) -> Result<Claim, Fault>
+    fn complete(ticket: u64, reply: SavedReply) -> bool
+    fn abort(ticket: u64) -> bool
+}
+
+pub layer LocalReceipts(store: ReplayStore): Receipts needs { std.sys.Clock } {
+    fn claim(scope: str, key: str, fingerprint: str) -> Result<Claim, Fault> {
+        .Ok(store.claim(scope, key, fingerprint, now_ms()))
+    }
+    fn complete(ticket: u64, reply: SavedReply) -> bool { store.complete(ticket, reply, now_ms()) }
+    fn abort(ticket: u64) -> bool { store.abort(ticket) }
+}
+
+@derive(Eq, Copy, Show)
+pub enum AuditStage { Started, Rejected, Applied, Uncertain, Replayed, Conflict, Busy }
+
+pub struct AuditEvent {
+    pub operation_id: str,
+    pub action: str,
+    pub ticket: u64,
+    pub stage: AuditStage,
+    pub unix_seconds: u64,
+}
+
+pub service AuditSink {
+    fn record(event: AuditEvent) -> bool
+}
+
+pub enum Effect {
+    Applied(SavedReply),
+    Rejected(Fault),
+    Uncertain,
+}
+
+priv fn receipt_time() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns <= 0 { return 0 }
+    (stamp.ns / NANOS_PER_SECOND).to_u64()
+}
+
+priv fn audit_receipt(scope: str, action: str, ticket: u64, stage: AuditStage)
+    -> bool needs { AuditSink, std.sys.Clock } {
+    AuditSink.record(AuditEvent { operation_id: scope.clone(), action: action.clone(),
+        ticket, stage, unix_seconds: receipt_time() })
+}
+
+priv fn unresolved() -> http.Response {
+    problem(503, "outcome_unknown", "Check the operation status before retrying.").json()
+}
+
+priv fn valid_receipt(reply: SavedReply) -> bool {
+    reply.status >= 200 && reply.status < 300 && replay_reply_ok(reply) && unique_json(reply.body)
+}
+
+pub fn audited_once<C>(scope: CommandScope, action: str, req: http.Request, ctx: C,
+    apply: fn(http.Request, C, u64) -> Effect)
+    -> Result<http.Response, Fault> needs { Receipts, AuditSink, std.sys.Clock } {
+    let key = unique_header(req, "idempotency-key") ?? return .Err(.Invalid)
+    run_receipt(scope, action, key, req, ctx, apply)
+}
+
+priv fn run_receipt<C>(scope: CommandScope, action: str, key: str, req: http.Request, ctx: C,
+    apply: fn(http.Request, C, u64) -> Effect)
+    -> Result<http.Response, Fault> needs { Receipts, AuditSink, std.sys.Clock } {
+    let admission = admit(scope, action, key, req)?
+    match admission {
+        .Answer(reply) => .Ok(reply.clone()),
+        .Granted(id, ticket) => {
+            let effect = apply(req, ctx, ticket).clone()
+            settle(id, action, ticket, effect)
+        },
+    }
+}
+
+pub service EffectHandler {
+    fn execute(scope: CommandScope, action: str, req: http.Request, ticket: u64) -> Effect
+}
+
+pub fn audited_service(scope: CommandScope, action: str, req: http.Request)
+    -> Result<http.Response, Fault> needs { Receipts, AuditSink, EffectHandler, std.sys.Clock } {
+    let key = unique_header(req, "idempotency-key") ?? return .Err(.Invalid)
+    let admission = admit(scope, action, key, req)?
+    match admission {
+        .Answer(reply) => .Ok(reply.clone()),
+        .Granted(id, ticket) => {
+            let effect = EffectHandler.execute(scope, action, req, ticket)
+            settle(id, action, ticket, effect)
+        },
+    }
+}
+
+priv enum ReceiptAdmission { Answer(http.Response), Granted(str, u64) }
+
+priv fn admit(scope: CommandScope, action: str, key: str, req: http.Request)
+    -> Result<ReceiptAdmission, Fault> needs { Receipts, AuditSink, std.sys.Clock } {
+    if !replay_id_ok(key, 128) || !valid_action(action) { return .Err(.Invalid) }
+    let domain = scope.key(action)?
+    let id = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("$domain $key")))
+    let fingerprint = std.enc.hex_32(std.hash.blake3(req.body_bytes()))
+    let claim = Receipts.claim(domain, key, fingerprint)?
+    match claim {
+        .Invalid => .Err(.Invalid),
+        .Full => .Ok(.Answer(problem(503, "capacity", "Retry later.").json())),
+        .Conflict => {
+            if !audit_receipt(id, action, 0, .Conflict) { return .Err(.Internal) }
+            .Ok(.Answer(problem(409, "idempotency_conflict", "Request key already used for different content.").json()))
+        },
+        .Busy => {
+            if !audit_receipt(id, action, 0, .Busy) { return .Err(.Internal) }
+            .Ok(.Answer(problem(409, "in_progress", "Operation awaiting settlement.").json()))
+        },
+        .Replay(saved) => {
+            if !valid_receipt(saved) || !audit_receipt(id, action, 0, .Replayed) { return .Err(.Internal) }
+            .Ok(.Answer(revision_reply(saved, true)))
+        },
+        .Fresh(ticket) => {
+            if ticket == 0 { return .Err(.Internal) }
+            if !audit_receipt(id, action, ticket, .Started) {
+                let _ = Receipts.abort(ticket)
+                return .Err(.Internal)
+            }
+            .Ok(.Granted(move id, ticket))
+        },
+    }
+}
+
+priv fn settle(id: str, action: str, ticket: u64, effect: Effect)
+    -> Result<http.Response, Fault> needs { Receipts, AuditSink, std.sys.Clock } {
+    match effect {
+        .Rejected(reason) => {
+            let recorded = audit_receipt(id, action, ticket, .Rejected)
+            if !Receipts.abort(ticket) || !recorded { return .Err(.Internal) }
+            .Err(reason.clone())
+        },
+        .Applied(reply) => {
+            if valid_receipt(reply) && audit_receipt(id, action, ticket, .Applied) &&
+                Receipts.complete(ticket, reply) {
+                return .Ok(revision_reply(reply, false))
+            }
+            let _ = audit_receipt(id, action, ticket, .Uncertain)
+            .Ok(unresolved())
+        },
+        .Uncertain => {
+            let _ = audit_receipt(id, action, ticket, .Uncertain)
+            .Ok(unresolved())
+        },
+    }
+}

@@ -1,0 +1,379 @@
+namespace bloodline
+
+priv const INSTRUMENT_REJECTIONS: u64 = 6
+priv const INSTRUMENT_DENIED: u64 = 0
+priv const INSTRUMENT_INVALID: u64 = 1
+priv const INSTRUMENT_OVERLOAD: u64 = 2
+priv const INSTRUMENT_TIMEOUT: u64 = 3
+priv const INSTRUMENT_MISSING: u64 = 4
+priv const INSTRUMENT_INTERNAL: u64 = 5
+priv const INSTRUMENT_DOCUMENT: str = "/openapi.json"
+
+priv const INSTRUMENT_SKEW: u64 = 0
+priv const INSTRUMENT_EXPOSITION: u64 = 1
+
+priv const INSTRUMENT_ROW: u64 = 112
+priv const INSTRUMENT_LABEL_ROW: u64 = 160
+priv const INSTRUMENT_BLOCK: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum Rejection { Denied, Invalid, Overload, Timeout, Missing, Internal }
+
+@derive(Copy, Eq, Show)
+pub enum InstrumentsError {
+    Empty { at: u64 },
+    TooLong { at: u64 },
+    Invalid { at: u64 },
+    Capacity { at: u64 },
+}
+
+priv fn rejection_slot(status: u16) -> u64 {
+    if status < 400 || status > 599 { return INSTRUMENT_REJECTIONS }
+    if status == 401 || status == 403 { return INSTRUMENT_DENIED }
+    if status == 404 || status == 405 { return INSTRUMENT_MISSING }
+    if status == 408 || status == 504 { return INSTRUMENT_TIMEOUT }
+    if status == 429 || status == 503 { return INSTRUMENT_OVERLOAD }
+    if status >= 500 { return INSTRUMENT_INTERNAL }
+    INSTRUMENT_INVALID
+}
+
+priv fn rejection_index(kind: Rejection) -> u64 {
+    match kind {
+        .Denied => INSTRUMENT_DENIED,
+        .Invalid => INSTRUMENT_INVALID,
+        .Overload => INSTRUMENT_OVERLOAD,
+        .Timeout => INSTRUMENT_TIMEOUT,
+        .Missing => INSTRUMENT_MISSING,
+        .Internal => INSTRUMENT_INTERNAL,
+    }
+}
+
+priv fn rejection_label(at: u64) -> str {
+    if at == INSTRUMENT_DENIED { "denied" } else if at == INSTRUMENT_INVALID { "invalid" }
+    else if at == INSTRUMENT_OVERLOAD { "overload" } else if at == INSTRUMENT_TIMEOUT { "timeout" }
+    else if at == INSTRUMENT_MISSING { "missing" } else { "internal" }
+}
+
+priv fn instrument_lost_label(at: u64) -> str {
+    if at == INSTRUMENT_SKEW { "skew" } else { "exposition" }
+}
+
+priv fn instrument_zeros(count: u64) -> Vec<u64> {
+    let cells: Vec<u64> = []
+    for _ in 0..count { cells.push(0) }
+    move cells
+}
+
+priv struct InstrumentTable {
+    ids: Vec<u64>,
+    patterns: Vec<str>,
+    replies: Vec<u64>,
+    bytes: Vec<u64>,
+    rejections: Vec<u64>,
+    lost: Vec<u64>,
+    prefix: str,
+    budget: u64,
+}
+
+priv struct InstrumentBody {
+    text: str,
+    truncated: bool,
+}
+
+pub struct Instruments {
+    priv registry: Metrics,
+    priv table: std.sync.Shared<std.sync.Mutex<InstrumentTable>>,
+}
+
+pub fn App.instruments(app: App, opts: MetricsOptions) -> Result<Instruments, InstrumentsError> {
+    try instruments_of(app, opts, false)
+}
+
+pub fn Locked.instruments<C>(site: Locked<C>, opts: MetricsOptions) -> Result<Instruments, InstrumentsError> {
+    try instruments_of(site.app, opts, false)
+}
+
+pub fn Modules.instruments<C>(site: Modules<C>, opts: MetricsOptions) -> Result<Instruments, InstrumentsError> {
+    try instruments_of(site.app, opts, site.docs.is_some())
+}
+
+priv fn instruments_of(app: App, opts: MetricsOptions, docs: bool) -> Instruments fails { InstrumentsError } {
+    let builder = MetricsBuilder.new(opts)
+    let ids: Vec<u64> = []
+    let patterns: Vec<str> = [""]
+    for at in 0..app.entries.len() {
+        let path = app.entries[at].path
+        match builder.declare(path) {
+            .Err(cause) => { fail instruments_refusal(at, cause) },
+            .Ok(slot) => {
+                ids.push(slot)
+                if slot >= patterns.len() { patterns.push(path.clone()) }
+            },
+        }
+    }
+    if docs {
+        match builder.declare(INSTRUMENT_DOCUMENT) {
+            .Err(cause) => { fail instruments_refusal(app.entries.len(), cause) },
+            .Ok(slot) => {
+                ids.push(slot)
+                if slot >= patterns.len() { patterns.push(INSTRUMENT_DOCUMENT.clone()) }
+            },
+        }
+    }
+    let registry = builder.finish()
+    let rows = patterns.len()
+    let table = InstrumentTable { ids: move ids, patterns: move patterns, replies: instrument_zeros(rows),
+        bytes: instrument_zeros(rows), rejections: instrument_zeros(rows * INSTRUMENT_REJECTIONS),
+        lost: instrument_zeros(2), prefix: metrics_prefix(opts.prefix.clone()),
+        budget: std.num.clamp(opts.max_output, METRICS_MIN_OUTPUT, METRICS_MAX_OUTPUT) }
+    Instruments { registry: move registry, table: std.sync.Shared.new_mutex(table) }
+}
+
+priv fn instruments_refusal(at: u64, cause: MetricsError) -> InstrumentsError {
+    match cause {
+        .Empty => .Empty { at },
+        .TooLong => .TooLong { at },
+        .Invalid => .Invalid { at },
+        .Capacity => .Capacity { at },
+    }
+}
+
+pub fn Instruments.share(site: Instruments) -> Instruments {
+    Instruments { registry: site.registry.share(), table: site.table.share() }
+}
+
+pub fn Instruments.release(move site: Instruments) {
+    std.sync.Shared.release_mutex(move site.table)
+    Metrics.release(move site.registry)
+}
+
+pub fn Instruments.record(site: Instruments, req: http.Request, res: http.Response, duration_ns: u64) -> bool {
+    let at = if req.match_status == 200 { req.route_id.to_u64() } else { std.u64.MAX }
+    let slot = std.sync.Shared.with_mutex(site.table, { mut st =>
+        let found = instrument_resolve(mut st, at, req.pattern)
+        instrument_tally(mut st, found, res.status, res.body.len())
+    })
+    instrument_account(site, slot, req.method(), res.status, duration_ns)
+}
+
+pub fn Instruments.record_slot(site: Instruments, slot: u64, req: http.Request, res: http.Response,
+    duration_ns: u64) -> bool {
+    let used = std.sync.Shared.with_mutex(site.table, { mut st =>
+        instrument_tally(mut st, slot, res.status, res.body.len())
+    })
+    instrument_account(site, used, req.method(), res.status, duration_ns)
+}
+
+pub fn Instruments.slot(site: Instruments, route_id: u64) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        let .Some(found) = st.ids.get_cloned(route_id) else { return 0 }
+        found
+    })
+}
+
+pub fn Instruments.routes(site: Instruments) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st => st.patterns.len() })
+}
+
+pub fn Instruments.replies(site: Instruments, route: str) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        let at = instrument_slot_of(st, route)
+        if at == 0 && !route.is_empty() { return 0 }
+        st.replies[at] })
+}
+
+pub fn Instruments.reply_bytes(site: Instruments, route: str) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        let at = instrument_slot_of(st, route)
+        if at == 0 && !route.is_empty() { return 0 }
+        st.bytes[at] })
+}
+
+pub fn Instruments.rejected(site: Instruments, route: str, kind: Rejection) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        let at = instrument_slot_of(st, route)
+        if at == 0 && !route.is_empty() { return 0 }
+        st.rejections[at * INSTRUMENT_REJECTIONS + rejection_index(kind)]
+    })
+}
+
+pub fn Instruments.dropped(site: Instruments, reason: str) -> u64 {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        if reason == "skew" { return st.lost[INSTRUMENT_SKEW] }
+        st.lost[INSTRUMENT_EXPOSITION]
+    })
+}
+
+pub fn Instruments.reset(site: Instruments) {
+    std.sync.Shared.with_mutex(site.table, { mut st =>
+        for at in 0..st.replies.len() {
+            st.replies[at] = 0
+            st.bytes[at] = 0
+        }
+        for at in 0..st.rejections.len() { st.rejections[at] = 0 }
+        st.lost[INSTRUMENT_SKEW] = 0
+        st.lost[INSTRUMENT_EXPOSITION] = 0
+    })
+}
+
+pub fn Instruments.expose(site: Instruments) -> str {
+    let head = Metrics.expose(site.registry)
+    let body = std.sync.Shared.with_mutex(site.table, { mut st => instrument_body(mut st, head.len()) })
+    if body.truncated { instrument_bump(site.table) }
+    let budget = std.sync.Shared.with_mutex(site.table, { mut st => st.budget })
+    if head.len() + body.text.len() > budget { return move body.text }
+    let out = head
+    out.push(body.text)
+    move out
+}
+
+pub fn Instruments.response(site: Instruments) -> http.Response {
+    http.Response.text(200, expose(site)).with_header("Content-Type", METRICS_CONTENT_TYPE)
+}
+
+pub fn Instruments.begin(site: Instruments) { Metrics.begin(site.registry) }
+
+pub fn Instruments.end(site: Instruments) { Metrics.end(site.registry) }
+
+pub fn Instruments.active(site: Instruments) -> u64 { Metrics.active(site.registry) }
+
+pub fn Instruments.meter(site: Instruments) -> Metrics { site.registry.share() }
+
+priv fn instrument_bump(table: std.sync.Shared<std.sync.Mutex<InstrumentTable>>) {
+    std.sync.Shared.with_mutex(table, { mut st => st.lost[INSTRUMENT_EXPOSITION] += 1 })
+}
+
+priv fn instrument_resolve(mut st: InstrumentTable, id: u64, pattern: str) -> u64 {
+    let .Some(slot) = st.ids.get_cloned(id) else {
+        if id != std.u64.MAX { st.lost[INSTRUMENT_SKEW] += 1 }
+        return 0
+    }
+    if slot == 0 || slot >= st.patterns.len() {
+        st.lost[INSTRUMENT_SKEW] += 1
+        return 0
+    }
+    let .Some(declared) = st.patterns.get_view(slot) else {
+        st.lost[INSTRUMENT_SKEW] += 1
+        return 0
+    }
+    if declared != pattern {
+        st.lost[INSTRUMENT_SKEW] += 1
+        return 0
+    }
+    slot
+}
+
+priv fn instrument_tally(mut st: InstrumentTable, slot: u64, status: u16, sent: u64) -> u64 {
+    if slot >= st.replies.len() {
+        st.lost[INSTRUMENT_SKEW] += 1
+        return 0
+    }
+    st.replies[slot] += 1
+    st.bytes[slot] += sent
+    let kind = rejection_slot(status)
+    if kind < INSTRUMENT_REJECTIONS { st.rejections[slot * INSTRUMENT_REJECTIONS + kind] += 1 }
+    slot
+}
+
+priv fn instrument_account(site: Instruments, slot: u64, method: http.Method, status: u16,
+    duration_ns: u64) -> bool {
+    if slot == 0 { return Metrics.observe(site.registry, method, "", status, duration_ns) }
+    Metrics.observe_slot(site.registry, slot, method, status, duration_ns)
+}
+
+priv fn instrument_slot_of(st: InstrumentTable, route: str) -> u64 {
+    if route.is_empty() { return 0 }
+    for at in 1..st.patterns.len() {
+        if st.patterns[at] == route { return at }
+    }
+    0
+}
+
+priv fn instrument_tail(st: InstrumentTable) -> str {
+    let name = "${st.prefix}_instruments_dropped_total"
+    let out = ""
+    out.push("# HELP $name Samples the route ledger refused to label or to render.\n")
+    out.push("# TYPE $name counter\n")
+    for at in 0..st.lost.len() {
+        out.push("${name}{reason=\"${instrument_lost_label(at)}\"} ")
+        std.text.push_u64(mut out, st.lost[at])
+        out.push("\n")
+    }
+    move out
+}
+
+priv fn instrument_fits(st: InstrumentTable, out: str, pattern: str, need: u64, reserve: u64) -> bool {
+    out.len() + pattern.len() + need + st.prefix.len() + reserve <= st.budget
+}
+
+priv fn instrument_block(st: InstrumentTable, out: str, need: u64, reserve: u64) -> bool {
+    out.len() + need + 2 * st.prefix.len() + reserve <= st.budget
+}
+
+priv fn instrument_rows(mut out: str, st: InstrumentTable, reserve: u64) -> bool {
+    let replies = "${st.prefix}_http_replies_total"
+    let bytes = "${st.prefix}_http_reply_bytes_total"
+    let rejections = "${st.prefix}_http_rejections_total"
+    if !instrument_block(st, out, INSTRUMENT_BLOCK, reserve) { return false }
+    out.push("# HELP $replies Replies counted per declared route, across methods and statuses.\n")
+    out.push("# TYPE $replies counter\n")
+    out.push("# HELP $bytes Reply body bytes counted per declared route.\n")
+    out.push("# TYPE $bytes counter\n")
+    for at in 0..st.patterns.len() {
+        if st.replies[at] == 0 { continue }
+        let pattern = st.patterns[at]
+        if !instrument_fits(st, out, pattern, INSTRUMENT_ROW, reserve) { return false }
+        out.push("${replies}{route=\"")
+        out.push(pattern)
+        out.push("\"} ")
+        std.text.push_u64(mut out, st.replies[at])
+        out.push("\n")
+        if !instrument_fits(st, out, pattern, INSTRUMENT_ROW, reserve) { return false }
+        out.push("${bytes}{route=\"")
+        out.push(pattern)
+        out.push("\"} ")
+        std.text.push_u64(mut out, st.bytes[at])
+        out.push("\n")
+    }
+    if !instrument_block(st, out, INSTRUMENT_BLOCK, reserve) { return false }
+    out.push("# HELP $rejections Replies per declared route by outcome label.\n")
+    out.push("# TYPE $rejections counter\n")
+    for at in 0..st.patterns.len() {
+        let pattern = st.patterns[at]
+        for kind in 0..INSTRUMENT_REJECTIONS {
+            let counted = st.rejections[at * INSTRUMENT_REJECTIONS + kind]
+            if counted == 0 { continue }
+            if !instrument_fits(st, out, pattern, INSTRUMENT_LABEL_ROW, reserve) { return false }
+            out.push("${rejections}{route=\"")
+            out.push(pattern)
+            out.push("\",reason=\"${rejection_label(kind)}\"} ")
+            std.text.push_u64(mut out, counted)
+            out.push("\n")
+        }
+    }
+    true
+}
+
+priv fn instrument_body(mut st: InstrumentTable, used: u64) -> InstrumentBody {
+    let tail = instrument_tail(st)
+    let out = ""
+    if used + tail.len() > st.budget { return InstrumentBody { text: move tail, truncated: true } }
+    let reserve = used + tail.len()
+    let whole = instrument_rows(mut out, st, reserve)
+    out.push(tail)
+    InstrumentBody { text: move out, truncated: !whole }
+}
+
+pub layer Instrumented(move site: Instruments): http.App needs { http.App, std.sys.Clock } {
+    defer Instruments.release(move site)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        Instruments.begin(site)
+        defer Instruments.end(site)
+        let start = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        let stop = std.sys.Clock.now()
+        let _ = Instruments.record(site, req, res, if stop >= start { stop - start } else { 0 })
+        move res
+    }
+}

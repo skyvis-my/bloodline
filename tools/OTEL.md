@@ -1,6 +1,6 @@
 # Opt-in OTLP forwarding
 
-`tools/otlp_forward.blood` is the separate local reader that [SECURITY.md](../SECURITY.md#access-logs-and-traces)
+`tools/operations/otlp_forward.blood` is the separate local reader that [SECURITY.md](../SECURITY.md#access-logs-and-traces)
 refers to. It turns the newline OTLP/JSON that a Blood app already writes to stdout into
 `POST /v1/traces` calls against a loopback OpenTelemetry Collector. Nothing in the framework sends
 network traffic: the app keeps writing to stdout, and you decide whether to pipe it anywhere.
@@ -8,7 +8,7 @@ network traffic: the app keeps writing to stdout, and you decide whether to pipe
 ```
 bloodline.Observe(Telemetry { otlp_stdout: true })  ->  stdout (1 ExportTraceServiceRequest / line)
                                                             |
-                                            blood run tools/otlp_forward.blood
+                                            blood run tools/operations/otlp_forward.blood
                                                             |
                                             http://127.0.0.1:4318/v1/traces  (OTLP/JSON)
 ```
@@ -19,20 +19,19 @@ The forwarder uses Blood 0.0.25 and system `curl` for the HTTP transport. The te
 
 ```sh
 blood build sample.traced.main -o bin/traced
-./bin/traced 2> access.jsonl | blood run tools/otlp_forward.blood -- --endpoint http://127.0.0.1:4318
+./bin/traced 2> access.jsonl | blood run tools/operations/otlp_forward.blood -- --endpoint http://127.0.0.1:4318
 ```
 
-[`sample/traced.blood`](../sample/traced.blood) uses `service: "dx"`, `span_percent: 100` and
+[`examples/sample/telemetry/traced.blood`](../examples/sample/telemetry/traced.blood) uses `service: "dx"`, `span_percent: 100` and
 `trust_parent: true` on port 18485, so every request becomes a span. `trust_parent` belongs behind a
 component that sanitizes inbound trace context. Reserve stdout for spans, as above: the JSON access
 events go to stderr and are never read by the forwarder.
 
 ## Collector
 
-Minimal loopback collector that keeps the data on the machine:
+Save this loopback collector configuration as `otel-collector.yaml` to keep the data on the machine.
 
 ```yaml
-# otel-collector.yaml
 receivers:
   otlp:
     protocols:
@@ -115,7 +114,7 @@ the same bounded shutdown path as EOF, then exit `2`.
 
 ```sh
 blood build sample.traced.main -o bin/traced
-blood run tests/otlp_test.blood
+blood run tests/contracts/otlp_test.blood
 ```
 
 The native harness uses a fake Collector bound to an ephemeral `127.0.0.1` port. It covers batch-size and

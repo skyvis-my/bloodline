@@ -1,6 +1,6 @@
 # Building a business API
 
-A protected command takes a verified identity, an operation and a resource. Bloodline checks the caller before it reads a command, then applies the permission and contract for the selected action. The [runnable example](../sample/business.blood) handles one synthetic deal and advances one in-memory revision. It has no external effects, database or durable state.
+A protected command takes a verified identity, an operation and a resource. Bloodline checks the caller before it reads a command, then applies the permission and contract for the selected action. The [runnable example](../examples/sample/features/business.blood) handles one synthetic deal and advances one in-memory revision. It has no external effects, database or durable state.
 
 ## Try a retry
 
@@ -31,7 +31,7 @@ Both calls return HTTP 200, `{"revision":2}` and `ETag: "2"`. The second adds `I
 
 Use `Identity.new(principal, membership).run(req)` in a top-level verifier. The first callback authenticates the request. The second resolves an application-defined context from that verified subject. Chain `.resolve(stage)` to enrich the context and `.require(check)` to authorize it. Stages run in registration order and stop on the first error. Resolve the tenant from trusted membership and compare the requested resource with that tenant before doing work.
 
-An optional `.verify_with(alternate)` runs only after an explicit `.Denied` from the preceding verifier. Reserve that signal for an absent credential when using alternatives. Return `.Invalid` for a malformed credential. A failed membership lookup or a rejected stage never triggers an alternate. See the [member, service and guest tests](../bloodline/auth/identity_tests.blood).
+An optional `.verify_with(alternate)` runs only after an explicit `.Denied` from the preceding verifier. Reserve that signal for an absent credential when using alternatives. Return `.Invalid` for a malformed credential. A failed membership lookup or a rejected stage never triggers an alternate. See the [member, service and guest tests](../bloodline/security/identity_tests.blood).
 
 Use `lifecycle(ctx, acquire, release, work, .Some(commit))` for request-owned resources such as a temporary buffer. After acquisition, cleanup runs once on success or error. Only successful work invokes the optional commit callback. Cleanup cannot undo side effects. See the [lifecycle examples](../bloodline/runtime/lifecycle_tests.blood).
 
@@ -49,7 +49,7 @@ links.bind("deal", .Post, "/api/deals/{id}")?
 let path = links.url("deal", [("id", "7")])?
 ```
 
-The link calls return `LinkFault`. Build links after mounting all features. Each binding checks that one route matches the method and pattern. URL generation encodes parameter values and rejects missing, extra or duplicate names. Use the same `.links()` on a locked site. See [module registration](../bloodline/modules_tests.blood) and [link examples](../bloodline/links_tests.blood).
+The link calls return `LinkFault`. Build links after mounting all features. Each binding checks that one route matches the method and pattern. URL generation encodes parameter values and rejects missing, extra or duplicate names. Use the same `.links()` on a locked site. See [module registration](../bloodline/contracts/modules_tests.blood) and [link examples](../bloodline/contracts/links_tests.blood).
 
 ## Register an action
 
@@ -67,7 +67,7 @@ let routes = bloodline.guard("/api/deals", authenticate)
     .alias("/api", "/v1")
 ```
 
-The [approval handler](../sample/business.blood) returns a revision scope. Calling [`.revise_with`](AUTHORIZATION.md) or `.revise` declares a positive integer `revision` response and makes the entire command set require `If-Match` and `Idempotency-Key`. Chain more revision actions before `.finish()`. Use a separate set with `.command(spec, permit, run)` for unversioned actions. Each `.require` applies to the entire set, including aliases. Startup rejects an empty command set, duplicate action names and command routes without a registered verifier. Use `.limit_body(bytes)` to tighten the route limit. OpenAPI describes alternatives with `oneOf`. Response shapes apply to the entire successful JSON body after hooks.
+The [approval handler](../examples/sample/features/business.blood) returns a revision scope. Calling [`.revise_with`](AUTHORIZATION.md) or `.revise` declares a positive integer `revision` response and makes the entire command set require `If-Match` and `Idempotency-Key`. Chain more revision actions before `.finish()`. Use a separate set with `.command(spec, permit, run)` for unversioned actions. Each `.require` applies to the entire set, including aliases. Startup rejects an empty command set, duplicate action names and command routes without a registered verifier. Use `.limit_body(bytes)` to tighten the route limit. OpenAPI describes alternatives with `oneOf`. Response shapes apply to the entire successful JSON body after hooks.
 
 A handler receives a typed context and an `Envelope`. Decode its data with `env.decode<Approval>()?`. The decoder and schema validator are separate steps. Keep the application type consistent with the declared shape.
 
@@ -109,38 +109,48 @@ Form, query, path and header values are strings. Convert numeric fields explicit
 
 Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON errors. `problem(status, code, message)` supports `.json()`, `.details()` and `.html()`. Use public messages, never raw internal error text. Use `.with_request_id(id)` and `.with_retry_after(seconds)` when appropriate.
 
-## Optional add-ons
+## Optional extensions
 
-The core and generated starter exclude all eight add-ons by default. Select only what the application uses. From the framework checkout, create a workspace with two modules or enable them later from an existing workspace.
+Use `bloodline-cli extensions` to manage modules. Installed files use the `extension_` prefix. The `bloodline-size/2` JSON report lists them under `extensions`.
+
+The default starter excludes all extensions. For database applications, use `new DEST --with borm` or `new DEST --with critical`. See the [database starter guide](../extensions/borm/README.md). Select only what the application uses. From the framework checkout, create a workspace with a module or enable them later from an existing workspace.
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../release-api --with weighted-quota --with sensitive
+"$cli" new ../release-api --with weighted-quota
 cd ../release-api
-"$cli" addons list
-"$cli" addons enable receipts webhooks
+"$cli" extensions list
+"$cli" extensions enable receipts webhooks
 blood pkg fetch
 blood test
-"$cli" addons disable webhooks receipts
+"$cli" extensions disable webhooks receipts
 blood check
 ```
 
-| Add-on | APIs | Requires |
+| Extension | APIs | Requires |
 |---|---|---|
-| `proxy` | `Proxy.trust`, `Transport`, `Proxy.client` | Core and an application-supplied socket peer |
-| `cache` | `Cacheable.public`, `Cached`, `last_modified` | Core |
-| `compression` | `negotiate`, `encode_reply`, `serve_artifact` | Core |
-| `observability` | `Modules.instruments`, `Instrumented`, `Instruments.expose` | Core |
-| `sensitive` | `Sensitive<T>`, `sensitive` | Core |
+| `auth` | `email_routes`, `session_routes`, `Auth.load`, `AuthFault.reply` | Core, and application-supplied account, storage and mail bindings |
+| `trusted-proxy` | `Proxy.trust`, `Transport`, `Proxy.client` | Core and an application-supplied socket peer |
+| `response-cache` | `Cacheable.public`, `Cached` | Core |
+| `compression` | `encode_reply`, `serve_artifact` | Core |
+| `instrumentation` | `Modules.instruments`, `Instrumented`, `Instruments.expose` | Core |
+| `file-storage` | `Storage.open`, `Storage.receive` | Core |
+| `image-validation` | `check_image`, `FileRoute.max_pixels` | Core |
+| `jobs` | `Jobs`, `JobQuota` | Core |
+| `redis-cache` | `RedisCache`, `TieredCache`, `CacheFunction` | Blood cache and Redis packages |
 | `weighted-quota` | `Ledger.charge`, `Throttle.charge` | Core |
 | `receipts` | `Receipts`, `AuditSink`, `audited_once`, `audited_service` | Core |
 | `webhooks` | `DeliveryVerifier`, `receive_once` | Core and explicitly enabled `receipts` |
 
-The CLI copies each selected source and test pair from `addons/` into the workspace’s `bloodline/` directory. Commit those files with the application. Keep the CLI checkout and vendored framework on the same revision. The API stays under `bloodline.*`. No runtime switch, startup registration or automatic middleware is involved. A fresh starter never inherits the checkout’s enabled modules.
+For source modules, the CLI copies every `.blood` file a selected module ships from `extensions/` into the workspace’s `bloodline/` directory. Most extensions are one source and test pair; `auth` is a folder of modules, and each file is vendored under the extension name, so the library can tell installed code from core code. Commit those files with the application. Keep the CLI checkout and vendored framework on the same revision. The API stays under `bloodline.*`. No runtime switch, startup registration or automatic middleware is involved. A fresh starter never inherits the checkout’s enabled modules.
 
-Remove application references before disabling a module. The CLI refuses to remove edited files or leave webhooks without receipts. For a manual installation, copy both files from each selected directory into the vendored library. Older snapshots with these APIs built in should refresh the core before enabling add-ons.
+An extension that needs tables keeps its reviewed scripts in `extensions/NAME/sql`. `new DEST --with NAME` copies them to the workspace’s `sql/` directory. For auth, `auth init --preset email-code --store postgres` also stages these scripts. Review them before running `auth migrate`. For Redis the CLI also updates the framework manifest and lockfile. Run `blood pkg fetch` after changing dependencies. The [Critical pack](../extensions/critical/README.md) stages its migrations and resolves Borm, receipts and weighted quota.
 
-Run `blood run tests/addons_test.blood` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises redaction. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
+Core includes `Sensitive<T>`, `negotiate`, `last_modified`, `validators_match` and `not_modified`. Evaluate conditional reads after authorization. Automatic response hashing requires the response-cache layer. The CLI accepts the old names `cache`, `observability` and `proxy` as aliases. Enabling `sensitive` is a compatibility no-op on refreshed starters.
+
+Remove application references before disabling a module. The CLI refuses to remove edited files or leave webhooks without receipts. For a manual installation, copy each `.blood` file from the selected directory into the vendored library under the name the CLI would give it. Older snapshots with these APIs built in should refresh the core before enabling extensions.
+
+Run `blood run tests/cli/extensions_test.blood` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises trusted proxy diagnostics. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
 
 ## Audit work and reconcile an uncertain result
 
@@ -154,7 +164,7 @@ Use `audited_once(scope, action, req, ctx, apply)` for a typed callback. Use `au
 
 The audit sink must acknowledge `Started` before execution. A failure saving the reply or recording success retains the claim for investigation. The `Applied` event describes the handler’s result. A subsequent `Uncertain` means settlement could not be confirmed. Correlate attempts using `operation_id`. This digest is pseudonymous and needs access controls. Fresh attempts receive a nonzero ticket. Replay, busy and conflict records use ticket zero. Checks before admission need separate logging.
 
-For local work, provide `LocalReceipts(store)` with a `ReplayStore`. For shared storage, implement atomic claim, complete and abort operations with unique tickets that fence settlements. Keep pending claims until an authorized reconciler verifies the outcome against the system of record. Complete the original ticket with the confirmed reply, or abort only after confirming no effect occurred. A timeout alone cannot establish failure. A local restart loses claims. The audit sink and the effect are separate writes. See the [service, audit and interrupted storage examples](../addons/receipts/addon_receipts_tests.blood).
+For local work, provide `LocalReceipts(store)` with a `ReplayStore`. For shared storage, implement atomic claim, complete and abort operations with unique tickets that fence settlements. Keep pending claims until an authorized reconciler verifies the outcome against the system of record. Complete the original ticket with the confirmed reply, or abort only after confirming no effect occurred. A timeout alone cannot establish failure. A local restart loses claims. The audit sink and the effect are separate writes. See the [service, audit and interrupted storage examples](../extensions/receipts/extension_receipts_tests.blood).
 
 ## Receive a webhook
 
@@ -190,7 +200,7 @@ The generator extends the starter with a protected scope and separate POST route
 mkdir -p bin
 blood build sample.business.main -o bin/business
 (cd tests/integration && blood run integration.business.main -- "$OLDPWD/bin/business")
-sh tests/slice_cli.sh
+sh tests/runtime/slice_cli.sh
 ```
 
 The HTTP test uses a fresh loopback server and two waves of 100 clients. It checks one fresh success among duplicates and one winning update among independent keys. Native pool tests separately exercise contention inside the store and revision gate. Simultaneous clients alone cannot prove parallel execution inside a server.

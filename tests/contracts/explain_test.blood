@@ -1,0 +1,379 @@
+priv const SCRIPT: str = "tools/explain.blood"
+
+priv fn invoke(arguments: Vec<str>, input: str, expected: u8) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let command = std.sys.command("blood")
+    command.timeout_ns = 60_000_000_000
+    std.sys.arg(mut command, "run")
+    std.sys.arg(mut command, std.path.join(root, SCRIPT))
+    std.sys.arg(mut command, "--")
+    for argument in arguments { std.sys.arg(mut command, argument) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let written: Option<()> = try child.write_all(input)
+    if written.is_none() {
+        std.sys.IoChild.abort(move child)
+        assert false
+        return std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    }
+    let output = std.sys.IoChild.close(move child)?
+    if output.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("Expected exit $expected for ${std.text.join(arguments, " ")}\n${output.stderr}\n${output.stdout}")
+        assert false
+    }
+    output
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn item(value: std.json.Value, index: u64) -> std.json.Value { value.at(index) ?? .Null }
+priv fn text(value: std.json.Value, key: str) -> str { field(value, key).as_str() ?? "" }
+priv fn count(value: std.json.Value, key: str) -> u64 { field(value, key).as_u64() ?? std.u64.MAX }
+
+priv fn mentions(problems: std.json.Value, key: str, needle: str) -> bool {
+    for i in 0..problems.len() {
+        if (field(item(problems, i), key).as_str() ?? "").contains(needle) { return true }
+    }
+    false
+}
+
+priv fn problems_of(result: std.json.Value, method: str, path: str) -> std.json.Value {
+    let rows = field(result, "matches")
+    for i in 0..rows.len() {
+        let row = item(rows, i)
+        if text(row, "method") == method && text(row, "path") == path { return field(row, "problems") }
+    }
+    .Null
+}
+
+priv const DOCUMENT: str = r##"{"openapi":"3.1.0","components":{"parameters":{"i/d~":{"name":"id","in":"path","schema":{"type":"integer"}}}},
+"paths":{
+  "/locked/{id}":{
+    "description":"shared path",
+    "parameters":[{"name":"q","in":"query","schema":{"type":"number"}},{"$ref":"#/components/parameters/i~1d~0"}],
+    "post":{
+      "x-bloodline-guarded":true,"x-bloodline-owner":"ops","x-bloodline-max-body":4096,"x-bloodline-cap":10,
+      "x-bloodline-middleware":{"hooks":{"route":2,"app":0},"checks":{"route":1}},
+      "x-bloodline-features":"exports","x-bloodline-timeout-ms":500,"x-bloodline-verified":true,"x-internal":"hidden",
+      "parameters":[{"name":"q","in":"query","schema":{"type":["string","null"],"enum":["now","later"]}},{"name":"trace","in":"header","required":true}]
+    }
+  },
+  "/w":{"post":{"x-bloodline-guarded":false,"x-bloodline-max-body":1024}},
+  "/overrides":{"get":{"x-bloodline-owner":"","x-bloodline-policy":"PUBLIC","x-bloodline-guarded":false,
+    "x-bloodline-cap":5,"x-bloodline-hooks":[],"x-bloodline-features":["alpha","beta"],"x-bloodline-middleware":{"hooks":{"app":4}}}},
+  "/hooks":{"get":{"x-bloodline-guarded":false,"x-bloodline-hooks":["measure","trace"]},
+            "head":{"x-bloodline-guarded":false,"x-bloodline-hooks":3}}
+}}"##
+
+priv fn good(api: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    std.sys.write_text(api, DOCUMENT)?
+    let output = invoke([api.clone(), "--json"], "", 0)?
+    let result = std.json.Value.parse(output.stdout)?
+    assert text(result, "schema") == "bloodline-explain/2"
+    assert text(result, "mode") == "index"
+    assert text(result, "openapi_version") == "3.1.0"
+    assert count(result, "operations") == 5
+    assert field(result, "ok").as_bool() == .Some(true)
+    assert output.stdout.lines()[1] == r#"  "error": null,"#
+    let rows = field(result, "matches")
+    assert text(item(rows, 0), "path") == "/hooks"
+    assert text(item(rows, 0), "method") == "GET"
+    assert text(item(rows, 1), "method") == "HEAD"
+    assert field(item(rows, 0), "hooks").len() == 2
+    assert count(item(rows, 1), "hooks") == 3
+    let locked = item(rows, 2)
+    assert text(locked, "policy") == "guarded"
+    assert text(locked, "owner") == "ops"
+    assert count(locked, "cap") == 4096
+    assert count(field(locked, "hooks"), "route") == 2
+    assert item(field(locked, "features"), 0).as_str() == .Some("exports")
+    let extra = field(locked, "extensions")
+    assert field(extra, "x-internal").is_null()
+    assert field(extra, "x-bloodline-verified").as_bool() == .Some(true)
+    assert count(field(field(extra, "x-bloodline-middleware"), "checks"), "route") == 1
+    let params = field(locked, "params")
+    assert params.len() == 3
+    assert text(item(params, 0), "name") == "q"
+    assert text(item(params, 0), "type") == "string|null"
+    assert field(item(params, 0), "required").as_bool() == .Some(false)
+    assert field(item(params, 0), "enum").len() == 2
+    assert text(item(params, 1), "name") == "id"
+    assert text(item(params, 1), "type") == "integer"
+    assert field(item(params, 1), "required").as_bool() == .Some(true)
+    assert text(item(params, 2), "in") == "header"
+    let overrides = item(rows, 3)
+    assert field(overrides, "owner").as_str() == .Some("")
+    assert count(overrides, "cap") == 5
+    assert text(overrides, "policy") == "public"
+    assert field(overrides, "hooks").is_array()
+    assert field(overrides, "hooks").len() == 0
+    assert field(overrides, "features").len() == 2
+    let public = item(rows, 4)
+    for key in ["owner", "hooks", "features", "extensions"] { assert public.get_view(key).is_none() }
+    let repeated = invoke([api.clone(), "--json"], "", 0)?
+    assert repeated.stdout == output.stdout
+    let index = invoke([api.clone()], "", 0)?
+    assert index.stdout.contains("GET /hooks public hooks=measure, trace")
+    assert index.stdout.contains("POST /locked/{id} ops guarded hooks={app=0,route=2} timeout=500ms cap=4096 params=q,id,trace")
+    let detail = invoke(["-", "post", "/locked/42"], DOCUMENT, 0)?
+    assert detail.stdout.contains("POST /locked/42 -> /locked/{id} {id=42}")
+    for label in ["owner      ops", "policy     guarded", "method     POST", "cap        4096", "features   exports", "extensions ", "params     q (query, optional, string|null, one of now, later)", "id (path, required, integer)"] {
+        assert detail.stdout.contains(label)
+    }
+    let exact = invoke(["-", "POST", "/locked/{id}"], DOCUMENT, 0)?
+    assert !exact.stdout.contains(" -> ")
+    let public_detail = invoke(["-", "POST", "/w"], DOCUMENT, 0)?
+    assert public_detail.stdout.contains("  owner      -")
+    assert public_detail.stdout.contains("  params     none declared")
+}
+
+priv const RESOLUTION: str = r#"{"paths":{
+"/":{"get":{"x-bloodline-guarded":false}},
+"/a/{first}/c":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"first","in":"path"}]}},
+"/a/{second}/c":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"second","in":"path"}]}},
+"/a/{first}/{second}":{"post":{"x-bloodline-guarded":false,"parameters":[{"name":"first","in":"path"},{"name":"second","in":"path"}]}},
+"/a/static/c":{"put":{"x-bloodline-guarded":false}},
+"/repeat/{id}/{id}":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"id","in":"path"}]}},
+"/empty/{}":{"get":{"x-bloodline-guarded":false}},
+"/Case":{"get":{"x-bloodline-guarded":false}},
+"/path":{"connect":{"x-bloodline-guarded":false},"query":{"x-bloodline-guarded":false}},
+"/pick/a/{x}":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"x","in":"path"}]}},
+"/pick/{x}/{y}":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"x","in":"path"},{"name":"y","in":"path"}]}},
+"/q/00":{"get":{"x-bloodline-guarded":false}},
+"/q/01":{"get":{"x-bloodline-guarded":false}},
+"/q/02":{"get":{"x-bloodline-guarded":false}},
+"/q/03":{"get":{"x-bloodline-guarded":false}},
+"/q/04":{"get":{"x-bloodline-guarded":false}},
+"/q/05":{"get":{"x-bloodline-guarded":false}},
+"/q/06":{"get":{"x-bloodline-guarded":false}},
+"/q/07":{"get":{"x-bloodline-guarded":false}},
+"/q/08":{"get":{"x-bloodline-guarded":false}},
+"/q/09":{"get":{"x-bloodline-guarded":false}},
+"/q/10":{"get":{"x-bloodline-guarded":false}}
+}}"#
+
+priv fn resolve(method: str, path: str, expected: u8) -> std.json.Value
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let answer = invoke(["-", method.clone(), path.clone(), "--json"], RESOLUTION, expected)?
+    std.json.Value.parse(answer.stdout)?
+}
+
+priv fn resolution() needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let root = resolve("GET", "/", 0)?
+    assert text(field(root, "query"), "via") == "template"
+    assert field(root, "openapi_version").is_null()
+    let literal = resolve("GET", "/empty/{}", 0)?
+    assert text(field(literal, "query"), "via") == "template"
+    for method in ["QUERY", "connect"] {
+        let out = resolve(method, "/path", 0)?
+        assert text(item(field(out, "matches"), 0), "method") == std.text.ascii_upper_str(method)
+    }
+    let picked = resolve("get", "/pick/a/b", 0)?
+    assert text(item(field(picked, "matches"), 0), "path") == "/pick/a/{x}"
+    assert text(field(field(picked, "query"), "captured"), "x") == "b"
+    let repeat = resolve("get", "/repeat/4/4", 1)?
+    assert text(field(field(repeat, "query"), "captured"), "id") == "4"
+    assert mentions(problems_of(repeat, "GET", "/repeat/{id}/{id}"), "detail", "declares the capture 'id' more than once")
+    let ambiguous = resolve("GET", "/a/n/c", 1)?
+    let error = field(ambiguous, "error")
+    assert text(error, "kind") == "ambiguous"
+    assert field(error, "candidates").len() == 2
+    let exact = resolve("GET", "/a/static/c", 1)?
+    assert text(field(exact, "query"), "via") == "template"
+    assert text(field(exact, "error"), "kind") == "method_not_allowed"
+    assert item(field(field(exact, "error"), "allowed"), 0).as_str() == .Some("PUT")
+    let served = resolve("PATCH", "/a/n/c", 1)?
+    assert text(field(served, "query"), "via") == "concrete"
+    assert text(field(served, "error"), "kind") == "method_not_allowed"
+    assert field(field(served, "error"), "allowed").encode() == r#"["GET","POST"]"#
+    let error_text = invoke(["-", "PATCH", "/a/n/c"], RESOLUTION, 1)?
+    assert error_text.stdout.contains("allowed: GET, POST")
+    assert error_text.stdout.contains("candidates: /a/{first}/c, /a/{second}/c")
+    for path in ["/case", "/Case/", "/empty/9", "/repeat/4/5", "/a/n/c/extra", "/q/99"] {
+        let result = resolve("GET", path, 1)?
+        assert text(field(result, "error"), "kind") == "no_match"
+        assert field(field(result, "query"), "via").is_null()
+        assert field(field(result, "error"), "candidates").len() <= 10
+    }
+    let candidates = field(resolve("GET", "/q/99", 1)?, "error")
+    assert field(candidates, "candidates").len() == 10
+    assert count(candidates, "candidates_total") > 10
+    let text_example = invoke(["-", "GET", "/q/99"], RESOLUTION, 1)?
+    assert text_example.stdout.contains("10 of ")
+    assert text_example.stdout.contains("templates have this shape")
+    let empty = invoke(["-", "GET", "/", "--json"], r#"{"paths":{}}"#, 1)?
+    assert count(field(std.json.Value.parse(empty.stdout)?, "error"), "candidates_total") == 0
+}
+
+priv const BROKEN: str = r##"{"paths":{
+"without-slash":{},
+"/item":false,
+"/weird":{"fetch":{},"head":false,"GET":{"x-bloodline-guarded":true},"x-private":{},"servers":[]},
+"/bad":{
+  "parameters":"wrong",
+  "get":{"x-bloodline-owner":1,"x-bloodline-policy":"foreign","x-bloodline-max-body":-1,"x-bloodline-hooks":{"route":-1},"x-bloodline-features":[false],
+    "parameters":[{"$ref":"https://example.com/schema"},{"$ref":"#/missing"},17,{"in":"query"},{"name":"unknown"},{"name":"mystery","in":"body","required":"yes"}]},
+  "put":{"x-bloodline-guarded":true,"x-bloodline-cap":true,"x-bloodline-middleware":{"hooks":"many"}},
+  "delete":{},
+  "patch":{"x-bloodline-guarded":"no","parameters":true}
+}}}"##
+
+priv fn unreadable() needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let text_out = invoke(["-"], BROKEN, 1)?
+    assert text_out.stdout.contains("! GET /bad:")
+    let output = invoke(["-", "--json"], BROKEN, 1)?
+    let result = std.json.Value.parse(output.stdout)?
+    assert field(result, "ok").as_bool() == .Some(false)
+    assert count(result, "operations") == 4
+    assert field(result, "problems").len() == 4
+    let rows = field(result, "matches")
+    let deleted = item(rows, 0)
+    assert text(deleted, "method") == "DELETE"
+    assert deleted.get_view("policy").is_none()
+    let invalid = item(rows, 1)
+    for field_name in ["owner", "policy", "cap", "hooks", "features"] { assert invalid.get_view(field_name).is_none() }
+    assert field(invalid, "params").len() == 2
+    assert text(item(field(invalid, "params"), 0), "in") == "unknown"
+    assert text(item(field(invalid, "params"), 1), "in") == "body"
+    assert field(item(field(invalid, "params"), 1), "required").as_bool() == .Some(true)
+    let patch = item(rows, 2)
+    assert field(patch, "problems").len() == 3
+    let put = item(rows, 3)
+    assert put.get_view("cap").is_none()
+    assert put.get_view("hooks").is_none()
+    for issue in ["only '#/' targets are read", "cannot resolve", "not a JSON object; skipped", "has no name; skipped",
+        "has no location", "which is not one of cookie, header, path, query", "non-boolean required flag",
+        "x-bloodline-middleware hooks", "path item key is not an HTTP method", "path item is not a JSON object",
+        "operation is not a JSON object", "path key must be a template starting with '/'"] {
+        assert output.stdout.contains(issue)
+    }
+    for remedy in ["a key without a leading slash is never matched", "the method keys and any shared parameters",
+        "use a lower-case method", "carrying its parameters", "a local reference to one", "name the parameter",
+        "add 'in' as one of path, query, header or cookie", "a request body is not an argument",
+        "a path capture is always required", "take as their first string argument",
+        "write exactly 'guarded' or 'public'", "as ambiguous metadata", "falls back to the site default",
+        "one object of non-negative counts", "a mixed array is dropped whole",
+        "move it under '#/components/parameters/'", "for example '#/components/parameters/id'",
+        "even when the route takes none"] {
+        assert output.stdout.contains(remedy)
+    }
+    let every = field(item(rows, 1), "problems")
+    assert every.len() == 13
+    for i in 0..every.len() { assert !field(item(every, i), "fix").as_str().is_none() }
+    let shown = invoke(["-"], BROKEN, 1)?
+    assert shown.stdout.contains("      -> a request body is not an argument")
+    assert shown.stdout.contains("      -> use a lower-case method")
+}
+
+priv const MISHANDLED: str = r##"{"paths":{
+"/blank":{"get":{}},
+"/dead":{"get":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"page","in":"query","schema":{"type":"integer","minimum":9,"maximum":1}},
+    {"name":"tag","in":"query","schema":{"type":"string","minLength":9,"maxLength":2}}]}},
+"/drift/{keep}":{"get":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"gone","in":"path","schema":{"type":"string","minLength":1}}]}},
+"/dup":{"get":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"q","in":"query","schema":{"type":"string","minLength":1}},
+    {"name":"q","in":"query","schema":{"type":"integer","minimum":1,"maximum":5}}]}},
+"/open/{id}":{"get":{"x-bloodline-guarded":false}},
+"/posts":{"post":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"body","in":"body","schema":{"type":"object"}}]}},
+"/split":{"get":{"x-bloodline-guarded":true,"x-bloodline-policy":"public"}},
+"/twice/{n}/{n}":{"get":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"n","in":"path","schema":{"type":"integer","minimum":0,"maximum":9}}]}},
+"/typo":{"get":{"x-bloodline-guarded":false,"parameters":[
+    {"name":"kind","in":"query","schema":{"type":"strnig"}}]}},
+"/typed/{id}":{"get":{"x-bloodline-guarded":false,"x-bloodline-contract":{"arguments":0},"parameters":[
+    {"name":"id","in":"path","required":true,"schema":{"type":"string"}}]}}
+}}"##
+
+priv fn corrections()
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let output = invoke(["-", "--json"], MISHANDLED, 1)?
+    let result = std.json.Value.parse(output.stdout)?
+    assert field(result, "ok").as_bool() == .Some(false)
+    assert count(result, "operations") == 10
+    assert field(result, "problems").len() == 0
+    let unbound = problems_of(result, "GET", "/open/{id}")
+    assert unbound.len() == 1
+    assert mentions(unbound, "detail", "declares 'id' but no parameter reads it")
+    assert mentions(unbound, "fix", "declare bloodline.argument(name, .Path) in the route Contract")
+    let widened = problems_of(result, "GET", "/typed/{id}")
+    assert widened.len() == 1
+    assert mentions(widened, "detail", "published as any string")
+    assert mentions(widened, "fix", "does not infer a schema from the handler types")
+    let drifted = problems_of(result, "GET", "/drift/{keep}")
+    assert drifted.len() == 2
+    assert mentions(drifted, "detail", "declares 'keep' but no parameter reads it")
+    assert mentions(drifted, "detail", "has no such capture")
+    assert mentions(drifted, "fix", "rename it, or read it with .Query or .Header")
+    let doubled = problems_of(result, "GET", "/dup")
+    assert doubled.len() == 1
+    assert mentions(doubled, "detail", "declared twice as 'query'")
+    assert mentions(doubled, "fix", "one parameter per name and location")
+    let dead = problems_of(result, "GET", "/dead")
+    assert dead.len() == 2
+    assert mentions(dead, "detail", "a minimum above its own maximum")
+    assert mentions(dead, "detail", "a minLength above its own maxLength")
+    assert mentions(dead, "fix", "integer bounds are inclusive")
+    let mistyped = problems_of(result, "GET", "/typo")
+    assert mistyped.len() == 1
+    assert mentions(mistyped, "detail", "the unknown type 'strnig'")
+    assert mentions(mistyped, "fix", "number, string or integer")
+    let body = problems_of(result, "POST", "/posts")
+    assert body.len() == 1
+    assert mentions(body, "detail", "location 'body'")
+    assert mentions(body, "fix", "give the route Contract an input shape")
+    let split = problems_of(result, "GET", "/split")
+    assert split.len() == 1
+    assert mentions(split, "detail", "'public' disagrees with x-bloodline-guarded")
+    assert mentions(split, "fix", "so review and explanation cannot diverge")
+    let repeated = problems_of(result, "GET", "/twice/{n}/{n}")
+    assert repeated.len() == 1
+    assert mentions(repeated, "detail", "declares the capture 'n' more than once")
+    assert mentions(repeated, "fix", "the matcher refuses a request")
+    let unowned = problems_of(result, "GET", "/blank")
+    assert unowned.len() == 1
+    assert mentions(unowned, "detail", "policy unknown")
+    assert mentions(unowned, "fix", "bloodline.public_group(owner, prefix)")
+    let shown = invoke(["-"], MISHANDLED, 1)?
+    assert shown.stdout.contains("-> declare bloodline.argument(name, .Path) in the route Contract")
+    assert shown.stdout.contains("-> swap the two numbers")
+    assert shown.stdout.contains("-> keep one marker")
+    assert shown.stdout.contains("GET /typed/{id} public params=id issues=1")
+}
+
+priv fn usage_cases(absent: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let output = invoke(["--help"], "", 0)?
+    for token in ["SPEC", "METHOD", "PATH", "--json", "Exit codes"] { assert output.stdout.contains(token) }
+    let duplicate = invoke(["-", "--name=items.show"], r#"{"paths":{"/a":{"get":{"operationId":"items.show"}},"/b":{"get":{"operationId":"items.show"}}}}"#, 2)?
+    assert duplicate.stdout.contains("ambiguous route name")
+    let flags = invoke(["--nope"], "", 2)?
+    assert flags.stderr.contains("unrecognized arguments")
+    let nonexistent = invoke([absent.clone()], "", 2)?
+    assert nonexistent.stdout.contains("cannot read")
+    let no_paths = invoke(["-"], r#"{"openapi":"3.1.0"}"#, 2)?
+    assert no_paths.stdout.contains("has no 'paths' object")
+    let unparseable = invoke(["-"], "{not json", 2)?
+    assert unparseable.stdout.contains("cannot parse")
+    let unknown = invoke(["-", "FROB", "/x"], "", 2)?
+    assert unknown.stdout.contains("unknown method")
+    let lone = invoke(["-", "GET"], "", 2)?
+    assert lone.stdout.contains("must be given together")
+    let invalid = invoke(["-", "GET", "locked/1"], "", 2)?
+    assert invalid.stdout.contains("path must start with '/'")
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-explain-")?
+        defer temp.close_quiet()
+        good(temp.join("api.json")?)?
+        resolution()?
+        unreadable()?
+        corrections()?
+        usage_cases(temp.join("absent.json")?)?
+        std.sys.Stdio.write_out("bloodline explain tests passed\n")?
+    }
+}

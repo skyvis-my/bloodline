@@ -1,0 +1,107 @@
+namespace bloodline
+
+priv const IDLE_BAND: u64 = 60
+priv const SHED_BAND: u64 = 75
+priv const CRIT_BAND: u64 = 92
+
+priv const LAG_SHED_MS: u64 = 200
+priv const LAG_CRIT_MS: u64 = 800
+priv const P99_SHED_MS: u64 = 400
+priv const P99_CRIT_MS: u64 = 1600
+
+priv const QUEUE_FLOOR: u64 = 32
+
+priv const BUSY_HOLD: u64 = 2
+priv const CLEAR_HOLD: u64 = 4
+
+priv const COARSE_DIVISOR: u64 = 16
+priv const FINE_DIVISOR: u64 = 32
+
+@derive(Copy)
+priv enum Backlog {
+    Free,
+    Bound,
+    Deep,
+}
+
+@derive(Copy)
+priv enum Load {
+    Relaxed,
+    Held,
+    Rising,
+    Critical,
+}
+
+priv fn percent(value: u64) -> u64 { std.num.min(100, value) }
+
+priv fn backlog_of(queued: u64, inflight: u64, limit: u64) -> Backlog {
+    if queued > 0 && queued >= std.num.max(QUEUE_FLOOR, limit) { return .Deep }
+    if queued > 0 && inflight >= limit { return .Bound }
+    .Free
+}
+
+priv fn classify(limit: u64, cpu_pct: u64, memory_pct: u64, lag_ms: u64, inflight: u64, queued: u64, p99_ms: u64) -> Load {
+    let hot = std.num.max(percent(cpu_pct), percent(memory_pct))
+    let queue = if limit == 0 { Backlog.Free } else { backlog_of(queued, inflight, limit) }
+    if hot >= CRIT_BAND || lag_ms >= LAG_CRIT_MS || p99_ms >= P99_CRIT_MS || queue is .Deep { return .Critical }
+    if hot >= SHED_BAND || lag_ms >= LAG_SHED_MS || p99_ms >= P99_SHED_MS || queue is .Bound { return .Rising }
+    if hot < IDLE_BAND && lag_ms < LAG_SHED_MS && p99_ms < P99_SHED_MS && (queued == 0 || limit == 0) { return .Relaxed }
+    .Held
+}
+
+priv fn trim(mut p: RequestPressure) {
+    if p.limit == 0 { return }
+    p.limit = std.num.max(1, p.limit - std.num.max(1, p.limit / 4))
+}
+
+priv fn collapse(mut p: RequestPressure) { p.limit = p.limit / 2 }
+
+priv fn recover(mut p: RequestPressure) {
+    if p.limit >= p.ceiling { return }
+    let near = p.limit >= p.ceiling - p.ceiling / 4
+    let step = if near { p.ceiling / FINE_DIVISOR } else { p.ceiling / COARSE_DIVISOR }
+    p.limit += std.num.min(p.ceiling - p.limit, std.num.max(1, step))
+}
+
+@derive(Copy)
+pub struct RequestPressure {
+    priv ceiling: u64,
+    priv limit: u64,
+    priv rising: u64 = 0,
+    priv clear: u64 = 0,
+}
+
+pub fn request_pressure(max: u64) -> RequestPressure {
+    RequestPressure { ceiling: max, limit: max }
+}
+
+pub fn RequestPressure.limit(p: RequestPressure) -> u64 { p.limit }
+
+pub fn RequestPressure.sample(mut p: RequestPressure, cpu_pct: u64, memory_pct: u64, lag_ms: u64,
+    inflight: u64, queued: u64, p99_ms: u64) -> u64 {
+    match classify(p.limit, cpu_pct, memory_pct, lag_ms, inflight, queued, p99_ms) {
+        .Relaxed => {
+            p.rising = 0
+            p.clear += 1
+            if p.clear >= CLEAR_HOLD {
+                recover(mut p)
+                p.clear = 0
+            }
+        }
+        .Held => { p.clear = 0; p.rising = 0 }
+        .Rising => {
+            p.clear = 0
+            p.rising += 1
+            if p.rising >= BUSY_HOLD {
+                trim(mut p)
+                p.rising = 0
+            }
+        }
+        .Critical => {
+            p.clear = 0
+            p.rising = 0
+            collapse(mut p)
+        }
+    }
+    p.limit
+}

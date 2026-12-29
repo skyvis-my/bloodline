@@ -1,0 +1,229 @@
+namespace bloodline
+
+priv fn legacy_slot(pattern: str, name: str) -> Option<u64> {
+    let pos: u64 = 0
+    let slot: u64 = 0
+    while pos < pattern.len() {
+        let start = pattern.find_from("{", pos) ?? break
+        let end = pattern.find_from("}", start + 1) ?? break
+        if pattern[start + 1..end] == name { return .Some(slot) }
+        pos = end + 1
+        slot += 1
+    }
+    .None
+}
+
+test "binding agrees with the pattern walk it replaced" {
+    let patterns: Vec<str> = [
+        "", "/plain", "/a/{id}", "/a/{first}/{second}", "/b/{second}/{first}",
+        "/rep/{id}/{id}", "{}", "a{}b{}", "{{b}}", "{x", "}", "/p/{}/{q}",
+        "/u/{café}/v/{id}", "/data/{key}", "/multi/{a}/b/{c}/d/{e}", "/w/{x}/w/{x}",
+    ]
+    let names: Vec<str> = ["", "id", "first", "second", "x", "b", "{b", "café", "a", "c", "e", "q", "nope", "{}"]
+    for pattern in patterns {
+        let bound = param_slots(pattern)
+        for name in names {
+            assert bound.slot(name) == legacy_slot(pattern, name)
+        }
+        assert bound.complete
+        assert bound.pattern == pattern
+    }
+    assert param_slots("/rep/{id}/{id}").slot("id") == .Some(0)
+    assert param_slots("/multi/{a}/b/{c}/d/{e}").slot("e") == .Some(2)
+    assert param_slots("{{b}}").slot("b").is_none()
+}
+
+test "a pattern wider than the table stays unbound" {
+    let pattern = "/w"
+    for i in 0..20 { pattern.push("/{p${i}}") }
+    let bound = param_slots(pattern)
+    assert !bound.complete
+    assert bound.count == 16
+    assert bound.slot("p0") == .Some(0)
+    assert bound.slot("p15") == .Some(15)
+    assert bound.slot("p16").is_none()
+    let short = param_slots("/w/{p0}")
+    assert short.complete
+    assert short.count == 1
+    assert short.slot("p0") == .Some(0)
+}
+
+priv fn just_ok(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("ok"))
+}
+
+priv fn reads_one(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/one/{id}")
+    let named = bound.param(req, "id")?
+    let scan = param(req, "id")?
+    let held = param_at(req, 0)?
+    let held_number = bound.number(req, "id")?
+    let placed = number_at(req, 0)?
+    if named != scan || named != held || held_number != placed { return .Err(.Internal) }
+    if bound.slot("id") != .Some(0) { return .Err(.Internal) }
+    if bound.slot("missing").is_some() { return .Err(.Internal) }
+    if bound.param(req, "missing").is_ok() { return .Err(.Internal) }
+    if param_at(req, 16).is_ok() { return .Err(.Internal) }
+    if number_at(req, 99).is_ok() { return .Err(.Internal) }
+    .Ok(http.Response.ok("${held_number + 1} $named $held"))
+}
+
+priv fn reads_ordered(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/multi/{first}/{second}")
+    let first = bound.number(req, "first")?
+    let second = bound.number(req, "second")?
+    if first != number(req, "first")? || second != number(req, "second")? { return .Err(.Internal) }
+    if param(req, "second")? != param_at(req, 1)? { return .Err(.Internal) }
+    if bound.slot("first") != .Some(0) || bound.slot("second") != .Some(1) { return .Err(.Internal) }
+    .Ok(http.Response.ok("$first/$second/${first + second}"))
+}
+
+priv fn reads_reversed(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/rev/{first}/{second}")
+    let first = bound.param(req, "first")?
+    let second = bound.param(req, "second")?
+    if req.pattern == "/rev/{first}/{second}" && bound.slot("second") != .Some(1) { return .Err(.Internal) }
+    .Ok(http.Response.ok("$first/$second"))
+}
+
+priv fn reads_none(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/plain")
+    if bound.param(req, "id").is_ok() { return .Err(.Internal) }
+    if bound.number(req, "id").is_ok() { return .Err(.Internal) }
+    if param(req, "id").is_ok() { return .Err(.Internal) }
+    if param_at(req, 0).is_ok() { return .Err(.Internal) }
+    if bound.slot("").is_some() { return .Err(.Internal) }
+    .Ok(http.Response.ok("absent"))
+}
+
+priv fn reads_prefixed(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/{key}")
+    let named = bound.param(req, "key")?
+    if named != param(req, "key")? { return .Err(.Internal) }
+    if bound.slot("key") != .Some(0) { return .Err(.Internal) }
+    .Ok(http.Response.ok(move named))
+}
+
+priv fn params_app() -> Single {
+    let g = public_group("params", "")
+    g.add(.Get, "/one/{id}", reads_one)
+    g.add(.Get, "/multi/{first}/{second}", reads_ordered)
+    g.add(.Get, "/rev/{first}/{second}", reads_reversed)
+    g.add(.Get, "/rev2/{second}/{first}", reads_reversed)
+    g.add(.Get, "/plain", reads_none)
+    g.add(.Get, "/tag/{name}", reads_encoded)
+    g.add(.Get, "/u/{café}", reads_unicode)
+    single(move g)
+}
+
+priv fn prefixed_app() -> Single {
+    let g = public_group("prefixed", "/data")
+    g.add(.Get, "/{key}", reads_prefixed)
+    single(move g)
+}
+
+test "named, positional and unbound captures read the same value" {
+    provide { Unconfigured, Serve(params_app()) } {
+        assert http.call_req(http.TestReq.get("/one/42")).body_text()? == "43 42 42"
+        assert http.call_req(http.TestReq.get("/multi/7/9")).body_text()? == "7/9/16"
+        assert http.call_req(http.TestReq.get("/rev/1/2")).body_text()? == "1/2"
+        assert http.call_req(http.TestReq.get("/rev2/3/4")).body_text()? == "4/3"
+        assert http.call_req(http.TestReq.get("/plain")).body_text()? == "absent"
+        assert http.call_req(http.TestReq.get("/tag/caf%C3%A9")).body_text()? == "caf%C3%A9"
+        assert http.call_req(http.TestReq.get("/u/matcha")).body_text()? == "matcha"
+    }
+    provide { Unconfigured, Serve(prefixed_app()) } {
+        assert http.call_req(http.TestReq.get("/data/token")).body_text()? == "token"
+        assert http.call_req(http.TestReq.get("/data/")).status == 404
+    }
+}
+
+priv fn reads_encoded(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/tag/{name}")
+    let named = bound.param(req, "name")?
+    if named != param(req, "name")? { return .Err(.Internal) }
+    if bound.slot("name") != .Some(0) { return .Err(.Internal) }
+    .Ok(http.Response.ok(move named))
+}
+
+priv fn reads_unicode(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/u/{café}")
+    let named = bound.param(req, "café")?
+    if named != param(req, "café")? { return .Err(.Internal) }
+    if bound.slot("é").is_some() { return .Err(.Internal) }
+    .Ok(http.Response.ok(move named))
+}
+
+test "missing names and unbounded numbers keep the invalid fault" {
+    provide { Unconfigured, Serve(params_app()) } {
+        assert http.call_req(http.TestReq.get("/one/18446744073709551616")).status == 422
+        assert http.call_req(http.TestReq.get("/one/nine")).status == 422
+        assert http.call_req(http.TestReq.get("/one/-3")).status == 422
+        assert http.call_req(http.TestReq.get("/multi/7/missing")).status == 422
+        assert http.call_req(http.TestReq.get("/multi/7")).status == 404
+        assert http.call_req(http.TestReq.get("/other/42")).status == 404
+        assert http.call_req(http.TestReq.post("/plain")).status == 405
+    }
+}
+
+test "the router rejects a repeated capture name before listening" {
+    let g = public_group("repeat", "")
+    g.add(.Get, "/rep/{id}/{id}", just_ok)
+    provide { Unconfigured, Serve(single(move g)) } {
+        let conflict = try {
+            let _ = http.compile_app()?
+            false
+        } catch { http.RouteConflict.InvalidPattern { .. } => true, _ => ? }
+        assert conflict
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bind_inline(pattern: str) -> ParamSlots { param_slots(pattern) }
+
+@budget(max_heap_allocs: 0)
+priv fn read_bound(req: http.Request, bound: ParamSlots) -> Result<str, Fault> { bound.param(req, "id") }
+
+@budget(max_heap_allocs: 0)
+priv fn read_bound_number(req: http.Request, bound: ParamSlots) -> Result<u64, Fault> { bound.number(req, "id") }
+
+@budget(max_heap_allocs: 0)
+priv fn read_scan(req: http.Request) -> Result<str, Fault> { param(req, "id") }
+
+@budget(max_heap_allocs: 0)
+priv fn read_scan_number(req: http.Request) -> Result<u64, Fault> { number(req, "id") }
+
+@budget(max_heap_allocs: 0)
+priv fn read_positional(req: http.Request) -> Result<u64, Fault> { number_at(req, 0) }
+
+@budget(max_heap_allocs: 0)
+priv fn read_absent(req: http.Request, bound: ParamSlots) -> bool {
+    bound.param(req, "nope").is_err() && param(req, "nope").is_err()
+}
+
+priv fn reads_budgeted(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = bind_inline("/cost/{id}")
+    let n = read_bound_number(req, bound)?
+    if n != read_positional(req)? || n != read_scan_number(req)? { return .Err(.Internal) }
+    if read_bound(req, bound)? != read_scan(req)? { return .Err(.Internal) }
+    if !read_absent(req, bound) { return .Err(.Internal) }
+    .Ok(http.Response.ok("$n"))
+}
+
+priv fn reads_unbound(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let bound = param_slots("/long/route/prefix/with/many/bytes/{id}")
+    if !bound.complete { return .Err(.Internal) }
+    if bound.param(req, "id")? != param(req, "id")? { return .Err(.Internal) }
+    if bound.slot("id") != .Some(0) { return .Err(.Internal) }
+    .Ok(http.Response.ok("ok"))
+}
+
+test "binding a short pattern and reading a capture allocate nothing" {
+    let g = public_group("budget", "")
+    g.add(.Get, "/cost/{id}", reads_budgeted)
+    g.add(.Get, "/long/route/prefix/with/many/bytes/{id}", reads_unbound)
+    provide { Unconfigured, Serve(single(move g)) } {
+        assert http.call_req(http.TestReq.get("/cost/8")).body_text()? == "8"
+        assert http.call_req(http.TestReq.get("/long/route/prefix/with/many/bytes/9")).body_text()? == "ok"
+    }
+}

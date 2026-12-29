@@ -1,0 +1,397 @@
+namespace bloodline
+
+
+priv const SESSION_KEY: str = "prod-session-key-0123456789abcdef-42-bytes"
+priv const CODE_KEY: str = "prod-code-key-0123456789abcdef-42-bytes-ok"
+priv const SHORT_KEY: str = "shorter-than-a-signing-key"
+priv const PROD_ORIGIN: str = "https://app.example"
+priv const LOOPBACK: str = "http://localhost:5173"
+
+priv fn key_bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+priv fn prod_settings() -> AuthSettings {
+    let settings = AuthSettings.for_stage(.Production)
+    settings.session_secret = key_bytes(SESSION_KEY)
+    settings.code_secret = key_bytes(CODE_KEY)
+    settings.sink = .Provider
+    settings.store.cookie.origin = PROD_ORIGIN
+    settings.trusted_origins = [PROD_ORIGIN]
+    settings
+}
+
+priv fn refusals(move settings: AuthSettings) -> Vec<SettingsFault> {
+    match Auth.new(move settings) { .Err(faults) => faults.list(), .Ok(_) => [] }
+}
+
+priv fn load_refusals(move outcome: Result<Auth, SettingsFaults>) -> Vec<SettingsFault> {
+    match outcome { .Err(faults) => faults.list(), .Ok(_) => [] }
+}
+
+priv fn settings_refused(move settings: AuthSettings, field: str, code: str) -> bool {
+    for fault in refusals(move settings) {
+        if SettingsFault.field(fault) == field && SettingsFault.code(fault) == code { return true }
+    }
+    false
+}
+
+priv fn fault_fields(faults: Vec<SettingsFault>) -> Vec<str> {
+    let out: Vec<str> = []
+    for fault in faults { out.push(SettingsFault.field(fault)) }
+    out
+}
+
+priv layer AuthEnv(table: Map<str, str>): ConfigSource {
+    fn lookup(key: str) -> Option<str> { table.lookup(key) }
+}
+
+priv fn env_table() -> Map<str, str> {
+    let table = Map.new<str, str>()
+    table.insert(AUTH_STAGE_KEY.clone(), "production")
+    table.insert(AUTH_SESSION_SECRET_KEY.clone(), SESSION_KEY.clone())
+    table.insert(AUTH_CODE_SECRET_KEY.clone(), CODE_KEY.clone())
+    table.insert(AUTH_ORIGIN_KEY.clone(), PROD_ORIGIN.clone())
+    table.insert(AUTH_SINK_KEY.clone(), "provider")
+    table
+}
+
+test "approved production settings hand back a verifier and a limiter that admits a send" {
+    let auth = Auth.new(prod_settings())?
+    assert Auth.stage(auth) == .Production
+    assert Auth.sink(auth) == .Provider
+    assert Auth.origin(auth) == PROD_ORIGIN
+    assert Auth.cookie_name(auth) == "__Host-authsid"
+    assert !Auth.fixtures(auth)
+    assert Auth.code_policy(auth).digits == 6
+    assert Auth.cleanup_batch(auth) == 500 && Auth.rotation_overlap_secs(auth) == 0
+    assert Sessions.new(Auth.session_secret(auth), Auth.cookie_policy(auth)).is_ok()
+    assert Auth.code_secret(auth) != Auth.session_secret(auth)
+    let send = Throttle.new(Auth.request_limits(auth))
+    defer Throttle.release(move send)
+    let first = send.check(Subject.verify("someone@example.com", RECIPIENT_BYTES)?, 1_000)
+    assert first.allowed && first.remaining == 4 && first.tracked == 1
+    let second = send.check(Subject.verify("other@example.com", RECIPIENT_BYTES)?, 1_000)
+    assert second.allowed && second.tracked == 2
+    let summary = Auth.summary(auth)
+    assert summary.contains("stage=production") && summary.contains("cookie=__Host-authsid")
+    assert !summary.contains(SESSION_KEY) && !summary.contains(CODE_KEY)
+}
+
+test "a local sink and seeded fixtures are refused where subjects are real" {
+    let mailed = prod_settings()
+    mailed.sink = .Local
+    assert settings_refused(mailed, "sink", "fixture")
+    let seeded = prod_settings()
+    seeded.fixtures = true
+    assert settings_refused(seeded, "fixtures", "fixture")
+    let staging = prod_settings()
+    staging.stage = .Staging
+    staging.sink = .Local
+    staging.fixtures = true
+    assert settings_refused(staging.clone(), "sink", "fixture")
+    assert settings_refused(staging, "fixtures", "fixture")
+    let dev = prod_settings()
+    dev.stage = .Development
+    dev.sink = .Local
+    dev.fixtures = true
+    dev.store.cookie.origin = LOOPBACK
+    dev.trusted_origins = [LOOPBACK]
+    assert Auth.new(move dev).is_ok()
+}
+
+test "an absent, short or shared key is refused before it can sign anything" {
+    let absent = prod_settings()
+    absent.session_secret = []
+    assert settings_refused(absent, "session_secret", "missing")
+    assert SHORT_KEY.len() < MIN_SECRET_BYTES
+    let short = prod_settings()
+    short.code_secret = key_bytes(SHORT_KEY)
+    assert settings_refused(short, "code_secret", "out_of_bounds")
+    let shared = prod_settings()
+    shared.code_secret = shared.session_secret.clone()
+    assert settings_refused(shared, "code_secret", "reused")
+    let both_empty = AuthSettings.for_stage(.Production)
+    assert settings_refused(both_empty.clone(), "session_secret", "missing")
+    assert settings_refused(both_empty.clone(), "code_secret", "missing")
+    assert !settings_refused(both_empty, "code_secret", "reused")
+}
+
+test "a live cookie needs TLS, HttpOnly, the host prefix and a SameSite" {
+    let plain = prod_settings()
+    plain.store.cookie.secure = false
+    assert settings_refused(plain, "stored.cookie.secure", "insecure")
+    let readable = prod_settings()
+    readable.store.cookie.http_only = false
+    assert settings_refused(readable, "stored.cookie.http_only", "insecure")
+    let unprefixed = prod_settings()
+    unprefixed.store.cookie.host_prefix = false
+    assert settings_refused(unprefixed, "stored.cookie.host_prefix", "insecure")
+    let cross_site = prod_settings()
+    cross_site.store.cookie.same_site = .None
+    assert settings_refused(cross_site, "stored.cookie.same_site", "insecure")
+    let long_lived = prod_settings()
+    long_lived.store.cookie.ttl = 43_201
+    assert settings_refused(long_lived, "stored.cookie.ttl", "out_of_bounds")
+    let endless = prod_settings()
+    endless.stage = .Development
+    endless.store.cookie.ttl = 3_153_601
+    assert settings_refused(endless, "stored.cookie.ttl", "out_of_bounds")
+    let longest = prod_settings()
+    longest.stage = .Development
+    longest.store.cookie.ttl = 3_153_600
+    assert !settings_refused(longest, "stored.cookie.ttl", "out_of_bounds")
+}
+
+test "a stored session never takes the cookie a signed actor already owns" {
+    let borrowed = prod_settings()
+    borrowed.store.cookie.cookie_name = "sid"
+    assert settings_refused(borrowed, "stored.cookie.cookie_name", "reused")
+    let prefixed = prod_settings()
+    prefixed.store.cookie.cookie_name = "__Host-sid"
+    assert settings_refused(prefixed, "stored.cookie.cookie_name", "reused")
+    let spaced = prod_settings()
+    spaced.store.cookie.cookie_name = "auth sid"
+    assert settings_refused(spaced, "stored.cookie.cookie_name", "malformed")
+    let relative = prod_settings()
+    relative.store.cookie.path = "me"
+    assert settings_refused(relative, "stored.cookie.path", "malformed")
+}
+
+test "origins must be exact, unique, https and must include the cookie origin" {
+    let any = prod_settings()
+    any.trusted_origins = [WILDCARD]
+    assert settings_refused(any, "trusted_origins", "origin")
+    let twice = prod_settings()
+    twice.trusted_origins = [PROD_ORIGIN, PROD_ORIGIN]
+    assert settings_refused(twice, "trusted_origins", "origin")
+    let pathed = prod_settings()
+    pathed.trusted_origins = ["https://app.example/sign-in"]
+    assert settings_refused(pathed, "trusted_origins", "origin")
+    let unlisted = prod_settings()
+    unlisted.trusted_origins = ["https://other.example"]
+    assert settings_refused(unlisted, "trusted_origins", "origin")
+    let plain = prod_settings()
+    plain.store.cookie.origin = LOOPBACK
+    plain.trusted_origins = [LOOPBACK]
+    assert settings_refused(plain, "stored.cookie.origin", "insecure")
+    let trailing = prod_settings()
+    trailing.store.cookie.origin = "https://app.example/"
+    assert settings_refused(trailing, "stored.cookie.origin", "malformed")
+    let unset = prod_settings()
+    unset.store.cookie.origin = ""
+    unset.trusted_origins = []
+    assert settings_refused(unset, "stored.cookie.origin", "missing")
+    let list: Vec<str> = []
+    for n in 0..17 { list.push("https://o$n.example") }
+    let too_many = prod_settings()
+    too_many.trusted_origins = move list
+    assert settings_refused(too_many, "trusted_origins", "out_of_bounds")
+}
+
+test "a throttle window shorter than the rule inside it is refused" {
+    let fast = prod_settings()
+    fast.code.resend_secs = 600
+    fast.throttle.request_window_secs = 300
+    assert settings_refused(fast, "throttle.request_window_secs", "unreachable")
+    let patient = prod_settings()
+    patient.code.ttl_secs = 120
+    patient.throttle.verify_window_secs = 60
+    assert settings_refused(patient, "throttle.verify_window_secs", "unreachable")
+    let crowded = prod_settings()
+    crowded.code.max_active = 6
+    crowded.throttle.request_capacity = 5
+    assert settings_refused(crowded, "throttle.request_capacity", "unreachable")
+}
+
+test "sweep size, sweep interval and a rotation overlap stay inside their bounds" {
+    let greedy = prod_settings()
+    greedy.store.cleanup_batch = 1_001
+    assert settings_refused(greedy, "stored.cleanup_batch", "out_of_bounds")
+    let idle = prod_settings()
+    idle.store.cleanup_batch = 0
+    assert settings_refused(idle, "stored.cleanup_batch", "out_of_bounds")
+    let busy = prod_settings()
+    busy.store.cleanup_interval_secs = 30
+    assert settings_refused(busy, "stored.cleanup_interval_secs", "out_of_bounds")
+    let long_rotation = prod_settings()
+    long_rotation.store.rotation_overlap_secs = 3_601
+    assert settings_refused(long_rotation, "stored.rotation_overlap_secs", "out_of_bounds")
+    let dev_rotation = prod_settings()
+    dev_rotation.stage = .Development
+    dev_rotation.store.rotation_overlap_secs = 86_400
+    assert Auth.new(move dev_rotation).is_ok()
+    let wide = prod_settings()
+    wide.throttle.max_recipients = 2_000_000
+    assert settings_refused(wide.clone(), "throttle.max_recipients", "out_of_bounds")
+    assert !settings_refused(wide, "throttle.request_capacity", "out_of_bounds")
+}
+
+priv fn broken_bundle() -> AuthSettings {
+    let broken = prod_settings()
+    broken.code_secret = broken.session_secret.clone()
+    broken.sink = .Local
+    broken.store.cleanup_batch = 0
+    broken
+}
+
+test "one run names every refusal it found and quotes no secret" {
+    let outcome = Auth.new(broken_bundle())
+    assert outcome.is_err()
+    let faults = match outcome { .Err(faults) => faults, .Ok(_) => SettingsFaults.of([]) }
+    assert SettingsFaults.len(faults) == 3 && !SettingsFaults.is_empty(faults)
+    assert fault_fields(faults.list()) == ["code_secret", "sink", "stored.cleanup_batch"]
+    assert SettingsFaults.at(faults, 2) is .Some(_) && SettingsFaults.at(faults, 3) is .None
+    assert SettingsFaults.report(faults) == SettingsFault.report(faults.list())
+    let report = SettingsFaults.report(faults)
+    assert report.contains("code_secret reuses a value")
+    assert report.contains("stored.cleanup_batch must be in 1..=1000 (got 0)")
+    assert !report.contains(SESSION_KEY) && !report.contains(LOOPBACK)
+    let clean = prod_settings()
+    assert SettingsFaults.report(match Auth.new(move clean) { .Err(f) => f, .Ok(_) => SettingsFaults.of([]) })
+        == ""
+}
+
+priv fn auth_fault(code: str) -> SettingsFault {
+    if code == "missing" { return .Missing { field: "f" } }
+    if code == "out_of_bounds" { return .OutOfBounds { field: "f", low: 1, high: 2, actual: 3 } }
+    if code == "origin" { return .Origin { field: "f", value: "o" } }
+    if code == "malformed" { return .Malformed { field: "f", why: "w" } }
+    if code == "insecure" { return .Insecure { field: "f", why: "w" } }
+    if code == "fixture" { return .Fixture { field: "f" } }
+    if code == "reused" { return .Reused { field: "f" } }
+    if code == "unreachable" { return .Unreachable { field: "f", other: "g" } }
+    if code == "unparseable" { return .Unparseable { field: "f" } }
+    .Verifier { why: "w" }
+}
+
+priv fn auth_expected_field(code: str) -> str { if code == "verifier" { "core" } else { "f" } }
+
+test "every refusal kind has a code, a field and a line of its own" {
+    let codes: Vec<str> = ["missing", "out_of_bounds", "origin", "malformed", "insecure", "fixture",
+        "reused", "unreachable", "unparseable", "verifier"]
+    assert codes.len() == 10
+    for code in codes {
+        let fault = auth_fault(code)
+        assert SettingsFault.code(fault) == code
+        assert SettingsFault.field(auth_fault(code)) == auth_expected_field(code)
+        assert !SettingsFault.reason(auth_fault(code)).is_empty()
+        let one: Vec<SettingsFault> = [auth_fault(code)]
+        assert SettingsFault.report(one) == SettingsFault.reason(auth_fault(code))
+    }
+}
+
+test "load reads the deployment keys a live environment varies" {
+    provide { AuthEnv(env_table()) } {
+        let auth = Auth.load()?
+        assert Auth.stage(auth) == .Production
+        assert Auth.cookie_name(auth) == "__Host-authsid"
+        let trusted = Auth.trusted_origins(auth)
+        assert trusted.len() == 1 && trusted[0] == PROD_ORIGIN
+    }
+    let tuned = env_table()
+    tuned.insert(AUTH_TRUSTED_ORIGINS_KEY.clone(), "https://a.example, ${PROD_ORIGIN}")
+    tuned.insert(AUTH_SESSION_TTL_KEY.clone(), "120")
+    provide { AuthEnv(tuned) } {
+        let narrow = Auth.load()?
+        assert Auth.cookie_policy(narrow).ttl == 120
+        assert Auth.trusted_origins(narrow).len() == 2
+        assert !Auth.fixtures(narrow)
+    }
+    let dev = env_table()
+    dev.insert(AUTH_STAGE_KEY.clone(), " development ")
+    dev.insert(AUTH_SINK_KEY.clone(), "local")
+    dev.insert(AUTH_ORIGIN_KEY.clone(), LOOPBACK.clone())
+    dev.insert(AUTH_FIXTURES_KEY.clone(), "true")
+    provide { AuthEnv(dev) } {
+        let local = Auth.load()?
+        assert Auth.stage(local) == .Development && Auth.sink(local) == .Local
+        assert Auth.fixtures(local)
+    }
+}
+
+test "load refuses a deployment that left a required key out or blank" {
+    let keys: Vec<str> = [AUTH_STAGE_KEY, AUTH_SESSION_SECRET_KEY, AUTH_CODE_SECRET_KEY, AUTH_ORIGIN_KEY,
+        AUTH_SINK_KEY]
+    for key in keys {
+        let table = env_table()
+        let _ = table.remove(key.clone())
+        provide { AuthEnv(table) } {
+            let faults = load_refusals(Auth.load())
+            assert !faults.is_empty()
+            assert missing_named(faults, key)
+            assert !SettingsFault.report(faults) .contains(key)
+        }
+    }
+    let blank = env_table()
+    blank.insert(AUTH_SESSION_SECRET_KEY.clone(), "   ")
+    provide { AuthEnv(blank) } {
+        let faults = load_refusals(Auth.load())
+        assert missing_named(faults, AUTH_SESSION_SECRET_KEY)
+        assert SettingsFault.report(faults).contains("session_secret is required")
+    }
+}
+
+priv fn missing_named(faults: Vec<SettingsFault>, key: str) -> bool {
+    let field = auth_field_of(key)
+    for fault in faults {
+        if SettingsFault.field(fault) == field && SettingsFault.code(fault) == "missing" { return true }
+    }
+    false
+}
+
+priv fn auth_field_of(key: str) -> str {
+    if key == AUTH_STAGE_KEY { return "stage" }
+    if key == AUTH_SESSION_SECRET_KEY { return "session_secret" }
+    if key == AUTH_CODE_SECRET_KEY { return "code_secret" }
+    if key == AUTH_ORIGIN_KEY { return "stored.cookie.origin" }
+    "sink"
+}
+
+priv fn refused_text(move outcome: Result<Auth, SettingsFaults>, text: str) -> bool {
+    match outcome { .Err(faults) => SettingsFaults.report(faults).contains(text), .Ok(_) => false }
+}
+
+test "load refuses text it cannot name instead of guessing a stage" {
+    let odd_stage = env_table()
+    odd_stage.insert(AUTH_STAGE_KEY.clone(), "preprod")
+    provide { AuthEnv(odd_stage) } {
+        let faults = load_refusals(Auth.load())
+        assert fault_fields(faults) == ["stage"]
+        assert SettingsFault.code(faults[0]) == "unparseable"
+    }
+    let odd_bool = env_table()
+    odd_bool.insert(AUTH_FIXTURES_KEY.clone(), "maybe")
+    provide { AuthEnv(odd_bool) } { assert refused_text(Auth.load(), "fixtures was not the number") }
+    let signed_secs = env_table()
+    signed_secs.insert(AUTH_SESSION_TTL_KEY.clone(), "+3600")
+    provide { AuthEnv(signed_secs) } {
+        assert refused_text(Auth.load(), "stored.cookie.ttl was not the number")
+    }
+    let odd_sink = env_table()
+    odd_sink.insert(AUTH_SINK_KEY.clone(), "smtp")
+    provide { AuthEnv(odd_sink) } { assert refused_text(Auth.load(), "sink was not the number") }
+    let spaced = env_table()
+    spaced.insert(AUTH_ORIGIN_KEY.clone(), "https://app.example path")
+    provide { AuthEnv(spaced) } { assert refused_text(Auth.load(), "scheme://host[:port]") }
+}
+
+test "the configuration that passes development fails the same run in production" {
+    let seeded = env_table()
+    seeded.insert(AUTH_FIXTURES_KEY.clone(), "1")
+    provide { AuthEnv(seeded) } {
+        assert fault_fields(load_refusals(Auth.load())) == ["fixtures"]
+    }
+    let local_mail = env_table()
+    local_mail.insert(AUTH_SINK_KEY.clone(), "local")
+    local_mail.insert(AUTH_FIXTURES_KEY.clone(), "true")
+    provide { AuthEnv(local_mail) } {
+        assert fault_fields(load_refusals(Auth.load())) == ["fixtures", "sink"]
+    }
+    let staging = env_table()
+    staging.insert(AUTH_STAGE_KEY.clone(), "staging")
+    staging.insert(AUTH_TRUSTED_ORIGINS_KEY.clone(), "http://staging.example")
+    provide { AuthEnv(staging) } {
+        let faults = load_refusals(Auth.load())
+        assert SettingsFault.code(faults[0]) == "insecure"
+        assert SettingsFault.field(faults[0]) == "trusted_origins"
+    }
+}

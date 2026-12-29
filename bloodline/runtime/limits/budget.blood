@@ -1,0 +1,123 @@
+namespace bloodline
+
+
+priv const BUDGET_NS_PER_MS: u64 = 1_000_000
+priv const BUDGET_WRITE: std.sync.Ordering = .Release
+priv const BUDGET_READ: std.sync.Ordering = .Acquire
+priv const BUDGET_LIVE: u64 = 0
+priv const BUDGET_CANCEL: u64 = 1
+priv const BUDGET_GONE: u64 = 2
+
+pub struct Budget {
+    priv at_ns: u64,
+    priv token: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Stop {
+    Expired,
+    Cancelled,
+    Disconnect,
+}
+
+pub fn Stop.status(cause: Stop) -> u16 {
+    match cause { .Expired => 408, .Disconnect => 499, .Cancelled => 503 }
+}
+
+pub fn Stop.code(cause: Stop) -> str {
+    match cause { .Expired => "deadline", .Disconnect => "client_gone", .Cancelled => "cancelled" }
+}
+
+priv fn span_ns(ms: u64) -> u64 { std.u64.saturating_mul(ms, BUDGET_NS_PER_MS) }
+
+priv fn record(b: Budget, code: u64) {
+    std.sync.Shared.with(b.token, { a => { a.fetch_or(code, BUDGET_WRITE); () } })
+}
+
+pub fn Budget.start(ms: u64) -> Budget needs { std.sys.Clock } {
+    Budget { at_ns: std.u64.saturating_add(std.sys.Clock.now(), span_ns(ms)),
+        token: std.sync.Shared.new_atomic<u64>(BUDGET_LIVE) }
+}
+
+pub fn Budget.until(at_ns: u64) -> Budget {
+    Budget { at_ns, token: std.sync.Shared.new_atomic<u64>(BUDGET_LIVE) }
+}
+
+pub fn Budget.share(b: Budget) -> Budget { Budget { at_ns: b.at_ns, token: b.token.share() } }
+
+pub fn Budget.narrow(b: Budget, ms: u64) -> Budget needs { std.sys.Clock } {
+    let want = std.u64.saturating_add(std.sys.Clock.now(), span_ns(ms))
+    Budget { at_ns: std.num.min(want, b.at_ns), token: b.token.share() }
+}
+
+pub fn Budget.deadline_ns(b: Budget) -> u64 { b.at_ns }
+
+pub fn Budget.deadline(b: Budget) -> Deadline {
+    Deadline { at_ms: std.u64.saturating_add(b.at_ns, BUDGET_NS_PER_MS - 1) / BUDGET_NS_PER_MS }
+}
+
+pub fn Budget.remaining_ns(b: Budget) -> Option<u64> needs { std.sys.Clock } {
+    if b.cancelled() { return .None }
+    let now = std.sys.Clock.now()
+    if now >= b.at_ns { return .None }
+    .Some(b.at_ns - now)
+}
+
+pub fn Budget.remaining_ms(b: Budget) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(left) = b.remaining_ns() else { return .None }
+    .Some(left / BUDGET_NS_PER_MS)
+}
+
+pub fn Budget.timeout_ns(b: Budget, want_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(left) = b.remaining_ns() else { return .None }
+    .Some(std.num.min(left, want_ns))
+}
+
+pub fn Budget.timeout_ms(b: Budget, want_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(ns) = b.timeout_ns(span_ns(want_ms)) else { return .None }
+    .Some(ns / BUDGET_NS_PER_MS)
+}
+
+pub fn Budget.stopped_at(b: Budget, now_ns: u64) -> Option<Stop> {
+    let code = std.sync.Shared.with(b.token, { a => a.load(BUDGET_READ) })
+    if (code & BUDGET_GONE) != 0 { return .Some(.Disconnect) }
+    if (code & BUDGET_CANCEL) != 0 { return .Some(.Cancelled) }
+    if now_ns >= b.at_ns { return .Some(.Expired) }
+    .None
+}
+
+pub fn Budget.stopped(b: Budget) -> Option<Stop> needs { std.sys.Clock } {
+    b.stopped_at(std.sys.Clock.now())
+}
+
+pub fn Budget.step_ns(b: Budget, want_ns: u64) -> Result<u64, Stop> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now) is .Some(cause) { return .Err(cause) }
+    .Ok(std.num.min(b.at_ns - now, want_ns))
+}
+
+pub fn Budget.step_ms(b: Budget, want_ms: u64) -> Result<u64, Stop> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now) is .Some(cause) { return .Err(cause) }
+    .Ok(std.num.min(b.at_ns - now, span_ns(want_ms)) / BUDGET_NS_PER_MS)
+}
+
+pub fn Budget.propagate(b: Budget) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if b.stopped_at(now).is_some() { return .None }
+    .Some(b.at_ns)
+}
+
+pub fn Budget.cancel(b: Budget) { record(b, BUDGET_CANCEL) }
+
+pub fn Budget.disconnect(b: Budget) { record(b, BUDGET_GONE) }
+
+pub fn Budget.cancelled(b: Budget) -> bool { std.sync.Shared.with(b.token, { a => a.load(BUDGET_READ) != 0 }) }
+
+pub fn Budget.expired(b: Budget) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= b.at_ns }
+
+pub fn Budget.exhausted(b: Budget) -> bool needs { std.sys.Clock } { b.cancelled() || b.expired() }
+
+pub fn Budget.holders(b: Budget) -> u64 { std.sync.Shared.strong_count(b.token) }
+
+pub fn Budget.release(move b: Budget) { std.sync.Shared.release_atomic(move b.token) }

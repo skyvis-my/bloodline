@@ -1,0 +1,183 @@
+namespace bloodline
+
+
+@derive(Copy, Eq)
+priv enum AccessNode { Root, Node, Level, Unlisted }
+
+@derive(Copy, Eq)
+priv enum AccessRank { View, Edit, Manage }
+
+priv struct AccessHold { node: str, rank: str }
+
+priv struct AccessActor {
+    tenant: u64,
+    holds: Vec<AccessHold>,
+    table: AccessLevels,
+}
+
+priv fn access_node_key(node: AccessNode) -> str {
+    match node {
+        .Root => "root",
+        .Node => "node",
+        .Level => "level",
+        .Unlisted => "",
+    }
+}
+
+priv fn access_rank_key(rank: AccessRank) -> str {
+    match rank {
+        .View => "view",
+        .Edit => "edit",
+        .Manage => "manage",
+    }
+}
+
+priv fn access_table() -> AccessLevels {
+    let table = AccessLevels.new()
+    table.add("export")
+    table.add("manage")
+    table.add("view")
+    table.add("edit")
+    table.imply("manage", "edit")
+    table.imply("edit", "view")
+    move table
+}
+
+priv fn access_allows(who: AccessActor, node: str, rank: str) -> bool {
+    if who.tenant != 1 { return false }
+    for hold in who.holds {
+        if hold.node == node && who.table.covers(hold.rank, rank) { return true }
+    }
+    false
+}
+
+priv fn access_policy() -> AccessPolicy<AccessActor, AccessNode, AccessRank> {
+    AccessPolicy<AccessActor, AccessNode, AccessRank> { node: access_node_key,
+        level: access_rank_key, allows: access_allows }
+}
+
+priv fn access_identify(req: http.Request) -> Result<AccessActor, Fault> {
+    let .Some(node) = req.header("x-grant-node") else { return .Err(.Denied) }
+    let .Some(rank) = req.header("x-grant-rank") else { return .Err(.Denied) }
+    let holds: Vec<AccessHold> = [AccessHold { node, rank }]
+    .Ok(AccessActor { tenant: 1, holds: move holds, table: access_table() })
+}
+
+priv fn access_read(req: http.Request, who: AccessActor) -> Result<http.Response, Fault> {
+    let id = number(req, "id")?
+    .Ok(http.Response.ok("${who.tenant}/$id/${who.holds.len()}"))
+}
+
+priv fn access_write(req: http.Request, who: AccessActor) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("written ${who.holds[0].rank}"))
+}
+
+priv fn access_refuse(req: http.Request, who: AccessActor) -> Result<(), Fault> { .Err(.Invalid) }
+
+priv fn access_routes() -> Feature<AccessActor> {
+    let sales = access_policy()
+    let body = Contract { input: .Some(Shape.new().text("label", 1, 20)) }
+    guard("/api/deals", access_identify)
+        .get("/{id}").permit(sales.need(.Node, .View)).after(access_mark).handle(access_read)
+        .get("/tiers/{id}").permit(sales.need(.Level, .Manage)).handle(access_read)
+        .get("/gate/{id}").permit(sales.need(.Node, .Edit)).require(access_refuse).handle(access_read)
+        .get("/unlisted/{id}").permit(sales.need(.Unlisted, .View)).handle(access_read)
+        .post("/{id}").permit(sales.need(.Node, .Edit)).contract(move body).handle(access_write)
+        .alias("/api", "/v1")
+}
+
+priv fn access_mark(mut res: http.Response) { header(mut res, "X-Permit", "seen") }
+
+priv fn access_get(path: str, node: str, rank: str) -> http.TestReq {
+    http.TestReq.get(path).header("x-grant-node", node).header("x-grant-rank", rank)
+}
+
+priv fn access_post(path: str, node: str, rank: str, json: str) -> http.TestReq {
+    http.TestReq.post(path).header("x-grant-node", node).header("x-grant-rank", rank).body_json(json)
+}
+
+priv layer AccessSite(move site: Locked<AccessActor>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+test "a route permit decides from the typed context before any payload work" {
+    let site = locked(access_routes())
+    assert site.inventory().contains("route_checks=1 route_hooks=0")
+    provide { Unconfigured, AccessSite(move site) } {
+        let read = http.call_req(access_get("/api/deals/7", "node", "view"))
+        assert read.status == 200
+        assert read.body_text()? == "1/7/1"
+        assert read.header("Cache-Control") == .Some("no-store")
+        assert http.call_req(access_get("/api/deals/7", "node", "manage")).status == 200
+        assert http.call_req(access_get("/api/deals/7", "node", "edit")).status == 200
+        assert http.call_req(access_get("/api/deals/7", "level", "manage")).status == 403
+        assert http.call_req(access_get("/api/deals/tiers/7", "level", "export")).status == 403
+        assert http.call_req(access_get("/api/deals/tiers/7", "level", "wizard")).status == 403
+        assert http.call_req(access_get("/api/deals/tiers/7", "level", "manage")).status == 200
+        assert http.call_req(http.TestReq.get("/api/deals/7")).status == 403
+    }
+}
+
+test "denied routes answer from the permit ahead of captures, checks and bodies" {
+    provide { Unconfigured, AccessSite(locked(access_routes())) } {
+        let denied = http.call_req(access_get("/api/deals/bad", "level", "manage"))
+        assert denied.status == 403
+        assert denied.body_text()? == r#"{"error":"denied"}"#
+        assert denied.header("X-Permit") == .Some("seen")
+        assert denied.header("X-Content-Type-Options") == .Some("nosniff")
+        assert http.call_req(access_get("/api/deals/bad", "node", "view")).status == 422
+        assert http.call_req(access_get("/api/deals/gate/7", "node", "view")).status == 403
+        assert http.call_req(access_get("/api/deals/gate/7", "node", "manage")).status == 422
+        for body in ["{", r#"{"label":""}"#, "{}", "[]"] {
+            let refused = http.call_req(access_post("/api/deals/7", "node", "view", body))
+            assert refused.status == 403
+            assert refused.body_text()? == r#"{"error":"denied"}"#
+        }
+        assert http.call_req(access_post("/api/deals/7", "node", "edit", "{")).status == 422
+        let written = http.call_req(access_post("/api/deals/7", "node", "manage", r#"{"label":"One"}"#))
+        assert written.status == 200
+        assert written.body_text()? == "written manage"
+    }
+}
+
+test "an alias copies the permit and cannot be walked around" {
+    provide { Unconfigured, AccessSite(locked(access_routes())) } {
+        for path in ["/api/deals/7", "/v1/deals/7"] {
+            assert http.call_req(access_get(path, "node", "view")).status == 200
+            assert http.call_req(access_get(path, "node", "export")).status == 403
+            assert http.call_req(access_get(path, "level", "manage")).status == 403
+            assert http.call_req(access_get(path, "node", "edit")).status == 200
+            assert http.call_req(http.TestReq.post(path).body_json(r#"{"label":"One"}"#)).status == 403
+            assert http.call_req(access_post(path, "node", "view", r#"{"label":"One"}"#)).status == 403
+            assert http.call_req(access_post(path, "node", "edit", r#"{"label":"One"}"#)).status == 200
+            assert http.call_req(access_post(path, "node", "view", "{")).status == 403
+            assert http.call_req(access_post(path, "node", "edit", "{")).status == 422
+        }
+        for tiers in ["/api/deals/tiers/7", "/v1/deals/tiers/7"] {
+            assert http.call_req(access_get(tiers, "level", "manage")).status == 200
+            assert http.call_req(access_get(tiers, "node", "manage")).status == 403
+            assert http.call_req(access_get(tiers, "level", "view")).status == 403
+        }
+    }
+}
+
+test "an unbound catalog key denies even a granted caller" {
+    provide { Unconfigured, AccessSite(locked(access_routes())) } {
+        for path in ["/api/deals/unlisted/7", "/v1/deals/unlisted/7"] {
+            assert http.call_req(access_get(path, "node", "manage")).status == 403
+            assert http.call_req(access_get(path, "level", "manage")).status == 403
+            assert http.call_req(http.TestReq.get(path)).status == 403
+        }
+    }
+}
+
+test "feature permission remains mandatory on a simple route with a weaker requirement" {
+    let policy = access_policy()
+    let routes = guard("/desk", access_identify).permit(policy.need(.Node, .Edit))
+        .get("/{id}").permit(policy.need(.Node, .View)).handle(access_read)
+    provide { Unconfigured, AccessSite(locked(move routes)) } {
+        assert http.call_req(access_get("/desk/7", "node", "view")).status == 403
+        assert http.call_req(access_get("/desk/7", "node", "edit")).status == 200
+    }
+}

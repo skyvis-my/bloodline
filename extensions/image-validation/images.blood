@@ -1,0 +1,205 @@
+namespace bloodline
+
+pub fn check_image(data: [u8], media_type: str, max_pixels: u64) -> Result<(), Fault> {
+    match image_kind(media_type) {
+        .Png => check_png(data, max_pixels),
+        .Jpeg => check_jpeg(data, max_pixels),
+        .Other => .Err(.Invalid),
+    }
+}
+
+@derive(Copy)
+priv enum Kind { Png, Jpeg, Other }
+
+priv fn image_kind(media_type: str) -> Kind {
+    let end = media_type.find(";") ?? media_type.len()
+    let bare = media_type[0..end].trim()
+    if bare.eq_ignore_ascii_case("image/png") { return .Png }
+    if bare.eq_ignore_ascii_case("image/jpeg") { return .Jpeg }
+    .Other
+}
+
+priv fn be_u16(d: [u8]) -> u64 { (d[0].to_u64() << 8) | d[1].to_u64() }
+
+priv fn be_u32(d: [u8]) -> u64 {
+    (d[0].to_u64() << 24) | (d[1].to_u64() << 16) | (d[2].to_u64() << 8) | d[3].to_u64()
+}
+
+priv const PNG_SIG: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+priv const PNG_MAX_CHUNK: u64 = 0x7fff_ffff
+
+priv fn png_tag(name: [u8], tag: [u8; 4]) -> bool { name.eq(tag) }
+
+priv fn png_name_ok(name: [u8]) -> bool {
+    for i in 0..4 {
+        let b = name[i]
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) { return false }
+    }
+    true
+}
+
+priv fn png_ihdr_ok(body: [u8]) -> bool {
+    if body[10] != 0 || body[11] != 0 || body[12] > 1 { return false }
+    let depth = body[8]
+    match body[9] {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        2 => depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        4 => depth == 8 || depth == 16,
+        6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+}
+
+priv fn check_png(data: [u8], max_pixels: u64) -> Result<(), Fault> {
+    if data.len() < 8 { return .Err(.Invalid) }
+    if !data[..8].eq(PNG_SIG) { return .Err(.Invalid) }
+    let pos: u64 = 8
+    let seen_header = false
+    let seen_palette = false
+    let seen_scan = false
+    let palette_required = false
+    while pos < data.len() {
+        if data.len() - pos < 12 { return .Err(.Invalid) }
+        let length = be_u32(data[pos..pos + 4])
+        if length > PNG_MAX_CHUNK { return .Err(.Invalid) }
+        let name = data[pos + 4..pos + 8]
+        if !png_name_ok(name) { return .Err(.Invalid) }
+        if !seen_header && !png_tag(name, b"IHDR") { return .Err(.Invalid) }
+        let body = pos + 8
+        let crc_at = body + length
+        if crc_at + 4 > data.len() { return .Err(.Invalid) }
+        let stored = be_u32(data[crc_at..crc_at + 4])
+        if std.hash.crc32(data[pos + 4..crc_at]).to_u64() != stored { return .Err(.Invalid) }
+        pos = crc_at + 4
+        if png_tag(name, b"IHDR") {
+            if seen_header || length != 13 || !png_ihdr_ok(data[body..crc_at]) {
+                return .Err(.Invalid)
+            }
+            let width = be_u32(data[body..body + 4])
+            let height = be_u32(data[body + 4..body + 8])
+            if width == 0 || height == 0 { return .Err(.Invalid) }
+            if width * height > max_pixels { return .Err(.TooLarge) }
+            palette_required = data[body + 9] == 3
+            seen_header = true
+        } else if png_tag(name, b"PLTE") {
+            if seen_palette || seen_scan || length < 3 || length % 3 != 0 || length > 768 {
+                return .Err(.Invalid)
+            }
+            seen_palette = true
+        } else if png_tag(name, b"IDAT") {
+            seen_scan = true
+        } else if png_tag(name, b"IEND") {
+            if length != 0 || pos != data.len() || !seen_scan { return .Err(.Invalid) }
+            if palette_required && !seen_palette { return .Err(.Invalid) }
+            return .Ok(())
+        }
+    }
+    .Err(.Invalid)
+}
+
+priv fn jpeg_sof_ok(body: [u8], marker: u8) -> bool {
+    if body.len() < 6 { return false }
+    let precision = body[0]
+    if precision != 8 && precision != 12 { return false }
+    if marker == 0xc0 && precision != 8 { return false }
+    let n = body[5].to_u64()
+    if n < 1 || n > 4 || body.len() != 6 + 3 * n { return false }
+    for i in 0..n {
+        if (body[8 + i * 3] & 0x0f) > 3 { return false }
+    }
+    true
+}
+
+priv fn jpeg_dht_ok(body: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < body.len() {
+        if body.len() - pos < 17 { return false }
+        if (body[pos] >> 4) > 1 || (body[pos] & 0x0f) > 3 { return false }
+        let total: u64 = 0
+        for i in 1..17 { total += body[pos + i].to_u64() }
+        pos += 17
+        if total > body.len() - pos { return false }
+        pos += total
+    }
+    pos > 0
+}
+
+priv fn jpeg_dqt_ok(body: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < body.len() {
+        let precision = body[pos] >> 4
+        if precision > 1 || (body[pos] & 0x0f) > 3 { return false }
+        pos += if precision == 0 { 65 } else { 129 }
+        if pos > body.len() { return false }
+    }
+    pos > 0
+}
+
+priv fn check_jpeg(data: [u8], max_pixels: u64) -> Result<(), Fault> {
+    if data.len() < 4 { return .Err(.Invalid) }
+    if data[0] != 0xff || data[1] != 0xd8 { return .Err(.Invalid) }
+    let pos: u64 = 2
+    let width: u64 = 0
+    let height: u64 = 0
+    let components: u64 = 0
+    let scans: u64 = 0
+    while pos < data.len() {
+        if data[pos] != 0xff { return .Err(.Invalid) }
+        while pos < data.len() && data[pos] == 0xff { pos += 1 }
+        if pos >= data.len() { return .Err(.Invalid) }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0xd9 {
+            if scans == 0 || width == 0 || pos != data.len() { return .Err(.Invalid) }
+            return .Ok(())
+        }
+        if marker == 0 || marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd7) {
+            return .Err(.Invalid)
+        }
+        if marker == 0x01 { continue }
+        if data.len() - pos < 2 { return .Err(.Invalid) }
+        let length = be_u16(data[pos..pos + 2])
+        if length < 2 { return .Err(.Invalid) }
+        let body = pos + 2
+        let end = body + length - 2
+        if end > data.len() { return .Err(.Invalid) }
+        pos = end
+        let payload = length - 2
+        if marker == 0xda {
+            if payload < 6 || (payload - 4) % 2 != 0 || (payload - 4) / 2 != components {
+                return .Err(.Invalid)
+            }
+            let first = data[end - 3]
+            let last = data[end - 2]
+            if first > 63 || last > 63 || first > last { return .Err(.Invalid) }
+            scans += 1
+            while pos < data.len() {
+                if data[pos] != 0xff { pos += 1; continue }
+                if pos + 1 >= data.len() { return .Err(.Invalid) }
+                let next = data[pos + 1]
+                if next == 0xff { pos += 1; continue }
+                if next == 0 || (next >= 0xd0 && next <= 0xd7) { pos += 2; continue }
+                break
+            }
+            if pos >= data.len() { return .Err(.Invalid) }
+        } else if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8
+            && marker != 0xcc {
+            if width != 0 || scans != 0 || !jpeg_sof_ok(data[body..end], marker) {
+                return .Err(.Invalid)
+            }
+            height = be_u16(data[body + 1..body + 3])
+            width = be_u16(data[body + 3..body + 5])
+            components = data[body + 5].to_u64()
+            if width == 0 || height == 0 { return .Err(.Invalid) }
+            if width * height > max_pixels { return .Err(.TooLarge) }
+        } else if marker == 0xc4 {
+            if !jpeg_dht_ok(data[body..end]) { return .Err(.Invalid) }
+        } else if marker == 0xdb {
+            if !jpeg_dqt_ok(data[body..end]) { return .Err(.Invalid) }
+        } else if marker == 0xdd && length != 4 {
+            return .Err(.Invalid)
+        }
+    }
+    .Err(.Invalid)
+}

@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-# A stable path reuses Blood's incremental store. Always regenerate files.
-# A concurrent checkout verification must never share a scratch directory.
 mkdir -p bin
 root=$PWD
 export BLOODLINE_ROOT="$root"
@@ -12,7 +10,6 @@ trap 'rm -rf "$tmp"' EXIT
 blood pkg fetch
 export BLOOD_TEST_COHORT=1
 
-# Each lane owns a separate workspace and compiler store. Keep root commands serial.
 root_checks() {
     blood test
     blood check
@@ -25,15 +22,18 @@ root_checks() {
     "$tmp/contract" >"$tmp/sample.json"
     blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
     blood build sample.managed.main --dev -o "$tmp/managed"
-    blood run tests/managed.blood -- "$tmp/managed"
-    blood run tests/graceful.blood -- "$tmp/managed"
+    blood run tests/runtime/managed.blood -- "$tmp/managed"
+    blood run tests/runtime/graceful.blood -- "$tmp/managed"
     blood build sample.business.main --dev -o "$tmp/business"
     (cd tests/integration && blood run integration.business.main -- "$tmp/business")
     blood build sample.buffered.main --dev -o "$tmp/buffered"
-    blood run tests/buffered.blood -- "$tmp/buffered"
+    blood run tests/runtime/buffered.blood -- "$tmp/buffered"
     blood build sample.files.main --dev -o "$tmp/files"
     blood build sample.stream_files.main --dev -o "$tmp/stream-files"
-    blood build sample.store_files.main --dev -o "$tmp/store-files"
+    ./bloodline-cli new "$tmp/file-storage" --template minimal --with file-storage
+    cp extensions/file-storage/example/main.in "$tmp/file-storage/api/worker.blood"
+    output="$tmp/store-files"
+    (cd "$tmp/file-storage" && blood build api.worker.main --dev -o "$output")
     (cd tests/integration && blood run integration.files.main -- "$tmp/files" "$tmp/stream-files")
     (cd tests/integration && blood run integration.store.main -- "$tmp/store-files")
     blood build sample.concurrent.main --dev -o "$tmp/concurrent"
@@ -42,10 +42,11 @@ root_checks() {
 
 negative() {
     mkdir "$tmp/negative"
-    cp -R bloodline sample plain workspace.blood package.lock "$tmp/negative/"
-    (cd "$tmp/negative" && "$root/bloodline-cli" addons enable sensitive)
+    mkdir "$tmp/negative/examples"
+    cp -R examples/sample examples/plain "$tmp/negative/examples/"
+    cp -R bloodline workspace.blood package.lock "$tmp/negative/"
     for fixture in access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display; do
-        cp "tests/$fixture.blood.invalid" "$tmp/negative/sample/negative.blood"
+        cp "tests/invalid/$fixture.blood.invalid" "$tmp/negative/examples/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
             echo "Expected $fixture to fail compilation" >&2
             exit 1
@@ -65,10 +66,9 @@ negative() {
 }
 
 starter() {
-    blood run skills/bloodline/scripts/new.blood -- "$tmp/starter"
+    blood run tools/skills/bloodline/scripts/new.blood -- "$tmp/starter"
     cd "$tmp/starter"
     blood pkg fetch
-    # root_checks runs the shared library suite. Exercise only the generated API here.
     blood test api
     blood check
     blood lint
@@ -78,29 +78,28 @@ starter() {
     blood build api.main --release -o "$tmp/starter-server"
 }
 
-addons() { blood run tests/addons_test.blood; }
+extensions() { blood run tests/cli/extensions_test.blood; }
 
 contract() {
-    blood run bench/dx/features/contracts.blood -- --report security/peers >"$tmp/report.md"
-    diff -u security/peers/report.md "$tmp/report.md"
-    # Each fixture changes one independent invariant in an otherwise complete report.
+    blood run bench/dx/features/contracts.blood -- --report tests/security/peers >"$tmp/report.md"
+    diff -u tests/security/peers/report.md "$tmp/report.md"
     reject_report() {
         if blood run bench/dx/features/contracts.blood -- --report "$tmp" >/dev/null; then
             echo "Report accepted $1" >&2
             exit 1
         fi
     }
-    sed '1s/"status":200/"status":500/' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    sed '1s/"status":200/"status":500/' tests/security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
     reject_report "a stale verdict"
-    sed '1p;2d' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    sed '1p;2d' tests/security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
     reject_report "a duplicate replacing a missing observation"
-    sed '/"name":"bloodline","case":"wrong media"/s/"required":true/"required":false/' security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
+    sed '/"name":"bloodline","case":"wrong media"/s/"required":true/"required":false/' tests/security/peers/contracts.jsonl >"$tmp/contracts.jsonl"
     reject_report "a peer policy exemption on Bloodline"
     sh bench/dx/features/run.sh "$tmp/check" --bloodline-only
 }
 
 pids=""
-for lane in starter root_checks negative contract addons; do
+for lane in starter root_checks negative contract extensions; do
     (set -e; "$lane") >"$tmp/$lane.log" 2>&1 &
     pids="$pids $!"
 done
@@ -108,7 +107,7 @@ status=0
 for pid in $pids; do
     wait "$pid" || status=1
 done
-for lane in starter root_checks negative contract addons; do
+for lane in starter root_checks negative contract extensions; do
     echo "--- $lane"
     cat "$tmp/$lane.log"
 done

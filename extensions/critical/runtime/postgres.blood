@@ -1,0 +1,230 @@
+namespace critical
+
+pub struct Intent {
+    pub tenant: str
+    pub subject: str
+    pub operation: str
+    pub resource: str
+    pub key: str
+    pub expected: i64
+    pub semantic: str
+}
+
+priv fn reserve(mut db: pg.Conn, cmd: Intent, probe: bool) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    let args = [pg.Param.text(cmd.tenant), pg.Param.text(cmd.subject), pg.Param.text(cmd.operation),
+                pg.Param.text(cmd.key), pg.Param.text(cmd.resource), pg.Param.text("${cmd.expected}"),
+                pg.Param.text(cmd.semantic)]
+    if !probe {
+        let claim = db.query("""
+            WITH payload AS MATERIALIZED (SELECT critical.fingerprint($7,1) AS digest),
+            claimed AS (
+                INSERT INTO critical.commands(tenant,subject,operation,request_key,resource,expected,semantic,semantic_version)
+                SELECT $1,$2,$3,$4,$5,$6::bigint,digest,1 FROM payload WHERE digest IS NOT NULL
+                ON CONFLICT (tenant,subject,operation,request_key) DO NOTHING RETURNING 1
+            )
+            SELECT CASE WHEN digest IS NULL THEN 'invalid'
+                        WHEN EXISTS (SELECT FROM claimed) THEN 'applied' ELSE 'existing' END FROM payload
+            """,args,0,.None)?
+        let state = column(claim,0) ?? return .Unavailable
+        if state == "invalid" { fail .InvalidIntent }
+        if state == "applied" { return .Applied }
+    }
+    if probe && !cmd.semantic.is_empty() {
+        let valid = db.query("SELECT 1 WHERE critical.fingerprint($1,1) IS NOT NULL",
+            [pg.Param.text(cmd.semantic)],0,.None)?
+        if valid.rows.is_empty() { fail .InvalidIntent }
+    }
+    let result = db.query("""
+        SELECT resource,expected::text,(semantic=critical.fingerprint($5,semantic_version))::text
+        FROM critical.command_history WHERE tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4
+        """,[pg.Param.text(cmd.tenant),pg.Param.text(cmd.subject),pg.Param.text(cmd.operation),
+              pg.Param.text(cmd.key),pg.Param.text(cmd.semantic)],0,.None)?
+    if result.rows.is_empty() { return .Unknown }
+    let resource = column(result,0) ?? return .Unknown
+    let revision = column(result,1) ?? return .Unknown
+    if probe && cmd.semantic.is_empty() { return reconcile(cmd,resource,revision,.Omitted,true) }
+    let same = column(result,2) ?? return .Unknown
+    let payload: PayloadMatch = match same {
+        "true" => .Equal, "false" => .Different, _ => .Unreadable,
+    }
+    reconcile(cmd,resource,revision,payload,probe)
+}
+
+priv fn record(mut db: pg.Conn, tenant: str, subject: str, operation: str, resource: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let stmt = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("critical"), name: "journal" },
+        cols: ["tenant","subject","operation","resource"],
+        rows: [[.Text(tenant.clone()),.Text(subject.clone()),.Text(operation.clone()),.Text(resource.clone())]]
+    }) ?? return false
+    let written = db.exec(stmt.sql,stmt.params,0,.None)?
+    written == 1
+}
+
+@derive(Copy)
+priv enum Decode { Missing }
+
+priv fn column(result: pg.QueryResult, index: u64) -> str fails { Decode } {
+    if result.rows.len() != 1 || index >= result.rows[0].len() { fail .Missing }
+    let bytes = result.rows[0][index] ?? fail .Missing
+    std.text.from_utf8(bytes) ?? fail .Missing
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Read, Write, Probe, Refresh }
+
+@derive(Copy)
+pub enum InputError { InvalidIntent }
+
+pub fn begin(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    begin_with_budget(mut db,cmd,mode,5000)?
+}
+
+pub fn begin_with_budget(mut db: pg.Conn, cmd: Intent, mode: Mode, remaining_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    if db.tx_status() != .Idle { return .Internal }
+    if remaining_ms == 0 { return .Unavailable }
+    let empty: Vec<pg.Param> = []
+    if !identity_shape_ok(cmd.tenant,96) || !identity_shape_ok(cmd.subject,150) { return .Denied }
+    if cmd.operation.is_empty() || cmd.resource.is_empty() || cmd.expected < 0 { fail .InvalidIntent }
+    let budget = if remaining_ms > 5000 { 5000u64 } else { remaining_ms }
+    let lock_ms = if budget > 2000 { 2000u64 } else { budget }
+    if !bf_pg_tx.begin(mut db,mode == .Read || mode == .Probe,lock_ms,budget)? { return .Internal }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    if mode == .Write && cmd.key.is_empty() && !cmd.semantic.is_empty() {
+        let checked = db.query("SELECT 1 WHERE critical.fingerprint($1,1) IS NOT NULL",
+            [pg.Param.text(cmd.semantic)],0,.None)?
+        if checked.rows.is_empty() { fail .InvalidIntent }
+    }
+    if mode == .Read || mode == .Refresh || (mode == .Write && cmd.key.is_empty()) { return .Applied }
+    if !key_valid(cmd.key) { fail .InvalidIntent }
+    reserve(mut db,cmd,mode == .Probe)?
+}
+
+pub fn finish(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    if mode == .Write && cmd.key.is_empty() {
+        if !record(mut db,cmd.tenant,cmd.subject,cmd.operation,cmd.resource)? { return .Unavailable }
+    }
+    match bf_pg_tx.commit(mut db) {
+        .Committed => .Applied, .Unknown => .Unknown, .NotActive => .Internal
+    }
+}
+
+@derive(Copy)
+pub struct Policy {
+    pub mode: Mode
+    pub admin: bool
+    pub body: bool
+    pub query: bool
+    pub key_required: bool
+}
+
+pub fn policy(mode: Mode, admin: bool, body: bool = false, query: bool = false, keyed: bool = false) -> Policy {
+    Policy { mode, admin, body, query, key_required: mode == .Probe || (mode == .Write && keyed) }
+}
+
+pub struct StatusChange {
+    pub schema: str
+    pub name: str
+    pub tenant: str
+    pub id: str
+    pub previous: str
+    pub next: str
+}
+
+pub fn status_change(change: StatusChange) -> bf_mutations.Update {
+    bf_mutations.Update {
+        table: bf_mutations.Table { name: change.name.clone(), schema: .Some(change.schema.clone()), columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "status", kind: .Text },
+            bf_mutations.Column { name: "version", kind: .Int }
+        ] },
+        sets: [bf_mutations.Assignment.set("status",.Text(change.next.clone()))],
+        filters: [
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(change.tenant.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"id",.Text(change.id.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"status",.Text(change.previous.clone()))
+        ]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Transition { Applied, Missing, Conflict, Stale, Internal }
+
+pub fn transition(mut db: pg.Conn, change: StatusChange, expected: i64) -> Transition
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let action = status_change(change)
+    let result = bf_pg_tx.versioned(mut db,move action,expected)?
+    if result == .Applied { return .Applied }
+    if result != .Stale { return .Internal }
+    let check = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<i64>("version")))
+        .from_table("${change.schema}.${change.name}")
+        .r#where(bf_select.compare(bf_select.column<str>("tenant"),.Eq,.Text(change.tenant.clone())))
+        .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(change.id.clone())))) ?? return .Internal
+    let found = db.query(check.sql,check.params,0,.None)?
+    if found.rows.is_empty() { return .Missing }
+    if found.rows.len() != 1 { return .Internal }
+    let version = column(found,0) ?? return .Internal
+    if version == "$expected" { .Conflict } else { .Stale }
+}
+
+pub fn page_number(text: str, cap: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 7 { return .None }
+    let total: u64 = 0
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' { return .None }
+        total = total * 10 + (b - '0').to_u64()
+    }
+    if total > cap { return .None }
+    .Some(total)
+}
+
+pub fn tenant_filter(tenant: str, filters: Vec<bf_select.Fragment>) -> Option<bf_select.Fragment> {
+    if tenant.trim().is_empty() { return .None }
+    let parts: Vec<bf_select.Fragment> = [
+        bf_select.compare(bf_select.column<str>("tenant"), .Eq, .Text(tenant.clone()))]
+    for predicate in filters { parts.push(predicate.clone()) }
+    .Some(bf_select.all_of(parts))
+}
+
+pub fn field_selection(raw: str, allowed: Vec<str>) -> bool {
+    if raw.is_empty() || raw.len() > 1024 || raw.starts_with(",") || raw.ends_with(",") { return false }
+    let seen: Vec<str> = []
+    for path in raw.split(",") {
+        if path.is_empty() || !allowed.contains(path) || seen.contains(path) { return false }
+        seen.push(path.clone())
+    }
+    !seen.is_empty()
+}
+
+pub fn scoped_documents(view: str, tenant: str, predicates: Vec<bf_select.Fragment>) -> Option<bf_pg_tx.Bound> {
+    let scope = tenant_filter(tenant,predicates) ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<str>("document")))
+        .from_table(view).r#where(scope))
+}
+
+pub fn array_parameter(name: str, field: str, limit: u64) -> bool {
+    if field.is_empty() || limit==0 { return false }
+    if name==field || name=="$field[]" { return true }
+    if !name.starts_with("$field[") || !name.ends_with("]") { return false }
+    let start = field.len()+1
+    let stop = name.len()-1
+    if start>=stop { return false }
+    page_number(name[start..stop].clone(),limit-1).is_some()
+}
+
+pub fn extra_fields(raw: str, allowed: Vec<str>) -> Option<Vec<str>> {
+    if raw.len() > 1024 || (!raw.starts_with("+") && !raw.starts_with(" ")) { return .None }
+    let selected: Vec<str> = []
+    for path in raw[1..raw.len()].clone().split(",") {
+        if path.is_empty() || path.contains("+") || path.contains(" ") { return .None }
+        if allowed.contains(path) && !selected.contains(path) { selected.push(path.clone()) }
+    }
+    .Some(selected)
+}

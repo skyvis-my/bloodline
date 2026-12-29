@@ -1,0 +1,429 @@
+namespace bloodline
+
+
+pub const STORED_COOKIE: str = "bsid"
+
+priv const SIGNED_ACTOR_COOKIE: str = "sid"
+
+priv const HANDLE_BYTES: u64 = 32
+
+priv const BROWSER_SUBJECT_BYTES: u64 = 128
+
+priv const MEMORY_ROWS: u64 = 1_024
+
+pub fn CookiePolicy.stored(move origin: str) -> CookiePolicy {
+    let made = CookiePolicy.default()
+    made.cookie_name = STORED_COOKIE
+    made.origin = move origin
+    move made
+}
+
+@derive(Eq)
+pub struct StoredSession {
+    pub subject: str,
+    pub expires_at: u64,
+    pub csrf: str,
+    pub revoked: bool,
+}
+
+pub service StoredSessions {
+    fn save(digest: str, record: StoredSession) -> Result<(), Fault>
+    fn find(digest: str) -> Result<Option<StoredSession>, Fault>
+    fn revoke(digest: str) -> Result<(), Fault>
+}
+
+pub fn handle_digest(handle: str) -> str {
+    let raw: [u8] = handle
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+@derive(Eq, Show, Copy)
+pub enum BrowserFault {
+    Absent,
+    Invalid,
+    Expired,
+    Unknown,
+    Revoked,
+    Mismatch,
+    Origin,
+    Token,
+    Storage,
+    Subject,
+    Unconfigured,
+    Entropy,
+}
+
+pub fn BrowserFault.status(fault: BrowserFault) -> u16 {
+    match fault {
+        .Absent => 401,
+        .Invalid => 401,
+        .Expired => 401,
+        .Unknown => 401,
+        .Revoked => 401,
+        .Mismatch => 401,
+        .Origin => 403,
+        .Token => 403,
+        .Storage => 503,
+        .Subject => 500,
+        .Unconfigured => 500,
+        .Entropy => 500,
+    }
+}
+
+pub fn BrowserFault.code(fault: BrowserFault) -> str {
+    match fault {
+        .Absent => "absent",
+        .Invalid | .Unknown | .Revoked | .Mismatch => "invalid",
+        .Expired => "expired",
+        .Origin => "origin",
+        .Token => "token",
+        .Storage => "storage",
+        .Subject => "subject",
+        .Unconfigured => "unconfigured",
+        .Entropy => "entropy",
+    }
+}
+
+pub fn BrowserFault.outcome(fault: BrowserFault) -> str {
+    match fault {
+        .Absent => "absent",
+        .Invalid => "invalid",
+        .Expired => "expired",
+        .Unknown => "unknown",
+        .Revoked => "revoked",
+        .Mismatch => "mismatch",
+        .Origin => "origin",
+        .Token => "token",
+        .Storage => "storage",
+        .Subject => "subject",
+        .Unconfigured => "unconfigured",
+        .Entropy => "entropy",
+    }
+}
+
+pub fn BrowserFault.to_fault(fault: BrowserFault) -> Fault {
+    match fault {
+        .Absent => .Denied,
+        .Invalid | .Expired | .Unknown | .Revoked | .Mismatch | .Origin | .Token => .Invalid,
+        .Storage | .Subject | .Unconfigured | .Entropy => .Internal,
+    }
+}
+
+@derive(std.Json)
+priv struct StoredBody { subject: str, expires_at: u64, csrf: str }
+
+@derive(std.Json)
+priv struct BrowserBody { error: str }
+
+pub fn BrowserFault.reply(fault: BrowserFault) -> http.Response {
+    let reply = http.Response.json(fault.status(), BrowserBody { error: fault.code() })
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    move reply
+}
+
+pub struct Browser {
+    priv sessions: Sessions,
+    priv origin: str,
+}
+
+pub fn Browser.new(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<Browser, SessionFault> {
+    if policy.cookie_name == SIGNED_ACTOR_COOKIE { return .Err(.Unconfigured) }
+    let origin = policy.origin.clone()
+    let made = Sessions.new(move secret, move policy)?
+    .Ok(Browser { sessions: made, origin })
+}
+
+pub fn Browser.for_production(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<Browser, SessionFault> {
+    if !policy.host_prefix || !policy.secure || !policy.http_only { return .Err(.Unconfigured) }
+    if policy.same_site == http.SameSite.None { return .Err(.Unconfigured) }
+    if policy.origin.is_empty() { return .Err(.Unconfigured) }
+    Browser.new(move secret, move policy)
+}
+
+pub fn Browser.cookie_name(b: Browser) -> str { b.sessions.cookie_name() }
+
+pub fn Browser.cookie_value(b: Browser, session: Session) -> Result<str, BrowserFault> {
+    match b.sessions.encode(session) {
+        .Ok(value) => .Ok(value),
+        .Err(fault) => .Err(browser_from_cookie(fault)),
+    }
+}
+
+pub fn Browser.csrf_header(b: Browser) -> str { b.sessions.policy.csrf_header.clone() }
+
+pub fn Browser.now(b: Browser) -> u64 needs { std.sys.Clock } { b.sessions.now_secs() }
+
+pub fn Browser.enforce_origin(b: Browser, req: http.Request) -> Result<(), BrowserFault> {
+    if !is_unsafe(req.method()) { return .Ok(()) }
+    if b.origin.is_empty() { return .Err(.Unconfigured) }
+    let .Some(origin) = unique_header(req, "Origin") else { return .Err(.Origin) }
+    if origin != b.origin { return .Err(.Origin) }
+    .Ok(())
+}
+
+@derive(Eq)
+pub struct Issued {
+    pub subject: str,
+    pub session: Session,
+    pub digest: str,
+}
+
+pub fn Browser.open(b: Browser, move subject: str, now: u64) -> Result<Issued, BrowserFault>
+    needs { std.sys.Random, StoredSessions } {
+    if !browser_subject_ok(subject) { return .Err(.Subject) }
+    let handle = browser_draw()?
+    let digest = handle_digest(handle)
+    let actor = Actor.Opaque { id: handle }
+    let session = match b.sessions.issue_at(actor, now) {
+        .Ok(made) => made,
+        .Err(fault) => return .Err(browser_from_cookie(fault)),
+    }
+    let record = StoredSession {
+        subject: subject.clone(),
+        expires_at: session.expires_at,
+        csrf: session.csrf.clone(),
+        revoked: false,
+    }
+    if StoredSessions.save(digest, record).is_err() { return .Err(.Storage) }
+    .Ok(Issued { subject, session, digest })
+}
+
+pub fn Browser.attach(b: Browser, mut res: http.Response, session: Session, now: u64) -> Result<(), BrowserFault> {
+    match b.sessions.attach(mut res, session, now) {
+        .Ok(_) => .Ok(()),
+        .Err(fault) => .Err(browser_from_cookie(fault)),
+    }
+}
+
+pub fn Browser.detach(b: Browser, mut res: http.Response) -> Result<(), BrowserFault> {
+    match b.sessions.detach(mut res) {
+        .Ok(_) => .Ok(()),
+        .Err(fault) => .Err(browser_from_cookie(fault)),
+    }
+}
+
+pub fn Browser.sign_in(b: Browser, req: http.Request, move subject: str, now: u64) -> Result<http.Response, BrowserFault>
+    needs { std.sys.Random, StoredSessions } {
+    b.enforce_origin(req)?
+    let issued = b.open(move subject, now)?
+    let reply = http.Response.json(200, StoredBody {
+        subject: issued.subject.clone(),
+        expires_at: issued.session.expires_at,
+        csrf: issued.session.csrf.clone(),
+    })
+    b.attach(mut reply, issued.session, now)?
+    .Ok(move reply)
+}
+
+@derive(Eq)
+pub struct Login {
+    pub subject: str,
+    pub digest: str,
+    pub expires_at: u64,
+    pub csrf: str,
+}
+
+pub fn Login.reply(login: Login) -> http.Response {
+    let reply = http.Response.json(200, StoredBody {
+        subject: login.subject.clone(),
+        expires_at: login.expires_at,
+        csrf: login.csrf.clone(),
+    })
+    header(mut reply, "Cache-Control", "no-store")
+    header(mut reply, "X-Content-Type-Options", "nosniff")
+    move reply
+}
+
+pub fn Browser.sign_out(b: Browser, mut res: http.Response, digest: str) -> Result<(), BrowserFault>
+    needs { StoredSessions } {
+    if StoredSessions.revoke(digest).is_err() { return .Err(.Storage) }
+    b.detach(mut res)
+}
+
+pub fn Browser.read(b: Browser, req: http.Request, now: u64) -> Result<Login, BrowserFault>
+    needs { StoredSessions } {
+    let made = b.bind(req, now)?
+    .Ok(made.login)
+}
+
+pub fn Browser.check(b: Browser, req: http.Request, now: u64) -> Result<Login, BrowserFault>
+    needs { StoredSessions } {
+    let made = b.bind(req, now)?
+    match b.sessions.enforce_csrf(req, made.session) {
+        .Ok(_) => .Ok(made.login),
+        .Err(fault) => .Err(browser_from_cookie(fault)),
+    }
+}
+
+pub fn Browser.authorize(b: Browser, req: http.Request) -> Result<Login, BrowserFault>
+    needs { std.sys.Clock, StoredSessions } {
+    b.check(req, b.now())
+}
+
+priv struct BoundLogin { session: Session, login: Login }
+
+priv fn Browser.bind(b: Browser, req: http.Request, now: u64) -> Result<BoundLogin, BrowserFault>
+    needs { StoredSessions } {
+    let session = match b.sessions.read(req, now) {
+        .Ok(made) => made,
+        .Err(fault) => return .Err(browser_from_cookie(fault)),
+    }
+    let .Some(handle) = browser_actor_handle(session.actor) else { return .Err(.Invalid) }
+    let digest = handle_digest(handle)
+    let .Ok(found) = StoredSessions.find(digest) else { return .Err(.Storage) }
+    let .Some(record) = found else { return .Err(.Unknown) }
+    if record.revoked { return .Err(.Revoked) }
+    if record.expires_at <= now { return .Err(.Expired) }
+    if record.expires_at != session.expires_at || !std.crypto.ct_eq(record.csrf, session.csrf) {
+        return .Err(.Mismatch)
+    }
+    let login = Login {
+        subject: record.subject.clone(),
+        digest,
+        expires_at: record.expires_at,
+        csrf: record.csrf.clone(),
+    }
+    .Ok(BoundLogin { session, login })
+}
+
+pub struct SessionMemory {
+    priv capacity: u64,
+    priv shared: std.sync.Shared<std.sync.Mutex<SessionRows>>,
+}
+
+pub fn SessionMemory.new(capacity: u64 = MEMORY_ROWS) -> SessionMemory {
+    SessionMemory { capacity, shared: std.sync.Shared.new_mutex<SessionRows>(SessionRows {}) }
+}
+
+pub fn SessionMemory.tracked(s: SessionMemory) -> u64 {
+    std.sync.Shared.with_mutex(s.shared, { mut rows => rows.cells.len() })
+}
+
+pub fn SessionMemory.share(s: SessionMemory) -> SessionMemory {
+    SessionMemory { capacity: s.capacity, shared: s.shared.share() }
+}
+
+pub fn SessionMemory.release(move s: SessionMemory) {
+    std.sync.Shared.release_mutex(move s.shared)
+}
+
+pub layer MemorySessions(store: SessionMemory): StoredSessions {
+    fn save(digest: str, record: StoredSession) -> Result<(), Fault> {
+        std.sync.Shared.with_mutex(store.shared, { mut rows =>
+            browser_rows_save(mut rows, store.capacity, digest, record)
+        })
+    }
+
+    fn find(digest: str) -> Result<Option<StoredSession>, Fault> {
+        std.sync.Shared.with_mutex(store.shared, { rows => browser_rows_find(rows, digest) })
+    }
+
+    fn revoke(digest: str) -> Result<(), Fault> {
+        std.sync.Shared.with_mutex(store.shared, { mut rows => browser_rows_revoke(mut rows, digest) })
+    }
+}
+
+pub layer StoredUnavailable: StoredSessions {
+    fn save(_digest: str, _record: StoredSession) -> Result<(), Fault> { .Err(.Internal) }
+    fn find(_digest: str) -> Result<Option<StoredSession>, Fault> { .Err(.Internal) }
+    fn revoke(_digest: str) -> Result<(), Fault> { .Err(.Internal) }
+}
+
+priv struct SessionRows {
+    cells: std.Map<str, StoredSession> = std.Map.new<str, StoredSession>(),
+}
+
+priv fn browser_rows_save(mut rows: SessionRows, capacity: u64, digest: str, record: StoredSession)
+    -> Result<(), Fault> {
+    if rows.cells.get_view_str(digest).is_some() { return .Err(.Internal) }
+    if capacity == 0 || rows.cells.len() >= capacity { return .Err(.TooLarge) }
+    rows.cells.insert_str_view(digest, record.clone())
+    .Ok(())
+}
+
+priv fn browser_rows_find(rows: SessionRows, digest: str) -> Result<Option<StoredSession>, Fault> {
+    let .Some(held) = rows.cells.get_cloned_str(digest) else { return .Ok(.None) }
+    .Ok(.Some(held))
+}
+
+priv fn browser_rows_revoke(mut rows: SessionRows, digest: str) -> Result<(), Fault> {
+    let .Some(held) = rows.cells.get_cloned_str(digest) else { return .Ok(()) }
+    let tombstone = StoredSession {
+        subject: held.subject.clone(),
+        expires_at: held.expires_at,
+        csrf: held.csrf.clone(),
+        revoked: true,
+    }
+    rows.cells.insert_str_view(digest, move tombstone)
+    .Ok(())
+}
+
+pub struct BrowserGuard {
+    pub browser: Browser,
+    pub open: Vec<str>,
+}
+
+pub layer StoredGuarded(site: BrowserGuard): http.App needs { http.App, std.sys.Clock, StoredSessions } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let verdict: Result<(), BrowserFault> = if browser_open(site, req) {
+            site.browser.enforce_origin(req)
+        } else {
+            match site.browser.authorize(req) {
+                .Ok(_) => .Ok(()),
+                .Err(fault) => .Err(fault),
+            }
+        }
+        match verdict {
+            .Ok(_) => protect(http.App.handle(mut req), true),
+            .Err(fault) => fault.reply(),
+        }
+    }
+}
+
+priv fn browser_open(site: BrowserGuard, req: http.Request) -> bool {
+    let path = req.path()
+    for name in site.open {
+        if std.bytes.eq(path, name) { return true }
+    }
+    false
+}
+
+priv fn browser_actor_handle(actor: Actor) -> Option<str> {
+    match actor {
+        .Opaque { id } => .Some(id.clone()),
+        .Principal { .. } => .None,
+    }
+}
+
+priv fn browser_draw() -> Result<str, BrowserFault> needs { std.sys.Random } {
+    let draw = std.sys.Random.bytes(HANDLE_BYTES) ?? return .Err(.Entropy)
+    let text = std.enc.hex_str(draw)
+    if text.len() != HANDLE_BYTES * 2 || !std.enc.is_lower_hex(text) { return .Err(.Entropy) }
+    .Ok(text)
+}
+
+priv fn browser_subject_ok(subject: str) -> bool {
+    if subject.is_empty() || subject.len() > BROWSER_SUBJECT_BYTES { return false }
+    for i in 0..subject.len() {
+        let byte = subject.byte(i)
+        if byte <= ' ' || byte >= 127 { return false }
+    }
+    true
+}
+
+priv fn browser_from_cookie(fault: SessionFault) -> BrowserFault {
+    match fault {
+        .Unconfigured => .Unconfigured,
+        .Absent => .Absent,
+        .Tampered | .Malformed | .TooLong => .Invalid,
+        .Expired => .Expired,
+        .Entropy => .Entropy,
+        .Origin => .Origin,
+        .Token => .Token,
+    }
+}

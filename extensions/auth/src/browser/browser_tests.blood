@@ -1,0 +1,809 @@
+namespace bloodline
+
+
+priv fn browser_secret() -> Vec<u8> { std.bytes.of_str("browser-adapter-unit-secret-not-a-real-one") }
+
+priv fn browser_other_secret() -> Vec<u8> { std.bytes.of_str("a-second-browser-adapter-secret-untouched") }
+
+priv fn browser_pad(unit: str, times: u64) -> str {
+    let text = ""
+    for _ in 0..times { text.push(unit) }
+    move text
+}
+
+priv fn browser_origin() -> str { "https://app.example" }
+
+priv fn browser_adapter(move origin: str) -> Browser fails { SessionFault } {
+    Browser.new(browser_secret(), CookiePolicy.stored(move origin))?
+}
+
+priv fn browser_handle_of(session: Session) -> str {
+    match session.actor {
+        .Opaque { id } => id.clone(),
+        .Principal { .. } => "",
+    }
+}
+
+priv fn browser_jar(b: Browser, session: Session) -> str fails { BrowserFault } {
+    "${b.cookie_name()}=${b.cookie_value(session)?}"
+}
+
+priv fn browser_owned(text: str) -> str { "${text}" }
+
+priv fn browser_row(digest: str) -> Option<StoredSession> needs { StoredSessions } {
+    let found = StoredSessions.find(digest)
+    let .Ok(row) = found else { return .None }
+    let .Some(held) = row else { return .None }
+    .Some(held)
+}
+
+priv layer BrowserAt(secs: u64): std.sys.Clock {
+    fn now() -> u64 { secs * 1_000_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: secs.to_i64() * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer BrowserDrawn: std.sys.Random {
+    let step: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = std.sync.Shared.with_mutex(step, { mut k => { k += 1; k } })
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn browser_saved(store: SessionMemory, digest: str, record: StoredSession) -> Result<(), Fault> {
+    std.sync.Shared.with_mutex(store.shared, { mut rows =>
+        browser_rows_save(mut rows, store.capacity, digest, record)
+    })
+}
+
+priv fn browser_loaded(store: SessionMemory, digest: str) -> Result<Option<StoredSession>, Fault> {
+    std.sync.Shared.with_mutex(store.shared, { rows => browser_rows_find(rows, digest) })
+}
+
+priv layer LostSessions(store: SessionMemory): StoredSessions {
+    fn save(digest: str, record: StoredSession) -> Result<(), Fault> { browser_saved(store, digest, record) }
+    fn find(_digest: str) -> Result<Option<StoredSession>, Fault> { .Err(.Internal) }
+    fn revoke(_digest: str) -> Result<(), Fault> { .Err(.Internal) }
+}
+
+priv layer UnrevokableSessions(store: SessionMemory): StoredSessions {
+    fn save(digest: str, record: StoredSession) -> Result<(), Fault> { browser_saved(store, digest, record) }
+    fn find(digest: str) -> Result<Option<StoredSession>, Fault> { browser_loaded(store, digest) }
+    fn revoke(_digest: str) -> Result<(), Fault> { .Err(.Internal) }
+}
+
+priv layer DriftSessions(move bound: StoredSession): StoredSessions {
+    fn save(_digest: str, _record: StoredSession) -> Result<(), Fault> { .Ok(()) }
+    fn find(_digest: str) -> Result<Option<StoredSession>, Fault> { .Ok(.Some(bound.clone())) }
+    fn revoke(_digest: str) -> Result<(), Fault> { .Ok(()) }
+}
+
+priv layer DownSessions: StoredSessions {
+    fn save(_digest: str, _record: StoredSession) -> Result<(), Fault> { .Err(.Internal) }
+    fn find(_digest: str) -> Result<Option<StoredSession>, Fault> { .Err(.Internal) }
+    fn revoke(_digest: str) -> Result<(), Fault> { .Err(.Internal) }
+}
+
+priv fn browser_read(b: Browser, req: http.Request) -> http.Response
+    needs { std.sys.Clock, StoredSessions } {
+    match b.read(req, b.now()) {
+        .Ok(login) => login.reply(),
+        .Err(fault) => fault.reply(),
+    }
+}
+
+priv fn browser_changed(b: Browser, req: http.Request) -> http.Response
+    needs { std.sys.Clock, StoredSessions } {
+    match b.check(req, b.now()) {
+        .Ok(login) => login.reply(),
+        .Err(fault) => fault.reply(),
+    }
+}
+
+priv fn browser_signin(b: Browser, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, StoredSessions } {
+    let subject = req.header("X-Subject") ?? "ada"
+    match b.sign_in(req, subject, b.now()) {
+        .Ok(reply) => reply,
+        .Err(fault) => fault.reply(),
+    }
+}
+
+priv fn browser_signout(b: Browser, req: http.Request) -> http.Response
+    needs { std.sys.Clock, StoredSessions } {
+    let login = match b.check(req, b.now()) {
+        .Ok(held) => held,
+        .Err(fault) => return fault.reply(),
+    }
+    let reply = http.Response.ok("signed-out")
+    match b.sign_out(mut reply, login.digest) {
+        .Ok(_) => reply,
+        .Err(fault) => fault.reply(),
+    }
+}
+
+priv layer BrowserEcho(move site: Browser): http.App needs { std.sys.Clock, std.sys.Random, StoredSessions } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/me", 0)?
+        b.add(.Post, "/me", 1)?
+        b.add(.Post, "/signin", 2)?
+        b.add(.Post, "/signout", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => browser_read(site, req),
+            1 => browser_changed(site, req),
+            2 => browser_signin(site, req),
+            _ => browser_signout(site, req),
+        }
+    }
+}
+
+priv layer BrowserInner: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/login", 0)?
+        b.add(.Post, "/login", 1)?
+        b.add(.Get, "/me", 2)?
+        b.add(.Post, "/me", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.ok("login-form")
+            1 => http.Response.ok("login-done")
+            2 => http.Response.ok("me")
+            _ => http.Response.ok("changed")
+        }
+    }
+}
+
+priv layer BrowserRefuses(fault: BrowserFault): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/no", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { fault.reply() }
+}
+
+priv fn browser_write(cookie: str) -> http.TestReq {
+    http.TestReq.post("/me").header("Cookie", cookie)
+}
+
+priv fn browser_proven(cookie: str, token: str) -> http.TestReq {
+    browser_write(cookie).header("Origin", browser_origin()).header("X-CSRF-Token", token)
+}
+
+priv fn browser_leave(cookie: str, token: str) -> http.TestReq {
+    http.TestReq.post("/signout").header("Cookie", cookie)
+        .header("Origin", browser_origin()).header("X-CSRF-Token", token)
+}
+
+priv fn browser_refused(status: u16, code: str) needs { http.App } fails { std.Malformed } {
+    let reply = http.call_req(http.TestReq.get("/no"))
+    assert reply.status == status
+    assert reply.body_text()? == "{\"error\":\"$code\"}"
+    assert reply.header("Cache-Control") == .Some("no-store")
+    assert reply.header("X-Content-Type-Options") == .Some("nosniff")
+    assert (reply.content_type() ?? "").starts_with("application/json")
+}
+
+test "a stored session takes a cookie name of its own" {
+    let stored = CookiePolicy.stored(browser_origin())
+    assert stored.cookie_name == STORED_COOKIE
+    assert stored.host_prefix && stored.secure && stored.http_only && stored.ttl == 900
+    assert stored.origin == browser_origin()
+    assert stored.same_site == http.SameSite.Lax
+
+    let shared = CookiePolicy.stored(browser_origin())
+    shared.cookie_name = "sid"
+    assert Browser.new(browser_secret(), shared).is_err()
+    assert Browser.new(browser_secret(), CookiePolicy.default()).is_err()
+
+    let actor = Sessions.new(browser_secret(), CookiePolicy.default())?
+    assert actor.cookie_name() == "__Host-sid"
+    let adapter = browser_adapter(browser_origin())?
+    assert adapter.cookie_name() == "__Host-${STORED_COOKIE}"
+    assert adapter.csrf_header() == "X-CSRF-Token"
+
+    let table = SessionMemory.new(4)
+    defer table.release()
+    provide { BrowserAt(1_000), BrowserDrawn, MemorySessions(table) } {
+        let issued = adapter.open("ada", 1_000)?
+        let value = adapter.cookie_value(issued.session)?
+        assert value.contains(".")
+        assert value.len() > issued.digest.len()
+    }
+}
+
+test "a production adapter needs an origin, a host prefix and a same-site that stays put" {
+    assert Browser.for_production(browser_secret(), CookiePolicy.stored(browser_origin())).is_ok()
+    assert Browser.for_production(browser_secret(), CookiePolicy.stored("")).is_err()
+    assert Browser.for_production(browser_secret(), CookiePolicy.stored("https://app.example/")).is_err()
+    assert Browser.for_production(std.bytes.of_str("short-secret"), CookiePolicy.stored(browser_origin())).is_err()
+
+    let drifting = CookiePolicy.stored(browser_origin())
+    drifting.same_site = http.SameSite.None
+    assert Browser.for_production(browser_secret(), drifting).is_err()
+
+    let unprefixed = CookiePolicy.stored(browser_origin())
+    unprefixed.host_prefix = false
+    assert Browser.new(browser_secret(), unprefixed.clone()).is_ok()
+    assert Browser.for_production(browser_secret(), unprefixed.clone()).is_err()
+    unprefixed.host_prefix = true
+    assert Browser.for_production(browser_secret(), unprefixed).is_ok()
+
+    let open = CookiePolicy.stored(browser_origin())
+    open.http_only = false
+    assert Browser.new(browser_secret(), open.clone()).is_err()
+    assert Browser.for_production(browser_secret(), open).is_err()
+}
+
+test "a digest is a deterministic one-way key and never a handle" {
+    assert handle_digest("00").len() == 64
+    assert std.enc.is_lower_hex(handle_digest("00"))
+    assert handle_digest("00") == handle_digest("00")
+    assert handle_digest("00") != handle_digest("01")
+    assert handle_digest("") != ""
+    assert handle_digest(browser_pad("ab", 32)) != browser_pad("ab", 32)
+    assert handle_digest(browser_pad("ab", 32)) == handle_digest(browser_pad("ab", 32))
+}
+
+test "sign-in stores the digest of a fresh handle and nothing else" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide { BrowserAt(1_000), BrowserDrawn, MemorySessions(table) } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let handle = browser_handle_of(issued.session)
+        assert handle.len() == 64 && std.enc.is_lower_hex(handle)
+        assert issued.subject == "ada"
+        assert issued.session.expires_at == 1_900
+        assert issued.digest == handle_digest(handle)
+        assert issued.digest != handle
+        let kept = StoredSession {
+            subject: "ada", expires_at: 1_900, csrf: issued.session.csrf.clone(), revoked: false,
+        }
+        assert browser_row(issued.digest) == .Some(kept.clone())
+        assert browser_row(handle).is_none()
+        assert browser_row(handle_digest(handle)) == .Some(kept)
+        assert table.tracked() == 1
+    }
+}
+
+test "a live row authenticates its cookie and a revoked row ends it" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let handle = browser_handle_of(issued.session)
+        let jar = browser_jar(adapter, issued.session)?
+
+        let read = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        let body = read.body_text()?
+        assert read.status == 200
+        assert body.contains("\"subject\":\"ada\"")
+        assert body.contains("\"expires_at\":1900")
+        assert body.contains(issued.session.csrf)
+        assert !body.contains(handle)
+        assert !body.contains(issued.digest)
+        assert !body.contains(jar)
+        assert (read.content_type() ?? "").starts_with("application/json")
+        assert read.header("Cache-Control") == .Some("no-store")
+        assert read.header("X-Content-Type-Options") == .Some("nosniff")
+
+        let out = http.call_req(browser_leave(jar, issued.session.csrf))
+        assert out.status == 200
+        assert out.body_text()? == "signed-out"
+        let cleared = browser_owned(out.header("Set-Cookie") ?? "")
+        assert cleared.starts_with("__Host-bsid=")
+        assert cleared.contains("Max-Age=0")
+        assert out.header("Cache-Control") == .Some("no-store")
+
+        let aged = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert aged.status == 401
+        assert aged.body_text()? == "{\"error\":\"invalid\"}"
+        assert !aged.body_text()?.contains(handle)
+        let tombstone = StoredSession {
+            subject: "ada", expires_at: 1_900, csrf: issued.session.csrf.clone(), revoked: true,
+        }
+        assert browser_row(issued.digest) == .Some(tombstone)
+    }
+}
+
+test "a cookie with no row, a revoked row or a re-bound row authenticates nothing" {
+    let crossed = StoredSession {
+        subject: "someone-else", expires_at: 1_900, csrf: browser_pad("cd", 32), revoked: false,
+    }
+    provide {
+        BrowserAt(1_000), BrowserDrawn, DriftSessions(crossed),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let token = issued.session.csrf
+        let drifted = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert drifted.status == 401
+        assert drifted.body_text()? == "{\"error\":\"invalid\"}"
+        assert !drifted.body_text()?.contains("someone-else")
+        assert http.call_req(browser_proven(browser_jar(adapter, issued.session)?, token)).status == 401
+    }
+
+    let buried = StoredSession {
+        subject: "ada", expires_at: 1_900, csrf: browser_pad("ef", 32), revoked: true,
+    }
+    provide {
+        BrowserAt(1_000), BrowserDrawn, DriftSessions(buried),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let revoked = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert revoked.status == 401
+        assert revoked.body_text()? == "{\"error\":\"invalid\"}"
+        assert http.call_req(browser_proven(jar, issued.session.csrf)).status == 401
+    }
+
+    let past = StoredSession {
+        subject: "ada", expires_at: 1_000, csrf: browser_pad("ab", 32), revoked: false,
+    }
+    provide {
+        BrowserAt(1_000), BrowserDrawn, DriftSessions(past),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let stale = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert stale.status == 401
+        assert stale.body_text()? == "{\"error\":\"expired\"}"
+    }
+
+    let empty = SessionMemory.new(16)
+    defer empty.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(empty),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let rogue = Sessions.new(browser_secret(), CookiePolicy.stored(browser_origin()))?
+        let ghost = rogue.issue_at(Actor.Opaque { id: browser_pad("ab", 32) }, 1_000)?
+        let jar = "${adapter.cookie_name()}=${rogue.encode(ghost)?}"
+        let unknown = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert unknown.status == 401
+        assert unknown.body_text()? == "{\"error\":\"invalid\"}"
+        assert empty.tracked() == 0
+    }
+}
+
+test "an expired cookie stops at its own second" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(2_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let aged = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert aged.status == 401
+        assert aged.body_text()? == "{\"error\":\"expired\"}"
+        assert table.tracked() == 1
+
+        let fresh = adapter.open("ada", 2_000)?
+        let live = browser_jar(adapter, fresh.session)?
+        assert http.call_req(http.TestReq.get("/me").header("Cookie", live)).status == 200
+        assert table.tracked() == 2
+    }
+}
+
+test "unsafe requests need the exact configured origin and the session token" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let token = issued.session.csrf
+
+        let anon = http.call_req(http.TestReq.get("/me"))
+        assert anon.status == 401
+        assert anon.body_text()? == "{\"error\":\"absent\"}"
+        assert http.call_req(http.TestReq.get("/me").header("Cookie", jar)).status == 200
+
+        let no_origin = http.call_req(browser_write(jar))
+        assert no_origin.status == 403
+        assert no_origin.body_text()? == "{\"error\":\"origin\"}"
+
+        let hostile = http.call_req(browser_write(jar)
+            .header("Origin", "https://evil.example").header("X-CSRF-Token", token))
+        assert hostile.status == 403
+        assert hostile.body_text()? == "{\"error\":\"origin\"}"
+
+        let trailed = http.call_req(browser_write(jar)
+            .header("Origin", "https://app.example/").header("X-CSRF-Token", token))
+        assert trailed.status == 403
+
+        let upper = http.call_req(browser_write(jar)
+            .header("Origin", "HTTPS://app.example").header("X-CSRF-Token", token))
+        assert upper.status == 403
+
+        let tokenless = http.call_req(browser_write(jar).header("Origin", browser_origin()))
+        assert tokenless.status == 403
+        assert tokenless.body_text()? == "{\"error\":\"token\"}"
+        assert !tokenless.body_text()?.contains(token)
+
+        let stale = http.call_req(browser_proven(jar, browser_pad("0", 64)))
+        assert stale.status == 403
+        assert stale.body_text()? == "{\"error\":\"token\"}"
+
+        let proven = http.call_req(browser_proven(jar, token))
+        assert proven.status == 200
+        assert proven.body_text()?.contains("\"subject\":\"ada\"")
+        assert table.tracked() == 1
+    }
+}
+
+test "an unsigned, foreign or principal-shaped cookie is refused outright" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let name = adapter.cookie_name()
+
+        let forged = http.call_req(http.TestReq.get("/me").header("Cookie", "${name}=00.00"))
+        assert forged.status == 401
+        assert forged.body_text()? == "{\"error\":\"invalid\"}"
+
+        let rival = Sessions.new(browser_other_secret(), CookiePolicy.stored(browser_origin()))?
+        let foreign = "${name}=${rival.encode(issued.session)?}"
+        assert http.call_req(http.TestReq.get("/me").header("Cookie", foreign)).status == 401
+
+        let actor = Sessions.new(browser_secret(), CookiePolicy.default())?
+        let principal = actor.issue_at(Actor.Principal { id: 7 }, 1_000)?
+        let numeric = "${name}=${adapter.cookie_value(principal)?}"
+        let shaped = http.call_req(http.TestReq.get("/me").header("Cookie", numeric))
+        assert shaped.status == 401
+        assert shaped.body_text()? == "{\"error\":\"invalid\"}"
+
+        let misplaced = "${actor.cookie_name()}=${actor.encode(principal)?}"
+        let wrong_name = http.call_req(http.TestReq.get("/me").header("Cookie", misplaced))
+        assert wrong_name.status == 401
+        assert wrong_name.body_text()? == "{\"error\":\"absent\"}"
+
+        let twice = http.call_req(http.TestReq.get("/me").header("Cookie", "${name}=00.00; ${jar}"))
+        assert twice.status == 401
+
+        let huge = http.call_req(http.TestReq.get("/me").header("Cookie", "${name}=${browser_pad("7", 8_000)}"))
+        assert huge.status == 401
+        assert table.tracked() == 1
+    }
+}
+
+test "sign-in refuses a cross-origin request before it stores a row" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let hostile = http.call_req(http.TestReq.post("/signin")
+            .header("Origin", "https://evil.example").header("X-Subject", "ada"))
+        assert hostile.status == 403
+        assert hostile.body_text()? == "{\"error\":\"origin\"}"
+        assert hostile.header("Set-Cookie").is_none()
+        assert table.tracked() == 0
+
+        let nameless = http.call_req(http.TestReq.post("/signin").header("X-Subject", "ada"))
+        assert nameless.status == 403
+        assert table.tracked() == 0
+
+        let made = http.call_req(http.TestReq.post("/signin")
+            .header("Origin", browser_origin()).header("X-Subject", "ada"))
+        assert made.status == 200
+        assert made.body_text()?.contains("\"subject\":\"ada\"")
+        assert made.header("Cache-Control") == .Some("no-store")
+        let line = browser_owned(made.header("Set-Cookie") ?? "")
+        assert line.starts_with("__Host-bsid=")
+        assert line.contains("HttpOnly") && line.contains("Secure") && line.contains("SameSite=Lax")
+        assert table.tracked() == 1
+
+        let pair = browser_owned(line.split(";")[0])
+        let read = http.call_req(http.TestReq.get("/me").header("Cookie", pair))
+        assert read.status == 200
+        assert read.body_text()?.contains("\"subject\":\"ada\"")
+
+        let quiet = http.call_req(http.TestReq.post("/signin").header("Origin", browser_origin()))
+        assert quiet.status == 200
+        assert quiet.body_text()?.contains("\"subject\":\"ada\"")
+        assert table.tracked() == 2
+    }
+}
+
+test "an adapter with no configured origin refuses unsafe work instead of allowing it" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide { BrowserAt(1_000), BrowserDrawn, MemorySessions(table), BrowserEcho(browser_adapter("")?) } {
+        let adapter = browser_adapter("")?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+
+        let read = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert read.status == 200
+
+        let write = http.call_req(browser_proven(jar, issued.session.csrf))
+        assert write.status == 500
+        assert write.body_text()? == "{\"error\":\"unconfigured\"}"
+
+        let signin = http.call_req(http.TestReq.post("/signin").header("Origin", browser_origin()))
+        assert signin.status == 500
+        assert signin.header("Set-Cookie").is_none()
+        assert table.tracked() == 1
+    }
+}
+
+test "a store that stops answering denies, hands out nothing and never claims a sign-out" {
+    let lost = SessionMemory.new(16)
+    defer lost.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, LostSessions(lost),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+
+        let read = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert read.status == 503
+        assert read.body_text()? == "{\"error\":\"storage\"}"
+        assert read.header("Cache-Control") == .Some("no-store")
+
+        let out = http.call_req(browser_leave(jar, issued.session.csrf))
+        assert out.status == 503
+        assert out.header("Set-Cookie").is_none()
+    }
+
+    let quiet = SessionMemory.new(16)
+    defer quiet.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, UnrevokableSessions(quiet),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        assert http.call_req(http.TestReq.get("/me").header("Cookie", jar)).status == 200
+
+        let out = http.call_req(browser_leave(jar, issued.session.csrf))
+        assert out.status == 503
+        assert out.body_text()? == "{\"error\":\"storage\"}"
+        assert out.header("Set-Cookie").is_none()
+        let kept = StoredSession {
+            subject: "ada", expires_at: 1_900, csrf: issued.session.csrf.clone(), revoked: false,
+        }
+        assert browser_row(issued.digest) == .Some(kept)
+    }
+
+    provide {
+        BrowserAt(1_000), BrowserDrawn, DownSessions,
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        assert adapter.open("ada", 1_000) == .Err(.Storage)
+        let blocked = http.call_req(http.TestReq.post("/signin")
+            .header("Origin", browser_origin()).header("X-Subject", "ada"))
+        assert blocked.status == 503
+        assert blocked.header("Set-Cookie").is_none()
+    }
+}
+
+test "a bounded table refuses a sign-in it cannot keep" {
+    let table = SessionMemory.new(2)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let first = adapter.open("ada", 1_000)?
+        let second = adapter.open("bob", 1_000)?
+        assert first.digest != second.digest
+        assert table.tracked() == 2
+        assert adapter.open("carol", 1_000) == .Err(.Storage)
+        assert table.tracked() == 2
+
+        let over = http.call_req(http.TestReq.post("/signin")
+            .header("Origin", browser_origin()).header("X-Subject", "carol"))
+        assert over.status == 503
+        assert over.header("Set-Cookie").is_none()
+
+        let kept = http.call_req(http.TestReq.get("/me").header("Cookie", browser_jar(adapter, first.session)?))
+        assert kept.status == 200
+    }
+}
+
+test "two sign-ins hold independent handles and revoke independently" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table),
+        BrowserEcho(browser_adapter(browser_origin())?),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let first = adapter.open("ada", 1_000)?
+        let second = adapter.open("ada", 1_000)?
+        let one = browser_jar(adapter, first.session)?
+        let two = browser_jar(adapter, second.session)?
+        assert browser_handle_of(first.session) != browser_handle_of(second.session)
+        assert first.digest != second.digest
+        assert one != two
+
+        let out = http.call_req(browser_leave(one, first.session.csrf))
+        assert out.status == 200
+        assert http.call_req(http.TestReq.get("/me").header("Cookie", one)).status == 401
+
+        let kept = http.call_req(http.TestReq.get("/me").header("Cookie", two))
+        assert kept.status == 200
+        assert !kept.body_text()?.contains(first.session.csrf)
+        assert table.tracked() == 2
+    }
+}
+
+test "a subject the adapter cannot bind is refused and stores nothing" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide { BrowserAt(1_000), BrowserDrawn, MemorySessions(table) } {
+        let adapter = browser_adapter(browser_origin())?
+        assert adapter.open("", 1_000) == .Err(.Subject)
+        assert adapter.open(" ada", 1_000) == .Err(.Subject)
+        assert adapter.open("ada\n", 1_000) == .Err(.Subject)
+        assert adapter.open(browser_pad("x", 129), 1_000) == .Err(.Subject)
+        assert table.tracked() == 0
+        assert adapter.open(browser_pad("a", 128), 1_000).is_ok()
+        assert adapter.open("ada@app.example", 1_000).is_ok()
+        assert table.tracked() == 2
+    }
+}
+
+test "refusals carry one reason, no credential and no cache" {
+    provide { BrowserRefuses(BrowserFault.Absent) } { browser_refused(401, "absent")? }
+    provide { BrowserRefuses(BrowserFault.Invalid) } { browser_refused(401, "invalid")? }
+    provide { BrowserRefuses(BrowserFault.Expired) } { browser_refused(401, "expired")? }
+    provide { BrowserRefuses(BrowserFault.Unknown) } { browser_refused(401, "invalid")? }
+    provide { BrowserRefuses(BrowserFault.Revoked) } { browser_refused(401, "invalid")? }
+    provide { BrowserRefuses(BrowserFault.Mismatch) } { browser_refused(401, "invalid")? }
+    provide { BrowserRefuses(BrowserFault.Origin) } { browser_refused(403, "origin")? }
+    provide { BrowserRefuses(BrowserFault.Token) } { browser_refused(403, "token")? }
+    provide { BrowserRefuses(BrowserFault.Storage) } { browser_refused(503, "storage")? }
+    provide { BrowserRefuses(BrowserFault.Subject) } { browser_refused(500, "subject")? }
+    provide { BrowserRefuses(BrowserFault.Unconfigured) } { browser_refused(500, "unconfigured")? }
+    provide { BrowserRefuses(BrowserFault.Entropy) } { browser_refused(500, "entropy")? }
+}
+
+test "a refusal names itself to the server more finely than to the caller" {
+    assert BrowserFault.Absent.code() == "absent"
+    assert BrowserFault.Unknown.code() == "invalid"
+    assert BrowserFault.Revoked.code() == "invalid"
+    assert BrowserFault.Mismatch.code() == "invalid"
+    assert BrowserFault.Revoked.outcome() == "revoked"
+    assert BrowserFault.Unknown.outcome() == "unknown"
+    assert BrowserFault.Mismatch.outcome() == "mismatch"
+    assert BrowserFault.Invalid.outcome() == "invalid"
+    assert BrowserFault.Expired.outcome() == "expired"
+    assert BrowserFault.Entropy.outcome() == "entropy"
+    assert BrowserFault.Storage.status() == 503
+    assert BrowserFault.Origin.status() == 403
+    assert BrowserFault.Token.status() == 403
+}
+
+test "only an absent cookie may fall through to another verifier" {
+    assert BrowserFault.Absent.to_fault() == .Denied
+    assert BrowserFault.Invalid.to_fault() == .Invalid
+    assert BrowserFault.Expired.to_fault() == .Invalid
+    assert BrowserFault.Unknown.to_fault() == .Invalid
+    assert BrowserFault.Revoked.to_fault() == .Invalid
+    assert BrowserFault.Mismatch.to_fault() == .Invalid
+    assert BrowserFault.Origin.to_fault() == .Invalid
+    assert BrowserFault.Token.to_fault() == .Invalid
+    assert BrowserFault.Storage.to_fault() == .Internal
+    assert BrowserFault.Subject.to_fault() == .Internal
+    assert BrowserFault.Unconfigured.to_fault() == .Internal
+    assert BrowserFault.Entropy.to_fault() == .Internal
+    for fault in [BrowserFault.Invalid, BrowserFault.Expired, BrowserFault.Unknown, BrowserFault.Revoked,
+        BrowserFault.Mismatch, BrowserFault.Origin, BrowserFault.Token, BrowserFault.Storage] {
+        assert fault.to_fault() != .Denied
+    }
+}
+
+test "the guard denies before dispatch and forwards a live login" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table), BrowserInner,
+        StoredGuarded(BrowserGuard { browser: browser_adapter(browser_origin())?, open: ["/login"] }),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+
+        let anon = http.call_req(http.TestReq.get("/me"))
+        assert anon.status == 401
+        assert anon.body_text()? == "{\"error\":\"absent\"}"
+        assert anon.header("Cache-Control") == .Some("no-store")
+
+        let open_read = http.call_req(http.TestReq.get("/login"))
+        assert open_read.status == 200
+        assert open_read.body_text()? == "login-form"
+
+        let cross = http.call_req(http.TestReq.post("/login").header("Origin", "https://evil.example"))
+        assert cross.status == 403
+        assert cross.body_text()? == "{\"error\":\"origin\"}"
+
+        let same = http.call_req(http.TestReq.post("/login").header("Origin", browser_origin()))
+        assert same.status == 200
+        assert same.body_text()? == "login-done"
+
+        let live = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert live.status == 200
+        assert live.body_text()? == "me"
+        assert live.header("Cache-Control") == .Some("no-store")
+
+        let tokenless = http.call_req(http.TestReq.post("/me")
+            .header("Cookie", jar).header("Origin", browser_origin()))
+        assert tokenless.status == 403
+        assert tokenless.body_text()? == "{\"error\":\"token\"}"
+
+        let changed = http.call_req(browser_proven(jar, issued.session.csrf))
+        assert changed.status == 200
+        assert changed.body_text()? == "changed"
+
+        let nowhere = http.call_req(http.TestReq.get("/nowhere").header("Cookie", jar))
+        assert nowhere.status == 404
+        let lost = http.call_req(http.TestReq.get("/nowhere"))
+        assert lost.status == 401
+        assert lost.body_text()? == "{\"error\":\"absent\"}"
+
+        let preflight = http.call_req(http.TestReq.options("/me").header("Origin", browser_origin()))
+        assert preflight.status == 401
+        assert preflight.body_text()? == "{\"error\":\"absent\"}"
+    }
+}
+
+test "a revoked row ends the cookie while its signature stays valid" {
+    let table = SessionMemory.new(16)
+    defer table.release()
+    provide {
+        BrowserAt(1_000), BrowserDrawn, MemorySessions(table), BrowserInner,
+        StoredGuarded(BrowserGuard { browser: browser_adapter(browser_origin())?, open: [] }),
+    } {
+        let adapter = browser_adapter(browser_origin())?
+        let issued = adapter.open("ada", 1_000)?
+        let jar = browser_jar(adapter, issued.session)?
+        let before = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert before.status == 200
+        assert before.body_text()? == "me"
+
+        let revoked = StoredSessions.revoke(issued.digest)
+        assert revoked.is_ok()
+
+        let after = http.call_req(http.TestReq.get("/me").header("Cookie", jar))
+        assert after.status == 401
+        assert after.body_text()? == "{\"error\":\"invalid\"}"
+    }
+}

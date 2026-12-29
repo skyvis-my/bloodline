@@ -1,5 +1,4 @@
 #!/bin/sh
-# Historical records can identify their original runtimes.
 set -eu
 cd "$(dirname "$0")/.."
 files=$(git ls-files --cached --others --exclude-standard)

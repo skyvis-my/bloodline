@@ -1,0 +1,129 @@
+priv fn check(ok: bool, label: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io_of(std.os.EINVAL, label) }
+}
+
+priv fn verify_bind_failure(binary: str) needs { std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 18488)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move listener)
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 5000000000
+    let failed = std.sys.Process.run_status(cmd)?
+    check(!failed.timed_out && failed.status != .Code { code: 0 }, "occupied listener did not exit with an error")?
+}
+
+priv fn connect() -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 18488)
+    let deadline = std.sys.Clock.now() + 5000000000
+    loop {
+        let result = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0, nsec: 100000000 }))
+        match move result { .Ok(fd) => return move fd, .Err(_) => {} }
+        if std.sys.Clock.now() >= deadline { fail std.sys.io_of(std.os.ETIMEDOUT, "buffered listener") }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+    mut response: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || response.len() >= 16384 {
+            fail std.sys.io_of(std.os.ETIMEDOUT, "buffered response")
+        }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { continue }
+        check(std.sys.Net.recv_upto(fd, mut response, 4096)? > 0, "buffered response ended early")?
+        return
+    }
+}
+
+priv fn check_response(fd: std.os.Fd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+    mut response: std.bytes.Bytes, iteration: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.sys.Net.send(fd, "GET /orders/42?omit-marker HTTP/1.1\r\nHost: localhost\r\nx-demo-role: member\r\n\r\n")?
+    response.clear()
+    let deadline = std.sys.Clock.now() + 5000000000
+    loop {
+        receive(fd, mut poll, mut events, mut response, deadline)?
+        let wire = response.to_str()?
+        let separator = wire.find("\r\n\r\n") ?? continue
+        let headers = wire[..separator].clone().split("\r\n")
+        let content_length: u64 = 0
+        let request_id = false
+        for field in headers {
+            let colon = field.find(":") ?? continue
+            let name = std.text.ascii_lower_str(field[..colon].clone())
+            let value = field[colon + 1..].trim()
+            if name == "content-length" {
+                content_length = std.num.parse_u64(value) ?? 0
+            }
+            if name == "x-request-id" { request_id = !value.is_empty() }
+        }
+        check(wire.starts_with("HTTP/1.1 200 ") && request_id && content_length > 0,
+            "unexpected headers while writer stalled at request $iteration")?
+        let start = separator + 4
+        if wire.len() - start < content_length { continue }
+        let body = std.json.Doc.parse(wire[start..])?
+        check(body.root().len() == 1 && (body.root().get("id") ?? fail std.Malformed { at: 0 }).as_u64() == .Some(42),
+            "unexpected body while writer stalled at request $iteration")?
+        return
+    }
+}
+
+priv fn issue_requests()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fd = connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let response = std.bytes.Bytes.with_capacity(2048)
+    for iteration in 0..2048 {
+        check_response(fd, mut poll, mut events, mut response, iteration)?
+    }
+}
+
+priv fn verify(binary: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, std.json.Bad } {
+    verify_bind_failure(binary)?
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 30000000000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false,
+    })?
+    let requests: Option<()> = try issue_requests()
+    let killed = try std.sys.Process.kill(child.pid().to_u64(), 9)
+    let output = std.sys.IoChild.close(move child)?
+    killed?
+    check(requests.is_some(), "request failed while writer pipes were unread")?
+    check(!output.stdout.contains("omit-marker") && !output.stderr.contains("omit-marker")
+        && !output.stdout.is_empty() && !output.stderr.is_empty(), "missing or unsafe telemetry")?
+    let log = std.json.Cursor.new(output.stderr.lines()[0])
+    let trace = std.json.Cursor.new(output.stdout.lines()[0])
+    let span = trace.field("resourceSpans")?.index(0)?.field("scopeSpans")?.index(0)?.field("spans")?.index(0)?
+    check(log.field("span_id")?.as_str()? == span.field("spanId")?.as_str()?
+        && log.field("route")?.as_str()? == "/orders/{id}", "telemetry correlation mismatch")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: buffered.blood <buffered binary>")
+            return 1
+        }
+        verify(args[0]) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln(path); return 1 },
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("could not stop buffered listener"); return 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid buffered JSON"); return 1 },
+        }
+        std.sys.Stdio.write_out("Buffered telemetry passed listener failure and 2048 requests with unread pipes\n") ?? ()
+        0
+    }
+}

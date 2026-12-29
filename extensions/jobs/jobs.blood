@@ -1,0 +1,143 @@
+namespace bloodline
+
+
+pub struct JobQuota { priv state: std.sync.Shared<std.sync.Mutex<Quota>> }
+
+@derive(Copy)
+priv struct Quota { held: u64, ceiling: u64, refused: u64 }
+
+pub fn JobQuota.new(max_bytes: u64) -> JobQuota {
+    JobQuota { state: std.sync.Shared.new_mutex<Quota>(Quota { held: 0, ceiling: max_bytes, refused: 0 }) }
+}
+
+pub fn JobQuota.share(q: JobQuota) -> JobQuota { JobQuota { state: q.state.share() } }
+
+pub fn JobQuota.release(move q: JobQuota) { std.sync.Shared.release_mutex(move q.state) }
+
+pub fn JobQuota.used(q: JobQuota) -> u64 { std.sync.Shared.with_mutex(q.state, { mut s => s.held }) }
+
+pub fn JobQuota.limit(q: JobQuota) -> u64 { std.sync.Shared.with_mutex(q.state, { mut s => s.ceiling }) }
+
+pub fn JobQuota.refused(q: JobQuota) -> u64 { std.sync.Shared.with_mutex(q.state, { mut s => s.refused }) }
+
+pub fn JobQuota.headroom(q: JobQuota) -> u64 {
+    std.sync.Shared.with_mutex(q.state, { mut s => quota_headroom(s) })
+}
+
+pub fn JobQuota.set_limit(q: JobQuota, max_bytes: u64) {
+    std.sync.Shared.with_mutex(q.state, { mut s => s.ceiling = max_bytes })
+}
+
+pub fn JobQuota.claim(q: JobQuota, bytes: u64) -> bool {
+    std.sync.Shared.with_mutex(q.state, { mut s => take_quota(mut s, bytes) })
+}
+
+pub fn JobQuota.unclaim(q: JobQuota, bytes: u64) {
+    std.sync.Shared.with_mutex(q.state, { mut s => s.held = quota_give(s.held, bytes) })
+}
+
+priv fn quota_fits(s: Quota, bytes: u64) -> bool {
+    if bytes == 0 || s.ceiling == 0 { return true }
+    if s.held >= s.ceiling { return false }
+    bytes <= s.ceiling - s.held
+}
+
+priv fn quota_headroom(s: Quota) -> u64 {
+    if s.ceiling == 0 { return std.u64.MAX }
+    if s.held >= s.ceiling { return 0 }
+    s.ceiling - s.held
+}
+
+priv fn take_quota(mut s: Quota, bytes: u64) -> bool {
+    if !quota_fits(s, bytes) {
+        s.refused = std.u64.saturating_add(s.refused, 1)
+        return false
+    }
+    s.held = std.u64.saturating_add(s.held, bytes)
+    true
+}
+
+priv fn shed_quota(mut s: Quota, bytes: u64) {
+    s.held = quota_give(s.held, bytes)
+    s.refused = std.u64.saturating_add(s.refused, 1)
+}
+
+priv fn quota_give(held: u64, bytes: u64) -> u64 { if held > bytes { held - bytes } else { 0 } }
+
+pub struct Jobs<T> {
+    priv channel: std.sync.Channel<(T, u64)>,
+    priv quota: JobQuota,
+    priv bytes_per_job: u64,
+}
+
+pub fn Jobs.new<T: std.Portable>(capacity: u64) -> Jobs<T> {
+    Jobs<T> { channel: std.sync.Channel.new<(T, u64)>(capacity), quota: JobQuota.new(0), bytes_per_job: 0 }
+}
+
+pub fn Jobs.bounded<T: std.Portable>(capacity: u64, max_bytes: u64, bytes_per_job: u64) -> Jobs<T> {
+    Jobs<T> { channel: std.sync.Channel.new<(T, u64)>(capacity), quota: JobQuota.new(max_bytes),
+        bytes_per_job }
+}
+
+pub fn Jobs.shared<T: std.Portable>(capacity: u64, quota: JobQuota, bytes_per_job: u64) -> Jobs<T> {
+    Jobs<T> { channel: std.sync.Channel.new<(T, u64)>(capacity), quota: quota.share(), bytes_per_job }
+}
+
+pub fn Jobs.queued<T: std.Portable>(jobs: Jobs<T>) -> u64 { jobs.channel.len() }
+
+pub fn Jobs.bytes_per_job<T>(jobs: Jobs<T>) -> u64 { jobs.bytes_per_job }
+
+pub fn Jobs.used_bytes<T>(jobs: Jobs<T>) -> u64 { jobs.quota.used() }
+
+pub fn Jobs.limit_bytes<T>(jobs: Jobs<T>) -> u64 { jobs.quota.limit() }
+
+pub fn Jobs.headroom_bytes<T>(jobs: Jobs<T>) -> u64 { jobs.quota.headroom() }
+
+pub fn Jobs.refused<T>(jobs: Jobs<T>) -> u64 { jobs.quota.refused() }
+
+pub fn Jobs.set_limit_bytes<T>(jobs: Jobs<T>, max_bytes: u64) { jobs.quota.set_limit(max_bytes) }
+
+pub fn Jobs.admits<T: std.Portable>(jobs: Jobs<T>, bytes: u64) -> bool {
+    jobs.quota.headroom() >= bytes
+}
+
+pub fn Jobs.offer<T: std.Portable>(jobs: Jobs<T>, move value: T) -> Result<(), std.sync.SendError<T>> {
+    Jobs.offer_bytes(jobs, move value, jobs.bytes_per_job)
+}
+
+pub fn Jobs.offer_bytes<T: std.Portable>(jobs: Jobs<T>, move value: T, bytes: u64)
+    -> Result<(), std.sync.SendError<T>> {
+    if !jobs.quota.claim(bytes) { return .Err(.Full { item: move value }) }
+    match jobs.channel.try_send((move value, bytes)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => Jobs.reject(jobs, move err),
+    }
+}
+
+priv fn Jobs.reject<T: std.Portable>(jobs: Jobs<T>, move err: std.sync.SendError<(T, u64)>)
+    -> Result<(), std.sync.SendError<T>> {
+    let (value, bytes) = match move err { .Full { item } | .Closed { item } => move item }
+    std.sync.Shared.with_mutex(jobs.quota.state, { mut s => shed_quota(mut s, bytes) })
+    if jobs.channel.is_closed() { return .Err(.Closed { item: move value }) }
+    .Err(.Full { item: move value })
+}
+
+pub fn Jobs.close<T: std.Portable>(jobs: Jobs<T>) { jobs.channel.close() }
+
+pub fn Jobs.run<T: std.Portable>(jobs: Jobs<T>, handle: fn(move T) -> ()) -> u64 {
+    let done: u64 = 0
+    loop {
+        let (value, cost) = jobs.channel.recv() ?? break
+        defer { jobs.quota.unclaim(cost) }
+        handle(move value)
+        done = std.u64.saturating_add(done, 1)
+    }
+    done
+}
+
+pub fn Jobs.release<T: std.Portable>(move jobs: Jobs<T>) {
+    let channel = move jobs.channel
+    let quota = move jobs.quota
+    std.sync.Channel.close_drain(move channel) { move pair => quota.unclaim(pair.1) }
+    JobQuota.release(move quota)
+}

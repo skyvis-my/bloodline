@@ -1,0 +1,320 @@
+priv const NAMES: [str; 14] = ["auth", "borm", "compression", "critical", "file-storage", "image-validation", "instrumentation", "jobs", "receipts", "redis-cache", "response-cache", "trusted-proxy", "webhooks", "weighted-quota"]
+
+priv fn critical_dependencies() -> Vec<str> { ["borm", "receipts", "weighted-quota"] }
+
+priv fn canonical(name: str) -> str {
+    match name {
+        "cache" => "response-cache",
+        "proxy" => "trusted-proxy",
+        "observability" => "instrumentation",
+        _ => name.clone(),
+    }
+}
+
+priv struct Invalid { message: str }
+priv struct Change { target: str, source: str }
+
+priv fn vendored(name: str, filename: str) -> str {
+    if filename.starts_with("extension_") { return filename.clone() }
+    let stem = std.text.strip_suffix(filename, ".blood") ?? filename.clone()
+    "extension_${name.replace("-", "_")}_$stem.blood"
+}
+
+priv fn sources(root: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let folder = "$root/extensions/$name"
+    if !std.sys.Fs.exists(folder)? || std.sys.Fs.stat(folder)?.kind != .Dir {
+        fail Invalid { message: "Missing extension sources $folder" }
+    }
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.kind == .File && entry.name.ends_with(".blood") { files.push(entry.name.clone()) }
+    }
+    if std.sys.Fs.exists("$folder/src")? {
+        for part in std.sys.Fs.list("$folder/src")? {
+            if part.kind != .Dir { continue }
+            let dir = "src/${part.name}"
+            for entry in std.sys.Fs.list("$folder/$dir")? {
+                if entry.kind == .File && entry.name.ends_with(".blood") { files.push("$dir/${entry.name}") }
+            }
+        }
+    }
+    if files.is_empty() { fail Invalid { message: "Extension $name ships no source files" } }
+    files.sort()
+    move files
+}
+
+priv fn enabled(root: str, library: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    if !std.sys.Fs.exists(library)? || std.sys.Fs.stat(library)?.kind != .Dir || !std.sys.Fs.exists("$library/main.blood")? {
+        fail Invalid { message: "Expected a local bloodline/ library in this workspace." }
+    }
+    if std.sys.Fs.stat(std.sys.Fs.resolve("$library/main.blood")?)?.kind != .File {
+        fail Invalid { message: "Expected a local bloodline/ library in this workspace." }
+    }
+    let result = Set.new<str>()
+    for name in NAMES {
+        if name == "borm" || name == "critical" {
+            let path = if name == "borm" { "runtime/package.blood" } else { "critical/package.blood" }
+            if std.sys.Fs.exists(path)? {
+                let manifest = std.sys.Fs.read_text(path) ?? ""
+                let expected = if name == "borm" { "bloodline_borm" } else { "critical" }
+                if manifest.contains("name: \"$expected\"") { let _ = result.insert(name.clone()) }
+            }
+            continue
+        }
+        let files = sources(root, name)?
+        let count: u64 = 0
+        for filename in files {
+            let target = "$library/${vendored(name, std.path.file_name(filename) ?? filename.clone())}"
+            if std.sys.Fs.exists(target)? {
+                if std.sys.Fs.stat(target)?.kind != .File {
+                    fail Invalid { message: "Unexpected file type for $name" }
+                }
+                count += 1
+            }
+        }
+        if count > 0 && count < files.len() { fail Invalid { message: "Incomplete extension $name. Restore its files before continuing." } }
+        if count == files.len() { let _ = result.insert(name.clone()) }
+    }
+    result
+}
+
+priv fn apply(changes: Vec<Change>, enable: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let completed: u64 = 0
+    errdefer {
+        while completed > 0 {
+            completed -= 1
+            let change = changes[completed]
+            if enable {
+                std.sys.Fs.remove(change.target) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("extensions: Could not remove $path during rollback") }
+            } else {
+                let _: u64 = std.sys.Fs.copy_file_with(change.source, change.target, std.sys.CopyOptions { overwrite: .FailIfExists }) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("extensions: Could not restore $path"); 0 } }
+            }
+        }
+    }
+    for change in changes {
+        if enable {
+            let _ = std.sys.Fs.copy_file_with(change.source, change.target, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        } else {
+            std.sys.Fs.remove(change.target)?
+        }
+        completed += 1
+    }
+}
+
+priv struct Transfer { from: str, to: str }
+
+priv fn unchanged(original: str, installed: str) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let kind = std.sys.Fs.stat(original)?.kind
+    if kind == .Dir && std.sys.Fs.stat(installed)?.kind == .Dir {
+        let entries = std.sys.Fs.list(original)?
+        if entries.len() == std.sys.Fs.list(installed)?.len() {
+            for entry in entries {
+                unchanged("$original/${entry.name}", "$installed/${entry.name}")?
+            }
+            return
+        }
+    } else if kind == .File && std.sys.Fs.stat(installed)?.kind == .File &&
+              std.sys.Fs.read(original)? == std.sys.Fs.read(installed)? { return }
+    fail Invalid { message: "Refusing to replace modified $installed" }
+}
+
+priv fn packages(root: str, current: Set<str>, desired: Vec<str>, changes: Vec<Change>, enable: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    let borm = current.contains("borm")
+    let critical = current.contains("critical")
+    let next_borm = desired.contains("borm")
+    let next_critical = desired.contains("critical")
+    let redis = current.contains("redis-cache")
+    let next_redis = desired.contains("redis-cache")
+    let db_change = borm != next_borm || critical != next_critical
+    if !db_change && redis == next_redis { apply(changes, enable)?; return }
+    if db_change && std.sys.Fs.exists(".bloodline-profile")? {
+        fail Invalid { message: "This starter owns its database packages. Generate the desired profile in a new directory." }
+    }
+    let stage = ".bloodline-extension-stage"
+    if std.sys.Fs.exists(stage)? { fail Invalid { message: "Existing $stage. Check it for files from an interrupted installation." } }
+    std.sys.Fs.create_dir(stage)?
+    let cleanup = true
+    defer {
+        if cleanup {
+            std.sys.Fs.remove_tree(stage) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("extensions: clean up $stage") }
+        }
+    }
+    let fresh = "$stage/new"
+    let transfers: Vec<Transfer> = []
+    if redis != next_redis {
+        for file in ["package.blood", "package.lock"] {
+            if file == "package.lock" && db_change { continue }
+            let path = if file == "package.lock" { file.clone() } else { "bloodline/package.blood" }
+            let plain = if borm && file == "package.lock" { "$root/extensions/borm/package.lock" } else { "$root/$path" }
+            let cached = if file == "package.blood" { "$root/extensions/redis-cache/package.in" }
+                else if borm { "$root/extensions/redis-cache/borm.lock" }
+                else { "$root/extensions/redis-cache/package.lock" }
+            let original = if redis { cached.clone() } else { plain.clone() }
+            let replacement = if next_redis { cached.clone() } else { plain.clone() }
+            unchanged(original, path)?
+            let _ = std.sys.Fs.copy_file(replacement, "$stage/new-$file")?
+            transfers.push(Transfer { from: path.clone(), to: "$stage/old-$file" })
+            transfers.push(Transfer { from: "$stage/new-$file", to: path.clone() })
+        }
+    }
+    if db_change {
+        let profile = if critical || next_critical { "critical" } else { "borm" }
+        let cmd = std.sys.command("sh")
+        cmd.args = ["$root/extensions/borm/new.sh", "new", fresh.clone(), "--with", profile.clone()]
+        let result = std.sys.run_bytes(cmd, 65536)?
+        if result.status != (.Code { code: 0 }) {
+            let reason = std.text.from_utf8(result.stderr) ?? "Check BORM_ROOT."
+            fail Invalid { message: "Cannot stage $profile. $reason" }
+        }
+        let starter = "$root/tools/skills/bloodline/assets/starter"
+        let base = std.sys.Fs.read_text("$starter/api/package.blood") ?? fail Invalid { message: "Missing starter manifest" }
+        let workspace = std.sys.Fs.read_text("$root/extensions/borm/workspace.blood") ?? fail Invalid { message: "Missing Borm workspace" }
+        for version in ["before", "after"] {
+            let db = if version == "before" { borm } else { next_borm }
+            let pack = if version == "before" { critical } else { next_critical }
+            let dir = "$stage/$version"
+            std.sys.Fs.create_dir(dir)?
+            let api = base.clone()
+            if db {
+                let members = if pack { "\"critical\", \"api\"" } else { "\"api\"" }
+                std.sys.write_text("$dir/workspace.blood", workspace.replace("\"hp\"", members))?
+                api = api.replace("deps: [", "deps: [\n        Dep { name: \"bloodline_borm\", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }")
+                if pack {
+                    api = api.replace("deps: [", "deps: [\n        Dep { name: \"critical\", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }")
+                }
+            } else {
+                let _ = std.sys.Fs.copy_file("$starter/workspace.blood", "$dir/workspace.blood")?
+            }
+            std.sys.write_text("$dir/api.blood", api)?
+            let cached = if version == "before" { redis } else { next_redis }
+            let lock = if db && cached { "$root/extensions/redis-cache/borm.lock" } else if db { "$fresh/package.lock" } else if cached { "$root/extensions/redis-cache/package.lock" } else { "$root/package.lock" }
+            let _ = std.sys.Fs.copy_file(lock, "$dir/package.lock")?
+        }
+        if std.sys.Fs.stat("api")?.kind != .Dir { fail Invalid { message: "Expected a local api directory" } }
+        for file in ["workspace.blood", "api.blood", "package.lock"] {
+            let path = if file == "api.blood" { "api/package.blood" } else { file.clone() }
+            unchanged("$stage/before/$file", path)?
+            transfers.push(Transfer { from: path.clone(), to: "$stage/old-$file" })
+            transfers.push(Transfer { from: "$stage/after/$file", to: path.clone() })
+        }
+        for file in ["runtime", "transactions", "select", "mutations", "relations", "expressions", "adapters", "borm.rev", "borm.json", "critical", "sql"] {
+            let is_pack = file == "critical" || file == "sql"
+            if (is_pack && critical == next_critical) || (!is_pack && borm == next_borm) { continue }
+            if enable {
+                if std.sys.Fs.exists(file)? { fail Invalid { message: "Refusing to overwrite $file" } }
+                transfers.push(Transfer { from: "$fresh/$file", to: file.clone() })
+            } else {
+                unchanged("$fresh/$file", file)?
+                transfers.push(Transfer { from: file.clone(), to: "$stage/old-$file" })
+            }
+        }
+    }
+    let done: u64 = 0
+    errdefer {
+        while done > 0 {
+            done -= 1
+            let item = transfers[done]
+            std.sys.Fs.rename(item.to, item.from) catch { std.sys.IoError { path, .. } => { cleanup = false; std.sys.Stdio.eprintln("extensions: rollback failed for $path. Recover from $stage") } }
+        }
+    }
+    for item in transfers {
+        std.sys.Fs.rename(item.from, item.to)?
+        done += 1
+    }
+    apply(changes, enable)?
+}
+
+priv fn configure(args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    if args.is_empty() { fail Invalid { message: "Choose list, enable or disable." } }
+    let action = args[0]
+    if action != "list" && action != "enable" && action != "disable" {
+        fail Invalid { message: "Unknown action $action. Choose list, enable or disable." }
+    }
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let library = "./bloodline"
+    let current = enabled(root, library)?
+    let out = ""
+    if action == "list" {
+        if args.len() != 1 { fail Invalid { message: "list takes no extension names" } }
+        for name in NAMES {
+            let state = if current.contains(name) { "enabled" } else { "disabled" }
+            let requirement = match name {
+                "webhooks" => " (requires receipts)",
+                "critical" => " (requires ${std.text.join(critical_dependencies(), ", ")})",
+                _ => "",
+            }
+            out.push("$name: $state$requirement\n")
+        }
+        return out
+    }
+    if args.len() < 2 { fail Invalid { message: "Name at least one extension" } }
+    let requested: Vec<str> = []
+    for arg in args.slice(1, args.len()) {
+        if arg == "sensitive" {
+            if action == "disable" { fail Invalid { message: "Sensitive values are part of core." } }
+            continue
+        }
+        requested.push(canonical(arg))
+    }
+    for name in requested {
+        let known = false
+        for candidate in NAMES {
+            if name == candidate { known = true }
+        }
+        if !known { fail Invalid { message: "Unknown extension. Run bloodline-cli extensions list." } }
+    }
+    let enable = action == "enable"
+    let desired: Vec<str> = []
+    for name in NAMES {
+        if (current.contains(name) && (enable || !requested.contains(name))) || (enable && requested.contains(name)) {
+            desired.push(name.clone())
+        }
+    }
+    if desired.contains("critical") {
+        for dep in critical_dependencies() {
+            if !desired.contains(dep) {
+                if !enable { fail Invalid { message: "critical requires $dep. Disable critical first." } }
+                desired.push(dep.clone())
+            }
+        }
+    }
+    if desired.contains("webhooks") && !desired.contains("receipts") {
+        fail Invalid { message: "webhooks requires receipts. Enable both explicitly or disable webhooks first." }
+    }
+    let changes: Vec<Change> = []
+    for name in NAMES {
+        if name == "borm" || name == "critical" { continue }
+        if current.contains(name) != desired.contains(name) {
+            for filename in sources(root, name)? {
+                let source = "$root/extensions/$name/$filename"
+                let target = "$library/${vendored(name, std.path.file_name(filename) ?? filename.clone())}"
+                if !enable && std.sys.Fs.read(target)? != std.sys.Fs.read(source)? {
+                    fail Invalid { message: "Refusing to delete modified $filename" }
+                }
+                changes.push(Change { target: move target, source: move source })
+            }
+        }
+    }
+    packages(root, current, desired, changes, enable)?
+    let state = if desired.is_empty() { "none" } else { std.text.join(desired, ", ") }
+    "Enabled extensions: $state\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        for arg in args {
+            if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.write_out("Usage: bloodline-cli extensions {list|enable|disable} [EXTENSION ...]\n") catch { std.sys.IoError { .. } => return 1 }
+                return 0
+            }
+        }
+        let message = configure(args) catch {
+            Invalid { message } => { std.sys.Stdio.eprintln("extensions: $message"); return 2 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("extensions: Could not access $path"); return 2 },
+        }
+        std.sys.Stdio.write_out(message) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

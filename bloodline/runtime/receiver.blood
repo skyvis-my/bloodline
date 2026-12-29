@@ -1,0 +1,100 @@
+namespace bloodline
+
+pub struct UploadReader {
+    priv remaining: u64,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent> = [],
+    priv started: u64,
+}
+
+pub service UploadHandler {
+    fn receive(request: http.WireRequest, head: [u8], first: [u8],
+        fd: std.os.Fd, mut reader: UploadReader) -> Result<str, Fault>
+}
+
+priv fn read_chunk(mut reader: UploadReader, fd: std.os.Fd, mut buf: std.bytes.Bytes, amount: u64)
+    -> Result<u64, Fault> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - reader.started
+    if elapsed >= 120000000000 { return .Err(.Invalid) }
+    let left = 120000000000 - elapsed
+    let timeout = if left < 10000000000 { left } else { 10000000000u64 }
+    let ready = std.sys.Poll.wait(mut reader.poller, mut reader.events, .Some(timeout)) ?? return .Err(.Internal)
+    if ready == 0 { return .Err(.Invalid) }
+    let n = std.sys.Net.recv_upto(fd, mut buf, amount) ?? return .Err(.Invalid)
+    if n == 0 { return .Err(.Invalid) }
+    .Ok(n)
+}
+
+pub fn UploadReader.next(mut reader: UploadReader, fd: std.os.Fd, mut buf: std.bytes.Bytes)
+    -> Result<bool, Fault> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    buf.clear()
+    if reader.remaining == 0 { return .Ok(false) }
+    let amount = if reader.remaining < 65536 { reader.remaining } else { 65536u64 }
+    let count = read_chunk(mut reader, fd, mut buf, amount)?
+    reader.remaining -= count
+    .Ok(true)
+}
+
+priv fn upload_request(fd: std.os.Fd, limit: u64) -> Result<str, Fault>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadHandler } {
+    let poller = std.sys.Poll.open() ?? return .Err(.Internal)
+    let reader = UploadReader { remaining: 0, poller: move poller, started: std.sys.Clock.now() }
+    defer { std.sys.Poll.close(mut reader.poller) ?? () }
+    std.sys.Poll.register_fd(mut reader.poller, fd.borrow(), std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable)) ?? return .Err(.Internal)
+    let buf = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    let end: u64 = 0
+    loop {
+        if buf.len() >= 16384 { return .Err(.TooLarge) }
+        let room = 16384 - buf.len()
+        let _ = read_chunk(mut reader, fd, mut buf, room)?
+        end = http.scan_head(buf.view_of(), mut scan) ?? continue
+        break
+    }
+    let rx = buf.view_of()
+    let head = http.parse_head(rx, end) ?? return .Err(.Invalid)
+    let path = std.bytes.to_str(buf.view_span(head.target)) ?? return .Err(.Invalid)
+    if path == "/health" && head.method == .Get { return .Ok("ready") }
+    if path != "/upload" { return .Err(.Missing) }
+    if head.method != .Post { return .Err(.Method) }
+    if head.chunked || head.expect_continue || head.content_length == 0 { return .Err(.Invalid) }
+    if head.content_length > limit { return .Err(.TooLarge) }
+    let first = rx[end..rx.len]
+    if first.len > head.content_length { return .Err(.Invalid) }
+    reader.remaining = head.content_length - first.len
+    let req = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }
+    let result = UploadHandler.receive(req, rx[0..end], first, fd, mut reader)?
+    if reader.remaining != 0 { return .Err(.Invalid) }
+    .Ok(move result)
+}
+
+priv fn upload_reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let text = "HTTP/1.1 $status\r\nConnection: close\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    std.sys.Net.send(fd, std.bytes.of_str(text)) ?? ()
+}
+
+priv fn upload_exchange(fd: std.os.Fd, limit: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadHandler } {
+    match upload_request(fd, limit) {
+        .Ok(text) => upload_reply(fd, "200 OK", text),
+        .Err(.TooLarge) => upload_reply(fd, "413 Content Too Large", "too_large"),
+        .Err(.Denied) => upload_reply(fd, "403 Forbidden", "denied"),
+        .Err(.Missing) => upload_reply(fd, "404 Not Found", "missing"),
+        .Err(.Method) => upload_reply(fd, "405 Method Not Allowed", "method"),
+        .Err(.Internal) => upload_reply(fd, "500 Internal Server Error", "internal"),
+        .Err(_) => upload_reply(fd, "422 Unprocessable Content", "invalid"),
+    }
+}
+
+pub fn serve_uploads(port: u16, limit: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, UploadHandler } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        upload_exchange(fd, limit)
+    }
+}

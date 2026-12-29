@@ -1,0 +1,185 @@
+priv const TIMEOUT_NS: u64 = 20000000000
+priv const TICK_NS: u64 = 10000000
+
+priv struct Failure { message: str }
+
+priv struct Observed {
+    cut: std.sync.Atomic<bool>,
+    posts: std.sync.Atomic<u64>,
+    probes: std.sync.Atomic<u64>,
+}
+
+priv struct Direction {
+    startup: bool,
+    frame: std.bytes.Bytes,
+}
+
+priv fn query(tag: u8, body: [u8]) -> str {
+    let start = if tag == 'P' {
+        let end = std.bytes.find(body, 0, body.len, [0u8])
+        if end == body.len { return "" }
+        end + 1
+    } else { 0 }
+    let end = std.bytes.find(body, start, body.len, [0u8])
+    let sql = (std.text.from_utf8_slice(body[start..end]) ?? "").trim()
+    let tail = sql.len()
+    while tail > 0 && sql.byte(tail - 1) == ';' { tail -= 1 }
+    std.text.ascii_upper_str(sql[..tail].clone())
+}
+
+priv fn should_cut(phase: str, frontend: bool, tag: u8, body: [u8], seen: Observed) -> bool {
+    let cut = if frontend && (tag == 'Q' || tag == 'P') {
+        let sql = query(tag, body)
+        if sql.contains("HP.POST_VERIFIED(") { let _ = seen.posts.fetch_add(1, .Relaxed) }
+        if sql.contains("HP.STATUS_VERIFIED(") { let _ = seen.probes.fetch_add(1, .Relaxed) }
+        phase == "before" && sql == "COMMIT"
+    } else {
+        phase == "after" && !frontend && tag == 'C' && body == ['C', 'O', 'M', 'M', 'I', 'T', 0u8]
+    }
+    if !cut || seen.posts.load(.Relaxed) == 0 { return false }
+    let (_, first) = seen.cut.compare_exchange(false, true, .Relaxed, .Relaxed)
+    first
+}
+
+priv fn forward(reader: std.os.Fd, writer: std.os.Fd, mut dir: Direction, phase: str, frontend: bool, seen: Observed) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let tag_len: u64 = if dir.startup { 0 } else { 1 }
+    let header_len = tag_len + 4
+    let reading_header = dir.frame.len() < header_len
+    if reading_header {
+        let remaining = header_len - dir.frame.len()
+        if std.sys.Net.recv_upto(reader, mut dir.frame, remaining)? == 0 { return false }
+        if dir.frame.len() < header_len { return true }
+    }
+    let size = std.bytes.load_u32_be(dir.frame.view_of(), tag_len).to_u64()
+    if size < 4 { return false }
+    let end = tag_len + size
+    if dir.frame.len() < end {
+        if reading_header { return true }
+        let remaining = std.num.min(end - dir.frame.len(), 65536)
+        if std.sys.Net.recv_upto(reader, mut dir.frame, remaining)? == 0 { return false }
+        if dir.frame.len() < end { return true }
+    }
+    let tag = if dir.startup { 0u8 } else { dir.frame.view_of()[0] }
+    if should_cut(phase, frontend, tag, dir.frame.view_of()[header_len..end], seen) { return false }
+    std.sys.Net.send(writer, dir.frame.view_of())?
+    dir.frame.clear()
+    dir.startup = false
+    true
+}
+
+priv fn relay(move client: std.os.Fd, port: u16, phase: str, seen: Observed)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move server)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, server.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let frontend = Direction { startup: true, frame: std.bytes.Bytes.new() }
+    let backend = Direction { startup: false, frame: std.bytes.Bytes.new() }
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(TICK_NS))?
+        for event in events {
+            if event.token.raw == 1 {
+                if !forward(client, server, mut frontend, phase, true, seen)? { return }
+            } else {
+                if !forward(server, client, mut backend, phase, false, seen)? { return }
+            }
+        }
+    }
+}
+
+priv fn run(executable: str, phase: str) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Failure, std.sys.IoError } {
+    let port_raw = std.sys.Env.var("PGPORT") ?? ""
+    let port = std.num.parse_u64(port_raw) ?? 0
+    let url = std.sys.Env.var("HP_TEST_URL") ?? ""
+    let source = "@127.0.0.1:$port/postgres?"
+    if port == 0 || port > 65535 || !url.contains(source) {
+        fail Failure { message: "expected disposable plaintext loopback cluster" }
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let local = std.sys.Net.local_port(listener)?
+    let target = url.replace(source, "@127.0.0.1:$local/cut_$phase?")
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "HP_TEST_URL" && key != "HP_TEST_CUT" { env.push("$key=$value") }
+    }
+    env.push("HP_TEST_URL=$target")
+    env.push("HP_TEST_CUT=$phase")
+    let cmd = std.sys.command(executable)
+    cmd.env = .Some(move env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    let seen = Observed { cut: std.sync.Atomic.new(false), posts: std.sync.Atomic.new(0), probes: std.sync.Atomic.new(0) }
+    let start = std.sys.Clock.now()
+    let exit = wait_for_fixture(mut child, listener, port.to_u16(), phase, seen, start)?
+    let cut = seen.cut.load(.Relaxed)
+    let posts = seen.posts.load(.Relaxed)
+    let probes = seen.probes.load(.Relaxed)
+    if !(exit is .Code { code: 0 }) || !cut || posts != 1 || probes != 2 {
+        let code = match exit { .Code { code } => "$code", .Signal { number } => "signal $number", .Unknown => "unknown" }
+        fail Failure { message: "$phase COMMIT: exit=$code, cut=$cut, posts=$posts, probes=$probes" }
+    }
+}
+
+priv fn wait_for_fixture(mut child: std.sys.IoChild, listener: std.os.Fd, port: u16, phase: str, seen: Observed, start: u64) -> std.sys.Exit
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let queue = std.sync.Channel.new<std.os.Fd>(0)
+    defer { std.sync.Channel.close_drain(move queue) { move fd => std.sys.Net.close_quiet(move fd) } }
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer { jobs.drain_with { move job => std.tasks.Task.cancel(move job) } }
+        while std.sys.Clock.now() - start < TIMEOUT_NS {
+            if std.sys.IoChild.try_wait(mut child)? is .Some(status) { return move status }
+            match move (try std.sys.Net.accept(listener)) {
+                .Ok(client) => {
+                    match queue.send(move client) {
+                        .Ok(_) => (),
+                        .Err(err) => {
+                            let fd = match move err { .Full { item } | .Closed { item } => move item }
+                            std.sys.Net.close_quiet(move fd)
+                            fail Failure { message: "COMMIT drill listener closed" }
+                        },
+                    }
+                    let job = fork {
+                        match move (try queue.recv()) {
+                            .Ok(fd) => relay(move fd, port, phase, seen) ?? (),
+                            .Err(_) => (),
+                        }
+                    }
+                    jobs.push_linear(move job)
+                },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS.to_i64() }),
+                .Err(err) => fail move err,
+            }
+        }
+        fail Failure { message: "$phase COMMIT: fixture timed out" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[1] != "before" && args[1] != "after") {
+            std.sys.Stdio.eprintln("usage: verify_commit <fixture> <before|after>")
+            return 2
+        }
+        run(args[0], args[1]) catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("COMMIT drill I/O failed: $path")
+                return 1
+            },
+        }
+        0
+    }
+}

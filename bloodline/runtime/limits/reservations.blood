@@ -1,0 +1,249 @@
+namespace bloodline
+
+
+priv const RESERVE_UNBOUNDED: u64 = std.u64.MAX
+priv const RESERVE_KINDS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum ReserveKind {
+    Response,
+    Upload,
+    Queued,
+    Job,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decline { Disabled, AggregateFull, KindFull }
+
+pub fn Decline.status(reason: Decline) -> u16 {
+    match reason { .Disabled | .AggregateFull => 503, .KindFull => 413 }
+}
+
+pub fn Decline.code(reason: Decline) -> str {
+    match reason { .Disabled | .AggregateFull => "capacity", .KindFull => "too_large" }
+}
+
+@derive(Copy)
+pub struct KindLimits {
+    pub response: u64 = RESERVE_UNBOUNDED,
+    pub upload: u64 = RESERVE_UNBOUNDED,
+    pub queued: u64 = RESERVE_UNBOUNDED,
+    pub job: u64 = RESERVE_UNBOUNDED,
+}
+
+pub fn KindLimits.at(limits: KindLimits, kind: ReserveKind) -> u64 {
+    match kind {
+        .Response => limits.response,
+        .Upload => limits.upload,
+        .Queued => limits.queued,
+        .Job => limits.job,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ReserveAccount {
+    pub cap: u64,
+    pub used: u64,
+    pub peak: u64,
+    pub granted: u64,
+    pub declined: u64,
+    pub live: u64,
+    pub response: u64,
+    pub upload: u64,
+    pub queued: u64,
+    pub job: u64,
+}
+
+priv struct ReservationLedger {
+    cap: u64,
+    ceiling: Vec<u64>,
+    used: Vec<u64>,
+    total: u64 = 0,
+    peak: u64 = 0,
+    granted: u64 = 0,
+    declined: u64 = 0,
+    live: u64 = 0,
+}
+
+priv fn slack(used: u64, ceiling: u64) -> u64 { if used >= ceiling { 0 } else { ceiling - used } }
+
+priv fn reservation_index(kind: ReserveKind) -> u64 {
+    match kind { .Response => 0, .Upload => 1, .Queued => 2, .Job => 3 }
+}
+
+priv fn ceiling_at(s: ReservationLedger, kind: ReserveKind) -> u64 { s.ceiling[reservation_index(kind)] }
+priv fn used_at(s: ReservationLedger, kind: ReserveKind) -> u64 { s.used[reservation_index(kind)] }
+
+priv fn room(s: ReservationLedger, kind: ReserveKind) -> u64 {
+    let ceiling = ceiling_at(s, kind)
+    if s.cap == 0 || ceiling == 0 { return 0 }
+    std.num.min(slack(s.total, s.cap), slack(used_at(s, kind), ceiling))
+}
+
+priv fn refuse_reservation(s: ReservationLedger, kind: ReserveKind, bytes: u64) -> Option<Decline> {
+    let ceiling = ceiling_at(s, kind)
+    if s.cap == 0 || ceiling == 0 { return .Some(.Disabled) }
+    if bytes > slack(s.total, s.cap) { return .Some(.AggregateFull) }
+    if bytes > slack(used_at(s, kind), ceiling) { return .Some(.KindFull) }
+    .None
+}
+
+priv fn charge(mut s: ReservationLedger, kind: ReserveKind, bytes: u64) {
+    let at = reservation_index(kind)
+    s.used[at] += bytes
+    s.total += bytes
+    s.peak = std.num.max(s.peak, s.total)
+    s.granted = std.u64.saturating_add(s.granted, bytes)
+}
+
+priv fn book(mut s: ReservationLedger, kind: ReserveKind, bytes: u64) {
+    charge(mut s, kind, bytes)
+    s.live = std.u64.saturating_add(s.live, 1)
+}
+
+priv fn credit(mut s: ReservationLedger, kind: ReserveKind, bytes: u64) -> u64 {
+    let at = reservation_index(kind)
+    let back = std.num.min(bytes, used_at(s, kind))
+    s.used[at] -= back
+    s.total = std.u64.saturating_sub(s.total, back)
+    back
+}
+
+priv fn settle_reservation(mut s: ReservationLedger, kind: ReserveKind, bytes: u64) -> u64 {
+    let back = credit(mut s, kind, bytes)
+    if s.live > 0 { s.live -= 1 }
+    back
+}
+
+pub struct Reserve { priv state: std.sync.Shared<std.sync.Mutex<ReservationLedger>> }
+
+pub struct Reservation { priv state: std.sync.Shared<std.sync.Mutex<ReservationLedger>>, priv kind: ReserveKind, priv held: u64 }
+
+pub fn Reserve.new(cap: u64, limits: KindLimits = KindLimits {}) -> Reserve {
+    let ceiling: Vec<u64> = [limits.response, limits.upload, limits.queued, limits.job]
+    Reserve { state: std.sync.Shared.new_mutex<ReservationLedger>(ReservationLedger { cap, ceiling,
+        used: Vec.filled<u64>(RESERVE_KINDS, 0) }) }
+}
+
+pub fn Reserve.share(pool: Reserve) -> Reserve { Reserve { state: pool.state.share() } }
+
+pub fn Reserve.release(move pool: Reserve) { std.sync.Shared.release_mutex(move pool.state) }
+
+pub fn Reserve.holders(pool: Reserve) -> u64 { std.sync.Shared.strong_count(pool.state) }
+
+pub fn Reserve.cap(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.cap }) }
+
+pub fn Reserve.limit(pool: Reserve, kind: ReserveKind) -> u64 {
+    std.sync.Shared.with_mutex(pool.state, { mut s => ceiling_at(s, kind) })
+}
+
+pub fn Reserve.resize(pool: Reserve, cap: u64) {
+    std.sync.Shared.with_mutex(pool.state, { mut s => s.cap = cap })
+}
+
+pub fn Reserve.used(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.total }) }
+
+pub fn Reserve.kind_used(pool: Reserve, kind: ReserveKind) -> u64 {
+    std.sync.Shared.with_mutex(pool.state, { mut s => used_at(s, kind) })
+}
+
+pub fn Reserve.remaining(pool: Reserve) -> u64 {
+    std.sync.Shared.with_mutex(pool.state, { mut s => slack(s.total, s.cap) })
+}
+
+pub fn Reserve.headroom(pool: Reserve, kind: ReserveKind) -> u64 {
+    std.sync.Shared.with_mutex(pool.state, { mut s => room(s, kind) })
+}
+
+pub fn Reserve.peak(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.peak }) }
+
+pub fn Reserve.granted(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.granted }) }
+
+pub fn Reserve.declined(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.declined }) }
+
+pub fn Reserve.live(pool: Reserve) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.live }) }
+
+pub fn Reserve.snapshot(pool: Reserve) -> ReserveAccount {
+    std.sync.Shared.with_mutex(pool.state, { mut s => ReserveAccount { cap: s.cap, used: s.total,
+        peak: s.peak, granted: s.granted, declined: s.declined, live: s.live,
+        response: used_at(s, .Response), upload: used_at(s, .Upload),
+        queued: used_at(s, .Queued), job: used_at(s, .Job) } })
+}
+
+pub fn Reserve.grant(pool: Reserve, kind: ReserveKind, bytes: u64) -> Result<Reservation, Decline> {
+    std.sync.Shared.with_mutex(pool.state, { mut s =>
+        match refuse_reservation(s, kind, bytes) {
+            .Some(reason) => {
+                s.declined = std.u64.saturating_add(s.declined, 1)
+                .Err(reason)
+            },
+            .None => {
+                book(mut s, kind, bytes)
+                .Ok(Reservation { state: pool.state.share(), kind, held: bytes })
+            },
+        }
+    })
+}
+
+pub fn Reserve.admit(pool: Reserve, kind: ReserveKind, want: u64) -> Option<Reservation> {
+    std.sync.Shared.with_mutex(pool.state, { mut s =>
+        let bytes = std.num.min(want, room(s, kind))
+        if bytes == 0 {
+            s.declined = std.u64.saturating_add(s.declined, 1)
+            return .None
+        }
+        book(mut s, kind, bytes)
+        .Some(Reservation { state: pool.state.share(), kind, held: bytes })
+    })
+}
+
+pub fn Reservation.grow(mut res: Reservation, more: u64) -> bool {
+    let kind = res.kind
+    let fit = std.sync.Shared.with_mutex(res.state, { mut s =>
+        match refuse_reservation(s, kind, more) {
+            .Some(_) => {
+                s.declined = std.u64.saturating_add(s.declined, 1)
+                false
+            },
+            .None => { charge(mut s, kind, more); true },
+        }
+    })
+    if !fit { return false }
+    res.held += more
+    true
+}
+
+pub fn Reservation.extend(mut res: Reservation, more: u64) -> u64 {
+    let kind = res.kind
+    let bytes = std.sync.Shared.with_mutex(res.state, { mut s =>
+        let fit = std.num.min(more, room(s, kind))
+        if fit > 0 { charge(mut s, kind, fit) } else {
+            s.declined = std.u64.saturating_add(s.declined, 1)
+        }
+        fit
+    })
+    res.held += bytes
+    bytes
+}
+
+pub fn Reservation.shrink(mut res: Reservation, less: u64) -> u64 {
+    let kind = res.kind
+    let ask = std.num.min(less, res.held)
+    let back = std.sync.Shared.with_mutex(res.state, { mut s => credit(mut s, kind, ask) })
+    res.held -= back
+    back
+}
+
+pub fn Reservation.kind(res: Reservation) -> ReserveKind { res.kind }
+
+pub fn Reservation.bytes(res: Reservation) -> u64 { res.held }
+
+pub fn Reservation.is_empty(res: Reservation) -> bool { res.held == 0 }
+
+pub fn Reservation.release(move res: Reservation) -> u64 {
+    let kind = res.kind
+    let held = res.held
+    let back = std.sync.Shared.with_mutex(res.state, { mut s => settle_reservation(mut s, kind, held) })
+    std.sync.Shared.release_mutex(move res.state)
+    back
+}

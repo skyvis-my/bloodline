@@ -1,0 +1,164 @@
+namespace bloodline
+
+pub enum Decision {
+    Reply(http.Response),
+    Service(str),
+    Revise(CommandScope),
+}
+
+priv struct Operation<C> {
+    spec: CommandSpec,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>,
+    permit: Option<fn(http.Request, C) -> Result<(), Fault>> = .None,
+    rule: Option<AccessRule<C>> = .None,
+}
+
+pub linear struct Commands<C> { priv chain: Chain<C> }
+
+pub fn Feature.commands<C>(move feature: Feature<C>, path: str) -> Commands<C> {
+    Commands<C> { chain: feature.post(path) }
+}
+
+pub fn Commands.command<C>(move set: Commands<C>, move spec: CommandSpec,
+    permit: fn(http.Request, C) -> Result<(), Fault>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    set.chain.policy.operations.push(Operation<C> { spec: move spec, run, permit: .Some(permit) })
+    move set
+}
+
+pub fn Commands.command_with<C>(move set: Commands<C>, move spec: CommandSpec, move rule: AccessRule<C>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    set.chain.policy.operations.push(Operation<C> { spec: move spec, run, rule: .Some(move rule) })
+    move set
+}
+
+pub fn Commands.require<C>(move set: Commands<C>, check: fn(http.Request, C) -> Result<(), Fault>) -> Commands<C> {
+    set.chain.policy.checks.push(check)
+    move set
+}
+
+pub fn Commands.after<C>(move set: Commands<C>, hook: fn(mut http.Response) -> ()) -> Commands<C> {
+    set.chain.policy.hooks.push(hook)
+    move set
+}
+
+pub fn Commands.limit_body<C>(move set: Commands<C>, limit: u64) -> Commands<C> {
+    set.chain.policy.cap = std.num.min(set.chain.policy.cap, limit)
+    move set
+}
+
+pub fn Commands.versioned<C>(move set: Commands<C>) -> Commands<C> {
+    set.chain.policy.versioned = true
+    move set
+}
+
+pub fn Commands.revise<C>(move set: Commands<C>, move action: str, move input: Shape,
+    permit: fn(http.Request, C) -> Result<(), Fault>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    let output = Shape.new().uint("revision", 1, std.u64.MAX)
+    let spec = CommandSpec { action: move action, input: move input, output: .Some(move output) }
+    let opened = Commands.versioned(move set)
+    Commands.command(move opened, move spec, permit, run)
+}
+
+pub fn Commands.revise_with<C>(move set: Commands<C>, move action: str, move input: Shape,
+    move rule: AccessRule<C>,
+    run: fn(http.Request, C, Envelope) -> Result<Decision, Fault>) -> Commands<C> {
+    let output = Shape.new().uint("revision", 1, std.u64.MAX)
+    let spec = CommandSpec { action: move action, input: move input, output: .Some(move output) }
+    let opened = Commands.versioned(move set)
+    Commands.command_with(move opened, move spec, move rule, run)
+}
+
+pub fn Commands.finish<C>(move set: Commands<C>) -> Feature<C> {
+    let Commands { chain } = move set
+    finish(move chain, .Commands, .None)
+}
+
+priv fn operation_specs<C>(policy: Policy<C>) -> Vec<CommandSpec> {
+    let specs: Vec<CommandSpec> = []
+    for op in policy.operations { specs.push(op.spec.clone()) }
+    move specs
+}
+
+priv fn valid_commands(specs: Vec<CommandSpec>) -> bool {
+    let names: Vec<str> = []
+    for spec in specs {
+        if !valid_action(spec.action) || names.contains(spec.action) { return false }
+        names.push(spec.action.clone())
+    }
+    !names.is_empty()
+}
+
+priv fn run_command<C>(policy: Policy<C>, req: http.Request, ctx: C, mut selected: Option<u64>)
+    -> Result<http.Response, Fault> needs { Backend } {
+    if require_json(req).is_err() {
+        return .Ok(problem(415, "content_type", "Expected JSON.").json())
+    }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return .Err(.Invalid)
+    let doc = std.json.Doc.parse_with(raw, ENVELOPE_PARSE) ?? return .Err(.Invalid)
+    let root = doc.root()
+    let env = command_root(root)?
+    for i in 0..policy.operations.len() {
+        let op = policy.operations[i]
+        if op.spec.action != env.action { continue }
+        if op.rule is .Some(rule) {
+            if !access_allowed(rule, ctx) { return .Err(.Denied) }
+        } else if op.permit is .Some(permit) {
+            if permit(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
+        } else { return .Err(.Denied) }
+        if op.spec.input.void { return .Err(.Invalid) }
+        let data = root.get("data") ?? return .Err(.Invalid)
+        scan(op.spec.input, data, "")?
+        if policy.versioned {
+            if if_match(req) is .Err(reason) { return .Ok(revision_problem(reason)) }
+            let .Some(key) = unique_header(req, "idempotency-key") else { return .Err(.Invalid) }
+            if !replay_id_ok(key, 128) { return .Err(.Invalid) }
+        }
+        selected = .Some(i)
+        let run = op.run
+        let decision = run(req, ctx, env).clone()?
+        match move decision {
+            .Revise(scope) => {
+                if !policy.versioned { return .Err(.Internal) }
+                return Backend.execute(scope.key(env.action)?, req)
+            },
+            .Reply(res) => {
+                if policy.versioned { return .Err(.Internal) }
+                return .Ok(move res)
+            },
+            .Service(key) => {
+                if policy.versioned { return .Err(.Internal) }
+                return Backend.execute(key, req)
+            },
+        }
+    }
+    .Err(.Invalid)
+}
+
+priv fn valid_command_reply<C>(policy: Policy<C>, selected: Option<u64>, res: http.Response) -> bool {
+    if res.status < 200 || res.status >= 300 { return true }
+    let .Some(i) = selected else { return false }
+    if policy.operations[i].spec.output is .Some(shape) {
+        if res.content_type != "application/json" { return false }
+        if res.body is .Text(raw) { return shape.validate(raw).is_ok() }
+        return false
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct CommandScope {
+    pub tenant: str,
+    pub actor: str,
+    pub resource: str,
+}
+
+pub fn CommandScope.key(scope: CommandScope, action: str) -> Result<str, Fault> {
+    if scope.tenant.trim_view().len() == 0 || scope.actor.trim_view().len() == 0 ||
+        scope.resource.trim_view().len() == 0 || action.trim_view().len() == 0 { return .Err(.Denied) }
+    let identity = std.json.encode(scope)
+    identity.push(std.json.encode(action))
+    let bytes: [u8] = identity
+    .Ok(std.enc.hex_32(std.hash.blake3(bytes)))
+}

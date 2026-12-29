@@ -1,0 +1,386 @@
+namespace bloodline
+
+
+priv const SECRET_MAX: u64 = 4096
+priv const TAG_CHARS: u64 = 16
+priv const SPAN_CHARS: u64 = 16
+priv const TRACE_CHARS: u64 = 32
+priv const ATTEMPT_MAX: u64 = 128
+priv const EVENT_MAX_US: u64 = 3_600_000_000
+priv const EVENT_MAX_LINE: u64 = 320
+priv const EVENT_ID_LINE: str = "X-Request-Id"
+priv const EVENTS_MAX_SLOTS: u64 = 256
+priv const EVENTS_MIN_OUTPUT: u64 = 512
+priv const EVENTS_MAX_OUTPUT: u64 = 262144
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Accepted,
+    Verified,
+    Read,
+    Ended,
+    Anonymous,
+    Invalid,
+    Expired,
+    Revoked,
+    Denied,
+    Throttled,
+    Unavailable,
+    Internal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Unset,
+    EmailRequest,
+    EmailVerify,
+    SessionRead,
+    SignOut,
+    ExpirePass,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Attempt {
+    Unsent,
+    Short,
+    Exact,
+    Long,
+    Unfiled,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Empty,
+    Block,
+    Page,
+    Mega,
+    Over,
+}
+
+pub linear struct Secret { priv bytes: Vec<u8> }
+
+@derive(Copy, Eq)
+pub struct Tag { priv word: u64 }
+
+@derive(Copy, Eq)
+pub struct HexId { priv high: u64, priv low: u64, priv chars: u64 }
+
+@derive(Eq)
+pub struct Event {
+    pub at_ns: i64,
+    pub took_us: u64,
+    pub stage: Stage,
+    pub outcome: Outcome,
+    pub status: u16,
+    pub method: http.Method,
+    pub body: Size,
+    pub attempt: Attempt,
+    pub subject: Tag,
+    pub trace: HexId,
+    pub span: HexId,
+}
+
+@derive(Copy, Eq)
+pub struct EventsOptions {
+    pub capacity: u64 = 64,
+    pub max_output: u64 = 32768,
+}
+
+pub struct Events {
+    priv slots: Vec<Event>,
+    priv next: u64,
+    priv held: u64,
+    priv lost_displaced: u64,
+    priv lost_unrendered: u64,
+    priv room: u64,
+}
+
+pub fn Outcome.status(outcome: Outcome) -> u16 {
+    match outcome {
+        .Accepted => 202,
+        .Verified | .Read | .Ended => 200,
+        .Anonymous | .Invalid | .Expired | .Revoked => 401,
+        .Denied => 403,
+        .Throttled => 429,
+        .Unavailable => 503,
+        .Internal => 500,
+    }
+}
+
+pub fn Outcome.label(outcome: Outcome) -> str {
+    match outcome {
+        .Accepted => "accepted",
+        .Verified => "verified",
+        .Read => "read",
+        .Ended => "ended",
+        .Anonymous => "anonymous",
+        .Invalid => "invalid",
+        .Expired => "expired",
+        .Revoked => "revoked",
+        .Denied => "denied",
+        .Throttled => "throttled",
+        .Unavailable => "unavailable",
+        .Internal => "internal",
+    }
+}
+
+pub fn outcome_of(fault: SessionFault) -> Outcome {
+    match fault {
+        .Absent => .Anonymous,
+        .Tampered | .Malformed | .TooLong => .Invalid,
+        .Expired => .Expired,
+        .Origin | .Token => .Denied,
+        .Unconfigured | .Entropy => .Unavailable,
+    }
+}
+
+pub fn Stage.label(stage: Stage) -> str {
+    match stage {
+        .Unset => "unset",
+        .EmailRequest => "email_request",
+        .EmailVerify => "email_verify",
+        .SessionRead => "session_read",
+        .SignOut => "sign_out",
+        .ExpirePass => "expire_pass",
+    }
+}
+
+pub fn Attempt.label(code: Attempt) -> str {
+    match code {
+        .Unsent => "unsent",
+        .Short => "short",
+        .Exact => "exact",
+        .Long => "long",
+        .Unfiled => "unfiled",
+    }
+}
+
+pub fn Attempt.of(presented: Option<str>, want: u64) -> Attempt {
+    if want == 0 || want > ATTEMPT_MAX { return .Unfiled }
+    let .Some(text) = presented else { return .Unsent }
+    if text.is_empty() { return .Unsent }
+    if text.len() < want { return .Short }
+    if text.len() > want { return .Long }
+    .Exact
+}
+
+pub fn Size.label(size: Size) -> str {
+    match size {
+        .Empty => "0",
+        .Block => "1k",
+        .Page => "64k",
+        .Mega => "1m",
+        .Over => "over",
+    }
+}
+
+pub fn Size.of(bytes: u64) -> Size {
+    if bytes == 0 { return .Empty }
+    if bytes <= 1024 { return .Block }
+    if bytes <= 65536 { return .Page }
+    if bytes <= 1048576 { return .Mega }
+    .Over
+}
+
+pub fn event_seal(move bytes: Vec<u8>) -> Option<Secret> {
+    if bytes.len() > SECRET_MAX { return .None }
+    .Some(Secret { bytes: move bytes })
+}
+
+pub fn event_seal_text(text: str) -> Option<Secret> {
+    if text.len() > SECRET_MAX { return .None }
+    event_seal(std.bytes.of_str(text))
+}
+
+pub fn Secret.tag(move who: Secret, key: [u8; 32]) -> Tag {
+    let Secret { bytes } = move who
+    digest(mut bytes, key)
+}
+
+pub fn Secret.erase(move who: Secret) {
+    let Secret { bytes } = move who
+    zero(mut bytes)
+}
+
+pub fn Tag.none() -> Tag { Tag { word: 0 } }
+
+pub fn Tag.text(who: Tag) -> str {
+    let out = std.bytes.Bytes.with_capacity(TAG_CHARS)
+    push_word(mut out, who.word, TAG_CHARS)
+    out.to_str() ?? ""
+}
+
+pub fn Tag.is_none(who: Tag) -> bool { who.word == 0 }
+
+pub fn HexId.none() -> HexId { HexId { high: 0, low: 0, chars: 0 } }
+
+pub fn HexId.of(text: str) -> Option<HexId> {
+    if text.len() == SPAN_CHARS {
+        let .Some(low) = hex_word(text, 0) else { return .None }
+        return .Some(HexId { high: 0, low, chars: SPAN_CHARS })
+    }
+    if text.len() == TRACE_CHARS {
+        let .Some(high) = hex_word(text, 0) else { return .None }
+        let .Some(low) = hex_word(text, SPAN_CHARS) else { return .None }
+        return .Some(HexId { high, low, chars: TRACE_CHARS })
+    }
+    .None
+}
+
+pub fn HexId.text(id: HexId) -> str {
+    let out = std.bytes.Bytes.with_capacity(TRACE_CHARS)
+    if id.chars == TRACE_CHARS { push_word(mut out, id.high, TAG_CHARS) }
+    if id.chars >= SPAN_CHARS { push_word(mut out, id.low, TAG_CHARS) }
+    out.to_str() ?? ""
+}
+
+pub fn HexId.is_none(id: HexId) -> bool { id.chars == 0 }
+
+pub fn Event.line(event: Event) -> str {
+    let out = std.bytes.Bytes.with_capacity(EVENT_MAX_LINE)
+    out.push_str("{\"at\":")
+    out.push_i64(event.at_ns)
+    out.push_str(",\"took_us\":")
+    out.push_u64(event.took_us)
+    out.push_str(",\"outcome\":\"")
+    out.push_str(event.outcome.label())
+    out.push_str("\",\"stage\":\"")
+    out.push_str(event.stage.label())
+    out.push_str("\",\"status\":")
+    out.push_u64(event.status.to_u64())
+    out.push_str(",\"method\":\"")
+    out.push_str(http.method_name(event.method))
+    out.push_str("\",\"body\":\"")
+    out.push_str(event.body.label())
+    out.push_str("\",\"attempt\":\"")
+    out.push_str(event.attempt.label())
+    out.push_str("\",\"subject\":\"")
+    push_word(mut out, event.subject.word, TAG_CHARS)
+    out.push_str("\",\"trace\":\"")
+    push_id(mut out, event.trace)
+    out.push_str("\",\"span\":\"")
+    push_id(mut out, event.span)
+    out.push_str("\"}")
+    out.to_str() ?? ""
+}
+
+pub fn Event.max_line() -> u64 { EVENT_MAX_LINE }
+
+pub fn micros_of(took_ns: u64) -> u64 {
+    std.num.min(took_ns / 1000, EVENT_MAX_US)
+}
+
+pub fn event_of(stage: Stage, outcome: Outcome, req: http.Request, res: http.Response, at_ns: i64,
+    took_ns: u64, subject: Tag) -> Event {
+    let sent = res.header(EVENT_ID_LINE)
+    let carried = if sent.is_none() { req.header(EVENT_ID_LINE) } else { sent }
+    Event { at_ns, took_us: micros_of(took_ns), stage, outcome, status: res.status,
+        method: req.method(), body: Size.of(req.body_bytes().len()), attempt: .Unfiled,
+        subject, trace: .none(), span: hex_of(carried) }
+}
+
+pub fn hex_of(raw: Option<str>) -> HexId {
+    let .Some(text) = raw else { return .none() }
+    HexId.of(text) ?? .none()
+}
+
+pub fn Events.new(opts: EventsOptions = EventsOptions {}) -> Events {
+    let slots = std.num.clamp(opts.capacity, 1, EVENTS_MAX_SLOTS)
+    Events { slots: Vec.filled(slots, blank_event()), next: 0, held: 0, lost_displaced: 0,
+        lost_unrendered: 0, room: std.num.clamp(opts.max_output, EVENTS_MIN_OUTPUT, EVENTS_MAX_OUTPUT) }
+}
+
+pub fn Events.report(mut sink: Events, move event: Event) -> bool {
+    let full = sink.held == sink.slots.len()
+    if full {
+        sink.lost_displaced += 1
+    } else {
+        sink.held += 1
+    }
+    sink.slots[sink.next] = event
+    sink.next = (sink.next + 1) % sink.slots.len()
+    !full
+}
+
+pub fn Events.len(sink: Events) -> u64 { sink.held }
+
+pub fn Events.capacity(sink: Events) -> u64 { sink.slots.len() }
+
+pub fn Events.output(sink: Events) -> u64 { sink.room }
+
+pub fn Events.dropped(sink: Events, reason: str) -> u64 {
+    if reason == "full" { return sink.lost_displaced }
+    sink.lost_unrendered
+}
+
+pub fn Events.clear(mut sink: Events) {
+    sink.next = 0
+    sink.held = 0
+}
+
+pub fn Events.render(mut sink: Events) -> str {
+    let want = std.num.min(sink.room, sink.held * (EVENT_MAX_LINE + 1))
+    let out = std.bytes.Bytes.with_capacity(want)
+    let oldest = if sink.held == sink.slots.len() { sink.next } else { 0 }
+    sink.lost_unrendered = 0
+    for step in 0..sink.held {
+        let line = Event.line(sink.slots[(oldest + step) % sink.slots.len()])
+        if out.len() + line.len() + 1 > sink.room {
+            sink.lost_unrendered = sink.held - step
+            break
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Events.response(mut sink: Events) -> http.Response {
+    http.Response.text(200, Events.render(mut sink))
+        .with_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn digest(mut raw: Vec<u8>, key: [u8; 32]) -> Tag {
+    let made = std.hash.blake3_keyed(key, raw)
+    let word = packed(made)
+    zero(mut raw)
+    Tag { word }
+}
+
+priv fn packed(made: [u8; 32]) -> u64 {
+    let word: u64 = 0
+    for at in 0..8 { word += made[at].to_u64() << ((8 - at - 1) * 8) }
+    word
+}
+
+priv fn zero(mut raw: Vec<u8>) {
+    for at in 0..raw.len() { raw[at] = 0 }
+}
+
+priv fn blank_event() -> Event {
+    Event { at_ns: 0, took_us: 0, stage: .Unset, outcome: .Internal, status: 0, method: .Get,
+        body: .Empty, attempt: .Unfiled, subject: .none(), trace: .none(), span: .none() }
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, word: u64, chars: u64) {
+    for at in 0..chars {
+        out.push_byte(std.enc.hex_digit_lower((word >> ((chars - at - 1) * 4)) & 15))
+    }
+}
+
+priv fn push_id(mut out: std.bytes.Bytes, id: HexId) {
+    if id.chars == TRACE_CHARS { push_word(mut out, id.high, TAG_CHARS) }
+    if id.chars >= SPAN_CHARS { push_word(mut out, id.low, TAG_CHARS) }
+}
+
+priv fn hex_word(text: str, from: u64) -> Option<u64> {
+    let word: u64 = 0
+    for at in 0..SPAN_CHARS {
+        let raw = text.byte(from + at)
+        let .Some(nibble) = std.enc.hex_nibble(raw) else { return .None }
+        if raw != std.enc.hex_digit_lower(nibble.to_u64()) { return .None }
+        word += nibble.to_u64() << ((SPAN_CHARS - at - 1) * 4)
+    }
+    .Some(word)
+}

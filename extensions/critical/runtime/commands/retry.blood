@@ -1,0 +1,235 @@
+namespace critical
+
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    pub attempts: u64
+    pub window_ns: u64
+    pub base_ns: u64
+    pub cap_ns: u64
+}
+
+pub fn Budget.standard() -> Budget {
+    Budget { attempts: 4, window_ns: 2_000_000_000, base_ns: 8_000_000, cap_ns: 250_000_000 }
+}
+
+priv const MAX_WINDOW_NS: u64 = 60_000_000_000
+
+pub fn Budget.ok(b: Budget) -> bool {
+    b.attempts >= 1 && b.attempts <= 16 && b.base_ns >= 1 && b.base_ns <= b.cap_ns &&
+        b.cap_ns <= b.window_ns && b.window_ns <= MAX_WINDOW_NS
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Again(u64), Stop(Decision), Foreign }
+
+pub fn retry_plan(b: Budget, taken: u64, spent: u64, cause: bf_pg_tx.RetryFault, ended: bf_pg_tx.Ended, draw: u64) -> Step {
+    if !b.ok() { return .Stop(.Internal) }
+    if !cause.retryable() { return .Foreign }
+    if ended == .Unknown { return .Stop(.Unknown) }
+    if !ended.retryable() { return .Stop(.Unavailable) }
+    if std.u64.saturating_add(taken, 1) >= b.attempts { return .Stop(.Limited) }
+    let wait = delay(b,taken,draw)
+    if std.u64.saturating_add(spent,wait) >= b.window_ns { return .Stop(.Limited) }
+    .Again(wait)
+}
+
+pub fn delay(b: Budget, taken: u64, draw: u64) -> u64 {
+    let top = retry_ceiling(b,taken)
+    let half = top / 2
+    let spread = top - half
+    if spread <= 1 { return top }
+    half + (draw % spread)
+}
+
+priv fn retry_ceiling(b: Budget, taken: u64) -> u64 {
+    let step = std.num.min(b.base_ns, b.cap_ns)
+    for _ in 0..std.num.min(taken, 64) {
+        if step >= b.cap_ns { return b.cap_ns }
+        step = std.num.min(b.cap_ns,std.u64.saturating_add(step,step))
+    }
+    step
+}
+
+priv fn entropy() -> u64 needs { std.sys.Random } {
+    let drawn = std.sys.Random.bytes(8) ?? return 0
+    fold(drawn)
+}
+
+priv const LANE: [u64; 8] = [1u64, 256u64, 65_536u64, 16_777_216u64, 4_294_967_296u64,
+    1_099_511_627_776u64, 281_474_976_710_656u64, 72_057_594_037_927_936u64]
+
+priv fn fold(bytes: Vec<u8>) -> u64 {
+    let seed: u64 = 0
+    for at in 0..std.num.min(bytes.len(),8) {
+        let byte = bytes.get_cloned(at) ?? return seed
+        seed = seed + byte.to_u64() * LANE[at]
+    }
+    seed
+}
+
+pub struct Attempt {
+    pub budget: Budget
+    pub opened: u64
+    pub taken: u64
+}
+
+pub fn Attempt.start(b: Budget, now: u64) -> Attempt {
+    Attempt { budget: b, opened: now, taken: 0 }
+}
+
+pub fn Attempt.backoff(mut a: Attempt, mut db: pg.Conn, cause: bf_pg_tx.RetryFault) -> Step
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ended = bf_pg_tx.rewind(mut db)
+    let draw = entropy()
+    let spent = std.u64.saturating_sub(std.sys.Clock.now(),a.opened)
+    let next = retry_plan(a.budget,a.taken,spent,cause,ended,draw)
+    if next is .Again(wait) {
+        std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        a.taken += 1
+    }
+    next
+}
+
+test "unknown commit is never retried whatever the budget allows" {
+    let wide = Budget { attempts: 16, window_ns: MAX_WINDOW_NS, base_ns: 1, cap_ns: 1_000 }
+    assert wide.ok()
+    assert retry_plan(wide,0,0,.Serialization,.Unknown,7) is .Stop(.Unknown)
+    assert retry_plan(wide,0,0,.Serialization,.Unconfirmed,7) is .Stop(.Unavailable)
+    assert retry_plan(wide,0,0,.Deadlock,.RolledBack,7) is .Again(_)
+}
+
+test "retries stop at the attempt limit and surface as limited" {
+    let b = Budget.standard()
+    assert b.ok()
+    assert retry_plan(b,0,0,.Deadlock,.RolledBack,123_456_789) is .Again(_)
+    assert retry_plan(b,1,0,.Deadlock,.RolledBack,123_456_789) is .Again(_)
+    assert retry_plan(b,2,0,.Deadlock,.RolledBack,123_456_789) is .Again(_)
+    assert retry_plan(b,3,0,.Deadlock,.RolledBack,123_456_789) is .Stop(.Limited)
+    assert retry_plan(b,std.u64.MAX,0,.Serialization,.RolledBack,0) is .Stop(.Limited)
+}
+
+test "a non-contention fault leaves the outcome with the caller" {
+    assert retry_plan(Budget.standard(),0,0,.Foreign,.RolledBack,0) is .Foreign
+    assert retry_plan(Budget.standard(),0,0,.Foreign,.Unknown,0) is .Foreign
+}
+
+test "the window budget refuses a wait it cannot fit" {
+    let tight = Budget { attempts: 8, window_ns: 10_000_000, base_ns: 8_000_000, cap_ns: 9_000_000 }
+    assert tight.ok()
+    assert retry_plan(tight,0,0,.Deadlock,.RolledBack,0) == .Again(4_000_000)
+    assert retry_plan(tight,0,7_000_000,.Deadlock,.RolledBack,0) is .Stop(.Limited)
+    assert retry_plan(tight,0,10_000_000,.Deadlock,.RolledBack,0) is .Stop(.Limited)
+    assert retry_plan(tight,0,9_999_999_999_999,.Deadlock,.RolledBack,0) is .Stop(.Limited)
+}
+
+test "an unhonourable budget stops rather than retrying" {
+    let zero = Budget { attempts: 0, window_ns: 1_000_000, base_ns: 1, cap_ns: 2 }
+    let inverted = Budget { attempts: 3, window_ns: 1_000_000, base_ns: 9_000, cap_ns: 2_000 }
+    let endless = Budget { attempts: 40, window_ns: 1_000_000, base_ns: 1, cap_ns: 2 }
+    let narrow = Budget { attempts: 3, window_ns: 100, base_ns: 9_000, cap_ns: 9_000 }
+    let wide = Budget { attempts: 3, window_ns: 1_000_000, base_ns: 1, cap_ns: std.u64.MAX }
+    let motionless = Budget { attempts: 4, window_ns: 2_000_000_000, base_ns: 0,
+        cap_ns: 250_000_000 }
+    let unreachable = Budget { attempts: 4, window_ns: 1_000_000, base_ns: 8_000,
+        cap_ns: 2_000_000 }
+    let past = Budget { attempts: 4, window_ns: MAX_WINDOW_NS + 1, base_ns: 1, cap_ns: 2 }
+    let endless_clock = Budget { attempts: 16, window_ns: std.u64.MAX,
+        base_ns: std.i64.MAX.to_u64(), cap_ns: std.i64.MAX.to_u64() }
+    assert !zero.ok() && !inverted.ok() && !endless.ok() && !narrow.ok() && !wide.ok()
+    assert !motionless.ok() && !unreachable.ok() && !past.ok() && !endless_clock.ok()
+    for b in [zero,inverted,endless,narrow,wide,motionless,unreachable,past,endless_clock] {
+        assert retry_plan(b,0,0,.Deadlock,.RolledBack,0) is .Stop(.Internal)
+    }
+}
+
+test "the ceiling doubles per paid wait and clamps at cap" {
+    let b = Budget { attempts: 12, window_ns: MAX_WINDOW_NS, base_ns: 1_000, cap_ns: 8_000 }
+    assert delay(b,0,0) == 500
+    assert delay(b,1,0) == 1_000
+    assert delay(b,2,0) == 2_000
+    assert delay(b,3,0) == 4_000
+    assert delay(b,4,0) == 4_000
+    assert delay(b,9,0) == 4_000
+    assert delay(b,9,7_999) == 7_999
+    assert delay(Budget { attempts: 2, window_ns: 4, base_ns: 1, cap_ns: 1 },5,99) == 1
+    assert delay(Budget { attempts: 2, window_ns: 4, base_ns: 0, cap_ns: 0 },5,99) == 0
+}
+
+test "jittered waits stay between half the ceiling and the ceiling" {
+    let b = Budget { attempts: 12, window_ns: MAX_WINDOW_NS, base_ns: 8_000_000,
+        cap_ns: 250_000_000 }
+    let draw: u64 = 0
+    while draw < 400 {
+        let wait = delay(b,draw % 5,draw * 2_654_435_761)
+        assert wait >= 4_000_000 && wait <= 250_000_000
+        draw += 1
+    }
+    assert delay(b,2,1) != delay(b,2,2)
+    assert delay(b,11,1) != delay(b,11,2)
+    assert delay(b,11,0) == 125_000_000
+}
+
+test "an honourable budget pays a real wait every time" {
+    let b = Budget.standard()
+    for taken in 0..b.attempts {
+        assert delay(b,taken,0) >= 1 && delay(b,taken,std.u64.MAX) <= b.cap_ns
+    }
+    let floor = Budget { attempts: 4, window_ns: 4, base_ns: 1, cap_ns: 1 }
+    assert floor.ok()
+    assert retry_plan(floor,0,0,.Deadlock,.RolledBack,0) == .Again(1)
+    let flat = Budget { attempts: 4, window_ns: 2_000_000_000, base_ns: 0, cap_ns: 0 }
+    assert !flat.ok()
+    assert retry_plan(flat,0,0,.Deadlock,.RolledBack,0) is .Stop(.Internal)
+}
+
+test "the wait never exceeds the cap whatever the budget claims" {
+    let inverted = Budget { attempts: 3, window_ns: 1_000, base_ns: 500_000_000_000, cap_ns: 5 }
+    let wider = Budget { attempts: 3, window_ns: 1_000, base_ns: 900, cap_ns: 5 }
+    assert !inverted.ok() && !wider.ok()
+    assert delay(inverted,0,0) <= inverted.cap_ns && delay(inverted,4,999) <= inverted.cap_ns
+    assert delay(wider,0,7) <= wider.cap_ns && delay(wider,9,7) <= wider.cap_ns
+    assert retry_plan(inverted,0,0,.Deadlock,.RolledBack,0) is .Stop(.Internal)
+}
+
+test "the ceiling reaches the cap even past the attempt clamp" {
+    let slow = Budget { attempts: 16, window_ns: MAX_WINDOW_NS, base_ns: 1, cap_ns: 1_000_000 }
+    assert slow.ok()
+    assert delay(slow,16,0) == 32_768
+    assert delay(slow,19,0) == 262_144
+    assert delay(slow,20,0) == 500_000
+    assert delay(slow,63,0) == 500_000
+}
+
+test "the standard sequence fits inside its own window" {
+    let b = Budget.standard()
+    let paid: u64 = 0
+    let waits: u64 = 0
+    for taken in 0..b.attempts {
+        let step = retry_plan(b,taken,paid,.Deadlock,.RolledBack,0)
+        if step is .Again(wait) {
+            waits += 1
+            paid = std.u64.saturating_add(paid,wait)
+        }
+    }
+    assert waits == 3 && paid == 28_000_000 && paid < b.window_ns
+    assert delay(b,0,0) == 4_000_000 && delay(b,1,0) == 8_000_000 && delay(b,2,0) == 16_000_000
+}
+
+test "entropy folds eight bytes without wrapping" {
+    let none: Vec<u8> = []
+    assert fold(none) == 0
+    let one: Vec<u8> = [7]
+    assert fold(one) == 7
+    let eight: Vec<u8> = [1,1,1,1,1,1,1,1]
+    assert fold(eight) == (72_057_594_037_927_936 + 281_474_976_710_656 + 1_099_511_627_776 +
+        4_294_967_296 + 16_777_216 + 65_536 + 256 + 1)
+    let full: Vec<u8> = [255,255,255,255,255,255,255,255]
+    assert fold(full) == std.u64.MAX
+    let extra: Vec<u8> = [255,255,255,255,255,255,255,255,9,9,9]
+    assert fold(extra) == std.u64.MAX
+}
+
+test "an attempt starts with no waits paid" {
+    let a = Attempt.start(Budget.standard(),1_000)
+    assert a.taken == 0 && a.opened == 1_000 && a.budget.attempts == 4
+}

@@ -1,0 +1,219 @@
+priv const COMPILER: str = """
+#!/bin/sh
+if [ "$1" = --version ]; then
+    echo "blood 0.0.23 (store vintage #fake)"
+    exit 0
+fi
+printf '%s|%s\n' "$$PWD" "$$*" >> "$$DEV_LOG"
+if [ -f "$$DEV_DELAY" ]; then sleep 30; fi
+if [ -f "$$DEV_FAIL" ] && [ "$(cat "$$DEV_FAIL")" = "$1" ]; then
+    echo "[check] rejected unbound_name: planted failure at $1:1:1"
+    exit 1
+fi
+if [ "$1" = test ]; then
+    if [ "$${2-}" = --all-reaching ]; then
+        echo 'listed=0 picked=0 executed=0 passed=0 failed=0 refused=1'
+        exit 2
+    fi
+    picked=6
+    if [ "$#" = 2 ]; then picked=2; fi
+    if [ "$#" = 3 ]; then picked=4; fi
+    echo "listed=0 picked=$$picked executed=$$picked passed=$$picked failed=0 cached=1"
+elif [ "$1" = build ]; then
+    [ "$3" = --dev ] && [ "$4" = -o ] || exit 64
+    printf 'stub artifact' > "$5"
+fi
+"""
+priv struct Failure { message: str }
+
+priv struct Harness { root: str, workspace: str, compiler: str, script: str, state: str, env: Vec<str> }
+
+priv fn check(value: bool, message: str) fails { Failure } {
+    if !value { fail Failure { message: message.clone() } }
+}
+
+priv fn setup(root: str, checkout: str) -> Harness needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Failure } {
+    let workspace = "$root/workspace"
+    std.sys.Fs.make_dir_all(workspace)?
+    std.sys.write_text("$workspace/workspace.blood", "Workspace { toolchain: \"0.0.25\", members: [\"lib\", \"app\", \"solo\", \"bare\"] }")?
+    for name in ["lib", "app", "solo", "bare"] {
+        std.sys.Fs.make_dir_all("$workspace/$name")?
+        let deps = if name == "app" { "deps: [Dep { name: \"lib\" }]" } else { "" }
+        std.sys.write_text("$workspace/$name/package.blood", "Package { name: \"$name\" $deps }")?
+        let source = if name == "bare" { "namespace bare" } else { "namespace $name\ntest \"works\" { assert true }" }
+        std.sys.write_text("$workspace/$name/main.blood", source)?
+    }
+    let compiler = "$root/fake-blood"
+    std.sys.write_text(compiler, COMPILER)?
+    let mode: Vec<str> = ["chmod", "+x", compiler.clone()]
+    let chmod = std.sys.run_bytes(std.sys.argv_command(mode), 4096)?
+    check(chmod.status == (.Code { code: 0 }), "make test compiler executable")?
+    let env: Vec<str> = []
+    for item in std.sys.Env.vars_bytes() {
+        let key = item.key.to_str() ?? continue
+        let value = item.value.to_str() ?? continue
+        if key != "BLOODLINE_ROOT" { env.push("$key=$value") }
+    }
+    env.push("BLOODLINE_ROOT=$checkout")
+    env.push("DEV_LOG=$root/calls")
+    env.push("DEV_DELAY=$root/delay")
+    env.push("DEV_FAIL=$root/fail")
+    Harness { root: root.clone(), workspace: move workspace, compiler: move compiler, script: "$checkout/tools/skills/bloodline/scripts/dev.blood",
+        state: "$root/state", env: move env }
+}
+
+priv fn command(h: Harness, args: Vec<str>) -> std.sys.Command {
+    let argv: Vec<str> = ["blood", "run", h.script.clone(), "--", "--blood", h.compiler.clone(),
+        "--state", h.state.clone(), "--color", "never"]
+    for arg in args { argv.push(arg.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, "${h.workspace}/app")
+    cmd.stdout = .Capture
+    cmd.stderr = .MergeStdout
+    cmd.env = .Some(h.env.clone())
+    std.sys.timeout(mut cmd, 40_000_000_000)
+    move cmd
+}
+
+priv fn run(h: Harness, args: Vec<str>, want: u8) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    std.sys.write_text("${h.root}/calls", "")?
+    let result = std.sys.run_bytes(command(h, args), 1_048_576)?
+    let text = std.text.from_utf8(result.stdout) ?? ""
+    check(result.status == (.Code { code: want }), "wanted exit $want, got ${result.status}: $text")?
+    move text
+}
+
+priv fn calls(h: Harness) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("${h.root}/calls") ?? ""
+}
+
+priv fn scoping(h: Harness) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let txt = run(h, ["--once", "--fresh", "--no-starter"], 0)?
+    check(txt.contains("6 test(s) · 6 passed") && txt.contains("3 lane(s)") && txt.contains("blood reports 0.0.23"), txt)?
+    check(calls(h) == "${h.workspace}|check\n${h.workspace}|lint\n${h.workspace}|test\n", "discover workspace from a member and run its three lanes")?
+    let cached = run(h, ["--once", "--no-starter"], 0)?
+    check(cached.contains("up to date") && calls(h).is_empty(), "passing lane verdicts are cached")?
+    let refresh = run(h, ["--once", "--no-starter", "--client", "typescript"], 0)?
+    check(calls(h).contains("cli.blood -- client refresh --lang typescript"), refresh)?
+    let focused = run(h, ["--once", "--no-check", "--no-lint", "lib/main.blood"], 0)?
+    check(calls(h).ends_with("|test app lib\n") && focused.contains("targets app lib"), "scope includes manifest dependents")?
+    let reached = run(h, ["--once", "--no-check", "--no-lint", "--scope", "reach", "app/main.blood"], 0)?
+    check(reached.contains("falling back to package targets") && calls(h).contains("test --all-reaching app/main.blood") && calls(h).ends_with("|test app\n"), reached)?
+    let bare = run(h, ["--once", "--no-check", "--no-lint", "bare/main.blood"], 0)?
+    check(bare.contains("declare no test blocks") && calls(h).is_empty(), bare)?
+    let manifest = run(h, ["--once", "--fresh", "--no-check", "--no-lint", "bare/package.blood"], 0)?
+    check(manifest.contains("manifest change") && calls(h).ends_with("|test\n"), manifest)?
+    let broad = run(h, ["--once", "--fresh", "--no-check", "--no-lint", "--max-targets", "1", "app", "lib"], 0)?
+    check(broad.contains("exceed --max-targets") && calls(h).ends_with("|test\n"), broad)?
+    let build = run(h, ["--once", "--fresh", "--no-check", "--no-lint", "--no-test", "--build", "app.main"], 0)?
+    check(build.contains("build:app.main") && (std.sys.Fs.exists("${h.state}/bin/app.main")?), build)?
+    std.sys.write_text("${h.state}/state.json", "{corrupt")?
+    let quiet = run(h, ["--once", "--quiet"], 0)?
+    check(!quiet.contains("dev ·") && quiet.contains("→ pass") && calls(h).contains("|check"), quiet)?
+    let dry = run(h, ["--once", "--state", "${h.root}/dry", "--dry-run"], 0)?
+    check(dry.contains("plan") && dry.contains("dry run") && calls(h).is_empty(), dry)?
+    check(!(std.sys.Fs.exists("${h.root}/dry/state.json")?), "dry run created a cache")?
+}
+
+priv fn failure_cases(h: Harness) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    std.sys.write_text("${h.root}/fail", "check")?
+    let blocked = run(h, ["--once", "--fresh"], 1)?
+    check(blocked.contains("planted failure") && blocked.contains("check failed") && calls(h).ends_with("|check\n"), blocked)?
+    std.sys.write_text("${h.root}/fail", "test")?
+    let failed = run(h, ["--once", "--fresh", "--no-check", "--no-lint", "--tail", "1", "--client", "blood"], 1)?
+    check(failed.contains("→ FAIL test") && failed.contains("planted failure"), failed)?
+    check(!calls(h).contains("client refresh"), "a rejected application must not refresh its SDK")?
+    std.sys.Fs.remove("${h.root}/fail")?
+    let _ = run(h, ["--once", "--no-check", "--no-lint"], 0)?
+    check(calls(h).ends_with("|test\n"), "a failure must be retried")?
+    std.sys.write_text("${h.root}/delay", "")?
+    let timed = run(h, ["--once", "--fresh", "--no-check", "--no-lint", "--timeout", "0.2"], 1)?
+    check(timed.contains("timed out after 0.2s"), timed)?
+    std.sys.Fs.remove("${h.root}/delay")?
+    let missing = run(h, ["--once", "--blood", "${h.root}/absent"], 3)?
+    check(missing.contains("cannot launch") && missing.contains("install Blood 0.0.25"), missing)?
+    let bad = run(h, ["--once", "gone.blood"], 3)?
+    check(bad.contains("no such path"), bad)?
+    let incompatible = run(h, ["--starter", "--no-starter"], 2)?
+    check(incompatible.contains("cannot be combined"), incompatible)?
+    let version = run(h, ["--version"], 0)?
+    check(version.contains("bloodline-dev") && calls(h).is_empty(), version)?
+}
+
+priv fn starter(h: Harness) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let root = "${h.workspace}/framework"
+    std.sys.Fs.make_dir_all("$root/bloodline")?
+    std.sys.Fs.make_dir_all("$root/tests")?
+    std.sys.write_text("$root/workspace.blood", "Workspace { members: [\"bloodline\"] }")?
+    std.sys.write_text("$root/tests/verify.sh", "")?
+    std.sys.write_text("$root/LICENSE", "license")?
+    std.sys.write_text("$root/package.lock", "lock")?
+    std.sys.write_text("$root/bloodline/package.blood", "Package { name: \"bloodline\" }")?
+    for folder in ["validation", "observability", "routing"] {
+        std.sys.Fs.make_dir_all("$root/bloodline/$folder")?
+    }
+    for name in ["main", "validation/input", "observability/observe", "routing/groups"] {
+        std.sys.write_text("$root/bloodline/$name.blood", "namespace bloodline")?
+    }
+    let output = run(h, ["--workspace", root.clone(), "--once", "--fresh", "--no-check", "--no-lint", "--no-test"], 0)?
+    let dest = "${h.state}/starter"
+    for filename in ["workspace.blood", "api/main.blood", "bloodline/routing/groups.blood", "package.lock"] {
+        check(std.sys.Fs.exists("$dest/$filename")?, "starter missing $filename: $output")?
+    }
+    check(calls(h) == "$dest|pkg fetch\n$dest|test\n$dest|check\n$dest|lint\n", "starter steps ran in the generated workspace")?
+    std.sys.write_text("${h.root}/fail", "pkg")?
+    let failed = run(h, ["--workspace", root.clone(), "--once", "--fresh", "--no-check", "--no-lint", "--no-test", "--starter"], 1)?
+    check(failed.contains("FAIL exit 1 at fetch"), failed)?
+    std.sys.Fs.remove("${h.root}/fail")?
+}
+
+priv fn wait_output(path: str, needle: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 9_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (std.sys.Fs.read_text(path) ?? "").contains(needle) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
+    }
+    false
+}
+
+priv fn watch(h: Harness) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let output = "${h.root}/watch.out"
+    let cmd = command(h, ["--fresh", "--no-starter", "--interval", "40", "--debounce", "200"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: output.clone() }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    errdefer { std.sys.IoChild.abort(move child) }
+    check(wait_output(output, "watching"), "watcher did not start")?
+    std.sys.write_text("${h.workspace}/app/main.blood", "namespace app\ntest \"changed\" { assert true }")?
+    check(wait_output(output, "changed · app/main.blood"), "watcher did not handle an edit")?
+    std.sys.write_text("${h.workspace}/app/new.blood", "namespace app")?
+    std.sys.write_text("${h.workspace}/lib/main.blood", "namespace lib\ntest \"changed\" { assert true }")?
+    check(wait_output(output, "changed · app/new.blood, lib/main.blood"), "watcher did not batch a new file and an edit")?
+    let kill: Vec<str> = ["/bin/kill", "-TERM", "${child.pid()}"]
+    let _ = std.sys.run_bytes(std.sys.argv_command(kill), 4096)?
+    let exit = child.wait_within(5_000_000_000)? ?? fail Failure { message: "watcher ignored SIGTERM" }
+    check(exit == (.Code { code: 130 }), "watcher did not exit 130")?
+    let _ = try std.sys.IoChild.wait(move child)
+}
+
+priv fn suite(root: str, checkout: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, Failure } {
+    let harness = setup(root, checkout)?
+    scoping(harness)?
+    failure_cases(harness)?
+    starter(harness)?
+    watch(harness)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let checkout = std.sys.Env.var("BLOODLINE_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+        let scratch = std.r#test.TempDir.with_prefix("bloodline-dev-test-") catch { std.sys.IoError { .. } => return 1 }
+        defer { std.r#test.TempDir.close_quiet(move scratch) }
+        suite(scratch.path(), checkout) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+        }
+        std.sys.Stdio.eprintln("dev checks passed")
+        0
+    }
+}

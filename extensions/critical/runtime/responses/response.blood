@@ -1,0 +1,248 @@
+namespace critical
+
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16
+    pub body: str
+    pub resource: str
+}
+
+priv const REPLY_CAP: u64 = 65536
+priv const RESOURCE_CAP: u64 = 512
+priv const REPLY_WINDOW: u64 = 2592000
+priv const OPERATION_CAP: u64 = 512
+
+pub fn response_approved(status: u16) -> bool {
+    status == 200 || status == 201 || status == 202 || status == 204
+}
+
+priv fn bounded_reply(reply: Response) -> bool {
+    let nul: u8 = 0
+    if !response_approved(reply.status) { return false }
+    if reply.body.len() > REPLY_CAP { return false }
+    if reply.resource.is_empty() || reply.resource.len() > RESOURCE_CAP { return false }
+    if reply.status == 204 && !reply.body.is_empty() { return false }
+    if reply.status != 204 && reply.body.is_empty() { return false }
+    for at in 0..reply.body.len() {
+        if reply.body.byte(at) == nul { return false }
+    }
+    for at in 0..reply.resource.len() {
+        if reply.resource.byte(at) == nul { return false }
+    }
+    true
+}
+
+priv fn identity_bound(cmd: Intent) -> bool {
+    key_valid(cmd.key) && identity_shape_ok(cmd.tenant,96) && identity_shape_ok(cmd.subject,150) &&
+        identity_shape_ok(cmd.operation,OPERATION_CAP)
+}
+
+pub fn response_shaped(cmd: Intent, reply: Response, window: u64) -> bool {
+    if window == 0 || window > REPLY_WINDOW { return false }
+    if !identity_bound(cmd) { return false }
+    if reply.resource != cmd.resource { return false }
+    bounded_reply(reply)
+}
+
+priv fn retain_row(cmd: Intent, reply: Response, window: u64) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("critical"), name: "responses", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "subject", kind: .Text },
+            bf_mutations.Column { name: "operation", kind: .Text },
+            bf_mutations.Column { name: "request_key", kind: .Text },
+            bf_mutations.Column { name: "status", kind: .Int },
+            bf_mutations.Column { name: "body", kind: .Text },
+            bf_mutations.Column { name: "resource", kind: .Text },
+            bf_mutations.Column { name: "retention_seconds", kind: .Int },
+            bf_mutations.Column { name: "recorded_at", kind: .Text, has_default: true }
+        ] },
+        cols: ["tenant","subject","operation","request_key","status","body","resource","retention_seconds"],
+        rows: [[.Text(cmd.tenant.clone()),.Text(cmd.subject.clone()),.Text(cmd.operation.clone()),
+                .Text(cmd.key.clone()),.Int(reply.status.to_i64()),.Text(reply.body.clone()),
+                .Text(reply.resource.clone()),.Int(window.to_i64())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","subject","operation","request_key"])))
+    })
+}
+
+pub fn retain(mut db: pg.Conn, cmd: Intent, reply: Response, window: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx || !response_shaped(cmd,reply,window) { return false }
+    let stmt = retain_row(cmd,reply,window) ?? return false
+    let filed = db.exec(stmt.sql,stmt.params,0,.None)?
+    filed == 1
+}
+
+priv fn stored_query(cmd: Intent) -> bf_pg_tx.Bound {
+    bf_pg_tx.Bound {
+        sql: """
+            SELECT status::text,body,resource FROM critical.responses
+            WHERE tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4
+            AND recorded_at + (retention_seconds * interval '1 second') > now()
+            """,
+        params: [pg.Param.text(cmd.tenant),pg.Param.text(cmd.subject),
+                 pg.Param.text(cmd.operation),pg.Param.text(cmd.key)]
+    }
+}
+
+pub fn stored(mut db: pg.Conn, cmd: Intent) -> Option<Response>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx || !identity_bound(cmd) { return .None }
+    let query = stored_query(cmd)
+    let rows = db.query(query.sql,query.params,0,.None)?
+    if rows.rows.is_empty() { return .None }
+    let status = response_code(field(rows,0) ?? return .None) ?? return .None
+    let body = field(rows,1) ?? return .None
+    let resource = field(rows,2) ?? return .None
+    .Some(Response { status, body, resource })
+}
+
+priv fn field(rows: pg.QueryResult, index: u64) -> Option<str> {
+    bf_pg_tx.cell(rows,0,index)
+}
+
+priv fn response_code(text: str) -> Option<u16> {
+    let wide = text.len()
+    if wide < 1 || wide > 5 { return .None }
+    let total: u64 = 0
+    for at in 0..wide {
+        let digit = text.byte(at)
+        if digit < '0' || digit > '9' { return .None }
+        total = total * 10 + (digit - '0').to_u64()
+    }
+    if total > 599 { return .None }
+    .Some(total.to_u16())
+}
+
+@derive(Eq, Show)
+pub enum Approval {
+    Serve(Response)
+    Missing
+    Foreign
+    Refused
+}
+
+pub fn disclose(cmd: Intent, found: Option<Response>) -> Approval {
+    let held = match found {
+        .Some(held) => held,
+        .None => return .Missing,
+    }
+    if !bounded_reply(held) { return .Refused }
+    if held.resource != cmd.resource { return .Foreign }
+    .Serve(held.clone())
+}
+
+test "only a reply that completed its command is approved for replay" {
+    assert response_approved(200) && response_approved(201)
+    assert response_approved(202) && response_approved(204)
+    assert !response_approved(0)
+    assert !response_approved(203)
+    assert !response_approved(302)
+    assert !response_approved(409)
+    assert !response_approved(429)
+    assert !response_approved(503)
+}
+
+priv fn receipt() -> Intent {
+    Intent { tenant: "tenant-one", subject: "subject:one", operation: "checkout",
+             resource: "cart-one", key: "key.one-1", expected: 3, semantic: "{}" }
+}
+
+priv fn answer(status: u16, body: str) -> Response {
+    Response { status, body: body.clone(), resource: "cart-one" }
+}
+
+test "filing a reply is opt-in and stays inside the columns the migration declares" {
+    let cmd = receipt()
+    assert response_shaped(cmd,answer(200,r#"{"result":"applied"}"#),3600)
+    assert response_shaped(cmd,answer(204,""),3600)
+    assert !response_shaped(cmd,answer(200,r#"{"result":"applied"}"#),0)
+    assert !response_shaped(cmd,answer(200,r#"{"result":"applied"}"#),REPLY_WINDOW + 1)
+    assert !response_shaped(cmd,answer(409,"{}"),3600)
+    assert !response_shaped(cmd,answer(200,""),3600)
+    assert !response_shaped(cmd,answer(204,"{}"),3600)
+    let blank = Intent { key: "", ..receipt() }
+    assert !response_shaped(blank,answer(200,"{}"),3600)
+    let scoped = Intent { tenant: "tenant one", ..receipt() }
+    assert !response_shaped(scoped,answer(200,"{}"),3600)
+    let unnamed = Response { resource: "", ..answer(200,"{}") }
+    assert !response_shaped(cmd,unnamed,3600)
+}
+
+test "the operation is bounded like the identity a reply is filed and read under" {
+    assert response_shaped(Intent { operation: "POST", ..receipt() },answer(200,"{}"),3600)
+    for operation in ["", "check out", "checkout/", "/store/carts", "checkout\u{0}", "checkout\n",
+        "checkout\thard"] {
+        assert !response_shaped(Intent { operation: operation.clone(), ..receipt() },answer(200,"{}"),3600)
+    }
+    let widest = std.text.repeat("o", OPERATION_CAP)
+    assert response_shaped(Intent { operation: widest.clone(), ..receipt() },answer(200,"{}"),3600)
+    widest.push("o")
+    assert !response_shaped(Intent { operation: widest, ..receipt() },answer(200,"{}"),3600)
+    assert identity_bound(receipt())
+    assert !identity_bound(Intent { operation: "", ..receipt() })
+    assert !identity_bound(Intent { subject: "subject one", ..receipt() })
+    assert !identity_bound(Intent { tenant: "tenant\u{0}one", ..receipt() })
+}
+
+test "a reply over the retained byte ceiling is refused before it is bound" {
+    let body = ""
+    while body.len() < REPLY_CAP { body.push("x") }
+    assert response_shaped(receipt(),answer(200,body),3600)
+    body.push("x")
+    assert !response_shaped(receipt(),answer(200,body),3600)
+    let path = std.text.repeat("p", RESOURCE_CAP)
+    while path.len() < RESOURCE_CAP { path.push("p") }
+    assert bounded_reply(Response { status: 200, body: "{}", resource: path.clone() })
+    assert !response_shaped(receipt(),Response { status: 200, body: "{}", resource: path.clone() },3600)
+    path.push("p")
+    assert !bounded_reply(Response { status: 200, body: "{}", resource: path })
+}
+
+test "a null byte in a retained reply fails closed instead of aborting the command" {
+    assert !response_shaped(receipt(),answer(200,"{}\u{0}"),3600)
+    assert !bounded_reply(Response { status: 200, body: "{}", resource: "cart\u{0}one" })
+}
+
+test "the retained row binds identity, body and window and keeps the first reply" {
+    let stmt = retain_row(receipt(),answer(200,r#"{"result":"applied"}"#),3600).get()?
+    assert stmt.params.len() == 8
+    assert stmt.sql.contains("ON CONFLICT") && stmt.sql.contains("DO NOTHING")
+    assert stmt.sql.contains("critical") && stmt.sql.contains("responses")
+    assert !stmt.sql.contains("tenant-one") && !stmt.sql.contains("key.one-1")
+    assert !stmt.sql.contains("applied") && !stmt.sql.contains("3600")
+}
+
+test "the replay read binds the receipt identity and applies the stored window" {
+    let query = stored_query(receipt())
+    assert query.params.len() == 4
+    assert query.sql.contains("$4") && query.sql.contains("retention_seconds")
+    assert query.sql.contains("interval '1 second') > now()")
+    assert !query.sql.contains(">= now()")
+    assert !query.sql.contains("tenant-one") && !query.sql.contains("subject:one")
+    assert !query.sql.contains("checkout") && !query.sql.contains("key.one-1")
+}
+
+test "a stored status decodes only plain reply codes" {
+    assert response_code("200") == .Some(200)
+    assert response_code("204") == .Some(204)
+    assert response_code("").is_none()
+    assert response_code("2 00").is_none()
+    assert response_code("+200").is_none()
+    assert response_code("600").is_none()
+    assert response_code("999999").is_none()
+}
+
+test "a retained reply is served only to the intent that filed it" {
+    let cmd = receipt()
+    assert disclose(cmd,.None) == .Missing
+    let later = Response { status: 200, body: r#"{"result":"applied"}"#, resource: "cart-two" }
+    assert disclose(cmd,.Some(later)) == .Foreign
+    let refused = Response { status: 503, body: r#"{"error":"unavailable"}"#, resource: "cart-one" }
+    assert disclose(cmd,.Some(refused)) == .Refused
+    let emptied = Response { status: 500, body: "", resource: "cart-one" }
+    assert disclose(cmd,.Some(emptied)) == .Refused
+    let held = answer(200,r#"{"result":"applied"}"#)
+    assert disclose(cmd,.Some(held.clone())) == .Serve(held.clone())
+    assert disclose(Intent { resource: "", ..receipt() },.Some(held)) == .Foreign
+}

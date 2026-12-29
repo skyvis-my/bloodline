@@ -1,0 +1,358 @@
+namespace bloodline
+
+@derive(Eq, Show)
+pub enum Actor {
+    Principal { id: u64 },
+    Opaque { id: str },
+}
+
+@derive(Eq)
+pub struct Session {
+    pub actor: Actor,
+    pub expires_at: u64,
+    pub csrf: str,
+}
+
+@derive(Eq, Show, Copy)
+pub enum SessionFault {
+    Unconfigured,
+    Absent,
+    Tampered,
+    Malformed,
+    Expired,
+    Entropy,
+    TooLong,
+    Origin,
+    Token,
+}
+
+@derive(Eq)
+pub struct CookiePolicy {
+    pub cookie_name: str,
+    pub host_prefix: bool,
+    pub path: str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: http.SameSite,
+    pub ttl: u64,
+    pub csrf_header: str,
+    pub origin: str,
+    pub max_cookie_bytes: u64,
+    pub token_bytes: u64,
+}
+
+pub fn CookiePolicy.default() -> CookiePolicy {
+    CookiePolicy {
+        cookie_name: "sid",
+        host_prefix: true,
+        path: "/",
+        secure: true,
+        http_only: true,
+        same_site: .Lax,
+        ttl: 900,
+        csrf_header: "X-CSRF-Token",
+        origin: "",
+        max_cookie_bytes: 4096,
+        token_bytes: 32,
+    }
+}
+
+pub struct Sessions {
+    priv secret: Vec<u8>,
+    priv policy: CookiePolicy,
+}
+
+priv const SESSION_VERSION: str = "b1"
+priv const SESSION_FIELDS: u64 = 5
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000
+priv const MAX_ACTOR_ID_BYTES: u64 = 128
+priv const MAX_NAME_BYTES: u64 = 64
+priv const DOUBLE_QUOTE: u8 = 34
+
+pub fn Sessions.new(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<Sessions, SessionFault> {
+    if secret.len() < 32 { return .Err(.Unconfigured) }
+    if !name_ok(policy.cookie_name) || !name_ok(policy.csrf_header) { return .Err(.Unconfigured) }
+    if !policy.path.starts_with("/") || !policy.http_only || !policy.secure { return .Err(.Unconfigured) }
+    if !prefix_ok(policy.cookie_name, http.CookieOptions { path: policy.path.clone() }) { return .Err(.Unconfigured) }
+    if policy.host_prefix && policy.path != "/" { return .Err(.Unconfigured) }
+    if policy.ttl == 0 || policy.ttl > 3_153_600 { return .Err(.Unconfigured) }
+    if policy.token_bytes < 16 || policy.token_bytes > 64 { return .Err(.Unconfigured) }
+    let cookie_bytes = (policy.token_bytes * 2 + 96) * 2 + 96
+    if policy.max_cookie_bytes < cookie_bytes || policy.max_cookie_bytes > 4096 {
+        return .Err(.Unconfigured)
+    }
+    if !origin_ok(policy.origin) { return .Err(.Unconfigured) }
+    .Ok(Sessions { secret: move secret, policy: move policy })
+}
+
+pub fn Sessions.cookie_name(s: Sessions) -> str {
+    if s.policy.host_prefix { return "__Host-${s.policy.cookie_name}" }
+    s.policy.cookie_name.clone()
+}
+
+pub fn Sessions.issue(s: Sessions, actor: Actor) -> Result<Session, SessionFault>
+    needs { std.sys.Clock, std.sys.Random } {
+    s.issue_at(actor, s.now_secs())
+}
+
+pub fn Sessions.issue_at(s: Sessions, actor: Actor, now: u64) -> Result<Session, SessionFault>
+    needs { std.sys.Random } {
+    if s.secret.is_empty() { return .Err(.Unconfigured) }
+    if actor_id(actor).is_none() { return .Err(.TooLong) }
+    let csrf = hex_token(s.policy.token_bytes)?
+    let expires = if now > std.u64.MAX - s.policy.ttl { std.u64.MAX } else { now + s.policy.ttl }
+    let session = Session { actor: actor.clone(), expires_at: expires, csrf }
+    let signed = s.encode(session)?
+    if signed.len() > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    .Ok(session)
+}
+
+pub fn Sessions.encode(s: Sessions, session: Session) -> Result<str, SessionFault> {
+    let id = actor_id(session.actor) ?? return .Err(.TooLong)
+    let payload = "${s.cookie_name()}:$SESSION_VERSION|${actor_kind(session.actor)}|$id|${session.expires_at}|${session.csrf}"
+    if payload.len() * 2 + 64 > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    let signed = http.Cookie.sign(s.secret, payload)
+    if signed.is_empty() { return .Err(.Unconfigured) }
+    .Ok(signed)
+}
+
+pub fn Sessions.decode(s: Sessions, signed: view str, now: u64) -> Result<Session, SessionFault> {
+    if s.secret.is_empty() { return .Err(.Unconfigured) }
+    if signed.len() > s.policy.max_cookie_bytes { return .Err(.TooLong) }
+    let .Some(payload) = http.Cookie.verify(s.secret, signed) else { return .Err(.Tampered) }
+    let parts = payload.split("|")
+    if parts.len() != SESSION_FIELDS { return .Err(.Malformed) }
+    let .Some(version) = parts.get_view(0) else { return .Err(.Malformed) }
+    let .Some(kind) = parts.get_view(1) else { return .Err(.Malformed) }
+    let .Some(subject) = parts.get_view(2) else { return .Err(.Malformed) }
+    let .Some(expiry) = parts.get_view(3) else { return .Err(.Malformed) }
+    let .Some(csrf) = parts.get_view(4) else { return .Err(.Malformed) }
+    if version != "${s.cookie_name()}:$SESSION_VERSION" { return .Err(.Malformed) }
+    if csrf.len() != s.policy.token_bytes * 2 || !std.enc.is_lower_hex(csrf) { return .Err(.Malformed) }
+    let .Some(expires_at) = digits(expiry) else { return .Err(.Malformed) }
+    let actor = if kind == "p" {
+        let .Some(id) = digits(subject) else { return .Err(.Malformed) }
+        Actor.Principal { id }
+    } else if kind == "o" {
+        if subject.is_empty() || subject.len() > MAX_ACTOR_ID_BYTES { return .Err(.Malformed) }
+        if !std.enc.is_lower_hex(subject) { return .Err(.Malformed) }
+        Actor.Opaque { id: subject.to_owned() }
+    } else {
+        return .Err(.Malformed)
+    }
+    if expires_at <= now { return .Err(.Expired) }
+    .Ok(Session { actor, expires_at, csrf: csrf.to_owned() })
+}
+
+pub fn Sessions.read(s: Sessions, req: http.Request, now: u64) -> Result<Session, SessionFault> {
+
+    let name = s.cookie_name()
+    let .Some(signed) = cookie(req, name) else { return .Err(.Absent) }
+    s.decode(signed, now)
+}
+
+pub fn Sessions.check(s: Sessions, req: http.Request, now: u64) -> Result<Session, SessionFault> {
+    let session = s.read(req, now)?
+    s.enforce_csrf(req, session)?
+    .Ok(session)
+}
+
+pub fn Sessions.authorize(s: Sessions, req: http.Request) -> Result<Session, SessionFault>
+    needs { std.sys.Clock } {
+    s.check(req, s.now_secs())
+}
+
+pub fn Sessions.enforce_csrf(s: Sessions, req: http.Request, session: Session) -> Result<(), SessionFault> {
+    if !is_unsafe(req.method()) { return .Ok(()) }
+    if s.policy.origin.is_empty() { return .Err(.Unconfigured) }
+    let .Some(origin) = unique_header(req, "Origin") else { return .Err(.Origin) }
+    if origin != s.policy.origin { return .Err(.Origin) }
+    let .Some(got) = unique_header(req, s.policy.csrf_header) else { return .Err(.Token) }
+    if !std.crypto.ct_eq(got, session.csrf) { return .Err(.Token) }
+    .Ok(())
+}
+
+pub fn Sessions.set_cookie(s: Sessions, session: Session, now: u64) -> Option<str> {
+    if session.expires_at <= now { return .None }
+    let value = s.encode(session).ok()?
+    s.format(value, .Some(session.expires_at - now))
+}
+
+pub fn Sessions.clear_cookie(s: Sessions) -> Option<str> {
+    s.format("", .Some(0))
+}
+
+pub fn Sessions.attach(s: Sessions, mut res: http.Response, session: Session, now: u64) -> Result<(), SessionFault> {
+    if session.expires_at <= now { return .Err(.Expired) }
+    let .Some(line) = s.set_cookie(session, now) else { return .Err(.Unconfigured) }
+    if assigns(res.headers, s.cookie_name()) { return .Err(.Unconfigured) }
+    add_header(mut res, "Set-Cookie", line)
+    header(mut res, "Cache-Control", "no-store")
+    .Ok(())
+}
+
+pub fn Sessions.detach(s: Sessions, mut res: http.Response) -> Result<(), SessionFault> {
+    let .Some(line) = s.clear_cookie() else { return .Err(.Unconfigured) }
+    if assigns(res.headers, s.cookie_name()) { return .Err(.Unconfigured) }
+    add_header(mut res, "Set-Cookie", line)
+    header(mut res, "Cache-Control", "no-store")
+    .Ok(())
+}
+
+pub fn Sessions.now_secs(s: Sessions) -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    if stamp.ns <= 0 { return 0 }
+    (stamp.ns / NANOS_PER_SECOND).to_u64()
+}
+
+priv fn Sessions.format(s: Sessions, value: view str, max_age: Option<u64>) -> Option<str> {
+    let policy = s.policy
+    if policy.host_prefix && (!policy.secure || policy.path != "/") { return .None }
+    if value.len() > policy.max_cookie_bytes { return .None }
+    let name = if policy.host_prefix { "__Host-${policy.cookie_name}" } else { policy.cookie_name.clone() }
+    let .Some(line) = http.Cookie.format(name, value, http.CookieOptions {
+        http_only: policy.http_only,
+        secure: policy.secure,
+        same_site: policy.same_site,
+        path: policy.path.clone(),
+        max_age,
+    }) else { return .None }
+    if line.len() > policy.max_cookie_bytes { return .None }
+    .Some(line)
+}
+
+pub fn is_unsafe(method: http.Method) -> bool {
+    method != .Get && method != .Head && method != .Options
+}
+
+pub fn SessionFault.status(fault: SessionFault) -> u16 {
+    match fault {
+        .Unconfigured | .Entropy => 500,
+        .Origin | .Token => 403,
+        .Absent | .Tampered | .Malformed | .Expired | .TooLong => 401,
+    }
+}
+
+pub fn SessionFault.code(fault: SessionFault) -> str {
+    match fault {
+        .Unconfigured => "unconfigured",
+        .Absent => "absent",
+        .Tampered => "tampered",
+        .Malformed => "malformed",
+        .Expired => "expired",
+        .Entropy => "entropy",
+        .TooLong => "too_long",
+        .Origin => "origin",
+        .Token => "token",
+    }
+}
+
+pub fn SessionFault.to_fault(fault: SessionFault) -> Fault {
+    match fault {
+        .Unconfigured | .Entropy => .Internal,
+        .Absent => .Missing,
+        .Tampered | .Malformed | .Expired | .TooLong => .Denied,
+        .Origin | .Token => .Denied,
+    }
+}
+
+@derive(std.Json)
+priv struct SessionBody { error: str }
+
+pub fn refused(fault: SessionFault) -> http.Response {
+    let reply = http.Response.json(fault.status(), SessionBody { error: fault.code() })
+    add_header(mut reply, "Cache-Control", "no-store")
+    add_header(mut reply, "X-Content-Type-Options", "nosniff")
+    move reply
+}
+
+pub struct Guard {
+    pub sessions: Sessions,
+    pub open: Vec<str>,
+}
+
+pub layer Guarded(site: Guard): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if open_path(site, req) { return http.App.handle(mut req) }
+        let now = site.sessions.now_secs()
+        match site.sessions.check(req, now) {
+            .Ok(_) => protect(http.App.handle(mut req), true),
+            .Err(fault) => refused(fault),
+        }
+    }
+}
+
+priv fn open_path(site: Guard, req: http.Request) -> bool {
+    let path = req.path()
+    for name in site.open {
+        if std.bytes.eq(path, name) { return true }
+    }
+    false
+}
+
+priv fn add_header(mut res: http.Response, name: str, value: str) {
+    let original = std.mem.replace(mut res, http.Response.empty(200))
+    res = original.with_added_header(name, value)
+}
+
+priv fn actor_kind(actor: Actor) -> str {
+    match actor {
+        .Principal { .. } => "p",
+        .Opaque { .. } => "o",
+    }
+}
+
+priv fn actor_id(actor: Actor) -> Option<str> {
+    match actor {
+        .Principal { id } => .Some("${id}"),
+        .Opaque { id } => {
+            if id.len() == 0 || id.len() > MAX_ACTOR_ID_BYTES { return .None }
+            if !std.enc.is_lower_hex(id) { return .None }
+            .Some(id.clone())
+        },
+    }
+}
+
+priv fn hex_token(bytes: u64) -> Result<str, SessionFault> needs { std.sys.Random } {
+    let draw = std.sys.Random.bytes(bytes) ?? return .Err(.Entropy)
+    let text = std.enc.hex_str(draw)
+    if !std.enc.is_lower_hex(text) { return .Err(.Entropy) }
+    .Ok(text)
+}
+
+priv fn digits(text: view str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(n)
+}
+
+priv fn origin_ok(origin: str) -> bool {
+    if origin.is_empty() { return true }
+    if origin.len() > MAX_NAME_BYTES * 2 { return false }
+    let rest = if origin.starts_with("https://") { origin[8..] } else {
+        if origin.starts_with("http://") { origin[7..] } else { return false }
+    }
+    if rest.is_empty() || rest.byte(0) == ':' { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+        if b == '/' || b == '?' || b == '#' { return false }
+    }
+    true
+}
+
+priv fn name_ok(name: str) -> bool {
+    if !cookie_name_ok(name) || name.len() > MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b >= 127 || b == ';' || b == ',' || b == '\\' || b == DOUBLE_QUOTE { return false }
+    }
+    true
+}

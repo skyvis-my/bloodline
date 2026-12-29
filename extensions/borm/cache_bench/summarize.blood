@@ -1,0 +1,170 @@
+namespace cachebench
+
+priv const MEASURED_FIELDS: str = "p50_us,p95_us,p99_us,reads,writes,unavailable,bad,socket_errors"
+priv const COUNT_FIELDS: str = "reads,writes,unavailable,bad,socket_errors,evals,probes,stale,probe_errors,final_mismatches"
+
+priv struct Trial {
+    counts: Map<str, u64>,
+    profile: Map<str, f64>,
+}
+
+priv fn csv(path: str) -> Vec<Map<str, str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failure } {
+    let lines = std.sys.Fs.read_text(path)?.trim().lines()
+    require(!lines.is_empty(), "$path: empty CSV")?
+    let names = lines[0].split(",")
+    let rows: Vec<Map<str, str>> = []
+    for i in 1..lines.len() {
+        let values = lines[i].trim().split(",")
+        require(values.len() == names.len(), "$path: row ${i + 1} has unexpected column count")?
+        let fields: Map<str, str> = Map.new()
+        for j in 0..names.len() { fields.insert(names[j].clone(), values[j].clone()) }
+        rows.push(move fields)
+    }
+    move rows
+}
+
+priv fn field(fields: Map<str, str>, name: str) -> str fails { Failure } {
+    fields.get(name) ?? fail Failure { message: "CSV field $name is missing" }
+}
+
+priv fn count(trial: Trial, name: str) -> u64 {
+    trial.counts.get(name) ?? 0
+}
+
+priv fn verified_trial(root: str, stem: str, mode: str, trial: u64, fields: Map<str, str>) -> Trial
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failure, std.json.Bad } {
+    let group = stem[0..stem.len()-"$trial".len()-1]
+    let base = if std.sys.Fs.exists("$root/$stem.json")? { root.clone() } else { "$root/$group" }
+    let profile = std.json.decode<Map<str, f64>>(std.sys.Fs.read_text("$base/$stem.json")?)?
+    require((profile.get("trial") ?? 0.0) == trial.to_f64(), "$stem: wrong JSON trial number")?
+    let counts: Map<str, u64> = Map.new()
+    for name in COUNT_FIELDS.split(",") { counts.insert(name.clone(), integer(field(fields, name)?, stem)?) }
+    let probes: u64 = 0
+    let stale: u64 = 0
+    for probe in csv("$base/$stem-probes.csv")? {
+        let observed = field(probe, "observed")?
+        if !observed.is_empty() {
+            probes += 1
+            if field(probe, "version")? != observed { stale += 1 }
+        }
+    }
+    require(probes == (counts.get("probes") ?? 0), "$stem: probe count differs from trace")?
+    require(stale == (counts.get("stale") ?? 0), "$stem: stale count differs from trace")?
+    let raw = result(std.sys.Fs.read_text("$base/$stem.txt")?, 10, stem)?
+    let names = MEASURED_FIELDS.split(",")
+    for i in 0..names.len() {
+        let label = names[i]
+        let value = integer(field(fields, label)?, stem)?
+        require(raw[i + 2] == value, "$stem: wrk field $label differs from CSV")?
+        counts.insert(label.clone(), value)
+    }
+    let good = rate(raw[5] + raw[6], raw[1])
+    require(good == integer(field(fields, "good_rps")?, stem)?, "$stem: goodput differs from wrk")?
+    require(raw[0] == raw[5] + raw[6] + raw[7] + raw[8], "$stem: wrk counts do not add up")?
+    if mode == "pg" || mode == "local" {
+        require((counts.get("evals") ?? 0) == 0, "$stem: non-Redis mode recorded Redis calls")?
+    }
+    if mode == "redis" {
+        require((profile.get("hits") ?? -1.0) == 0.0, "$stem: Redis-only mode recorded local hits")?
+    }
+    counts.insert("good_rps", good)
+    Trial { counts: move counts, profile: move profile }
+}
+
+priv fn median(sorted: Vec<u64>) -> f64 {
+    let middle = sorted.len() / 2
+    if sorted.len() % 2 == 0 { (sorted[middle - 1].to_f64() + sorted[middle].to_f64()) / 2.0 }
+    else { sorted[middle].to_f64() }
+}
+
+priv fn sorted_counts(trials: Vec<Trial>, name: str) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    for trial in trials { numbers.push(count(trial, name)) }
+    numbers.sort()
+    move numbers
+}
+
+priv fn total_counter(trials: Vec<Trial>, name: str) -> f64 {
+    let sum: f64 = 0.0
+    for trial in trials { sum += trial.profile.get(name) ?? 0.0 }
+    sum
+}
+
+priv fn rounded(value: f64, scale: f64) -> f64 {
+    std.f64.round_ties_even(value * scale) / scale
+}
+
+priv fn summarize_group(key: str, trials: Vec<Trial>, report: std.os.Fd, timings: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let mode = key.split(",")[1]
+    let rates = sorted_counts(trials, "good_rps")
+    let center = if rates.len() % 2 == 0 { "${median(rates)}" } else { "${rates[rates.len() / 2]}" }
+    let text = "$key,${trials.len()},$center,${rates[0]},${rates[rates.len() - 1]}"
+    for name in ["p50_us", "p95_us", "p99_us"].to_vec() {
+        text.push(",${median(sorted_counts(trials, name)) / 1000.0}")
+    }
+    let tails = sorted_counts(trials, "p99_us")
+    text.push(",${tails[tails.len() - 1].to_f64() / 1000.0}")
+    for name in COUNT_FIELDS.split(",") {
+        let total: u64 = 0
+        for trial in trials { total += count(trial, name) }
+        text.push(",$total")
+    }
+    let loads: Vec<f64> = []
+    for trial in trials {
+        for field_name in ["load_before", "load_after"].to_vec() {
+            loads.push(trial.profile.get(field_name) ?? fail Failure { message: "$key: missing $field_name" })
+        }
+    }
+    let low = loads[0]
+    let high = low
+    for load in loads {
+        if load < low { low = load }
+        if load > high { high = load }
+    }
+    text.push(",${total_counter(trials, "hits").to_u64()},${total_counter(trials, "bypass").to_u64()},${rounded(low, 100.0)},${rounded(high, 100.0)}")
+    row(report, text)?
+    let names: Vec<str> = []
+    for name in trials[0].profile.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        if !name.ends_with("_ns") { continue }
+        let op = name[0..name.len() - 3]
+        let calls = if mode != "local" { total_counter(trials, "${op}_calls") }
+            else if op == "lookup" { total_counter(trials, "hits") + total_counter(trials, "misses") }
+            else { total_counter(trials, "invalidations") }
+        if calls > 0.0 {
+            let nanos = total_counter(trials, name)
+            row(timings, "$key,$op,${calls.to_u64()},${rounded(nanos / calls / 1000.0, 1000.0)},${rounded(nanos / 1_000_000_000.0, 1000.0)}")?
+        }
+    }
+}
+
+pub fn summarize(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Failure, std.json.Bad } {
+    let groups: Map<str, Vec<Trial>> = Map.new()
+    for fields in csv("$root/mixed.csv")? {
+        let pct = field(fields, "write_pct")?
+        let mode = field(fields, "mode")?
+        let key = "$pct,$mode"
+        let trials = groups.remove(key) ?? []
+        let n = trials.len() + 1
+        trials.push(verified_trial(root, "$pct-$mode-$n", mode, n, fields)?)
+        groups.insert(key.clone(), move trials)
+    }
+    let summary = "$root/summary.csv"
+    let detail = "$root/timings.csv"
+    std.sys.write_text(summary, "")?
+    std.sys.write_text(detail, "")?
+    let report = std.sys.Fs.open(summary, .Append)?
+    defer { let _ = try std.sys.Fs.close(move report) }
+    let timings = std.sys.Fs.open(detail, .Append)?
+    defer { let _ = try std.sys.Fs.close(move timings) }
+    row(report, "write_pct,mode,trials,median_good_rps,min_rps,max_rps,median_p50_ms,median_p95_ms,median_p99_ms,worst_trial_p99_ms,$COUNT_FIELDS,hits,bypass,min_load,max_load")?
+    row(timings, "write_pct,mode,operation,calls,mean_us,total_seconds")?
+    let keys: Vec<str> = []
+    for key in groups.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    for key in keys {
+        if groups.get_view(key) is .Some(trials) { summarize_group(key, trials, report, timings)? }
+    }
+}

@@ -1,0 +1,199 @@
+namespace hp_contract.contract_tests
+
+priv struct TestFailure { message: str }
+
+priv fn require(condition: bool, message: str) fails { TestFailure } {
+    if !condition { fail TestFailure { message: message.clone() } }
+}
+
+priv fn verify_case(checkers: [str], templates: str, folder: str, label: str, expected: u8, diagnostic: str = "")
+    needs { std.sys.Process } fails { TestFailure, std.sys.IoError, std.Malformed } {
+    for checker in checkers {
+        let command = std.sys.command(checker)
+        command.args = ["critical", templates.clone()]
+        command.cwd = folder.clone()
+        let result = std.sys.run_bytes(command, 65536)?
+        let output = std.text.from_utf8_slice(result.stdout)?
+        let errors = std.text.from_utf8_slice(result.stderr)?
+        require(result.status == .Code(expected) && !result.truncated && errors.contains(diagnostic),
+            "$label failed with $checker\n${std.text.show(result.status)}\n$output$errors")?
+    }
+}
+
+priv fn change(node: std.json.Value, path: [str], index: u64, value: Option<std.json.Value>)
+    -> std.json.Value fails { TestFailure } {
+    if index == path.len {
+        return value.clone() ?? fail TestFailure { message: "cannot delete an array element" }
+    }
+    let next = path[index]
+    match node {
+        .Object { keys, values } => {
+            let changed_keys: Vec<str> = []
+            let changed_values: Vec<std.json.Value> = []
+            let found = false
+            for i in 0..keys.len() {
+                let name = keys[i]
+                if name == next {
+                    found = true
+                    if value.is_none() && index + 1 == path.len { continue }
+                    changed_values.push(change(values[i], path, index + 1, value)?)
+                } else {
+                    changed_values.push(values[i].clone())
+                }
+                changed_keys.push(name.clone())
+            }
+            if !found {
+                require(index + 1 == path.len && value.is_some(), "mutation path is missing '$next'")?
+                changed_keys.push(next.clone())
+                changed_values.push(value.clone() ?? fail TestFailure { message: "no mutation value" })
+            }
+            .Object { keys: move changed_keys.items, values: move changed_values.items }
+        },
+        .List { items } => {
+            let target = std.num.parse_u64(next) ?? fail TestFailure { message: "invalid mutation index '$next'" }
+            require(target < items.len(), "mutation index out of bounds: $target")?
+            let changed: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                changed.push(if i == target { change(items[i], path, index + 1, value)? } else { items[i].clone() })
+            }
+            .List { items: move changed.items }
+        },
+        _ => fail TestFailure { message: "mutation path stops before '$next'" }
+    }
+}
+
+priv fn mutate_file(file: str, original: std.json.Value, keys: [str], replacement: str)
+    needs { std.sys.Fs } fails { TestFailure, std.sys.IoError, std.json.Bad } {
+    let value: Option<std.json.Value> = if replacement.is_empty() { .None } else { .Some(std.json.Value.parse(replacement)?) }
+    let changed = change(original, keys, 0, value)?
+    std.sys.write_text(file, changed.encode())?
+}
+
+priv fn post_policy_row(doc: std.json.Value) -> str fails { TestFailure, NotFound } {
+    let rows = doc.get("operations")?
+    for i in 0..rows.len() {
+        if rows.at(i)?.get("method")?.as_str() == .Some("POST") { return "$i" }
+    }
+    fail TestFailure { message: "missing POST policy row" }
+}
+
+priv fn check_mutations(checkers: [str], templates: str, folder: str)
+    needs { std.sys.Process, std.sys.Fs } fails { TestFailure, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let policy_file = "$folder/policy.json"
+    let openapi_file = "$folder/openapi.json"
+    let policy_source = std.sys.Fs.read_text("policy.json")?
+    let spec_source = std.sys.Fs.read_text("openapi.json")?
+    std.sys.write_text("$folder/routes.txt", std.sys.Fs.read_text("routes.txt")?)?
+    std.sys.write_text(policy_file, policy_source)?
+    std.sys.write_text(openapi_file, spec_source)?
+    std.sys.Fs.make_dir_all("$folder/sql")?
+    for entry in std.sys.Fs.list("sql")? {
+        if entry.name.ends_with(".sql") {
+            let sql = std.sys.Fs.read_text("sql/${entry.name}")?
+            std.sys.write_text("$folder/sql/${entry.name}", sql)?
+        }
+    }
+    verify_case(checkers, templates, folder, "generated contract", 0)?
+
+    let trimmed = policy_source.trim()
+    require(trimmed.starts_with("{"), "expected policy report to be an object")?
+    std.sys.write_text(policy_file, "{\"ok\":true,${trimmed[1..trimmed.len()]}")?
+    verify_case(checkers, templates, folder, "duplicate policy key", 1, "duplicate key ok")?
+    let policy = std.json.Value.parse(policy_source)?
+    let post = post_policy_row(policy)?
+    mutate_file(policy_file, policy, ["operations", post, "guarded"], "false")?
+    verify_case(checkers, templates, folder, "guard disagrees with verdict", 1, "inconsistent guard")?
+    std.sys.write_text(policy_file, policy_source)?
+
+    let spec = std.json.Value.parse(spec_source)?
+    check_operation_change(checkers, templates, folder, spec, "archive", "permission", ["x-critical-permission"],
+        r#""project.restore""#, "project.restore")?
+    check_operation_change(checkers, templates, folder, spec, "archive", "success schema",
+        ["responses", "200", "content", "text/plain", "schema", "properties"], r#"{"subject":{"type":"string"}}"#, "response bodies differ")?
+    check_operation_change(checkers, templates, folder, spec, "archive", "input schema",
+        ["parameters", "2", "schema", "pattern"], "", "If-Match validation differs")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state body limit",
+        ["x-bloodline-max-body"], "257", "accepts 257 bytes")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state body open",
+        ["requestBody", "content", "application/json", "schema", "additionalProperties"], "true", "body schema differs")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state archived type",
+        ["requestBody", "content", "application/json", "schema", "properties", "archived"], r#"{"type":"string"}"#, "body schema differs")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state archived optional",
+        ["requestBody", "content", "application/json", "schema", "required"], "", "body schema differs")?
+
+    let state_media = spec.get("paths")?.get("/projects/{id}/state")?.get("post")?
+        .get("responses")?.get("200")?.get("content")?.get("application/json")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state 200 media type",
+        ["responses", "200", "content"], "{\"text/plain\":${state_media.encode()}}", "response bodies differ")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state 200 result open",
+        ["responses", "200", "content", "application/json", "schema", "properties", "result"], r#"{"type":"string"}"#, "response bodies differ")?
+    check_operation_change(checkers, templates, folder, spec, "state", "state 200 result extra",
+        ["responses", "200", "content", "application/json", "schema", "additionalProperties"], "true", "response bodies differ")?
+
+    std.sys.write_text(openapi_file, spec_source)?
+    verify_case(checkers, templates, folder, "restored contract", 0)?
+    check_sql_language(checkers, templates, folder)?
+}
+
+priv fn check_sql_language(checkers: [str], templates: str, folder: str)
+    needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError, std.Malformed } {
+    let reviewed = "$folder/reviewed"
+    std.sys.Fs.make_dir_all(reviewed)?
+    for entry in std.sys.Fs.list("$folder/sql")? {
+        std.sys.write_text("$reviewed/${entry.name}", std.sys.Fs.read_text("$templates/${entry.name}")?)?
+    }
+    let migration = "01_commands.sql"
+    let original = std.sys.Fs.read_text("$reviewed/$migration")?
+    let comment = "$original\n/* CREATE LANGUAGE custom_routine; */\n"
+    std.sys.write_text("$folder/sql/$migration", comment)?
+    std.sys.write_text("$reviewed/$migration", comment)?
+    verify_case(checkers, reviewed, folder, "language declaration inside comment", 0)?
+    for language in ["custom_routine", r#""custom-routine""#] {
+        let declaration = "$original\nCREATE LANGUAGE $language;\n"
+        std.sys.write_text("$folder/sql/$migration", declaration)?
+        std.sys.write_text("$reviewed/$migration", declaration)?
+        verify_case(checkers, reviewed, folder, "procedural language declaration $language", 1, "contains procedural SQL")?
+    }
+}
+
+priv fn check_operation_change(checkers: [str], templates: str, folder: str, spec: std.json.Value,
+    operation: str, label: str, keys: [str], replacement: str, diagnostic: str)
+    needs { std.sys.Process, std.sys.Fs } fails { TestFailure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path: Vec<str> = ["paths", "/projects/{id}/$operation", "post"]
+    for key in keys { path.push(key.clone()) }
+    mutate_file("$folder/openapi.json", spec, path, replacement)?
+    verify_case(checkers, templates, folder, label, 1, diagnostic)?
+}
+
+priv fn run_tests(checkers: [str], templates: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { TestFailure, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let temp = std.r#test.TempDir.with_prefix("bloodline-contract-")?
+    defer { std.r#test.TempDir.close_quiet(move temp) }
+    check_mutations(checkers, templates, temp.path())?
+    std.sys.Stdio.write_out("Critical contract mutations rejected in development and release builds\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: verify-contract-tests DEV_CHECKER RELEASE_CHECKER TEMPLATE_DIR")
+            return 2
+        }
+        run_tests([args[0].clone(), args[1].clone()], args[2]) catch {
+            TestFailure { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("contract mutation test I/O error: ${std.text.show(kind)} $path")
+                return 2
+            },
+            std.Malformed { .. } | std.json.Bad { .. } | NotFound { .. } => {
+                std.sys.Stdio.eprintln("contract mutation test could not read expected JSON fixture fields")
+                return 2
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,388 @@
+namespace bloodline
+
+priv const KEY_A: [u8; 32] = [7; 32]
+priv const KEY_B: [u8; 32] = [9; 32]
+priv const SPAN_HEX: str = "0123456789abcdef"
+priv const TRACE_HEX: str = "0123456789abcdef0123456789abcdef"
+priv const ADDRESS: str = "ada@example.com"
+priv const CODE: str = "492815"
+priv const HANDLE: str = "sessionhandle-abcdef"
+priv const INSTANT: i64 = 1_700_000_000_000_000_000
+
+priv fn ev_clean(line: str) -> bool {
+    let quotes: u64 = 0
+    for at in 0..line.len() {
+        let b = line.byte(at)
+        if b == '"' { quotes += 1 } else if b < 32 || b > 126 { return false }
+    }
+    quotes == 38
+}
+
+priv fn ev_unheld(move maybe: Option<Secret>) -> bool {
+    match maybe {
+        .Some(secret) => { secret.erase(); false },
+        .None => true,
+    }
+}
+
+priv fn ev_lines(body: str) -> u64 {
+    let found: u64 = 0
+    for line in body.lines() { if !line.is_empty() { found += 1 } }
+    found
+}
+
+priv fn ev_room(req: http.Request) -> Result<Public, Fault> { .Ok(Public {}) }
+
+priv fn ev_refused(req: http.Request, ctx: Public, stage: Stage, outcome: Outcome,
+    fault: Fault) -> Result<http.Response, Fault> {
+    let sent = error(fault)
+    let who = event_seal_text(req.header("x-address") ?? "") ?? return .Err(.Invalid)
+    let answer = event_of(stage, outcome, req, sent, INSTANT, 12_345_678_000, who.tag(KEY_A))
+    .Ok(http.Response.ok(Event { attempt: Attempt.of(req.header("x-code"), 6), ..answer }.line()))
+}
+
+priv fn ev_denied(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    ev_refused(req, ctx, .SignOut, .Denied, .Denied)
+}
+
+priv fn ev_unsigned(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    ev_refused(req, ctx, .SessionRead, .Anonymous, .Denied)
+}
+
+priv fn ev_limited(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    ev_refused(req, ctx, .EmailRequest, .Throttled, .Denied)
+}
+
+priv fn ev_broken(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    ev_refused(req, ctx, .EmailVerify, .Internal, .Internal)
+}
+
+priv fn ev_site() -> Locked<Public> {
+    let f = guard("/auth", ev_room)
+    f = f.post("/sign-out").handle(ev_denied)
+    f = f.get("/session").handle(ev_unsigned)
+    f = f.post("/email/request").handle(ev_limited)
+    f = f.post("/email/verify").handle(ev_broken)
+    locked(move f)
+}
+
+priv fn ev_widest() -> Event {
+    Event { at_ns: std.i64.MIN, took_us: 3_600_000_000, stage: .ExpirePass, outcome: .Unavailable,
+        status: 65535, method: .Connect, body: .Over, attempt: .Unfiled, subject: .none(),
+        trace: .none(), span: .none() }
+}
+
+priv fn ev_all() -> Vec<Outcome> {
+    let some: Vec<Outcome> = [.Accepted, .Verified, .Read, .Ended, .Anonymous, .Invalid, .Expired,
+        .Revoked, .Denied, .Throttled, .Unavailable, .Internal]
+    some
+}
+
+test "no event can outgrow the stated line" {
+    let whole = ev_widest().line()
+    assert whole.len() <= Event.max_line()
+    assert ev_clean(whole)
+    assert whole.starts_with("{\"at\":")
+    assert whole.ends_with("\"}")
+    let other = Event { at_ns: std.i64.MAX, took_us: 9_999_999_999, status: 599, method: .Options,
+        body: .Mega, attempt: .Long, trace: HexId.of(TRACE_HEX) ?? .none(),
+        span: HexId.of(SPAN_HEX) ?? .none(), ..ev_widest() }
+    assert other.line().len() <= Event.max_line()
+    assert ev_clean(other.line())
+    let slow = Event { took_us: micros_of(std.u64.MAX), ..ev_widest() }
+    assert slow.line().contains("\"took_us\":3600000000,")
+}
+
+test "an event renders as one JSON object with the agreed columns" {
+    let plain = Event { at_ns: 1_700_000_000_000_000_000, took_us: 12_345, stage: .EmailVerify,
+        outcome: .Expired, status: 401, method: .Post, body: .Block, attempt: .Exact,
+        subject: .none(), trace: .none(), span: .none() }
+    let want = "{\"at\":1700000000000000000,\"took_us\":12345,\"outcome\":\"expired\","
+    want.push("\"stage\":\"email_verify\",\"status\":401,\"method\":\"POST\",\"body\":\"1k\",")
+    want.push("\"attempt\":\"exact\",\"subject\":\"0000000000000000\",\"trace\":\"\",\"span\":\"\"}")
+    assert plain.line() == want
+    assert Event.max_line() == 320
+}
+
+test "an address becomes a tag and never text" {
+    let a = event_seal_text(ADDRESS) ?? return
+    let tagged = a.tag(KEY_A)
+    let b = event_seal_text(ADDRESS) ?? return
+    assert tagged == b.tag(KEY_A)
+    assert tagged.text().len() == 16
+    let c = event_seal_text("ada@corp.example") ?? return
+    assert c.tag(KEY_A) != tagged
+    let d = event_seal_text(ADDRESS) ?? return
+    assert d.tag(KEY_B) != tagged
+    assert !tagged.is_none()
+    let line = Event { subject: tagged, ..ev_widest() }.line()
+    assert line.contains("\"subject\":\"${tagged.text()}\"")
+    assert !line.contains("example")
+    assert !line.contains("ada")
+    assert ev_clean(line)
+}
+
+test "a tag is one way and depends on the key in use" {
+    let one = event_seal_text("") ?? return
+    let empty = one.tag(KEY_A)
+    let two = event_seal_text("") ?? return
+    assert two.tag(KEY_A) == empty
+    let three = event_seal_text("") ?? return
+    assert three.tag(KEY_B) != empty
+    let four = event_seal_text("b") ?? return
+    assert four.tag(KEY_A) != empty
+    assert !empty.is_none()
+    assert Tag.none().text() == "0000000000000000"
+}
+
+test "an over-long credential is refused, not shortened" {
+    let raw: Vec<u8> = []
+    for _ in 0..4097 { raw.push(7) }
+    assert ev_unheld(event_seal(move raw))
+    let long = "x"
+    for _ in 0..4097 { long.push("x") }
+    assert ev_unheld(event_seal_text(long))
+    let head = event_seal_text(long[0..4096]) ?? return
+    let at_bound = head.tag(KEY_A)
+    let same = event_seal_text(long[0..4096]) ?? return
+    assert same.tag(KEY_A) == at_bound
+    let bytes: Vec<u8> = []
+    for _ in 0..4096 { bytes.push(120) }
+    let exact = event_seal(move bytes) ?? return
+    assert exact.tag(KEY_A) == at_bound
+}
+
+test "only a canonical id is a correlation id" {
+    assert HexId.of("").is_none()
+    assert HexId.of("0123456789abcde").is_none()
+    assert HexId.of("0123456789abcdef0").is_none()
+    assert HexId.of("0123456789ABCDEf").is_none()
+    assert HexId.of("0123456789abcd\"g").is_none()
+    assert HexId.of("0123456789abcd\nf").is_none()
+    assert HexId.of("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01").is_none()
+    let span = HexId.of(SPAN_HEX) ?? return
+    let trace = HexId.of(TRACE_HEX) ?? return
+    assert span.text() == SPAN_HEX
+    assert trace.text() == TRACE_HEX
+    assert !span.is_none()
+    assert hex_of(.None).is_none()
+    assert hex_of(.Some("nope")).is_none()
+    let both = Event { span, trace, ..ev_widest() }
+    assert both.line().len() <= Event.max_line()
+    assert ev_clean(both.line())
+    assert both.line().contains("\"trace\":\"${TRACE_HEX}\"")
+}
+
+test "a forged request id is recorded as no id" {
+    let site = ev_site()
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(site) } {
+        let injected = http.call_req(http.TestReq.get("/auth/session")
+            .header("x-address", ADDRESS)
+            .header("x-request-id", "ab\"cd,{}\n")
+            .header("Cookie", "sid=${HANDLE}")
+            .header("x-code", CODE))
+        assert injected.status == 400
+        let poisoned = http.call_req(http.TestReq.get("/auth/session")
+            .header("x-address", ADDRESS)
+            .header("x-request-id", "ab\"cd,{}")
+            .header("Cookie", "sid=${HANDLE}")
+            .header("x-code", CODE))
+        assert poisoned.status == 200
+        let line = poisoned.body_text() ?? return
+        assert line.contains("\"span\":\"\"")
+        assert line.contains("\"trace\":\"\"")
+        assert !line.contains("cd,{}")
+        assert !line.contains(ADDRESS)
+        assert ev_clean(line)
+    }
+}
+
+test "a presented code becomes a shape only" {
+    assert Attempt.of(.None, 6) == .Unsent
+    assert Attempt.of(.Some(""), 6) == .Unsent
+    assert Attempt.of(.Some("49281"), 6) == .Short
+    assert Attempt.of(.Some(CODE), 6) == .Exact
+    assert Attempt.of(.Some("4928150"), 6) == .Long
+    assert Attempt.of(.Some(CODE), 0) == .Unfiled
+    assert Attempt.of(.Some(CODE), 129) == .Unfiled
+    let site = ev_site()
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(site) } {
+        let wrong = http.call_req(http.TestReq.post("/auth/email/verify")
+            .header("x-address", ADDRESS)
+            .header("x-code", "49281")
+            .body_text("email=${ADDRESS}&code=49281&csrf=${HANDLE}"))
+        let line = wrong.body_text() ?? return
+        assert line.contains("\"attempt\":\"short\"")
+        assert !line.contains("49281")
+        assert !line.contains("csrf")
+        assert ev_clean(line)
+        let right = http.call_req(http.TestReq.post("/auth/email/verify")
+            .header("x-address", ADDRESS).header("x-code", CODE))
+        assert (right.body_text() ?? "").contains("\"attempt\":\"exact\"")
+    }
+}
+
+test "a body becomes a size class only" {
+    assert Size.of(0) == .Empty
+    assert Size.of(1) == .Block
+    assert Size.of(1024) == .Block
+    assert Size.of(1025) == .Page
+    assert Size.of(65536) == .Page
+    assert Size.of(65537) == .Mega
+    assert Size.of(1048576) == .Mega
+    assert Size.of(1048577) == .Over
+    let site = ev_site()
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(site) } {
+        let big = http.call_req(http.TestReq.post("/auth/email/request")
+            .header("x-address", ADDRESS).header("x-code", CODE)
+            .body_text("token=secret&${ADDRESS}"))
+        let line = big.body_text() ?? return
+        assert line.contains("\"body\":\"1k\"")
+        assert !line.contains("secret")
+        assert !line.contains("token")
+        assert !line.contains("&")
+        assert ev_clean(line)
+    }
+}
+
+test "the outcome vocabulary is closed" {
+    let allowed: Vec<u16> = [200, 202, 401, 403, 429, 503, 500]
+    let seen: Set<str> = Set.new<str>()
+    for outcome in ev_all() {
+        let label = outcome.label()
+        assert label.len() <= 11
+        for at in 0..label.len() {
+            let b = label.byte(at)
+            assert b >= 'a' && b <= 'z'
+        }
+        assert seen.insert(label.clone())
+        assert allowed.contains(outcome.status())
+        assert Event { outcome, ..ev_widest() }.line().contains("\"outcome\":\"$label\"")
+    }
+    assert seen.len() == 12
+}
+
+test "every session refusal fails closed" {
+    assert outcome_of(.Absent) == .Anonymous
+    assert outcome_of(.Tampered) == .Invalid
+    assert outcome_of(.Malformed) == .Invalid
+    assert outcome_of(.TooLong) == .Invalid
+    assert outcome_of(.Expired) == .Expired
+    assert outcome_of(.Origin) == .Denied
+    assert outcome_of(.Token) == .Denied
+    assert outcome_of(.Unconfigured) == .Unavailable
+    assert outcome_of(.Entropy) == .Unavailable
+    let stages: Vec<Stage> = [.Unset, .EmailRequest, .EmailVerify, .SessionRead, .SignOut, .ExpirePass]
+    for stage in stages {
+        assert stage.label().len() <= 13
+        assert Event { stage, ..ev_widest() }.line().contains("\"stage\":\"${stage.label()}\"")
+    }
+}
+
+test "durations are clamped, never wrapped" {
+    assert micros_of(0) == 0
+    assert micros_of(999) == 0
+    assert micros_of(1_000_000) == 1000
+    assert micros_of(std.u64.MAX) == 3_600_000_000
+}
+
+@budget(max_heap_allocs: 1)
+priv fn ev_fill(move sink: Events) -> u64 {
+    for step in 0..8 {
+        let _ = sink.report(Event { took_us: step, ..ev_widest() })
+    }
+    sink.len()
+}
+
+test "the window clamps both budgets at construction" {
+    assert ev_fill(Events.new(EventsOptions { capacity: 3 })) == 3
+    let tiny = Events.new(EventsOptions { capacity: 0, max_output: 1 })
+    assert tiny.capacity() == 1
+    assert tiny.output() == 512
+    let wide = Events.new(EventsOptions { capacity: 99_999, max_output: 9_999_999 })
+    assert wide.capacity() == 256
+    assert wide.output() == 262144
+}
+
+test "a burst displaces the oldest events and counts it" {
+    let sink = Events.new(EventsOptions { capacity: 3 })
+    assert sink.report(Event { outcome: .Accepted, ..ev_widest() })
+    assert sink.report(Event { outcome: .Verified, ..ev_widest() })
+    assert sink.report(Event { outcome: .Denied, ..ev_widest() })
+    assert !sink.report(Event { outcome: .Internal, ..ev_widest() })
+    assert sink.len() == 3
+    assert sink.dropped("full") == 1
+    assert sink.dropped("output") == 0
+    let body = sink.render()
+    assert ev_lines(body) == 3
+    assert body.contains("\"outcome\":\"verified\"")
+    assert body.contains("\"outcome\":\"denied\"")
+    assert !body.contains("\"outcome\":\"accepted\"")
+    assert body.len() <= sink.output()
+    sink.clear()
+    assert sink.len() == 0
+    assert sink.render().is_empty()
+    assert sink.dropped("full") == 1
+}
+
+test "a capped render drops whole lines only" {
+    let sink = Events.new(EventsOptions { capacity: 16, max_output: 700 })
+    for step in 0..16 {
+        let _ = sink.report(Event { outcome: .Denied, took_us: step, ..ev_widest() })
+    }
+    let body = sink.render()
+    assert body.len() <= sink.output()
+    assert ev_lines(body) == 3
+    assert sink.dropped("output") == 13
+    assert sink.dropped("full") == 0
+    for line in body.lines() {
+        if line.is_empty() { continue }
+        assert line.starts_with("{\"at\":")
+        assert ev_clean(line)
+    }
+    let reply = sink.response()
+    assert reply.status == 200
+    assert reply.header("Cache-Control") == .Some("no-store")
+    assert reply.body.len() <= sink.output()
+    assert ev_lines(std.text.from_utf8_slice(reply.body.as_bytes()) ?? "") == 3
+    assert sink.dropped("output") == 13
+}
+
+test "a denial records an outcome and no credential" {
+    let site = ev_site()
+    provide { std.sys.Clock = std.sys.Clock.Fixed, Unconfigured, Secured(site) } {
+        let unsigned = http.call_req(http.TestReq.get("/auth/session")
+            .header("x-address", ADDRESS)
+            .header("x-code", CODE)
+            .header("Cookie", "sid=${HANDLE}")
+            .header("x-request-id", SPAN_HEX))
+        assert unsigned.status == 200
+        let line = unsigned.body_text() ?? return
+        assert line.contains("\"outcome\":\"anonymous\"")
+        assert line.starts_with("{\"at\":${INSTANT},")
+        assert line.contains("\"stage\":\"session_read\"")
+        assert line.contains("\"status\":403")
+        assert line.contains("\"method\":\"GET\"")
+        assert line.contains("\"span\":\"${SPAN_HEX}\"")
+        assert line.contains("\"subject\":\"")
+        assert !line.contains(ADDRESS)
+        assert !line.contains("example")
+        assert !line.contains(CODE)
+        assert !line.contains(HANDLE)
+        assert !line.contains("sid")
+        assert ev_clean(line)
+        let denied = http.call_req(http.TestReq.post("/auth/sign-out")
+            .header("x-address", ADDRESS).header("x-code", CODE))
+        assert (denied.body_text() ?? "").contains("\"outcome\":\"denied\"")
+        let throttled = http.call_req(http.TestReq.post("/auth/email/request")
+            .header("x-address", ADDRESS).header("x-code", CODE))
+        assert (throttled.body_text() ?? "").contains("\"outcome\":\"throttled\"")
+        let broken = http.call_req(http.TestReq.post("/auth/email/verify")
+            .header("x-address", ADDRESS).header("x-code", CODE))
+        let failed = broken.body_text() ?? return
+        assert failed.contains("\"outcome\":\"internal\"")
+        assert !failed.contains(ADDRESS)
+        assert !failed.contains(CODE)
+        assert ev_clean(failed)
+    }
+}

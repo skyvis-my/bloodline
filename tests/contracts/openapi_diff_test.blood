@@ -1,0 +1,271 @@
+priv const SCRIPT: str = "tools/contracts/openapi_diff.blood"
+
+priv fn invoke(arguments: Vec<str>, input: str, expected: u8) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let command = std.sys.command("blood")
+    command.timeout_ns = 60_000_000_000
+    std.sys.arg(mut command, "run")
+    std.sys.arg(mut command, std.path.join(root, SCRIPT))
+    std.sys.arg(mut command, "--")
+    for argument in arguments { std.sys.arg(mut command, argument) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let written: Option<()> = try child.write_all(input)
+    if written.is_none() {
+        std.sys.IoChild.abort(move child)
+        assert false
+        return std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    }
+    let output = std.sys.IoChild.close(move child)?
+    if output.status != (.Code { code: expected }) {
+        std.sys.Stdio.eprintln("Expected exit $expected for ${std.text.join(arguments, " ")}\n${output.stderr}\n${output.stdout}")
+        assert false
+    }
+    output
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn item(value: std.json.Value, index: u64) -> std.json.Value { value.at(index) ?? .Null }
+priv fn text(value: std.json.Value, key: str) -> str { field(value, key).as_str() ?? "" }
+priv fn count(value: std.json.Value, key: str) -> u64 { field(value, key).as_u64() ?? std.u64.MAX }
+
+priv struct SchemaCase { name: str, old: str, new: str, code: str, narrowing: bool, always_breaks: bool }
+
+priv fn schema_case(name: str, old: str, new: str, code: str, narrowing: bool, always_breaks: bool) -> SchemaCase {
+    SchemaCase { name: name.clone(), old: old.clone(), new: new.clone(), code: code.clone(), narrowing, always_breaks }
+}
+
+priv fn corpus() -> Vec<SchemaCase> {
+    [
+        schema_case("lower", r#"{"type":"integer"}"#, r#"{"type":"integer","minimum":1}"#, "bound_tightened", true, false),
+        schema_case("upper", r#"{"type":"integer","maximum":1}"#, r#"{"type":"integer","maximum":2}"#, "bound_relaxed", false, false),
+        schema_case("nested", r#"{"type":"array","items":{"type":"string","minLength":1}}"#, r#"{"type":"array","items":{"type":"string","minLength":2}}"#, "bound_tightened", true, false),
+        schema_case("constrained", r#"{}"#, r#"{"type":"string"}"#, "schema_replaced", true, false),
+        schema_case("unconstrained", r#"{"type":"string"}"#, r#"{}"#, "schema_replaced", false, false),
+        schema_case("typed", r#"{"type":"string"}"#, r#"{"type":"integer"}"#, "type_changed", true, true),
+        schema_case("opaque", r#"{"type":"string","pattern":"a"}"#, r#"{"type":"string","pattern":"b"}"#, "schema_changed", true, true),
+        schema_case("closed", r#"{"type":"object"}"#, r#"{"type":"object","additionalProperties":false}"#, "schema_closed", true, false),
+        schema_case("opened", r#"{"type":"object","additionalProperties":false}"#, r#"{"type":"object"}"#, "schema_opened", false, false),
+        schema_case("mandatory", r#"{"type":"object","properties":{"x":{}}}"#, r#"{"type":"object","properties":{"x":{}},"required":["x"]}"#, "property_required", true, false),
+        schema_case("optional", r#"{"type":"object","properties":{"x":{}},"required":["x"]}"#, r#"{"type":"object","properties":{"x":{}}}"#, "property_optional", false, false),
+        schema_case("enum_less", r#"{"type":"string","enum":["a","b"]}"#, r#"{"type":"string","enum":["a"]}"#, "values_reduced", true, false),
+        schema_case("enum_more", r#"{"type":"string","enum":["a"]}"#, r#"{"type":"string","enum":["a","b"]}"#, "values_widened", false, false),
+        schema_case("enum_replaced", r#"{"type":"string","enum":["a","b"]}"#, r#"{"type":"string","enum":["b","c"]}"#, "values_changed", true, true),
+        schema_case("less_branches", r#"{"oneOf":[{"const":"a"},{"const":"b"}]}"#, r#"{"oneOf":[{"const":"a"}]}"#, "branch_removed", true, false),
+        schema_case("more_branches", r#"{"oneOf":[{"const":"a"}]}"#, r#"{"oneOf":[{"const":"a"},{"const":"b"}]}"#, "branch_added", false, false),
+        schema_case("command_payload", r#"{"oneOf":[{"type":"object","properties":{"action":{"const":"pay"},"data":{"type":"integer","minimum":1}}}]}"#,
+            r#"{"oneOf":[{"type":"object","properties":{"action":{"const":"pay"},"data":{"type":"integer","minimum":10}}}]}"#,
+            "bound_tightened", true, false),
+        schema_case("combinator", r#"{"oneOf":[{"const":"a"}]}"#, r#"{"anyOf":[{"const":"a"}]}"#, "schema_changed", true, true),
+        schema_case("void", r#"{"type":"object"}"#, r#"{"not":{}}"#, "schema_changed", true, true),
+    ]
+}
+
+priv fn content(schema: str) -> str {
+    "{\"content\":{\"application/json\":{\"schema\":$schema}}}"
+}
+
+priv fn member(mut document: str, name: str, schema: str) {
+    let slot = content(schema)
+    document.push(",\"/$name\":{\"post\":{\"x-bloodline-guarded\":false,\"requestBody\":$slot,\"responses\":{\"200\":$slot}}}")
+}
+
+priv fn schema_changes(old: str, new: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let cases = corpus()
+    let before = r#"{"openapi":"3.1.0","paths":{"/health":{"get":{"x-bloodline-guarded":false}}"#
+    let after = before.clone()
+    for scenario in cases {
+        member(mut before, scenario.name, scenario.old)
+        member(mut after, scenario.name, scenario.new)
+    }
+    before.push("}}")
+    after.push("}}")
+    std.sys.write_text(old, before)?
+    std.sys.write_text(new, after)?
+    let output = invoke([old.clone(), new.clone(), "--json"], "", 1)?
+    let report = std.json.Value.parse(output.stdout)?
+    let rows = field(report, "changes")
+    assert rows.len() == cases.len() * 2
+    assert text(report, "schema") == "bloodline-openapi-diff/1"
+    assert count(field(report, "counts"), "errors") == 0
+    let indexed: Map<str, str> = Map.new()
+    for i in 0..rows.len() {
+        let row = item(rows, i)
+        let path = text(row, "path")
+        let where = text(row, "where")
+        let code = text(row, "code")
+        let severity = text(row, "severity")
+        let section = if where.starts_with("body") { "body" } else { "response" }
+        indexed.insert("$path $section", "$code $severity")
+        if i > 0 {
+            let prior = item(rows, i - 1)
+            assert text(prior, "path") <= path
+            if text(prior, "path") == path { assert text(prior, "where") <= where }
+        }
+    }
+    for scenario in cases {
+        let name = scenario.name
+        let code = scenario.code
+        let request = if scenario.narrowing || scenario.always_breaks { "breaking" } else { "notice" }
+        let response = if !scenario.narrowing || scenario.always_breaks { "breaking" } else { "notice" }
+        assert indexed.lookup("/$name body") == .Some("$code $request")
+        assert indexed.lookup("/$name response") == .Some("$code $response")
+    }
+    let repeated = invoke([old.clone(), new.clone(), "--json"], "", 1)?
+    assert output.stdout == repeated.stdout
+    let compact = invoke([old.clone(), new.clone(), "--json", "--indent=0"], "", 1)?
+    assert compact.stdout.trim().lines().len() == 1
+    assert std.json.Value.parse(compact.stdout)? == report
+}
+
+priv const BASE: str = r#"{"openapi":"3.1.0","paths":{
+"/old/{id}":{"get":{"x-bloodline-guarded":true,"parameters":[{"name":"id","in":"path"}],"responses":{"2XX":{}}}},
+"/guard":{"query":{"x-bloodline-guarded":false,"x-bloodline-verified":false,"x-bloodline-protected":false,"x-bloodline-owner":"users","x-bloodline-max-body":9007199254740993,"x-bloodline-contract":{"versioned":false},"x-bloodline-middleware":{"hooks":0},"parameters":[{"name":"id","in":"query","required":false},{"name":"gone","in":"query"},{"name":"toggle","in":"query","required":true}],"requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"200":{"content":{"application/json":{"schema":{"type":"string"}}}},"201":{},"400":{},"401":{},"402":{},"403":{},"404":{},"405":{},"406":{},"407":{}}}},
+"/changed":{"post":{"x-bloodline-guarded":true,"x-bloodline-protected":true,"x-bloodline-max-body":512,"x-bloodline-timeout-ms":3,"requestBody":{"required":true,"content":{"application/json":{}}},"responses":{"200":{}}}},
+"/member":{"post":{"x-bloodline-guarded":false,"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"removed":{}},"required":["removed"],"additionalProperties":false}}}},"responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"removed":{}},"required":["removed"],"additionalProperties":false}}}}}}},
+"/media":{"post":{"x-bloodline-guarded":false,"requestBody":{"content":{"application/json":{},"text/plain":{}}}}},
+"/optional":{"post":{"x-bloodline-guarded":false}}
+}}"#
+
+priv const CANDIDATE: str = r#"{"openapi":"3.1.0","paths":{
+"/new/{order_id}":{"get":{"x-bloodline-guarded":true,"parameters":[{"name":"order_id","in":"path"}],"responses":{"2XX":{}}}},
+"/guard":{"query":{"x-bloodline-guarded":true,"x-bloodline-verified":true,"x-bloodline-protected":true,"x-bloodline-owner":"billing","x-bloodline-max-body":9007199254740992,"x-bloodline-timeout-ms":3,"x-bloodline-contract":{"versioned":true},"x-bloodline-middleware":{"hooks":1},"parameters":[{"name":"id","in":"header","required":true},{"name":"if-match","in":"header","required":true},{"name":"idempotency-key","in":"header","required":true},{"name":"opt","in":"query"},{"name":"toggle","in":"query","required":false}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"string"}}}},"responses":{"200":{},"202":{},"409":{},"412":{},"428":{},"503":{}}}},
+"/changed":{"post":{"x-bloodline-guarded":false,"x-bloodline-protected":false,"x-bloodline-max-body":1024,"responses":{"200":{"content":{"application/json":{"schema":{"type":"string"}}}}}}},
+"/member":{"post":{"x-bloodline-guarded":false,"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"added":{},"opt":{}},"required":["added"],"additionalProperties":false}}}},"responses":{"200":{"content":{"application/json":{"schema":{"type":"object","properties":{"added":{}},"required":["added"],"additionalProperties":false}}}}}}},
+"/media":{"post":{"x-bloodline-guarded":false,"requestBody":{"content":{"application/json":{},"application/xml":{}}}}},
+"/optional":{"post":{"x-bloodline-guarded":false,"requestBody":{"content":{"application/json":{}}}}}
+}}"#
+
+priv fn expect(rows: std.json.Value, code: str, path: str, where: str, severity: str) -> std.json.Value {
+    for i in 0..rows.len() {
+        let row = item(rows, i)
+        if text(row, "code") == code && text(row, "path") == path && text(row, "where") == where {
+            assert text(row, "severity") == severity
+            return row
+        }
+    }
+    dbg("$code $path $where")
+    assert false
+    .Null
+}
+
+priv fn route_changes(old: str, new: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.write_text(old, BASE)?
+    std.sys.write_text(new, CANDIDATE)?
+    let out = invoke([old.clone(), new.clone(), "--json"], "", 1)?
+    let report = std.json.Value.parse(out.stdout)?
+    let rows = field(report, "changes")
+    let removed = field(expect(rows, "operation_removed", "/old/{id}", "", "breaking"), "old")
+    assert field(removed, "guarded").as_bool() == .Some(true)
+    assert count(removed, "parameters") == 1
+    assert field(removed, "requestBody").as_bool() == .Some(false)
+    assert item(field(removed, "responses"), 0).as_str() == .Some("2XX")
+    let _ = expect(rows, "operation_added", "/new/{order_id}", "", "notice")
+    let guard = expect(rows, "guard_required", "/guard", "guard", "breaking")
+    assert text(guard, "method") == "QUERY"
+    assert field(guard, "old").as_bool() == .Some(false)
+    assert field(guard, "new").as_bool() == .Some(true)
+    let _ = expect(rows, "protected_required", "/guard", "guard", "breaking")
+    let _ = expect(rows, "protected_relaxed", "/changed", "guard", "notice")
+    let _ = expect(rows, "guard_relaxed", "/changed", "guard", "notice")
+    let _ = expect(rows, "contract_changed", "/guard", "x-bloodline-contract", "notice")
+    let _ = expect(rows, "middleware_changed", "/guard", "x-bloodline-middleware", "notice")
+    let _ = expect(rows, "owner_changed", "/guard", "x-bloodline-owner", "notice")
+    let _ = expect(rows, "timeout_changed", "/guard", "x-bloodline-timeout-ms", "notice")
+    let _ = expect(rows, "timeout_changed", "/changed", "x-bloodline-timeout-ms", "notice")
+    let cap = expect(rows, "body_limit_lowered", "/guard", "x-bloodline-max-body", "breaking")
+    assert count(cap, "old") == 9_007_199_254_740_993
+    assert count(cap, "new") == 9_007_199_254_740_992
+    let _ = expect(rows, "body_limit_raised", "/changed", "x-bloodline-max-body", "notice")
+    let _ = expect(rows, "parameter_moved", "/guard", "param header id", "breaking")
+    let _ = expect(rows, "parameter_required", "/guard", "param header id", "breaking")
+    let _ = expect(rows, "parameter_required_added", "/guard", "param header if-match", "breaking")
+    let _ = expect(rows, "parameter_required_added", "/guard", "param header idempotency-key", "breaking")
+    let _ = expect(rows, "parameter_added", "/guard", "param query opt", "notice")
+    let _ = expect(rows, "parameter_removed", "/guard", "param query gone", "notice")
+    let _ = expect(rows, "parameter_optional", "/guard", "param query toggle", "notice")
+    let _ = expect(rows, "body_required", "/guard", "body", "breaking")
+    let _ = expect(rows, "request_body_removed", "/changed", "body", "breaking")
+    let _ = expect(rows, "request_body_added", "/optional", "body", "notice")
+    let _ = expect(rows, "response_body_removed", "/guard", "response 200", "breaking")
+    let _ = expect(rows, "response_body_added", "/changed", "response 200", "notice")
+    let _ = expect(rows, "success_response_removed", "/guard", "response 201", "breaking")
+    let _ = expect(rows, "success_response_added", "/guard", "response 202", "notice")
+    let _ = expect(rows, "content_type_removed", "/media", "body text/plain", "breaking")
+    let _ = expect(rows, "content_type_added", "/media", "body application/xml", "notice")
+    let _ = expect(rows, "property_removed", "/member", "body.removed", "breaking")
+    let _ = expect(rows, "property_required", "/member", "body.added", "breaking")
+    let _ = expect(rows, "property_added", "/member", "body.opt", "notice")
+    let _ = expect(rows, "property_removed", "/member", "response 200.removed", "breaking")
+    let _ = expect(rows, "property_added", "/member", "response 200.added", "notice")
+    let dropped = expect(rows, "error_response_removed", "/guard", "responses", "notice")
+    let gained = expect(rows, "error_response_added", "/guard", "responses", "notice")
+    assert field(dropped, "old").len() == 8
+    assert field(gained, "new").len() == 4
+    assert text(dropped, "detail").contains("(8 total)")
+    assert count(field(report, "counts"), "compared") == 5
+    assert count(field(report, "counts"), "removed") == 1
+    assert count(field(report, "counts"), "added") == 1
+    let formatted = invoke([old.clone(), new.clone()], "", 1)?
+    assert formatted.stdout.contains("5 compared")
+    for code in ["operation_removed", "guard_required", "error_response_added"] { assert formatted.stdout.contains(code) }
+}
+
+priv const CLEAN: str = r#"{"paths":{"/health":{"get":{"x-bloodline-guarded":false,"responses":{"200":{"description":"Success"}}},"x-internal":{},"parameters":[]}}}"#
+
+priv fn usage_and_errors(old: str, new: str, absent: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.write_text(old, CLEAN)?
+    let clean = invoke([old.clone(), "-"], CLEAN, 0)?
+    assert clean.stdout.contains("0 breaking, 0 notices")
+    let clean = invoke(["-", old.clone(), "--json"], CLEAN.replace("Success", "OK now"), 0)?
+    assert text(field(std.json.Value.parse(clean.stdout)?, "sources"), "old") == "<stdin>"
+    std.sys.write_text(new, CLEAN.replace(r#""paths":{"#, r#""paths":{"/new":{"get":{"x-bloodline-guarded":false}},"#))?
+    let addition = invoke([old.clone(), new.clone(), "--json"], "", 0)?
+    assert text(item(field(std.json.Value.parse(addition.stdout)?, "changes"), 0), "code") == "operation_added"
+    let usage = invoke(["-", "-"], "", 2)?
+    assert usage.stdout.contains("only one side may be")
+    let usage = invoke([old.clone(), absent.clone()], "", 2)?
+    assert usage.stdout.contains("cannot read")
+    let usage = invoke([old.clone(), "-"], "{not json", 2)?
+    assert usage.stdout.contains("cannot parse NEW")
+    let usage = invoke(["-", old.clone()], "{not json", 2)?
+    assert usage.stdout.contains("cannot parse OLD")
+    let _ = invoke([], "", 2)?
+    let _ = invoke([old.clone()], "", 2)?
+    for invalid in [
+        "[]", "{}", r#"{"paths":[]}"#,
+        r#"{"paths":{"bad":{"get":{}}}}"#,
+        r#"{"paths":{"/bad":{"foo":{}}}}"#,
+        r#"{"paths":{"/bad":{"get":{"x-bloodline-guarded":true,"x-bloodline-verified":false}}}}"#,
+        r#"{"paths":{"/bad":{"get":{"x-bloodline-guarded":"false"}}}}"#,
+        r#"{"paths":{"/bad":{"get":{}}}}"#,
+    ] {
+        let output = invoke([old.clone(), "-", "--json"], invalid, 2)?
+        let report = std.json.Value.parse(output.stdout)?
+        assert count(field(report, "counts"), "errors") == 1
+        assert field(report, "changes").len() == 0
+    }
+    let old_doc = r#"{"paths":{"/a":{"get":{"x-bloodline-guarded":false,"parameters":[{"name":"id","in":"query"},{"name":"id","in":"QUERY"}],"responses":{"200":false}}}}}"#
+    let new_doc = r#"{"paths":{"/a":{"get":{"x-bloodline-guarded":false,"parameters":{},"responses":[]}}}}"#
+    std.sys.write_text(old, old_doc)?
+    let output = invoke([old.clone(), "-", "--json"], new_doc, 2)?
+    let report = std.json.Value.parse(output.stdout)?
+    assert count(field(report, "counts"), "errors") == 4
+    assert output.stdout.contains("declared twice")
+}
+
+pub fn main() fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodline-openapi-diff-")?
+        defer temp.close_quiet()
+        let old = temp.join("old.json")?
+        let new = temp.join("new.json")?
+        schema_changes(old, new)?
+        route_changes(old, new)?
+        usage_and_errors(old, new, temp.join("absent.json")?)?
+        std.sys.Stdio.write_out("bloodline OpenAPI diff tests passed\n")?
+    }
+}

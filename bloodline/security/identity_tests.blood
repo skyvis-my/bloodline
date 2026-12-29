@@ -1,0 +1,231 @@
+namespace bloodline
+
+
+@derive(Copy, Eq)
+priv enum IdnKind { Member, Service, Guest }
+
+priv struct IdnActor { pub kind: IdnKind, pub name: str, pub tenant: u64 }
+
+priv struct IdnRecord { pub tenant: u64, pub owner: str, pub published: bool }
+
+priv struct IdnScope {
+    pub actor: IdnActor,
+    pub order: u64,
+    pub tenant: u64,
+    pub owner: str,
+    pub published: bool,
+    pub stages: u64,
+}
+
+priv fn idn_label(kind: IdnKind) -> str {
+    match kind { .Member => "member", .Service => "service", .Guest => "guest" }
+}
+
+priv fn idn_ledger(id: u64) -> Option<IdnRecord> {
+    if id == 1 { return .Some(IdnRecord { tenant: 7, owner: "ada", published: false }) }
+    if id == 2 { return .Some(IdnRecord { tenant: 7, owner: "bob", published: false }) }
+    if id == 3 { return .Some(IdnRecord { tenant: 0, owner: "", published: true }) }
+    if id == 4 { return .Some(IdnRecord { tenant: 9, owner: "carol", published: false }) }
+    .None
+}
+
+priv fn idn_ada(req: http.Request) -> Result<IdnActor, Fault> {
+    .Ok(IdnActor { kind: .Member, name: "ada", tenant: 7 })
+}
+
+priv fn idn_billing(req: http.Request) -> Result<IdnActor, Fault> {
+    .Ok(IdnActor { kind: .Service, name: "billing", tenant: 7 })
+}
+
+priv fn idn_visitor(req: http.Request) -> Result<IdnActor, Fault> {
+    .Ok(IdnActor { kind: .Guest, name: "", tenant: 0 })
+}
+
+priv fn idn_none(req: http.Request) -> Result<IdnActor, Fault> { .Err(.Denied) }
+priv fn idn_malformed(req: http.Request) -> Result<IdnActor, Fault> { .Err(.Invalid) }
+
+priv fn idn_build(req: http.Request, actor: IdnActor) -> Result<IdnScope, Fault> {
+    let id = number(req, "id")?
+    let .Some(record) = idn_ledger(id) else { return .Err(.Missing) }
+    .Ok(IdnScope { actor: actor.clone(), order: id, tenant: record.tenant, owner: record.owner.clone(),
+        published: record.published, stages: 0 })
+}
+
+priv fn idn_same_tenant(req: http.Request, actor: IdnActor, mut scope: IdnScope) -> Result<(), Fault> {
+    if actor.tenant == scope.tenant { scope.stages += 1; return .Ok(()) }
+    if actor.kind == .Guest && scope.published { scope.stages += 1; return .Ok(()) }
+    .Err(.Denied)
+}
+
+priv fn idn_same_owner(req: http.Request, actor: IdnActor, mut scope: IdnScope) -> Result<(), Fault> {
+    if actor.kind == .Service { scope.stages += 1; return .Ok(()) }
+    if !scope.owner.is_empty() && actor.name != scope.owner { return .Err(.Missing) }
+    scope.stages += 1
+    .Ok(())
+}
+
+priv fn idn_show(req: http.Request, ctx: IdnScope) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200,
+        "${idn_label(ctx.actor.kind)}/${ctx.actor.name}/${ctx.tenant}/${ctx.order}/${ctx.stages}"))
+}
+
+priv fn idn_who(req: http.Request, actor: IdnActor) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200, "${idn_label(actor.kind)}/${actor.name}/${actor.tenant}"))
+}
+
+priv fn idn_tenant_then_owner(req: http.Request) -> Result<IdnScope, Fault> {
+    Identity.new(idn_ada, idn_build).verify_with(idn_visitor)
+        .require(idn_same_tenant).require(idn_same_owner).run(req)
+}
+
+priv fn idn_owner_then_tenant(req: http.Request) -> Result<IdnScope, Fault> {
+    Identity.new(idn_ada, idn_build).verify_with(idn_visitor)
+        .require(idn_same_owner).require(idn_same_tenant).run(req)
+}
+
+priv fn idn_guest_only(req: http.Request) -> Result<IdnScope, Fault> {
+    Identity.new(idn_none, idn_build).verify_with(idn_visitor)
+        .require(idn_same_tenant).require(idn_same_owner).run(req)
+}
+
+priv fn idn_service_only(req: http.Request) -> Result<IdnScope, Fault> {
+    Identity.new(idn_none, idn_build).verify_with(idn_billing)
+        .require(idn_same_tenant).require(idn_same_owner).run(req)
+}
+
+priv fn idn_unclaimed(req: http.Request) -> Result<IdnScope, Fault> {
+    Identity.new(idn_none, idn_build).verify_with(idn_malformed).verify_with(idn_visitor)
+        .require(idn_same_tenant).run(req)
+}
+
+priv fn idn_subject_only(req: http.Request) -> Result<IdnActor, Fault> {
+    Identity.new(idn_none, idn_build).verify_with(idn_billing).subject(req)
+}
+
+priv layer IdnScoped(move site: Locked<IdnScope>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv layer IdnActors(move site: Locked<IdnActor>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn idn_site(gate: fn(http.Request) -> Result<IdnScope, Fault>) -> Locked<IdnScope> {
+    let api = guarded<IdnScope>("orders", "/api", gate)
+    api.add(.Get, "/orders/{id}", idn_show)
+    locked(move api)
+}
+
+priv fn idn_read(id: u64, wanted: str) needs { http.App } fails { std.Malformed } {
+    let answer = http.call_req(http.TestReq.get("/api/orders/$id"))
+    assert answer.status == 200
+    assert answer.body_text()? == wanted
+}
+
+priv fn idn_denied(id: u64, status: u16, code: str) needs { http.App } fails { std.Malformed } {
+    let answer = http.call_req(http.TestReq.get("/api/orders/$id"))
+    assert answer.status == status
+    assert answer.body_text()? == "{\"error\":\"$code\"}"
+    assert answer.header("Cache-Control") == .Some("no-store")
+}
+
+test "the verified subject reaches a handler as a typed context" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_read(1, "member/ada/7/1/2")?
+        assert http.call_req(http.TestReq.get("/api/orders/1")).header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "an actor outside the record's tenant is refused before any later stage" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_denied(4, 403, "denied")?
+    }
+}
+
+test "a record held by another member is missing rather than denied" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_denied(2, 404, "missing")?
+    }
+}
+
+test "the stage registered first is the refusal the caller sees" {
+    let tenant_first = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move tenant_first) } {
+        idn_denied(4, 403, "denied")?
+    }
+    let owner_first = idn_site(idn_owner_then_tenant)
+    provide { Unconfigured, IdnScoped(move owner_first) } {
+        idn_denied(4, 404, "missing")?
+    }
+}
+
+test "a seed that refuses leaves every gate unrun" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_denied(9, 404, "missing")?
+    }
+}
+
+test "a guest reaches the published record and nothing else" {
+    let sealed = idn_site(idn_guest_only)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_read(3, "guest//0/3/2")?
+        idn_denied(1, 403, "denied")?
+    }
+}
+
+test "a service works across owners inside its tenant and not outside it" {
+    let sealed = idn_site(idn_service_only)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_read(2, "service/billing/7/2/2")?
+        idn_denied(4, 403, "denied")?
+    }
+}
+
+test "an accepted verifier ends the chain before any fallback subject" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_denied(3, 403, "denied")?
+    }
+}
+
+test "malformed credentials stop before a fallback guest" {
+    let sealed = idn_site(idn_unclaimed)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        idn_denied(3, 422, "invalid")?
+    }
+}
+
+test "a header cannot change the subject or the record it acts on" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    provide { Unconfigured, IdnScoped(move sealed) } {
+        let forged = http.call_req(http.TestReq.get("/api/orders/1").header("x-actor", "carol")
+            .header("x-tenant", "9").header("x-role", "service"))
+        assert forged.status == 200
+        assert forged.body_text()? == "member/ada/7/1/2"
+        let claim = http.call_req(http.TestReq.get("/api/orders/3").header("x-tenant", "0"))
+        assert claim.status == 403
+    }
+}
+
+test "subject resolves an actor without building any context" {
+    let api = guarded<IdnActor>("who", "", idn_subject_only)
+    api.add(.Get, "/who", idn_who)
+    provide { Unconfigured, IdnActors(locked(move api)) } {
+        let answer = http.call_req(http.TestReq.get("/who"))
+        assert answer.status == 200
+        assert answer.body_text()? == "service/billing/7"
+    }
+}
+
+test "the inventory counts the pipeline as the route verifier" {
+    let sealed = idn_site(idn_tenant_then_owner)
+    let text = sealed.report()
+    assert text.contains("GET /api/orders/{id} orders guarded hooks=0")
+    assert text.contains("GET /health health public hooks=0")
+}

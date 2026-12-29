@@ -1,0 +1,489 @@
+namespace bloodline
+
+
+@derive(Copy, Eq, Show)
+pub enum AuthStage {
+    Development,
+    Test,
+    Staging,
+    Production,
+}
+
+pub fn AuthStage.allows_fixtures(stage: AuthStage) -> bool { stage == .Development || stage == .Test }
+
+@derive(Copy, Eq, Show)
+pub enum MailSink {
+    Provider,
+    Local,
+}
+
+@derive(Copy, Eq)
+pub struct CodePolicy {
+    pub digits: u64,
+    pub ttl_secs: u64,
+    pub max_attempts: u64,
+    pub resend_secs: u64,
+    pub max_active: u64,
+}
+
+pub fn CodePolicy.default() -> CodePolicy {
+    CodePolicy { digits: 6, ttl_secs: 600, max_attempts: 5, resend_secs: 60, max_active: 1 }
+}
+
+@derive(Eq)
+pub struct SessionStorePolicy {
+    pub cookie: CookiePolicy,
+    pub rotation_overlap_secs: u64,
+    pub cleanup_batch: u64,
+    pub cleanup_interval_secs: u64,
+}
+
+pub fn SessionStorePolicy.default() -> SessionStorePolicy {
+    let policy = CookiePolicy.default()
+    policy.cookie_name = "authsid"
+    policy.ttl = 43_200
+    SessionStorePolicy { cookie: move policy, rotation_overlap_secs: 0, cleanup_batch: 500,
+        cleanup_interval_secs: 300 }
+}
+
+@derive(Copy, Eq)
+pub struct AuthThrottle {
+    pub request_window_secs: u64,
+    pub request_capacity: u64,
+    pub verify_window_secs: u64,
+    pub verify_capacity: u64,
+    pub max_recipients: u64,
+}
+
+pub fn AuthThrottle.default() -> AuthThrottle {
+    AuthThrottle { request_window_secs: 900, request_capacity: 5, verify_window_secs: 900,
+        verify_capacity: 10, max_recipients: 10_000 }
+}
+
+@derive(Eq)
+pub struct AuthSettings {
+    pub stage: AuthStage,
+    pub session_secret: Vec<u8>,
+    pub code_secret: Vec<u8>,
+    pub sink: MailSink,
+    pub store: SessionStorePolicy,
+    pub code: CodePolicy,
+    pub throttle: AuthThrottle,
+    pub trusted_origins: Vec<str>,
+    pub fixtures: bool,
+}
+
+pub fn AuthSettings.for_stage(stage: AuthStage) -> AuthSettings {
+    AuthSettings { stage: stage, session_secret: [], code_secret: [], sink: .Local,
+        store: SessionStorePolicy.default(), code: CodePolicy.default(),
+        throttle: AuthThrottle.default(), trusted_origins: [], fixtures: false }
+}
+
+priv const MIN_SECRET_BYTES: u64 = 32
+priv const MAX_SECRET_BYTES: u64 = 4_096
+priv const MIN_CODE_DIGITS: u64 = 6
+priv const MAX_CODE_DIGITS: u64 = 8
+priv const MIN_CODE_TTL: u64 = 60
+priv const MAX_CODE_TTL: u64 = 900
+priv const MAX_CODE_TTL_LOOSE: u64 = 86_400
+priv const MAX_CODE_ATTEMPTS: u64 = 10
+priv const MIN_RESEND_SECS: u64 = 30
+priv const MAX_RESEND_SECS: u64 = 3_600
+priv const MAX_ACTIVE_CODES: u64 = 10
+priv const MIN_SESSION_TTL: u64 = 1
+priv const MAX_SESSION_TTL: u64 = 43_200
+priv const MAX_SESSION_TTL_LOOSE: u64 = 3_153_600
+priv const MAX_ROTATION_OVERLAP: u64 = 3_600
+priv const MAX_ROTATION_OVERLAP_LOOSE: u64 = 86_400
+priv const MAX_CLEANUP_BATCH: u64 = 1_000
+priv const MIN_CLEANUP_INTERVAL: u64 = 60
+priv const MAX_CLEANUP_INTERVAL: u64 = 86_400
+priv const MIN_WINDOW_SECS: u64 = 1
+priv const MAX_WINDOW_SECS: u64 = 86_400
+priv const MAX_THROTTLE_CAPACITY: u64 = 1_000
+priv const MIN_RECIPIENTS: u64 = 1
+priv const MAX_RECIPIENTS: u64 = 1_000_000
+priv const MAX_TRUSTED_ORIGINS: u64 = 16
+priv const MS_PER_SECOND: u64 = 1_000
+priv const RECIPIENT_BYTES: u64 = 254
+priv const HTTPS_PREFIX: str = "https://"
+priv const SIGNED_COOKIE: str = "sid"
+priv const HOST_SIGNED_COOKIE: str = "__Host-sid"
+priv const WILDCARD: str = "*"
+
+@derive(Eq, Show)
+pub enum SettingsFault {
+    Missing { field: str },
+    OutOfBounds { field: str, low: u64, high: u64, actual: u64 },
+    Origin { field: str, value: str },
+    Malformed { field: str, why: str },
+    Insecure { field: str, why: str },
+    Fixture { field: str },
+    Reused { field: str },
+    Unreachable { field: str, other: str },
+    Unparseable { field: str },
+    Verifier { why: str },
+}
+
+pub fn SettingsFault.field(fault: SettingsFault) -> str {
+    match fault {
+        .Missing { field } => field.clone(),
+        .OutOfBounds { field, .. } => field.clone(),
+        .Origin { field, .. } => field.clone(),
+        .Malformed { field, .. } => field.clone(),
+        .Insecure { field, .. } => field.clone(),
+        .Fixture { field } => field.clone(),
+        .Reused { field } => field.clone(),
+        .Unreachable { field, .. } => field.clone(),
+        .Unparseable { field } => field.clone(),
+        .Verifier { .. } => "core",
+    }
+}
+
+pub fn SettingsFault.code(fault: SettingsFault) -> str {
+    match fault {
+        .Missing { .. } => "missing",
+        .OutOfBounds { .. } => "out_of_bounds",
+        .Origin { .. } => "origin",
+        .Malformed { .. } => "malformed",
+        .Insecure { .. } => "insecure",
+        .Fixture { .. } => "fixture",
+        .Reused { .. } => "reused",
+        .Unreachable { .. } => "unreachable",
+        .Unparseable { .. } => "unparseable",
+        .Verifier { .. } => "verifier",
+    }
+}
+
+pub fn SettingsFault.reason(fault: SettingsFault) -> str {
+    match fault {
+        .Missing { field } => "$field is required and was empty",
+        .OutOfBounds { field, low, high, actual } => "$field must be in $low..=$high (got $actual)",
+        .Origin { field, value } => "$field must name exact https origins (got '$value')",
+        .Malformed { field, why } => "$field is not usable: $why",
+        .Insecure { field, why } => "$field is not safe for live traffic: $why",
+        .Fixture { field } => "$field is a development fixture in a stage that serves live subjects",
+        .Reused { field } => "$field reuses a value another setting already owns",
+        .Unreachable { field, other } => "$field is too short to enforce $other",
+        .Unparseable { field } => "$field was not the number, bool or name it names",
+        .Verifier { why } => "$why",
+    }
+}
+
+pub fn SettingsFault.report(faults: Vec<SettingsFault>) -> str {
+    let out = ""
+    for fault in faults {
+        if !out.is_empty() { out.push("\n") }
+        out.push(SettingsFault.reason(fault))
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct SettingsFaults { priv refusals: Vec<SettingsFault> }
+
+pub fn SettingsFaults.of(move refusals: Vec<SettingsFault>) -> SettingsFaults {
+    SettingsFaults { refusals: move refusals }
+}
+
+pub fn SettingsFaults.list(faults: SettingsFaults) -> Vec<SettingsFault> { faults.refusals.clone() }
+pub fn SettingsFaults.len(faults: SettingsFaults) -> u64 { faults.refusals.len() }
+pub fn SettingsFaults.is_empty(faults: SettingsFaults) -> bool { faults.refusals.is_empty() }
+
+pub fn SettingsFaults.at(faults: SettingsFaults, index: u64) -> Option<SettingsFault> {
+    faults.refusals.get_cloned(index)
+}
+
+pub fn SettingsFaults.report(faults: SettingsFaults) -> str {
+    SettingsFault.report(faults.refusals)
+}
+
+pub struct Auth {
+    priv settings: AuthSettings,
+    priv request_limits: Limits,
+    priv verify_limits: Limits,
+}
+
+pub fn Auth.throttle(auth: Auth) -> AuthThrottle { auth.settings.throttle }
+pub fn Auth.stage(auth: Auth) -> AuthStage { auth.settings.stage }
+pub fn Auth.sink(auth: Auth) -> MailSink { auth.settings.sink }
+pub fn Auth.fixtures(auth: Auth) -> bool { auth.settings.fixtures }
+pub fn Auth.code_policy(auth: Auth) -> CodePolicy { auth.settings.code }
+pub fn Auth.trusted_origins(auth: Auth) -> Vec<str> { auth.settings.trusted_origins.clone() }
+pub fn Auth.rotation_overlap_secs(auth: Auth) -> u64 { auth.settings.store.rotation_overlap_secs }
+pub fn Auth.cleanup_batch(auth: Auth) -> u64 { auth.settings.store.cleanup_batch }
+pub fn Auth.cleanup_interval_secs(auth: Auth) -> u64 { auth.settings.store.cleanup_interval_secs }
+pub fn Auth.origin(auth: Auth) -> str { auth.settings.store.cookie.origin.clone() }
+
+pub fn Auth.cookie_policy(auth: Auth) -> CookiePolicy { auth.settings.store.cookie.clone() }
+
+pub fn Auth.session_secret(auth: Auth) -> Vec<u8> { auth.settings.session_secret.clone() }
+
+pub fn Auth.code_secret(auth: Auth) -> Vec<u8> { auth.settings.code_secret.clone() }
+
+pub fn Auth.request_limits(auth: Auth) -> Limits { auth.request_limits }
+
+pub fn Auth.verify_limits(auth: Auth) -> Limits { auth.verify_limits }
+
+pub fn Auth.cookie_name(auth: Auth) -> str {
+    let cookie = auth.settings.store.cookie
+    if cookie.host_prefix { return "__Host-${cookie.cookie_name}" }
+    cookie.cookie_name.clone()
+}
+
+priv fn MailSink.name(sink: MailSink) -> str { if sink == .Provider { "provider" } else { "local" } }
+priv fn AuthStage.name(stage: AuthStage) -> str {
+    match stage { .Development => "development", .Test => "test", .Staging => "staging", .Production => "production" }
+}
+
+pub fn Auth.summary(auth: Auth) -> str {
+    let code = auth.settings.code
+    let store = auth.settings.store
+    let throttle = auth.settings.throttle
+    let out = "stage=${AuthStage.name(auth.settings.stage)}"
+    out.push(" sink=${auth.settings.sink.name()}")
+    out.push(" cookie=${Auth.cookie_name(auth)}")
+    out.push(" origin=${store.cookie.origin}")
+    out.push(" code=${code.digits}/${code.ttl_secs}s")
+    out.push(" attempts=${code.max_attempts} resend=${code.resend_secs}s")
+    out.push(" throttle=${throttle.request_capacity}/${throttle.request_window_secs}s")
+    out.push(" cleanup=${store.cleanup_batch}/${store.cleanup_interval_secs}s")
+    out.push(" trusted=${auth.settings.trusted_origins.len()}")
+    out.push(" fixtures=${auth.settings.fixtures}")
+    out
+}
+
+pub fn Auth.new(move settings: AuthSettings) -> Result<Auth, SettingsFaults> {
+    let faults: Vec<SettingsFault> = []
+    let live = !AuthStage.allows_fixtures(settings.stage)
+    let ttl_cap = if live { MAX_SESSION_TTL } else { MAX_SESSION_TTL_LOOSE }
+    let code_ttl_cap = if live { MAX_CODE_TTL } else { MAX_CODE_TTL_LOOSE }
+    let overlap_cap = if live { MAX_ROTATION_OVERLAP } else { MAX_ROTATION_OVERLAP_LOOSE }
+
+    check_secret("session_secret", settings.session_secret, mut faults)
+    check_secret("code_secret", settings.code_secret, mut faults)
+    if !settings.session_secret.is_empty() && settings.session_secret == settings.code_secret {
+        faults.push(.Reused { field: "code_secret" })
+    }
+    if settings.fixtures && live { faults.push(.Fixture { field: "fixtures" }) }
+    if live && settings.sink == .Local { faults.push(.Fixture { field: "sink" }) }
+    check_origins(settings, live, mut faults)
+    check_cookie(settings, live, ttl_cap, mut faults)
+    check_code(settings, live, code_ttl_cap, mut faults)
+    check_store(settings, overlap_cap, mut faults)
+    check_throttle(settings, mut faults)
+    let request = limiter(settings.throttle.request_window_secs, settings.throttle.request_capacity,
+        settings.throttle.max_recipients)
+    let verify = limiter(settings.throttle.verify_window_secs, settings.throttle.verify_capacity,
+        settings.throttle.max_recipients)
+    if request is .None { faults.push(.Verifier { why: "the send throttle refused the bounds it was given" }) }
+    if verify is .None { faults.push(.Verifier { why: "the redeem throttle refused the bounds it was given" }) }
+    if Sessions.new(settings.session_secret.clone(), settings.store.cookie.clone()) is .Err(fault) {
+        faults.push(.Verifier { why: "the session verifier refused the approved policy: ${std.text.show(fault)}" })
+    }
+    if !faults.is_empty() { return .Err(SettingsFaults.of(move faults)) }
+    let .Some(request_limits) = request else { return .Err(SettingsFaults.of(move faults)) }
+    let .Some(verify_limits) = verify else { return .Err(SettingsFaults.of(move faults)) }
+    .Ok(Auth { settings: move settings, request_limits: request_limits, verify_limits: verify_limits })
+}
+
+priv fn check_secret(field: str, value: Vec<u8>, mut faults: Vec<SettingsFault>) {
+    if value.is_empty() {
+        faults.push(.Missing { field: field.clone() })
+    } else if value.len() < MIN_SECRET_BYTES || value.len() > MAX_SECRET_BYTES {
+        faults.push(.OutOfBounds { field: field.clone(), low: MIN_SECRET_BYTES, high: MAX_SECRET_BYTES,
+            actual: value.len() })
+    }
+}
+
+priv fn check_cookie(settings: AuthSettings, live: bool, ttl_cap: u64, mut faults: Vec<SettingsFault>) {
+    let cookie = settings.store.cookie
+    if !name_ok(cookie.cookie_name) {
+        faults.push(.Malformed { field: "stored.cookie.cookie_name", why: "not a cookie name" })
+    }
+    if cookie.cookie_name == SIGNED_COOKIE || cookie.cookie_name == HOST_SIGNED_COOKIE {
+        faults.push(.Reused { field: "stored.cookie.cookie_name" })
+    }
+    if !name_ok(cookie.csrf_header) {
+        faults.push(.Malformed { field: "stored.cookie.csrf_header", why: "not a header name" })
+    }
+    if !cookie.path.starts_with("/") {
+        faults.push(.Malformed { field: "stored.cookie.path", why: "does not start with /" })
+    }
+    if cookie.ttl < MIN_SESSION_TTL || cookie.ttl > ttl_cap {
+        faults.push(.OutOfBounds { field: "stored.cookie.ttl", low: MIN_SESSION_TTL, high: ttl_cap,
+            actual: cookie.ttl })
+    }
+    if !live { return }
+    if !cookie.secure { faults.push(.Insecure { field: "stored.cookie.secure", why: "Secure is off" }) }
+    if !cookie.http_only { faults.push(.Insecure { field: "stored.cookie.http_only", why: "HttpOnly is off" }) }
+    if !cookie.host_prefix {
+        faults.push(.Insecure { field: "stored.cookie.host_prefix", why: "another host could set this cookie" })
+    }
+    if cookie.same_site == .None {
+        faults.push(.Insecure { field: "stored.cookie.same_site", why: "SameSite=None sends the session cross-site" })
+    }
+}
+
+priv fn check_origins(settings: AuthSettings, live: bool, mut faults: Vec<SettingsFault>) {
+    let origin = settings.store.cookie.origin
+    if origin.is_empty() {
+        if live { faults.push(.Missing { field: "stored.cookie.origin" }) }
+    } else if !origin_ok(origin) {
+        faults.push(.Malformed { field: "stored.cookie.origin", why: "not an exact scheme://host[:port]" })
+    } else if live && !origin.starts_with(HTTPS_PREFIX) {
+        faults.push(.Insecure { field: "stored.cookie.origin", why: "the cookie origin is not https" })
+    }
+    if settings.trusted_origins.len() > MAX_TRUSTED_ORIGINS {
+        faults.push(.OutOfBounds { field: "trusted_origins", low: 0, high: MAX_TRUSTED_ORIGINS,
+            actual: settings.trusted_origins.len() })
+    }
+    let named = Set.new<str>()
+    for entry in settings.trusted_origins {
+        if entry == WILDCARD || !origin_ok(entry) {
+            faults.push(.Origin { field: "trusted_origins", value: entry.clone() })
+        } else if live && !entry.starts_with(HTTPS_PREFIX) {
+            faults.push(.Insecure { field: "trusted_origins", why: "a trusted origin is not https" })
+        }
+        if !named.insert(entry.clone()) { faults.push(.Origin { field: "trusted_origins", value: entry.clone() }) }
+    }
+    if !origin.is_empty() && !named.contains(origin) {
+        faults.push(.Origin { field: "trusted_origins", value: origin.clone() })
+    }
+}
+
+priv fn check_code(settings: AuthSettings, live: bool, ttl_cap: u64, mut faults: Vec<SettingsFault>) {
+    let code = settings.code
+    let throttle = settings.throttle
+    auth_bounded("code.digits", code.digits, MIN_CODE_DIGITS, MAX_CODE_DIGITS, mut faults)
+    auth_bounded("code.ttl_secs", code.ttl_secs, MIN_CODE_TTL, ttl_cap, mut faults)
+    auth_bounded("code.max_attempts", code.max_attempts, 1, MAX_CODE_ATTEMPTS, mut faults)
+    let resend_low = if live { MIN_RESEND_SECS } else { 0 }
+    auth_bounded("code.resend_secs", code.resend_secs, resend_low, MAX_RESEND_SECS, mut faults)
+    auth_bounded("code.max_active", code.max_active, 1, MAX_ACTIVE_CODES, mut faults)
+    if code.resend_secs > throttle.request_window_secs {
+        faults.push(.Unreachable { field: "throttle.request_window_secs", other: "code.resend_secs" })
+    }
+    if code.ttl_secs > throttle.verify_window_secs {
+        faults.push(.Unreachable { field: "throttle.verify_window_secs", other: "code.ttl_secs" })
+    }
+    if code.max_active > throttle.request_capacity {
+        faults.push(.Unreachable { field: "throttle.request_capacity", other: "code.max_active" })
+    }
+}
+
+priv fn check_store(settings: AuthSettings, overlap_cap: u64, mut faults: Vec<SettingsFault>) {
+    let store = settings.store
+    auth_bounded("stored.rotation_overlap_secs", store.rotation_overlap_secs, 0, overlap_cap, mut faults)
+    auth_bounded("stored.cleanup_batch", store.cleanup_batch, 1, MAX_CLEANUP_BATCH, mut faults)
+    auth_bounded("stored.cleanup_interval_secs", store.cleanup_interval_secs, MIN_CLEANUP_INTERVAL,
+        MAX_CLEANUP_INTERVAL, mut faults)
+}
+
+priv fn check_throttle(settings: AuthSettings, mut faults: Vec<SettingsFault>) {
+    let throttle = settings.throttle
+    auth_bounded("throttle.request_window_secs", throttle.request_window_secs, MIN_WINDOW_SECS, MAX_WINDOW_SECS,
+        mut faults)
+    auth_bounded("throttle.verify_window_secs", throttle.verify_window_secs, MIN_WINDOW_SECS, MAX_WINDOW_SECS,
+        mut faults)
+    auth_bounded("throttle.request_capacity", throttle.request_capacity, 1, MAX_THROTTLE_CAPACITY, mut faults)
+    auth_bounded("throttle.verify_capacity", throttle.verify_capacity, 1, MAX_THROTTLE_CAPACITY, mut faults)
+    auth_bounded("throttle.max_recipients", throttle.max_recipients, MIN_RECIPIENTS, MAX_RECIPIENTS, mut faults)
+}
+
+priv fn auth_bounded(field: str, actual: u64, low: u64, high: u64, mut faults: Vec<SettingsFault>) {
+    if actual < low || actual > high {
+        faults.push(.OutOfBounds { field: field.clone(), low: low, high: high, actual: actual })
+    }
+}
+
+priv fn limiter(window_secs: u64, capacity: u64, max_recipients: u64) -> Option<Limits> {
+    if window_secs > MAX_WINDOW_SECS { return .None }
+    Limits.new(window_secs * MS_PER_SECOND, capacity, max_recipients, RECIPIENT_BYTES).ok()
+}
+
+pub service ConfigSource {
+    fn lookup(key: str) -> Option<str>
+}
+
+pub const AUTH_STAGE_KEY: str = "AUTH_STAGE"
+pub const AUTH_SESSION_SECRET_KEY: str = "AUTH_SESSION_SECRET"
+pub const AUTH_CODE_SECRET_KEY: str = "AUTH_CODE_SECRET"
+pub const AUTH_ORIGIN_KEY: str = "AUTH_ORIGIN"
+pub const AUTH_TRUSTED_ORIGINS_KEY: str = "AUTH_TRUSTED_ORIGINS"
+pub const AUTH_SINK_KEY: str = "AUTH_SINK"
+pub const AUTH_FIXTURES_KEY: str = "AUTH_FIXTURES"
+pub const AUTH_SESSION_TTL_KEY: str = "AUTH_SESSION_TTL_SECS"
+
+pub fn Auth.load() -> Result<Auth, SettingsFaults> needs { ConfigSource } {
+    let faults: Vec<SettingsFault> = []
+    let stage_text = required(AUTH_STAGE_KEY, "stage", mut faults)
+    let session_text = required(AUTH_SESSION_SECRET_KEY, "session_secret", mut faults)
+    let code_text = required(AUTH_CODE_SECRET_KEY, "code_secret", mut faults)
+    let origin_text = required(AUTH_ORIGIN_KEY, "stored.cookie.origin", mut faults)
+    let sink_text = required(AUTH_SINK_KEY, "sink", mut faults)
+    let settings = AuthSettings.for_stage(.Production)
+    if stage_text is .Some(text) {
+        match parse_stage(text) { .Some(stage) => settings.stage = stage,
+            .None => faults.push(.Unparseable { field: "stage" }) }
+    }
+    if sink_text is .Some(text) {
+        match parse_sink(text) { .Some(sink) => settings.sink = sink,
+            .None => faults.push(.Unparseable { field: "sink" }) }
+    }
+    if session_text is .Some(text) { settings.session_secret = std.bytes.of_str(text) }
+    if code_text is .Some(text) { settings.code_secret = std.bytes.of_str(text) }
+    if origin_text is .Some(text) { settings.store.cookie.origin = text.clone() }
+    settings.trusted_origins = parse_origins(ConfigSource.lookup(AUTH_TRUSTED_ORIGINS_KEY), origin_text)
+    if ConfigSource.lookup(AUTH_FIXTURES_KEY) is .Some(text) {
+        match parse_bool(text) { .Some(flag) => settings.fixtures = flag,
+            .None => faults.push(.Unparseable { field: "fixtures" }) }
+    }
+    if ConfigSource.lookup(AUTH_SESSION_TTL_KEY) is .Some(text) {
+        match parse_secs(text) { .Some(ttl) => settings.store.cookie.ttl = ttl,
+            .None => faults.push(.Unparseable { field: "stored.cookie.ttl" }) }
+    }
+    if !faults.is_empty() { return .Err(SettingsFaults.of(move faults)) }
+    Auth.new(move settings)
+}
+
+priv fn required(key: str, field: str, mut faults: Vec<SettingsFault>) -> Option<str> needs { ConfigSource } {
+    let text = ConfigSource.lookup(key) ?? ""
+    if text.trim().is_empty() {
+        faults.push(.Missing { field: field.clone() })
+        return .None
+    }
+    .Some(text.trim().clone())
+}
+
+priv fn parse_stage(text: str) -> Option<AuthStage> {
+    if text == "development" { return .Some(.Development) }
+    if text == "test" { return .Some(.Test) }
+    if text == "staging" { return .Some(.Staging) }
+    if text == "production" { return .Some(.Production) }
+    .None
+}
+
+priv fn parse_sink(text: str) -> Option<MailSink> {
+    if text == "provider" { return .Some(.Provider) }
+    if text == "local" { return .Some(.Local) }
+    .None
+}
+
+priv fn parse_bool(text: str) -> Option<bool> {
+    if text == "true" || text == "1" { return .Some(true) }
+    if text == "false" || text == "0" { return .Some(false) }
+    .None
+}
+
+priv fn parse_secs(text: str) -> Option<u64> { digits(text) }
+
+priv fn parse_origins(list: Option<str>, fallback: Option<str>) -> Vec<str> {
+    if list is .None {
+        let only: Vec<str> = []
+        if fallback is .Some(origin) { only.push(origin.clone()) }
+        return only
+    }
+    let text = list ?? ""
+    std.text.split_whitespace(text.replace(",", " "))
+}

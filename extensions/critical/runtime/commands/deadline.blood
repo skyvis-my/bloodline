@@ -1,0 +1,309 @@
+namespace critical
+
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const MAX_TOTAL_MS: u64 = 60_000
+priv const MAX_POOL_MS: u64 = 500
+priv const LOCK_CEILING_MS: u64 = 2_000
+priv const STATEMENT_CEILING_MS: u64 = 5_000
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Pool, Lock, Statement, Handler }
+
+@derive(Copy, Eq, Show)
+pub struct Split {
+    pub total_ms: u64
+    pub pool_ms: u64
+    pub lock_ms: u64
+    pub stmt_ms: u64
+    pub handler_ms: u64
+}
+
+pub fn standard(total_ms: u64) -> Split {
+    let pool = std.num.min(250, total_ms / 4)
+    let lock = std.num.min(LOCK_CEILING_MS, total_ms / 8)
+    let stmt = std.num.min(STATEMENT_CEILING_MS, total_ms / 2)
+    let waits = std.u64.saturating_add(std.u64.saturating_add(pool, lock), stmt)
+    Split { total_ms, pool_ms: pool, lock_ms: lock, stmt_ms: stmt,
+        handler_ms: std.u64.saturating_sub(total_ms, waits) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    Abandoned,
+    Outcome,
+    Starved,
+}
+
+pub fn Halt.decision(h: Halt) -> Decision {
+    match h { .Abandoned | .Starved => .Unavailable, .Outcome => .Unknown }
+}
+
+pub struct Execution {
+    priv at_ns: u64
+    priv pool_cap: u64
+    priv lock_cap: u64
+    priv stmt_cap: u64
+    priv handler_cap: u64
+    priv pool_used: u64
+    priv lock_used: u64
+    priv stmt_used: u64
+    priv handler_used: u64
+    priv writes: u64
+    priv reads: u64
+}
+
+pub fn open_at(now_ns: u64, split: Split) -> Option<Execution> {
+    if split.total_ms < 1 || split.total_ms > MAX_TOTAL_MS { return .None }
+    if split.pool_ms < 1 || split.pool_ms > MAX_POOL_MS { return .None }
+    if split.lock_ms > LOCK_CEILING_MS || split.stmt_ms > STATEMENT_CEILING_MS { return .None }
+    if split.lock_ms < 1 || split.stmt_ms < 1 || split.handler_ms < 1 { return .None }
+    let waits = std.u64.saturating_add(split.pool_ms, split.lock_ms)
+    let run = std.u64.saturating_add(waits, split.stmt_ms)
+    if std.u64.saturating_add(run, split.handler_ms) > split.total_ms { return .None }
+    .Some(Execution {
+        at_ns: std.u64.saturating_add(now_ns, std.u64.saturating_mul(split.total_ms, NS_PER_MS)),
+        pool_cap: std.u64.saturating_mul(split.pool_ms, NS_PER_MS),
+        lock_cap: std.u64.saturating_mul(split.lock_ms, NS_PER_MS),
+        stmt_cap: std.u64.saturating_mul(split.stmt_ms, NS_PER_MS),
+        handler_cap: std.u64.saturating_mul(split.handler_ms, NS_PER_MS),
+        pool_used: 0, lock_used: 0, stmt_used: 0, handler_used: 0, writes: 0, reads: 0
+    })
+}
+
+pub fn open(split: Split) -> Option<Execution> needs { std.sys.Clock } {
+    open_at(std.sys.Clock.now(), split)
+}
+
+pub fn Execution.deadline_ns(e: Execution) -> u64 { e.at_ns }
+
+pub fn Execution.remaining_ms_at(e: Execution, now_ns: u64) -> u64 {
+    std.u64.saturating_sub(e.at_ns, now_ns) / NS_PER_MS
+}
+
+pub fn Execution.cap_ms(e: Execution, phase: Phase) -> u64 { ceiling(e, phase) / NS_PER_MS }
+
+pub fn Execution.spent_ms(e: Execution, phase: Phase) -> u64 { charged(e, phase) / NS_PER_MS }
+
+pub fn Execution.mutated(e: Execution) -> bool { e.writes != 0 }
+
+priv fn ceiling(e: Execution, phase: Phase) -> u64 {
+    match phase {
+        .Pool => e.pool_cap, .Lock => e.lock_cap, .Statement => e.stmt_cap, .Handler => e.handler_cap,
+    }
+}
+
+priv fn charged(e: Execution, phase: Phase) -> u64 {
+    match phase {
+        .Pool => e.pool_used, .Lock => e.lock_used, .Statement => e.stmt_used, .Handler => e.handler_used,
+    }
+}
+
+priv fn room_at(e: Execution, phase: Phase, now_ns: u64) -> u64 {
+    std.num.min(std.u64.saturating_sub(ceiling(e, phase), charged(e, phase)),
+        std.u64.saturating_sub(e.at_ns, now_ns))
+}
+
+pub fn Execution.grant_at(e: Execution, phase: Phase, now_ns: u64) -> Option<u64> {
+    let room = room_at(e, phase, now_ns)
+    if room < NS_PER_MS { return .None }
+    .Some(room / NS_PER_MS)
+}
+
+pub fn Execution.halt_at(e: Execution, phase: Phase, now_ns: u64) -> Option<Halt> {
+    if now_ns >= e.at_ns { return .Some(if e.writes != 0 { .Outcome } else { .Abandoned }) }
+    if e.grant_at(phase, now_ns).is_none() { .Some(.Starved) } else { .None }
+}
+
+pub fn Execution.account_at(mut e: Execution, phase: Phase, started_ns: u64, now_ns: u64) -> bool {
+    let took = std.u64.saturating_sub(now_ns, started_ns)
+    let left = std.u64.saturating_sub(ceiling(e, phase), charged(e, phase))
+    let add = std.num.min(took, left)
+    if phase == .Pool { e.pool_used = e.pool_used + add }
+    if phase == .Lock { e.lock_used = e.lock_used + add }
+    if phase == .Statement { e.stmt_used = e.stmt_used + add }
+    if phase == .Handler { e.handler_used = e.handler_used + add }
+    took <= left && now_ns < e.at_ns
+}
+
+pub fn Execution.mutate_at(mut e: Execution, now_ns: u64) -> Option<u64> {
+    if e.writes != 0 { return .None }
+    let ms = e.grant_at(.Statement, now_ns) ?? return .None
+    e.writes = e.writes + 1
+    .Some(ms)
+}
+
+pub fn Execution.receipt_at(mut e: Execution, now_ns: u64) -> Option<u64> {
+    if e.writes == 0 || e.reads != 0 { return .None }
+    let ms = e.grant_at(.Statement, now_ns) ?? return .None
+    e.reads = e.reads + 1
+    .Some(ms)
+}
+
+pub fn Execution.narrow_at(e: Execution, now_ns: u64, ms: u64) -> Execution {
+    let want = std.u64.saturating_add(now_ns, std.u64.saturating_mul(ms, NS_PER_MS))
+    let at_ns = std.num.min(want, e.at_ns)
+    let room = std.u64.saturating_sub(at_ns, now_ns)
+    Execution { at_ns,
+        pool_cap: shr_at(e, .Pool, room), lock_cap: shr_at(e, .Lock, room),
+        stmt_cap: shr_at(e, .Statement, room), handler_cap: shr_at(e, .Handler, room),
+        pool_used: 0, lock_used: 0, stmt_used: 0, handler_used: 0, writes: e.writes, reads: e.reads }
+}
+
+priv fn shr_at(e: Execution, phase: Phase, room: u64) -> u64 {
+    std.num.min(std.u64.saturating_sub(ceiling(e, phase), charged(e, phase)), room)
+}
+
+pub fn Execution.configure_at(e: Execution, now_ns: u64) -> Option<bf_pg_tx.Bound> {
+    let lock = e.grant_at(.Lock, now_ns) ?? return .None
+    let stmt = e.grant_at(.Statement, now_ns) ?? return .None
+    bf_pg_tx.timeouts(lock,stmt)
+}
+
+priv fn stages(total: u64, pool: u64, lock: u64, stmt: u64, handler: u64) -> Split {
+    Split { total_ms: total, pool_ms: pool, lock_ms: lock, stmt_ms: stmt, handler_ms: handler }
+}
+
+priv fn refuses_for_a_reason(b: Execution, phase: Phase, now_ns: u64) -> bool {
+    b.grant_at(phase, now_ns).is_some() == b.halt_at(phase, now_ns).is_none()
+}
+
+test "stage ceilings outside the end-to-end span are refused at open" {
+    assert open_at(0, stages(2000, 250, 250, 1000, 500)).is_some()
+    assert open_at(0, stages(2000, 250, 250, 1000, 501)).is_none()
+    assert open_at(0, stages(2000, 501, 250, 1000, 249)).is_none()
+    assert open_at(0, stages(60_001, 250, 1000, 1000, 1)).is_none()
+    assert open_at(0, stages(2000, 250, 250, 1000, 0)).is_none()
+    assert open_at(0, stages(0, 250, 250, 1000, 500)).is_none()
+    assert open_at(std.u64.MAX - 10, stages(2000, 250, 250, 1000, 500)).get()?.deadline_ns() == std.u64.MAX
+}
+
+test "a lock wait or statement above the configured PostgreSQL ceilings is refused at open" {
+    assert open_at(0, stages(60_000, 250, 2_001, 5_000, 52_749)).is_none()
+    assert open_at(0, stages(60_000, 250, 2_000, 5_001, 52_748)).is_none()
+    assert open_at(0, stages(60_000, 250, 2_000, 5_000, 52_750)).is_some()
+    let widest = open_at(0, standard(60_000)).get()?
+    assert widest.cap_ms(.Lock) == LOCK_CEILING_MS && widest.cap_ms(.Statement) == STATEMENT_CEILING_MS
+    assert widest.configure_at(0).get()?.params.len() == 2
+    let child = widest.narrow_at(0, 60_000)
+    assert child.cap_ms(.Lock) <= LOCK_CEILING_MS && child.cap_ms(.Statement) <= STATEMENT_CEILING_MS
+}
+
+test "a grant never outlasts the span it is taken from" {
+    let budget = open_at(0, standard(60_000)).get()?
+    let at: u64 = 0
+    while at <= 62_000_000_000 {
+        let left = budget.remaining_ms_at(at)
+        if budget.grant_at(.Lock, at) is .Some(ms) { assert ms <= left }
+        if budget.grant_at(.Statement, at) is .Some(ms) { assert ms <= left }
+        if budget.grant_at(.Handler, at) is .Some(ms) { assert ms <= left }
+        at = at + 1_301_000_000
+    }
+    assert budget.grant_at(.Statement, 55_000_000_000) == .Some(5_000)
+    assert budget.grant_at(.Statement, 56_000_000_000) == .Some(4_000)
+    assert budget.configure_at(59_999_000_000).get()?.params.len() == 2
+    assert budget.configure_at(59_999_500_000).is_none()
+}
+
+test "the standard split keeps a whole millisecond for every stage" {
+    let budget = open_at(0, standard(2000)).get()?
+    assert budget.cap_ms(.Pool) == 250 && budget.cap_ms(.Lock) == 250
+    assert budget.cap_ms(.Statement) == 1000 && budget.cap_ms(.Handler) == 500
+    assert open_at(0, standard(4)).is_none()
+    assert standard(2000).handler_ms == 2000 - 250 - 250 - 1000
+}
+
+test "a grant is the smaller of the stage ceiling and the time left and never grows" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert budget.grant_at(.Statement, 0) == .Some(1000)
+    assert budget.grant_at(.Statement, 1_500_000_000) == .Some(500)
+    assert budget.grant_at(.Statement, 1_999_999_999) == .None
+    assert budget.remaining_ms_at(1_500_000_000) == 500
+    assert budget.remaining_ms_at(2_500_000_000) == 0
+    assert budget.deadline_ns() == 2_000_000_000
+}
+
+test "a stage that spent its ceiling is refused while the span still runs" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert budget.account_at(.Statement, 0, 900_000_000)
+    assert budget.spent_ms(.Statement) == 900 && budget.spent_ms(.Lock) == 0
+    assert budget.grant_at(.Statement, 900_000_000) == .Some(100)
+    assert budget.account_at(.Statement, 900_000_000, 1_400_000_000) == false
+    assert budget.spent_ms(.Statement) == 1000
+    assert budget.grant_at(.Statement, 1_400_000_000) == .None
+    assert budget.halt_at(.Statement, 1_400_000_000) == .Some(.Starved)
+    assert budget.grant_at(.Handler, 1_400_000_000) == .Some(500)
+    assert budget.grant_at(.Lock, 1_400_000_000) == .Some(250)
+}
+
+test "a backwards clock reading charges nothing instead of returning time" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert budget.account_at(.Pool, 1_000_000_000, 900_000_000)
+    assert budget.spent_ms(.Pool) == 0
+    assert budget.grant_at(.Pool, 900_000_000) == .Some(250)
+}
+
+test "one budget authorizes one mutation and one recovery read" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert budget.receipt_at(0) == .None
+    assert budget.mutate_at(0) == .Some(1000)
+    assert budget.mutated()
+    assert budget.account_at(.Statement, 0, 400_000_000)
+    assert budget.mutate_at(400_000_000) == .None
+    assert budget.grant_at(.Statement, 400_000_000) == .Some(600)
+    assert budget.receipt_at(400_000_000) == .Some(600)
+    assert budget.receipt_at(500_000_000) == .None
+}
+
+test "expiry after a mutation is an unknown outcome and before it a refusal" {
+    let quiet = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert quiet.halt_at(.Statement, 2_000_000_000) == .Some(.Abandoned)
+    assert Halt.decision(.Abandoned) == .Unavailable && Halt.decision(.Starved) == .Unavailable
+    let loud = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert loud.mutate_at(0).is_some()
+    assert loud.halt_at(.Handler, 2_000_000_001) == .Some(.Outcome)
+    assert Halt.decision(.Outcome) == .Unknown
+    assert loud.receipt_at(2_000_000_001) == .None
+}
+
+test "a stage is refused for a reason exactly when it has no grant" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    let at: u64 = 0
+    while at <= 3_000_000_000 {
+        assert refuses_for_a_reason(budget, .Pool, at)
+        assert refuses_for_a_reason(budget, .Lock, at)
+        assert refuses_for_a_reason(budget, .Statement, at)
+        assert refuses_for_a_reason(budget, .Handler, at)
+        at = at + 601_000_000
+    }
+    assert budget.account_at(.Handler, 0, 500_000_000)
+    assert budget.halt_at(.Handler, 500_000_000) == .Some(.Starved)
+    assert budget.halt_at(.Lock, 500_000_000).is_none()
+}
+
+test "the PostgreSQL ceilings are the grants the caller was given, bound as parameters" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    let opened = budget.configure_at(500_000_000).get()?
+    assert opened.sql.contains("lock_timeout") && opened.sql.contains("statement_timeout")
+    assert opened.sql.contains("true") && opened.params.len() == 2
+    assert !opened.sql.contains("250") && !opened.sql.contains("1000")
+    assert budget.account_at(.Lock, 500_000_000, 700_000_000)
+    assert budget.configure_at(700_000_000).get()?.params.len() == 2
+    assert budget.account_at(.Statement, 700_000_000, 1_999_500_000) == false
+    assert budget.configure_at(1_999_500_000).is_none()
+}
+
+test "a narrowed budget can only shrink and cannot unlock a second write" {
+    let budget = open_at(0, stages(2000, 250, 250, 1000, 500)).get()?
+    assert budget.mutate_at(0) == .Some(1000)
+    assert budget.account_at(.Statement, 0, 600_000_000)
+    let wide = budget.narrow_at(600_000_000, 10_000)
+    assert wide.deadline_ns() == budget.deadline_ns()
+    assert wide.cap_ms(.Statement) == 400 && wide.cap_ms(.Handler) == 500
+    assert wide.mutate_at(600_000_000) == .None
+    assert wide.receipt_at(600_000_000) == .Some(400)
+    let tight = budget.narrow_at(600_000_000, 300)
+    assert tight.deadline_ns() == 900_000_000 && tight.cap_ms(.Statement) == 300
+    assert tight.remaining_ms_at(600_000_000) == 300 && tight.grant_at(.Handler, 899_999_999) == .None
+    assert budget.deadline_ns() == 2_000_000_000 && budget.spent_ms(.Statement) == 600
+}

@@ -1,0 +1,95 @@
+namespace critical
+
+pub struct LeasedTask {
+    pub tenant: str
+    pub id: str
+    pub lease: str
+    pub run: str
+    pub action: str
+    pub payload: str
+    pub attempt: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Settlement { Done, Retry, Quarantine }
+
+pub fn Settlement.label(outcome: Settlement) -> str {
+    match outcome { .Done => "done", .Retry => "retry", .Quarantine => "quarantine" }
+}
+
+priv fn task_result(rows: pg.QueryResult) -> Decision {
+    if rows.rows.len() != 1 { return .Internal }
+    let label = column(rows,0) ?? return .Internal
+    match label { "stale" => .Stale, "applied" => .Applied, "replayed" => .Replayed, "conflict" => .Conflict, _ => .Internal }
+}
+
+pub fn schedule_run(mut db: pg.Conn, tenant: str, stream: str, run: str, plan: str) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx || !identity_shape_ok(tenant,96) || !identity_shape_ok(stream,150) ||
+        stream.starts_with("event:") || !identity_shape_ok(run,150) { return .Internal }
+    let rows = db.query("SELECT critical.schedule_run($1,$2,$3,$4::jsonb)",
+        [pg.Param.text(tenant),pg.Param.text(stream),pg.Param.text(run),pg.Param.text(plan)],0,.None)?
+    task_result(rows)
+}
+
+pub fn take_task(mut db: pg.Conn, tenant: str, stream: str, seconds: u64) -> Option<LeasedTask>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    if db.tx_status() != .Idle || seconds < 1 || seconds > 300 || !identity_shape_ok(tenant,96) ||
+        !identity_shape_ok(stream,150) { fail .InvalidIntent }
+    let rows = db.query("""
+        SELECT task_id::text,token::text,run_id,action,payload::text,attempts::text
+        FROM critical.take_task($1,$2,$3::integer)
+        """,[pg.Param.text(tenant),pg.Param.text(stream),pg.Param.text("$seconds")],0,.None)?
+    if rows.rows.is_empty() { return .None }
+    if rows.rows.len() != 1 { fail .InvalidIntent }
+    let id = column(rows,0) ?? fail .InvalidIntent
+    let lease = column(rows,1) ?? fail .InvalidIntent
+    let run = column(rows,2) ?? fail .InvalidIntent
+    let action = column(rows,3) ?? fail .InvalidIntent
+    let payload = column(rows,4) ?? fail .InvalidIntent
+    let attempt = std.num.parse_u64(column(rows,5) ?? fail .InvalidIntent) ?? fail .InvalidIntent
+    .Some(LeasedTask { tenant: tenant.clone(), id, lease, run, action, payload, attempt })
+}
+
+pub fn renew_task(mut db: pg.Conn, task: LeasedTask, seconds: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    if db.tx_status() != .Idle { return .Internal }
+    if seconds < 1 || seconds > 300 { fail .InvalidIntent }
+    let rows = db.query("SELECT critical.renew_task($1,$2::uuid,$3::uuid,$4::integer)::text",
+        [pg.Param.text(task.tenant),pg.Param.text(task.id),pg.Param.text(task.lease),
+         pg.Param.text("$seconds")],0,.None)?
+    let accepted = column(rows,0) ?? return .Internal
+    if accepted == "true" { .Applied } else { .Stale }
+}
+
+pub fn consume_task(mut db: pg.Conn, subscriber: str, task: LeasedTask) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx || !identity_shape_ok(subscriber,150) { return .Internal }
+    let rows = db.query("SELECT critical.consume_leased($1,$2,$3::uuid,$4::uuid,$5::jsonb)",
+        [pg.Param.text(task.tenant),pg.Param.text(subscriber),pg.Param.text(task.id),pg.Param.text(task.lease),pg.Param.text(task.payload)],0,.None)?
+    task_result(rows)
+}
+
+pub fn settle_task(mut db: pg.Conn, task: LeasedTask, outcome: Settlement, answer: str) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .Idle { return .Internal }
+    let rows = db.query("SELECT critical.settle_task($1,$2::uuid,$3::uuid,$4,$5::jsonb)::text",
+        [pg.Param.text(task.tenant),pg.Param.text(task.id),pg.Param.text(task.lease),
+         pg.Param.text(outcome.label()),pg.Param.text(answer)],0,.None)?
+    if rows.rows.len() != 1 { return .Internal }
+    let accepted = column(rows,0) ?? return .Internal
+    if accepted == "true" { .Applied } else { .Stale }
+}
+
+pub fn deliver_local(mut db: pg.Conn, subscriber: str, task: LeasedTask, effect: bf_pg_tx.Bound) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .Idle { return .Internal }
+    if !bf_pg_tx.begin(mut db,false,2000,5000)? { return .Internal }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    let decision = consume_task(mut db,subscriber,task)?
+    if decision == .Applied {
+        let count = db.exec(effect.sql,effect.params,0,.None)?
+        if count != 1 { bf_pg_tx.rollback(mut db); return .Internal }
+    } else if decision != .Replayed { bf_pg_tx.rollback(mut db); return decision }
+    match bf_pg_tx.commit(mut db) { .Committed => decision, .Unknown => .Unknown, .NotActive => .Internal }
+}

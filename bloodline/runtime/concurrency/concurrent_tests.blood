@@ -1,0 +1,139 @@
+namespace bloodline
+
+priv fn gate_refused(opts: PoolOptions) -> bool {
+    try {
+        let gate = pool_gate(opts)?
+        BufferGate.stop(gate)
+        false
+    } catch { err => err == Fault.Invalid }
+}
+
+priv fn pool_charge_then_fault(gate: BufferGate) -> Result<u64, Fault> {
+    if gate.admit() != .Serve { return .Err(.Denied) }
+    defer { BufferGate.leave(gate) }
+    .Err(.Internal)
+}
+
+test "the default ceiling buffers every worker and never sheds" {
+    let defaults = PoolOptions {}
+    assert defaults.workers == 4
+    assert defaults.queue == 4
+    assert defaults.max_buffered_bytes == 0
+
+    let gate = pool_gate(PoolOptions {})?
+    assert gate.ceiling() == 4 * POOL_CONNECTION_BYTES
+    assert gate.used() == 0
+    for _ in 0..4 {
+        assert gate.admit() == .Serve
+    }
+    assert gate.used() == 4 * POOL_CONNECTION_BYTES
+    assert gate.admit() == .Shed
+    assert gate.used() == 4 * POOL_CONNECTION_BYTES
+    for _ in 0..4 {
+        gate.leave()
+    }
+    assert gate.used() == 0
+}
+
+test "a ceiling admits whole uploads and rounds the remainder away" {
+    let gate = pool_gate(PoolOptions {
+        workers: 8, queue: 1, max_buffered_bytes: 3 * POOL_CONNECTION_BYTES + 1000
+    })?
+    assert gate.ceiling() == 3 * POOL_CONNECTION_BYTES
+    assert gate.used() == 0
+    for _ in 0..3 {
+        assert gate.admit() == .Serve
+    }
+    assert gate.admit() == .Shed
+    assert gate.used() == gate.ceiling()
+    gate.leave()
+    assert gate.admit() == .Serve
+    assert gate.used() == gate.ceiling()
+}
+
+test "sizes the pool cannot serve are refused before the socket opens" {
+    assert gate_refused(PoolOptions { workers: 0 })
+    assert gate_refused(PoolOptions { workers: MAX_WORKERS + 1 })
+    assert gate_refused(PoolOptions { queue: 0 })
+    assert gate_refused(PoolOptions { queue: MAX_QUEUE + 1 })
+    assert gate_refused(PoolOptions { max_buffered_bytes: 1 })
+    assert gate_refused(PoolOptions { max_buffered_bytes: POOL_CONNECTION_BYTES - 1 })
+
+    let one = pool_gate(PoolOptions { workers: 1, queue: 1, max_buffered_bytes: POOL_CONNECTION_BYTES })?
+    assert one.ceiling() == POOL_CONNECTION_BYTES
+    let widest = pool_gate(PoolOptions { workers: MAX_WORKERS, queue: MAX_QUEUE })?
+    assert widest.ceiling() == MAX_WORKERS * POOL_CONNECTION_BYTES
+    assert !gate_refused(PoolOptions { workers: MAX_WORKERS, queue: MAX_QUEUE })
+}
+
+test "concurrent workers stay inside the ceiling and pay it back" {
+    provide { std.tasks.PoolTasks } {
+        let gate = BufferGate.new(2 * POOL_CONNECTION_BYTES)
+        let peak = std.tasks.for_n_bounded(8, 4) { _ =>
+            let room = gate.admit()
+            let held = gate.used()
+            if room == .Serve { gate.leave() }
+            held
+        }
+        assert peak.len() == 8
+        for held in peak {
+            assert held <= 2 * POOL_CONNECTION_BYTES
+        }
+        assert gate.used() == 0
+    }
+}
+
+test "a shed and a retirement charge nothing" {
+    let gate = BufferGate.new(POOL_CONNECTION_BYTES)
+    assert gate.admit() == .Serve
+    assert gate.used() == POOL_CONNECTION_BYTES
+    assert gate.admit() == .Shed
+    assert gate.used() == POOL_CONNECTION_BYTES
+
+    BufferGate.stop(gate)
+    assert gate.stopped()
+    assert gate.admit() == .Retire
+    assert gate.used() == POOL_CONNECTION_BYTES
+    gate.leave()
+    assert gate.used() == 0
+    assert gate.admit() == .Retire
+}
+
+test "stopping ends admission ahead of any free room" {
+    let gate = BufferGate.new(4 * POOL_CONNECTION_BYTES)
+    assert !gate.stopped()
+    assert gate.admit() == .Serve
+    BufferGate.stop(gate)
+    assert gate.admit() == .Retire
+    assert gate.used() == POOL_CONNECTION_BYTES
+    gate.leave()
+    assert gate.used() == 0
+    assert gate.admit() == .Retire
+}
+
+test "a cancelled upload returns its charge on the way out" {
+    let gate = BufferGate.new(POOL_CONNECTION_BYTES)
+    assert pool_charge_then_fault(gate) is .Err(.Internal)
+    assert gate.used() == 0
+    assert gate.admit() == .Serve
+    gate.leave()
+
+    BufferGate.stop(gate)
+    assert pool_charge_then_fault(gate) is .Err(.Denied)
+    assert gate.used() == 0
+}
+
+test "admission decides without allocating" {
+    let gate = BufferGate.new(POOL_CONNECTION_BYTES)
+    let before = std.perf.heap_allocs()
+    let room = gate.admit()
+    assert gate.used() == POOL_CONNECTION_BYTES
+    assert gate.ceiling() == POOL_CONNECTION_BYTES
+    if room == .Serve { gate.leave() }
+    assert std.perf.heap_allocs() == before
+    assert gate.admit() == .Serve
+    assert std.perf.heap_allocs() == before
+    BufferGate.stop(gate)
+    assert gate.admit() == .Retire
+    assert std.perf.heap_allocs() == before
+}

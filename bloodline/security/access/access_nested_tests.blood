@@ -1,0 +1,172 @@
+namespace bloodline
+
+@derive(Copy, Eq)
+priv enum NestNode { Ledger, Reports }
+
+@derive(Copy, Eq)
+priv enum NestLevel { View, Edit, Manage }
+
+priv fn nest_node(node: NestNode) -> str {
+    match node {
+        .Ledger => "ledger",
+        .Reports => "reports",
+    }
+}
+
+priv fn nest_level(level: NestLevel) -> str {
+    match level {
+        .View => "view",
+        .Edit => "edit",
+        .Manage => "manage",
+    }
+}
+
+@derive(Copy)
+priv struct NestActor { pub node: NestNode = .Ledger, pub level: NestLevel = .View }
+
+priv fn nest_levels() -> AccessLevels {
+    let levels = AccessLevels.new()
+    for key in ["manage", "edit", "view"] { levels.add(key) }
+    levels.imply("manage", "edit")
+    levels.imply("edit", "view")
+    levels
+}
+
+priv fn nest_holds(ctx: NestActor, node: str, level: str) -> bool {
+    nest_node(ctx.node) == node && nest_levels().covers(nest_level(ctx.level), level)
+}
+
+priv fn nest_policy() -> AccessPolicy<NestActor, NestNode, NestLevel> {
+    AccessPolicy<NestActor, NestNode, NestLevel> { node: nest_node, level: nest_level, allows: nest_holds }
+}
+
+priv fn analyst(req: http.Request) -> Result<NestActor, Fault> { .Ok(NestActor { node: .Reports, level: .View }) }
+
+priv fn bookkeeper(req: http.Request) -> Result<NestActor, Fault> { .Ok(NestActor { node: .Ledger, level: .Edit }) }
+
+priv fn archivist(req: http.Request) -> Result<NestActor, Fault> { .Ok(NestActor { node: .Reports, level: .Manage }) }
+
+priv fn no_analyst(req: http.Request) -> Result<NestActor, Fault> { .Err(.Missing) }
+
+priv fn nest_who(req: http.Request, ctx: NestActor) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(200, "${nest_node(ctx.node)}/${nest_level(ctx.level)}"))
+}
+
+priv fn nest_refuse(req: http.Request, ctx: NestActor) -> Result<(), Fault> { .Err(.Invalid) }
+
+priv fn nest_board(g: Feature<NestActor>) -> Feature<NestActor> {
+    let note = nest_policy().need(.Reports, .View)
+    g.clone().get("/note").permit(move note).handle(nest_who)
+}
+
+priv layer Nested(move site: Pair<NestActor>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+test "a permit rule joins every mount and keeps the verifier of its own level" {
+    let policy = nest_policy()
+    let export = policy.need(.Reports, .Manage)
+    let entries = policy.need(.Ledger, .Edit)
+    let cold = guard("/archive", archivist).get("/export").permit(move export).handle(nest_who)
+    let warm = guard("/ledger", bookkeeper)
+        .get("/entries").permit(move entries).handle(nest_who)
+        .mount("/cold", move cold)
+    let root = guard("/api", analyst).get("/whoami").handle(nest_who).mount("/v1", move warm)
+    let site = pair(health(), move root)
+    let inventory = site.app.inventory()
+    assert inventory.contains("GET /api/whoami")
+    assert inventory.contains("GET /api/v1/ledger/entries")
+    assert inventory.contains("GET /api/v1/ledger/cold/archive/export")
+    provide { Unconfigured, Nested(move site) } {
+        let outer = http.call_req(http.TestReq.get("/api/whoami"))
+        assert outer.status == 200
+        assert outer.body_text()? == "reports/view"
+        let child = http.call_req(http.TestReq.get("/api/v1/ledger/entries"))
+        assert child.status == 200
+        assert child.body_text()? == "ledger/edit"
+        assert child.header("Cache-Control") == .Some("no-store")
+        let deep = http.call_req(http.TestReq.get("/api/v1/ledger/cold/archive/export"))
+        assert deep.status == 200
+        assert deep.body_text()? == "reports/manage"
+        assert http.call_req(http.TestReq.get("/api/ledger/entries")).status == 404
+    }
+}
+
+test "a permit rule under a child verifier ignores the parent grant and the parent node" {
+    let policy = nest_policy()
+    let close = policy.need(.Ledger, .Manage)
+    let draft = policy.need(.Reports, .View)
+    let warm = guard("/ledger", bookkeeper)
+        .get("/close").permit(move close).handle(nest_who)
+        .get("/draft").permit(move draft).handle(nest_who)
+        .get("/open").handle(nest_who)
+    let root = guard("/api", analyst).mount("/v1", move warm)
+    provide { Unconfigured, Nested(pair(health(), move root)) } {
+        let beyond = http.call_req(http.TestReq.get("/api/v1/ledger/close"))
+        assert beyond.status == 403
+        assert beyond.body_text()? == r#"{"error":"denied"}"#
+        assert beyond.header("Cache-Control") == .Some("no-store")
+        let parent_grant = http.call_req(http.TestReq.get("/api/v1/ledger/draft"))
+        assert parent_grant.status == 403
+        assert parent_grant.body_text()? == r#"{"error":"denied"}"#
+        assert http.call_req(http.TestReq.get("/api/v1/ledger/open")).status == 200
+    }
+}
+
+test "a permit rule inherits the enclosing grant under a scope and takes the child grant under a group" {
+    let root = guard("/api", analyst).scope("/open", nest_board).group("/team", bookkeeper, nest_board)
+    let site = pair(health(), move root)
+    let inventory = site.app.inventory()
+    assert inventory.contains("GET /api/open/note")
+    assert inventory.contains("GET /api/team/note")
+    provide { Unconfigured, Nested(move site) } {
+        let kept = http.call_req(http.TestReq.get("/api/open/note"))
+        assert kept.status == 200
+        assert kept.body_text()? == "reports/view"
+        let swapped = http.call_req(http.TestReq.get("/api/team/note"))
+        assert swapped.status == 403
+        assert swapped.body_text()? == r#"{"error":"denied"}"#
+    }
+}
+
+test "a permit rule runs before the checks on its own route" {
+    let close = nest_policy().need(.Ledger, .Manage)
+    let warm = guard("/ledger", bookkeeper)
+        .get("/close").permit(move close).require(nest_refuse).handle(nest_who)
+    let root = guard("/api", analyst).mount("/v1", move warm)
+    provide { Unconfigured, Nested(pair(health(), move root)) } {
+        let res = http.call_req(http.TestReq.get("/api/v1/ledger/close"))
+        assert res.status == 403
+        assert res.body_text()? == r#"{"error":"denied"}"#
+    }
+}
+
+test "an enclosing verifier refusal stops before a permit rule is consulted" {
+    let entries = nest_policy().need(.Ledger, .Edit)
+    let warm = guard("/ledger", bookkeeper).get("/entries").permit(move entries).handle(nest_who)
+    let root = guard("/api", no_analyst).mount("/v1", move warm)
+    provide { Unconfigured, Nested(pair(health(), move root)) } {
+        let res = http.call_req(http.TestReq.get("/api/v1/ledger/entries"))
+        assert res.status == 404
+        assert res.body_text()? == r#"{"error":"missing"}"#
+        assert res.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "a permit rule is counted once per route however deep it is mounted" {
+    let policy = nest_policy()
+    let export = policy.need(.Reports, .Manage)
+    let entries = policy.need(.Ledger, .Edit)
+    let cold = guard("/archive", archivist).get("/export").permit(move export).handle(nest_who)
+    let warm = guard("/ledger", bookkeeper)
+        .get("/entries").permit(move entries).handle(nest_who)
+        .get("/open").handle(nest_who)
+        .mount("/cold", move cold)
+    let root = guard("/api", analyst).mount("/v1", move warm)
+    let site = pair(health(), move root)
+    let inventory = site.app.inventory()
+    assert inventory.contains("GET /api/v1/ledger/entries api guarded hooks=0 app_checks=0 feature_checks=0 route_checks=1")
+    assert inventory.contains("GET /api/v1/ledger/cold/archive/export api guarded hooks=0 app_checks=0 feature_checks=0 route_checks=1")
+    assert inventory.contains("GET /api/v1/ledger/open api guarded hooks=0\n")
+}

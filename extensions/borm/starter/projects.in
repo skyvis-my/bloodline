@@ -1,0 +1,99 @@
+namespace hp
+
+pub struct Member { tenant: str }
+
+@derive(std.Json)
+priv struct Lookup { tenant: str, id: str }
+
+priv fn verify(req: http.Request) -> Result<Member, bloodline.Fault> { .Err(.Denied) }
+
+priv fn prepare(req: http.Request, who: Member) -> Result<str, bloodline.Fault> {
+    if who.tenant.trim().is_empty() { return .Err(.Denied) }
+    .Ok(std.json.encode(Lookup { tenant: who.tenant.clone(), id: bloodline.param(req, "id")? }))
+}
+
+pub fn application() -> bloodline.Locked<Member> {
+    let feature = bloodline.guarded<Member>("projects", "/projects", verify)
+    feature.service_route(.Get, "/{id}", prepare)
+    bloodline.locked(move feature)
+}
+
+priv layer Projects(move site: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+@derive(Copy)
+pub enum ProjectFault { Unavailable, Internal }
+
+pub service ProjectStore {
+    fn title(tenant: str, id: str) -> Result<Option<str>, ProjectFault>
+}
+
+priv layer ProjectBackend: bloodline.Backend needs { ProjectStore } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let lookup = std.json.decode<Lookup>(key) ?? return .Err(.Internal)
+        match ProjectStore.title(lookup.tenant, lookup.id) {
+            .Ok(found) => project_response(found),
+            .Err(.Unavailable) => .Ok(http.Response.text(503, "unavailable")),
+            .Err(.Internal) => .Err(.Internal),
+        }
+    }
+}
+
+priv layer ProjectWorkers(pool: bloodline_borm.Pool): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            provide { BormProjects, ProjectBackend, Projects(application()) } {
+                http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+            }
+        }
+    }
+}
+
+pub fn main() fails { sql.Error, NotFound, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = runtime_pool(std.os.env("HP_DATABASE_URL")?)?
+        defer pool.close()
+        provide { ProjectWorkers(pool) } {
+            bloodline.serve_parallel(runtime_port()?, runtime_workers()?, bloodline.StopRequest.new())?
+        }
+    }
+}
+
+test "a project lookup needs verified membership" {
+    provide { bloodline.Unconfigured, Projects(application()) } {
+        assert http.call_req(http.TestReq.get("/projects/1")).status == 403
+    }
+}
+
+priv fn project_response(found: Option<str>) -> Result<http.Response, bloodline.Fault> {
+    let .Some(title) = found else { return .Err(.Missing) }
+    .Ok(http.Response.text(200, title.clone()))
+}
+
+priv fn project_member(req: http.Request) -> Result<Member, bloodline.Fault> {
+    .Ok(Member { tenant: "harbour" })
+}
+
+priv layer ProjectFixture: ProjectStore {
+    fn title(tenant: str, id: str) -> Result<Option<str>, ProjectFault> {
+        assert tenant == "harbour"
+        if id == "7" { return .Ok(.Some("")) }
+        if id == "8" { return .Err(.Unavailable) }
+        .Ok(.None)
+    }
+}
+
+test "verified tenant and route id select the project even with conflicting wire fields" {
+    let feature = bloodline.guarded<Member>("projects", "/projects", project_member)
+    feature.service_route(.Get, "/{id}", prepare)
+    provide { ProjectFixture, ProjectBackend, Projects(bloodline.locked(move feature)) } {
+        let spoofed = http.TestReq.get("/projects/7?tenant=evil&id=spoof").header("X-Tenant", "evil")
+        assert http.call_req(spoofed).status == 200
+        assert http.call_req(http.TestReq.get("/projects/8")).status == 503
+        assert http.call_req(http.TestReq.get("/projects/9")).status == 404
+    }
+}

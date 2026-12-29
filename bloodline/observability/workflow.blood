@@ -1,0 +1,141 @@
+namespace bloodline
+
+@derive(Copy, Eq, Show)
+pub enum Workflow.Outcome {
+    Applied,
+    Replay,
+    Conflict,
+    Stale,
+    Busy,
+    Denied,
+    Failed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Workflow.Stage {
+    Authenticate,
+    Authorize,
+    Validate,
+    ReplayCheck,
+    Execute,
+    Respond,
+}
+
+priv const WORKFLOW_OUTCOME_CELLS: u64 = 7
+priv const WORKFLOW_STAGE_CELLS: u64 = 6
+
+pub const WORKFLOW_OUTCOME_METRIC: str = "bloodline_workflow_outcomes_total"
+pub const WORKFLOW_STAGE_METRIC: str = "bloodline_workflow_stage_duration_seconds"
+pub const WORKFLOW_STAGE_PEAK_METRIC: str = "bloodline_workflow_stage_peak_seconds"
+
+priv fn outcome_slot(outcome: Workflow.Outcome) -> u64 {
+    match outcome {
+        .Applied => 0,
+        .Replay => 1,
+        .Conflict => 2,
+        .Stale => 3,
+        .Busy => 4,
+        .Denied => 5,
+        .Failed => 6,
+    }
+}
+
+priv fn outcome_tag(at: u64) -> str {
+    if at == 0 { "applied" } else if at == 1 { "replay" } else if at == 2 { "conflict" }
+    else if at == 3 { "stale" } else if at == 4 { "busy" } else if at == 5 { "denied" } else { "failed" }
+}
+
+priv fn stage_slot(stage: Workflow.Stage) -> u64 {
+    match stage {
+        .Authenticate => 0,
+        .Authorize => 1,
+        .Validate => 2,
+        .ReplayCheck => 3,
+        .Execute => 4,
+        .Respond => 5,
+    }
+}
+
+priv fn stage_tag(at: u64) -> str {
+    if at == 0 { "authenticate" } else if at == 1 { "authorize" } else if at == 2 { "validate" }
+    else if at == 3 { "replay_check" } else if at == 4 { "execute" } else { "respond" }
+}
+
+priv fn workflow_cells(count: u64) -> Vec<std.sync.Atomic<u64>> {
+    let cells: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..count { cells.push(std.sync.Atomic.new<u64>(0)) }
+    move cells
+}
+
+pub struct Workflow {
+    priv outcomes: Vec<std.sync.Atomic<u64>>,
+    priv calls: Vec<std.sync.Atomic<u64>>,
+    priv totals: Vec<std.sync.Atomic<u64>>,
+    priv peaks: Vec<std.sync.Atomic<u64>>,
+}
+
+pub fn Workflow.new() -> Workflow {
+    Workflow { outcomes: workflow_cells(WORKFLOW_OUTCOME_CELLS), calls: workflow_cells(WORKFLOW_STAGE_CELLS),
+        totals: workflow_cells(WORKFLOW_STAGE_CELLS), peaks: workflow_cells(WORKFLOW_STAGE_CELLS) }
+}
+
+pub fn Workflow.record(w: Workflow, outcome: Workflow.Outcome) {
+    let _ = w.outcomes[outcome_slot(outcome)].fetch_add(1, .Relaxed)
+}
+
+pub fn Workflow.elapsed(w: Workflow, stage: Workflow.Stage, ns: u64) {
+    let at = stage_slot(stage)
+    let _ = w.calls[at].fetch_add(1, .Relaxed)
+    let _ = w.totals[at].fetch_add(ns, .Relaxed)
+    raise_stage_peak(w.peaks[at], ns)
+}
+
+priv fn raise_stage_peak(peak: std.sync.Atomic<u64>, ns: u64) {
+    loop {
+        let seen = peak.load(.Relaxed)
+        if seen >= ns { return }
+        let (_, won) = peak.compare_exchange(seen, ns, .Relaxed, .Relaxed)
+        if won { return }
+    }
+}
+
+pub fn Workflow.expose(w: Workflow) -> str {
+    let out = ""
+    out.push("# HELP ${WORKFLOW_OUTCOME_METRIC} Terminal outcomes for workflow requests.\n")
+    out.push("# TYPE ${WORKFLOW_OUTCOME_METRIC} counter\n")
+    for at in 0..w.outcomes.len() {
+        out.push("${WORKFLOW_OUTCOME_METRIC}{outcome=\"${outcome_tag(at)}\"} ")
+        std.text.push_u64(mut out, w.outcomes[at].load(.Relaxed))
+        out.push("\n")
+    }
+    out.push("# HELP ${WORKFLOW_STAGE_METRIC} Time spent in each workflow stage, in seconds.\n")
+    out.push("# TYPE ${WORKFLOW_STAGE_METRIC} summary\n")
+    for at in 0..w.calls.len() {
+        out.push("${WORKFLOW_STAGE_METRIC}_count{stage=\"${stage_tag(at)}\"} ")
+        std.text.push_u64(mut out, w.calls[at].load(.Relaxed))
+        out.push("\n")
+        out.push("${WORKFLOW_STAGE_METRIC}_sum{stage=\"${stage_tag(at)}\"} ")
+        metrics_push_seconds(mut out, w.totals[at].load(.Relaxed))
+        out.push("\n")
+    }
+    out.push("# HELP ${WORKFLOW_STAGE_PEAK_METRIC} Longest single observation per workflow stage.\n")
+    out.push("# TYPE ${WORKFLOW_STAGE_PEAK_METRIC} gauge\n")
+    for at in 0..w.peaks.len() {
+        out.push("${WORKFLOW_STAGE_PEAK_METRIC}{stage=\"${stage_tag(at)}\"} ")
+        metrics_push_seconds(mut out, w.peaks[at].load(.Relaxed))
+        out.push("\n")
+    }
+    move out
+}
+
+pub layer MonitorCommands(metrics: Workflow): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() != .Post { return http.App.handle(mut req) }
+        let start = std.sys.Clock.now()
+        let reply = http.App.handle(mut req)
+        metrics.elapsed(.Respond, std.sys.Clock.now() - start)
+        if reply.status == 401 || reply.status == 403 { metrics.record(.Denied) }
+        move reply
+    }
+}

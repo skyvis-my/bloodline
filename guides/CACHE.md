@@ -1,5 +1,7 @@
 # Two-tier application cache
 
+Enable `redis-cache` in your application and run `blood pkg fetch`. HTTP conditional reads are available in core. Use `response-cache` for automatic response tagging.
+
 Choose [Redis L2](#shared-redis-l2) for cross-worker invalidation and single-flight loading. Choose the local cache below for isolated workers with no network dependency.
 
 ## Cache a business function
@@ -28,7 +30,7 @@ Keys use a length-framed function prefix and JSON arguments. Prefer a small fixe
 
 ## Local L2
 
-Keep one cache per owning service or worker. Bloodline uses Blood's native cache package for both tiers. Each instance lives in memory and starts empty after a restart. The optional HTTP cache add-on controls response headers independently.
+Keep one cache per owning service or worker. Bloodline uses Blood's native cache package for both tiers. Each instance lives in memory and starts empty after a restart. The optional HTTP cache extension controls response headers independently.
 
 Run `blood pkg fetch` after updating the workspace. Inside a function with `needs { std.sys.Clock }` and `fails { bloodline.TieredCacheError }`, create the cache once and reuse it across calls.
 
@@ -112,11 +114,11 @@ Only `url` and `prefix` are required. By default `subscribe: true` uses RESP3 an
 - **Recovery.** Set the lease above normal load duration. A crashed worker stops blocking others when the lease expires. Expiry, Redis eviction or invalidation can permit overlapping work, so use idempotent loaders. A displaced owner receives `Superseded` and cannot overwrite a newer result. On `Backend`, close and reconnect before retrying. Validated mode propagates Redis failures.
 - **Deployment.** Use a standalone Redis primary with scripting enabled. Before upgrading, allow SCRIPT LOAD and EVALSHA, plus GET, SET, HGET, HSET, DEL, PEXPIRE and PUBLISH. Keep EVAL available to older workers during rollout. Each connection loads the script at startup. Only NOSCRIPT triggers one reload and one retry. Timeouts and ambiguous failures are never replayed. Cluster routing and replica reads are outside this implementation. Blood's TLS implementation is pre-alpha and unaudited.
 
-Run `sh tests/redis_cache.sh` with Blood, redis-cli and redis-server installed. It starts an isolated loopback server without persistence, exercises multiple processes and removes the temporary instance on exit.
+Run `sh tests/runtime/redis_cache.sh` with Blood, redis-cli and redis-server installed. It starts an isolated loopback server without persistence, exercises multiple processes and removes the temporary instance on exit.
 
 ## Upstream regression cases
 
-The [local tests](../bloodline/tiered_cache_tests.blood) and [Redis worker](../sample/redis_cache.blood) exercise these scenarios using Bloodline's API. Links pin the upstream test revisions. Related behaviors share a fixture. Bloodline reports `Superseded` to a displaced loader even where an upstream library returns the old result to its original caller.
+The [local tests](../extensions/redis-cache/tiered_cache_tests.blood) and [Redis worker](../extensions/redis-cache/example/main.in) exercise these scenarios using Bloodline's API. Links pin the upstream test revisions. Related behaviors share a fixture. Bloodline reports `Superseded` to a displaced loader even where an upstream library returns the old result to its original caller.
 
 | Upstream test | Suite | Regression covered |
 | --- | --- | --- |
@@ -148,4 +150,4 @@ These ten libraries were selected for relevant APIs across ecosystems. The list 
 | [node-lru-cache](https://github.com/isaacs/node-lru-cache) | Bound count even when entries expire. |
 | [Ristretto](https://github.com/dgraph-io/ristretto) | Distinguish entry count from memory cost when sizing caches. |
 
-Run `blood test bloodline/tiered_cache_tests.blood` for deterministic examples.
+Run `blood test bloodline/extension_redis_cache_tiered_cache_tests.blood` for deterministic examples.

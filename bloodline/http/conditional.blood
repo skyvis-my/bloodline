@@ -1,0 +1,208 @@
+namespace bloodline
+
+priv const CACHE_MAX_FIELDS: u64 = 8
+priv const CACHE_MAX_TAGS: u64 = 64
+priv const CACHE_MAX_LIST: u64 = 4_096
+priv const CACHE_NANOS: i64 = 1_000_000_000
+priv const CACHE_MAX_EPOCH: u64 = 7_258_118_400
+priv const CACHE_QUOTE: u8 = 34
+priv const CACHE_STAR: u8 = 42
+priv const CACHE_COMMA: u8 = 44
+priv const CACHE_SPACE: u8 = 32
+priv const CACHE_TAB: u8 = 9
+priv const CACHE_W: u8 = 87
+priv const CACHE_SLASH: u8 = 47
+priv const CACHE_LF: u8 = 10
+priv const CACHE_CR: u8 = 13
+priv const CACHE_DEL: u8 = 127
+priv const CACHE_WILDCARD: str = "*"
+priv const CACHE_STAMPED: str = "%a, %d %b %Y %T GMT"
+
+pub fn etag(mut res: http.Response, version: u64) {
+    header(mut res, "ETag", "\"${version}\"")
+}
+
+pub fn conditional_method(method: http.Method) -> bool { method == .Get || method == .Head }
+
+priv fn cache_values(rx: [u8], head: http.RequestHead, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let begin = head.headers.off.to_u64()
+    let stop = begin + head.headers.len.to_u64()
+    if stop > rx.len || stop < begin { return found }
+    loop (at: u64 = begin) {
+        if at >= stop || found.len() >= CACHE_MAX_FIELDS { break }
+        let edge = std.bytes.find_byte(rx, at, stop, CACHE_LF)
+        let last = if edge > at && rx[edge - 1] == CACHE_CR { edge - 1 } else { edge }
+        let line = http.text(rx, at, last) ?? return ["no-store"]
+        let colon = line.find(":") ?? line.len()
+        if colon > 0 && colon < line.len() && line[..colon].trim().eq_ignore_ascii_case(name) {
+            found.push(line[colon + 1..].trim().clone())
+        }
+        if edge >= stop { break }
+        continue(edge + 1)
+    }
+    move found
+}
+
+priv fn reply_values(block: str, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= block.len() || found.len() >= CACHE_MAX_FIELDS { break }
+        let edge = block.find_from("\n", at) ?? block.len()
+        let line = block[at..edge].trim()
+        let colon = line.find(":") ?? line.len()
+        if colon > 0 && colon < line.len() && line[..colon].trim().eq_ignore_ascii_case(name) {
+            found.push(line[colon + 1..].trim().clone())
+        }
+        if edge >= block.len() { break }
+        continue(edge + 1)
+    }
+    move found
+}
+
+priv fn lone_reply_value(res: http.Response, name: str) -> Option<str> {
+    let found = reply_values(res.headers, name)
+    if found.len() != 1 { return .None }
+    .Some(found[0].clone())
+}
+
+priv fn varies_on_everything(block: str) -> bool {
+    for field in reply_values(block, "Vary") {
+        for part in field.split(",") {
+            if part.trim() == CACHE_WILDCARD { return true }
+        }
+    }
+    false
+}
+
+pub fn ensure_vary_on(mut res: http.Response, name: str) {
+    for field in reply_values(res.headers, "Vary") {
+        for part in field.split(",") {
+            if part.trim().eq_ignore_ascii_case(name) { return }
+        }
+    }
+    add_header(mut res, "Vary", name)
+}
+
+priv fn skips_blanks(field: str, at: u64) -> u64 {
+    loop (pos: u64 = at) {
+        if pos >= field.len() { break pos }
+        let byte = field.byte(pos)
+        if byte != CACHE_SPACE && byte != CACHE_TAB { break pos }
+        continue(pos + 1)
+    }
+}
+
+pub fn entity_tags(field: str) -> Option<Vec<str>> {
+    if field.is_empty() || field.len() > CACHE_MAX_LIST { return .None }
+    let found: Vec<str> = []
+    loop (at: u64 = 0) {
+        let head = skips_blanks(field, at)
+        if head >= field.len() {
+            if found.is_empty() { return .None }
+            break .Some(found)
+        }
+        if field.byte(head) == CACHE_STAR {
+            if !found.is_empty() || skips_blanks(field, head + 1) != field.len() { return .None }
+            break .Some([CACHE_WILDCARD])
+        }
+        let .Some(tag) = quoted_tag(field, head) else { return .None }
+        if found.len() >= CACHE_MAX_TAGS { return .None }
+        found.push(tag.clone())
+        let next = skips_blanks(field, head + tag.len())
+        if next >= field.len() { break .Some(found) }
+        if field.byte(next) != CACHE_COMMA || skips_blanks(field, next + 1) >= field.len() { return .None }
+        continue(next + 1)
+    }
+}
+
+priv fn quoted_tag(field: str, at: u64) -> Option<str> {
+    if at >= field.len() { return .None }
+    let from = if field.len() - at >= 2 && field.byte(at) == CACHE_W && field.byte(at + 1) == CACHE_SLASH {
+        at + 2
+    } else { at }
+    if from >= field.len() || field.byte(from) != CACHE_QUOTE { return .None }
+    loop (pos: u64 = from + 1) {
+        if pos >= field.len() { return .None }
+        let byte = field.byte(pos)
+        if byte == CACHE_QUOTE {
+            if pos == from + 1 { return .None }
+            break .Some(field[at..pos + 1].clone())
+        }
+        if byte < CACHE_SPACE + 1 || byte == CACHE_DEL { return .None }
+        continue(pos + 1)
+    }
+}
+
+priv fn strip_indicator(tag: str) -> view str from { tag } {
+    if tag.len() >= 2 && tag.byte(0) == CACHE_W && tag.byte(1) == CACHE_SLASH { tag[2..] } else { tag[..] }
+}
+
+pub fn weak_match(offered: str, held: str) -> bool {
+    if offered == CACHE_WILDCARD { return !held.is_empty() }
+    strip_indicator(offered) == strip_indicator(held)
+}
+
+pub fn if_none_match(req: http.Request) -> Option<Vec<str>> {
+    let lines = cache_values(req.rx.view_of(), req.head, "If-None-Match")
+    if lines.is_empty() { return .None }
+    let merged: Vec<str> = []
+    for field in lines {
+        let .Some(tags) = entity_tags(field) else { return .None }
+        for tag in tags {
+            if merged.len() >= CACHE_MAX_TAGS { return .None }
+            merged.push(tag.clone())
+        }
+    }
+    .Some(move merged)
+}
+
+pub fn if_modified_since(req: http.Request) -> Option<std.time.Timestamp> {
+    let .Some(field) = unique_header(req, "If-Modified-Since") else { return .None }
+    http.parse_date(field)
+}
+
+priv fn marked_at(res: http.Response) -> Option<std.time.Timestamp> {
+    let .Some(field) = lone_reply_value(res, "Last-Modified") else { return .None }
+    http.parse_date(field)
+}
+
+pub fn unmodified(marked: std.time.Timestamp, since: std.time.Timestamp, now: std.time.Timestamp) -> bool {
+    if since.ns > now.ns { return false }
+    marked.ns <= since.ns
+}
+
+pub fn validators_match(req: http.Request, res: http.Response, now: std.time.Timestamp) -> bool {
+    if !conditional_method(req.method()) || res.status != 200 { return false }
+    if if_none_match(req) is .Some(offered) {
+        let .Some(held) = lone_reply_value(res, "ETag") else { return false }
+        for name in offered {
+            if weak_match(name, held) { return true }
+        }
+        return false
+    }
+    let .Some(since) = if_modified_since(req) else { return false }
+    let .Some(marked) = marked_at(res) else { return false }
+    unmodified(marked, since, now)
+}
+
+pub fn http_date(secs: u64) -> Option<str> {
+    if secs > CACHE_MAX_EPOCH { return .None }
+    let when = std.time.Timestamp { ns: secs.to_i64() * CACHE_NANOS }
+    .Some(std.time.format_civil(std.time.utc(when), CACHE_STAMPED))
+}
+
+pub fn last_modified(mut res: http.Response, secs: u64) {
+    let .Some(stamp) = http_date(secs) else { return }
+    header(mut res, "Last-Modified", stamp)
+}
+
+pub fn not_modified(res: http.Response) -> http.Response {
+    let answer = http.Response.empty(304)
+    for name in ["Cache-Control", "Content-Location", "Date", "ETag", "Expires", "Last-Modified", "Vary"] {
+        for value in reply_values(res.headers, name) {
+            add_header(mut answer, name, value)
+        }
+    }
+    move answer
+}

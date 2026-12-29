@@ -1,0 +1,150 @@
+namespace bloodline
+
+@derive(Copy)
+pub struct StorageOptions {
+    pub max_bytes: u64 = 268435456,
+    pub chunk_bytes: u64 = 65616,
+}
+
+priv const NAME_BYTES: u64 = 16u64
+priv const KEY_CHARS: u64 = 32u64
+priv const PRIVATE_FILE: u32 = 0o600u32
+priv const PRIVATE_DIR: u32 = 0o700u32
+priv const PUBLIC_BITS: u16 = 0o077u16
+priv const TEMP_SUFFIX: str = ".part"
+
+pub struct Storage {
+    priv root: str,
+    priv max_bytes: u64,
+    priv chunk_bytes: u64,
+}
+
+pub fn Storage.open(root: str, opts: StorageOptions) -> Result<Storage, Fault> needs { std.sys.Fs } {
+    if root.is_empty() || opts.max_bytes == 0 || opts.chunk_bytes == 0 || opts.chunk_bytes > opts.max_bytes {
+        return .Err(.Invalid)
+    }
+    let usable = try { std.sys.Fs.create_dir_mode(root, PRIVATE_DIR)?; true }
+        catch { std.sys.IoError { kind: .Exists, .. } => true, std.sys.IoError { .. } => false }
+    if !usable { return .Err(.Internal) }
+    let dir = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    if dir.kind != .Dir || (dir.mode & PUBLIC_BITS) != 0u16 { return .Err(.Denied) }
+    .Ok(Storage { root: root.clone(), max_bytes: opts.max_bytes, chunk_bytes: opts.chunk_bytes })
+}
+
+pub fn Storage.root(s: Storage) -> view str { s.root }
+pub fn Storage.object_limit(s: Storage) -> u64 { s.max_bytes }
+pub fn Storage.chunk_limit(s: Storage) -> u64 { s.chunk_bytes }
+
+pub linear struct PendingFile {
+    priv storage: Storage,
+    priv fd: std.os.Fd,
+    priv temp: str,
+    priv key: str,
+    priv written: u64,
+    priv broken: bool,
+}
+
+pub struct Stored {
+    priv key: str,
+    priv size: u64,
+}
+
+pub fn Storage.begin(s: Storage) -> Result<PendingFile, Fault> needs { std.sys.Fs, std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(NAME_BYTES)? } catch { std.os.Errno { .. } => return .Err(.Internal) }
+    let key = std.enc.hex_str(raw.view_of())
+    let temp = std.path.join(s.root, "${key}${TEMP_SUFFIX}")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), std.sys.OpenHow.CreateNew, PRIVATE_FILE)?
+    } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    let sealed = try { std.sys.set_file_mode(fd, PRIVATE_FILE)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !sealed {
+        discard(temp)
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.Internal)
+    }
+    .Ok(PendingFile { storage: s.clone(), fd: move fd, temp: move temp, key: move key, written: 0, broken: false })
+}
+
+pub fn PendingFile.written(upload: PendingFile) -> u64 { upload.written }
+pub fn PendingFile.is_broken(upload: PendingFile) -> bool { upload.broken }
+
+pub fn PendingFile.append(mut upload: PendingFile, bytes: [u8]) -> Result<(), Fault> needs { std.sys.Fs } {
+    if upload.broken { return .Err(.Invalid) }
+    if bytes.len() > upload.storage.chunk_bytes { return poison(mut upload) }
+    let next = upload.written + bytes.len()
+    if next > upload.storage.max_bytes { return poison(mut upload) }
+    let wrote = try { std.sys.Fs.write_all(upload.fd, bytes)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        discard(upload.temp)
+        upload.broken = true
+        return .Err(.Internal)
+    }
+    upload.written = next
+    .Ok(())
+}
+
+pub fn PendingFile.commit(move upload: PendingFile) -> Result<Stored, Fault> needs { std.sys.Fs } {
+    let PendingFile { storage, fd, temp, key, written, broken } = move upload
+    if broken {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(.Invalid)
+    }
+    let durable = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; true }
+        catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !durable {
+        discard(temp)
+        return .Err(.Internal)
+    }
+    let final = std.path.join(storage.root, key)
+    let taken = std.sys.Fs.exists(final) ?? true
+    if taken { discard(temp); return .Err(.Internal) }
+    let published = try { std.sys.Fs.rename(temp, final)?; true }
+        catch { std.sys.IoError { .. } => false }
+    if !published {
+        discard(temp)
+        return .Err(.Internal)
+    }
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(storage.root))?; true }
+        catch { std.sys.IoError { .. } => false }
+    .Ok(Stored { key: move key, size: written })
+}
+
+pub fn PendingFile.abort(move upload: PendingFile) needs { std.sys.Fs } {
+    let PendingFile { fd, temp, broken, .. } = move upload
+    std.sys.Fs.close_quiet(move fd)
+    if !broken { discard(temp) }
+}
+
+pub fn Storage.read(s: Storage, key: str) -> Result<std.Vec<u8>, Fault> needs { std.sys.Fs } {
+    let path = s.locate(key)?
+    try { .Ok(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind: .NotFound, .. } => .Err(.Missing),
+        std.sys.IoError { .. } => .Err(.Internal) }
+}
+
+pub fn Storage.locate(s: Storage, key: str) -> Result<str, Fault> needs { std.sys.Fs } {
+    if key.len() != KEY_CHARS || !std.enc.is_lower_hex(key) { return .Err(.Invalid) }
+    let path = std.path.join(s.root, key)
+    let present = try { std.sys.Fs.stat(path)?; true }
+        catch { std.sys.IoError { kind: .NotFound, .. } => false, std.sys.IoError { .. } => return .Err(.Internal) }
+    if !present { return .Err(.Missing) }
+    let base = try { std.sys.Fs.resolve(s.root)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .Err(.Internal) }
+    if !real.starts_with("${base}/") { return .Err(.Denied) }
+    .Ok(move real)
+}
+
+pub fn Stored.size(record: Stored) -> u64 { record.size }
+pub fn Stored.key(record: Stored) -> str { record.key.clone() }
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn poison(mut upload: PendingFile) -> Result<(), Fault> needs { std.sys.Fs } {
+    discard(upload.temp)
+    upload.broken = true
+    .Err(.TooLarge)
+}

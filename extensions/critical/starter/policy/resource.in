@@ -1,0 +1,97 @@
+namespace critical
+
+@derive(Copy, Eq)
+pub enum ProjectField { Version, Archived, Tenant, Id, Deleted }
+
+@derive(Copy, Eq)
+pub enum Isolation { Locked, Serializable }
+
+pub struct ResourcePolicy {
+    pub readable: Vec<ProjectField>,
+    pub writable: Vec<ProjectField>,
+    pub allow_create: bool = false,
+    pub allow_delete: bool = false,
+    pub isolation: Isolation = .Locked,
+    pub retries: u64 = 0,
+}
+
+pub fn ResourcePolicy.standard() -> ResourcePolicy {
+    ResourcePolicy { readable: [.Version, .Archived], writable: [.Archived], allow_create: true, allow_delete: true }
+}
+
+pub fn ResourcePolicy.read_only() -> ResourcePolicy {
+    ResourcePolicy { readable: [.Version, .Archived], writable: [] }
+}
+
+pub fn projects(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>, move policy: ResourcePolicy) -> Site {
+    resource(verify, move policy)
+}
+
+pub fn resource(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>, move policy: ResourcePolicy) -> Site {
+    let commands: Vec<ProjectCommand> = []
+    if policy.allow_create { commands.push(.Create) }
+    if !policy.writable.is_empty() { commands.push(.SetState) }
+    if policy.allow_delete { commands.push(.Delete) }
+    let actions = actions_for(commands)
+    actions.push(.Lookup)
+    let site = mount(verify, move actions)
+    site.policy = move policy
+    move site
+}
+
+priv fn model_insert(move t: bf_mutations.Table, field: str, c: ScopedProject) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    if !valid_model(t, field) { fail sql.Error.Usage }
+    let stmt = bf_mutations.Insert {
+        table: move t
+        cols: ["tenant","id","version", field.clone(), "deleted"]
+        rows: [[.Text(c.tenant.clone()), .Text(c.id.clone()), .Int(1), .Bool(false), .Bool(false)]]
+        conflict: .Some(.DoNothing(.Columns(["tenant","id"])))
+    }
+    bloodline_borm.insert(stmt)?
+}
+
+priv fn insert_project(c: ScopedProject) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    model_insert(project_table(), MODEL_FLAG, c)?
+}
+
+priv fn delete_project(c: ScopedProject) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    model_update(project_table(), MODEL_FLAG, c, true)?
+}
+
+@derive(sql.Row, std.Json, Copy, Eq, Show)
+pub struct ProjectView { pub version: i64, pub archived: bool }
+
+priv fn model_lookup(t: bf_mutations.Table, field: str, c: Command) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    if !identity_shape_ok(c.tenant, 96) || !key_valid(c.resource) || c.operation != Action.Lookup.operation() { fail sql.Error.Usage }
+    if !valid_model(t, field) { fail sql.Error.Usage }
+    let stmt = bf_select.Select.new(bf_select.row2(bf_select.column<i64>("version"), bf_select.column<bool>(field).aliased("archived")))
+        .from_table(t.qualified_name())
+        .r#where(bf_select.compare(bf_select.column<str>("tenant"), .Eq, .Text(c.tenant.clone())))
+        .r#where(bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(c.resource.clone())))
+        .r#where(bf_select.compare(bf_select.column<bool>("deleted"), .Eq, .Bool(false)))
+        .limit(1)
+    bloodline_borm.read(stmt)?
+}
+
+priv fn lookup_query(c: Command) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
+    model_lookup(project_table(), MODEL_FLAG, c)?
+}
+
+priv fn lookup(s: bf_transactions.Scope, c: Command) -> Decision
+    needs { bf_transactions.TxState, sql.Db } fails { bf_transactions.Error, sql.Error } {
+    if !s.in_transaction() { fail sql.Error.Usage }
+    let .Some(view) = s.query_opt<ProjectView>(lookup_query(c)?)? else { return .Missing }
+    if view.version < 1 { fail sql.Error.Decode }
+    .Snapshot(view)
+}
+
+priv fn lock_project(s: bf_transactions.Scope, c: Command) -> bool
+    needs { bf_transactions.TxState, sql.Db } fails { bf_transactions.Error, sql.Error } {
+    if !s.in_transaction() { fail sql.Error.Usage }
+    let probe = Command { tenant: c.tenant.clone(), subject: "", operation: Action.Lookup.operation(),
+        resource: c.resource.clone(), key: "", expected: c.expected }
+    let locked = s.locked(lookup_query(probe)?, bf_transactions.Lock.update())?
+    let .Some(view) = s.query_opt<ProjectView>(move locked)? else { return false }
+    if view.version < 1 { fail sql.Error.Decode }
+    view.version == c.expected
+}

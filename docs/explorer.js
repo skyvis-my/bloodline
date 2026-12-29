@@ -1,6 +1,3 @@
-/* OpenAPI explorer: schema-driven editable requests, examples, curl/TS/Blood
-   copy, and loopback-only execution. All DOM is built with createElement and
-   textContent (never innerHTML). Renders into the existing page hosts. */
 const explorer = (() => {
   const methods = new Set(['get','post','put','delete','patch','head','options','trace']);
   const byId = id => document.getElementById(id);
@@ -8,7 +5,6 @@ const explorer = (() => {
   const button = (text, cls) => { const b = el('button', text); if (cls) b.className = cls; b.type = 'button'; return b; };
   const label = (text, control) => { const l = el('label'); l.append(el('span', text), control); return l; };
 
-  // --- OpenAPI model ---------------------------------------------------------
   function parse(doc) {
     if (!String(doc && doc.openapi).startsWith('3.') || !doc.paths || typeof doc.paths !== 'object')
       throw Error('Expected an OpenAPI 3 document with paths.');
@@ -39,7 +35,6 @@ const explorer = (() => {
     return raw ? {mt, schema: resolveRef(raw, doc)} : null;
   }
 
-  // Fields derived from parameters and (object) request-body schema.
   function collectFields(entry, doc) {
     const fields = [];
     const params = [...(entry.common || []), ...(entry.op.parameters || [])]
@@ -84,7 +79,6 @@ const explorer = (() => {
   }
   function resolveRefIn(host, node) { return node && node.$ref ? node : node; }
 
-  // Operation-level and request-body examples for the picker.
   function collectExamples(entry, doc) {
     const out = [];
     const push = (name, value) => { if (value !== undefined) out.push({name, value}); };
@@ -102,12 +96,11 @@ const explorer = (() => {
     return out;
   }
 
-  // --- Value coercion + validation ------------------------------------------
   function inputValue(v) {
     if (v === undefined || v === null) return '';
     if (typeof v === 'string') return v;
     if (typeof v === 'boolean' || typeof v === 'number') return String(v);
-    return JSON.stringify(v, null, 2); // arrays, objects, big-integer wrappers
+    return JSON.stringify(v, null, 2);
   }
   function coerce(raw, schema) {
     if (raw === '' || raw == null) return {missing: true};
@@ -158,7 +151,6 @@ const explorer = (() => {
   }
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-  // --- Request assembly ------------------------------------------------------
   function buildRequest(entry, doc, values, baseUrl) {
     const errors = [];
     const fields = collectFields(entry, doc);
@@ -187,7 +179,6 @@ const explorer = (() => {
       contentType: (fields.find(f => f.kind === 'body') || {}).mt || 'application/json'};
   }
 
-  // --- Snippet generation ----------------------------------------------------
   function shellQuote(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
   function buildCurl(req) {
     let out = 'curl -i -X ' + req.method + ' ' + shellQuote(req.url);
@@ -225,7 +216,6 @@ const explorer = (() => {
     return lines.join('\n');
   }
 
-  // --- Loopback gate ---------------------------------------------------------
   function isLoopback(urlText) {
     try {
       const url = new URL(urlText);
@@ -236,7 +226,6 @@ const explorer = (() => {
     } catch (e) { return false; }
   }
 
-  // --- DOM rendering ---------------------------------------------------------
   function copyText(text, btn) {
     const flash = () => { const t = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = t; }, 1200); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -395,7 +384,6 @@ const explorer = (() => {
     box.append(el('pre', out.length ? 'Issues:\n- ' + out.join('\n- ') : 'Body matches the declared schema.'));
   }
   function responseSchema(req, status) {
-    // req is rebuilt with the operation attached for response lookup.
     const op = req.operation;
     if (!op || !op.responses) return null;
     const key = Object.keys(op.responses).find(k => String(k) === String(status) ||
@@ -436,7 +424,6 @@ const explorer = (() => {
     return 'http://127.0.0.1:18486';
   }
 
-  // --- Page wiring -----------------------------------------------------------
   let entries = [];
   let currentDoc = null;
 

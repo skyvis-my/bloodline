@@ -1,0 +1,141 @@
+namespace bloodline
+
+pub shareable service PooledUploadHandler {
+    fn receive(request: http.WireRequest, head: [u8], first: [u8],
+        fd: std.os.Fd, mut reader: UploadReader) -> Result<str, Fault>
+}
+
+priv layer PoolReceiver: UploadHandler needs { PooledUploadHandler } {
+    fn receive(request: http.WireRequest, head: [u8], first: [u8],
+        fd: std.os.Fd, mut reader: UploadReader) -> Result<str, Fault> {
+        PooledUploadHandler.receive(request, head, first, fd, mut reader)
+    }
+}
+
+priv const MAX_WORKERS: u64 = 63u64
+priv const MAX_QUEUE: u64 = 4096u64
+priv const MIN_BACKLOG: u64 = 128u64
+priv const MAX_BACKLOG: u64 = 4096u64
+
+pub const POOL_CONNECTION_BYTES: u64 = 81920
+
+@derive(Copy)
+pub struct PoolOptions {
+    pub workers: u64 = 4,
+    pub queue: u64 = 4,
+    pub max_buffered_bytes: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PoolAdmission { Serve, Shed, Retire }
+
+pub struct BufferGate {
+    priv rooms: std.sync.Semaphore,
+    priv total: u64,
+    priv stopped: std.sync.Atomic<bool>,
+}
+
+pub fn BufferGate.new(ceiling: u64) -> BufferGate {
+    let total = std.num.max(1, ceiling / POOL_CONNECTION_BYTES)
+    BufferGate { rooms: std.sync.Semaphore.new(total), total, stopped: std.sync.Atomic.new(false) }
+}
+
+pub fn BufferGate.ceiling(g: BufferGate) -> u64 { g.total * POOL_CONNECTION_BYTES }
+
+pub fn BufferGate.used(g: BufferGate) -> u64 {
+    let free = g.rooms.available_permits()
+    let held: u64 = if g.total > free { g.total - free } else { 0 }
+    held * POOL_CONNECTION_BYTES
+}
+
+pub fn BufferGate.admit(g: BufferGate) -> PoolAdmission {
+    if g.stopped.load(.Acquire) { return .Retire }
+    if !g.rooms.try_acquire_one() { return .Shed }
+    .Serve
+}
+
+pub fn BufferGate.leave(g: BufferGate) { g.rooms.release(1) }
+
+pub fn BufferGate.stop(g: BufferGate) { g.stopped.store(true, .Release) }
+
+pub fn BufferGate.stopped(g: BufferGate) -> bool { g.stopped.load(.Acquire) }
+
+priv fn upload_worker(move recv: std.sync.Receiver<std.os.Fd>, limit: u64, gate: BufferGate)
+    -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PooledUploadHandler } {
+    loop {
+        let fd = recv.recv() ?? break
+        defer { std.sys.Net.close(move fd) ?? () }
+        let room = gate.admit()
+        if room == .Retire { break }
+        if room == .Shed {
+            upload_reply(fd, "503 Service Unavailable", "busy")
+            continue
+        }
+        defer { BufferGate.leave(gate) }
+        provide { PoolReceiver } { upload_exchange(fd, limit) }
+    }
+    std.sync.Receiver.release(move recv)
+    .Ok(())
+}
+
+priv fn feed_uploads(listener: std.os.Fd, jobs: std.sync.Sink<std.os.Fd>)
+    -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    loop {
+        let fd = try { std.sys.Net.accept(listener)? } catch { err => return .Err(err) }
+        match jobs.send(move fd) {
+            .Ok(_) => (),
+            .Err(err) => {
+                let owned = match move err { .Full { item } | .Closed { item } => move item }
+                std.sys.Net.close_quiet(move owned)
+                return .Ok(())
+            },
+        }
+    }
+}
+
+priv fn pool_gate(opts: PoolOptions) -> BufferGate fails { Fault } {
+    if opts.workers == 0 || opts.workers > MAX_WORKERS || opts.queue == 0 || opts.queue > MAX_QUEUE {
+        fail .Invalid
+    }
+    let ceiling = if opts.max_buffered_bytes == 0 {
+        std.u64.saturating_mul(opts.workers, POOL_CONNECTION_BYTES)
+    } else { opts.max_buffered_bytes }
+    if ceiling < POOL_CONNECTION_BYTES { fail .Invalid }
+    BufferGate.new(ceiling)
+}
+
+pub fn serve_uploads_pool(port: u16, limit: u64, opts: PoolOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PooledUploadHandler, std.tasks.Tasks }
+    fails { std.sys.IoError, Fault } {
+    let gate = pool_gate(opts)?
+    let waiting = std.num.max(MIN_BACKLOG, std.num.min(MAX_BACKLOG, opts.workers + opts.queue)).to_i32()
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: waiting })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let jobs = std.sync.Channel.new<std.os.Fd>(opts.queue)
+    let admitted = jobs.sink()
+    defer {
+        std.sync.Sink.release(move admitted)
+        std.sync.Channel.close_drain(move jobs) { move fd => std.sys.Net.close_quiet(move fd) }
+    }
+    let stopped = std.sync.Channel.with_receiver(jobs) { base =>
+        std.tasks.run_workers(opts.workers + 1) { slot =>
+            if slot == 0 {
+                defer {
+                    std.sync.Sink.close(admitted)
+                    BufferGate.stop(gate)
+                }
+                try { feed_uploads(listener, admitted)? }
+            } else {
+                upload_worker(base.share(), limit, gate)
+            }
+        }
+    }
+    while stopped.len() > 0 {
+        let outcome = stopped.pop_linear() ?? break
+        match move outcome {
+            .Err(err) => fail err,
+            .Ok(_) => (),
+        }
+    }
+}

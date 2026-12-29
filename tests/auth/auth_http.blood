@@ -1,0 +1,75 @@
+namespace authpg
+
+priv layer LocalEnvelope(box: std.sync.Shared<std.sync.Mutex<str>>): DeliveryEnvelope {
+    fn seal(email: str, code: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(box, { mut value => { value = code.clone() } })
+        .Some(std.bytes.of_str("test-only-envelope"))
+    }
+}
+
+priv fn origin_gate(req: http.Request, ctx: bloodline.Public) -> Result<(), bloodline.Fault> {
+    if !bloodline.auth_origin(req, "https://app.example") { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn require_cookie(req: http.Request) -> Result<bloodline.Public, bloodline.Fault> {
+    bloodline.permit(bloodline.cookie(req, "__Host-authsid").is_some())
+}
+
+priv fn account_key(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> {
+    .Ok("app.account")
+}
+
+priv layer Application(move cookies: bloodline.Sessions): bloodline.Backend
+    needs { bloodline.LoginStore, std.sys.Clock, std.sys.Random } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        if key == "app.account" {
+            match bloodline.require_login(cookies, req) {
+                .Err(reply) => return .Ok(reply.clone()),
+                .Ok(id) => return .Ok(http.Response.ok(id.clone())),
+            }
+        }
+        provide { bloodline.LoginBackend(cookies.clone(), "https://app.example") } {
+            bloodline.Backend.execute(key, req)
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, pg.Error, NotFound, bloodline.SessionFault, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let config = pg.Config.from_url(std.os.env("AUTH_TEST_URL")?)?
+        let box = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move box)
+        let settings = bloodline.AuthSettings.for_stage(.Test)
+        settings.session_secret = std.sys.Random.bytes(32) ?? return 2
+        settings.code_secret = std.sys.Random.bytes(32) ?? return 2
+        settings.store.cookie.origin = "https://app.example"
+        settings.trusted_origins = ["https://app.example"]
+        let .Ok(auth) = bloodline.Auth.new(move settings) else { return 13 }
+        let cookies = bloodline.Sessions.new(auth.session_secret(), auth.cookie_policy())?
+        let gated = bloodline.session_routes("/auth", require_cookie)
+        gated.service_route(.Get, "/account", account_key)
+        let site = bloodline.pair(bloodline.email_routes("/auth", origin_gate), move gated)
+        provide { LocalEnvelope(box), Store(move config, move auth), Application(move cookies), bloodline.ServePair(move site) } {
+            let c = bloodline.Client.new()
+            c.header("Origin", "https://app.example")
+            if c.post("/auth/email/request").json(r#"{"email":"member@example.com"}"#).send().status() != 202 { return 3 }
+            let code = std.sync.Shared.with_mutex(box, { mut value => value.clone() })
+            let answer = bloodline.AuthVerify { email: "member@example.com", code }
+            if c.post("/auth/email/request").json(r#"{"email":"nobody@example.com"}"#).send().status() != 202 { return 9 }
+            if c.post("/auth/email/request").json(r#"{"email":"member@example.com"}"#).send().status() != 429 { return 14 }
+            let login = c.post("/auth/email/verify").value(answer).send()
+            if login.status() != 200 { return 4 }
+            let ticket = login.json<bloodline.AuthLogin>()?
+            c.accept(login)
+            if c.post("/auth/email/verify").value(answer).send().status() != 401 { return 5 }
+            if c.get("/auth/session").send().status() != 200 { return 6 }
+            if c.get("/auth/account").send().text()? != ticket.id { return 11 }
+            if c.post("/auth/sign-out").send().status() != 403 { return 10 }
+            if c.post("/auth/sign-out").header("X-CSRF-Token", ticket.csrf).send().status() != 204 { return 7 }
+            if c.get("/auth/session").send().status() != 401 { return 8 }
+            if c.get("/auth/account").send().status() != 401 { return 12 }
+        }
+    }
+    0
+}

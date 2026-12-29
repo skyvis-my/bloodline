@@ -1,0 +1,133 @@
+namespace bloodline
+
+priv struct PendingKey { key: str, mutation: bool }
+
+priv struct RedisInbox {
+    stop: bool = false,
+    healthy: bool = false,
+    generation: u64 = 0,
+    requested: u64 = 0,
+    ack: u64 = 0,
+    flush: bool = false,
+    keys: Vec<PendingKey> = [],
+}
+
+priv struct RedisListener {
+    state: std.sync.Shared<std.sync.Mutex<RedisInbox>>,
+    config: redis.Config,
+    channel: str,
+    sender: str,
+}
+
+priv fn listener_loop(move job: RedisListener) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    defer std.sync.Shared.release_mutex(move job.state)
+    while !std.sync.Shared.with_mutex(job.state, { mut s => s.stop }) {
+        provide { ListenerPoll(job.state) } { listen_redis(job) ?? () }
+        std.sync.Shared.with_mutex(job.state, { mut s =>
+            s.healthy = false
+            s.flush = true
+        })
+        if !std.sync.Shared.with_mutex(job.state, { mut s => s.stop }) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+        }
+    }
+}
+
+priv layer ListenerPoll(state: std.sync.Shared<std.sync.Mutex<RedisInbox>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex(state, { mut s => s.stop }) {
+            fail std.sys.io(.Invalid, "cache listener stopped")
+        }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+priv fn listen_redis(job: RedisListener)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { redis.Error } {
+    let sub = redis.Client.connect(job.config)?
+    defer sub.close()
+    let _ = sub.subscribe([job.channel.clone()])?
+    std.sync.Shared.with_mutex(job.state, { mut s =>
+        s.flush = true
+        s.generation += 1
+        s.healthy = true
+    })
+    while !std.sync.Shared.with_mutex(job.state, { mut s => s.stop }) {
+        let frame = sub.next_push()?
+        let msg = if frame.len() == 3 { frame[2].clone().into_str() ?? "" } else { "" }
+        std.sync.Shared.with_mutex(job.state, { mut s => receive_event(mut s, job.sender, msg) })
+    }
+}
+
+priv fn sync_marker(msg: str) -> bool {
+    msg.len() > 41 && msg.is_char_boundary(36) && msg[36..msg.len()].starts_with("sync:")
+}
+
+priv fn receive_event(mut s: RedisInbox, sender: str, msg: str) {
+    if sync_marker(msg) {
+        if msg == "${sender}sync:${s.requested}" { s.ack = s.requested }
+        return
+    }
+    if msg.starts_with(sender) { return }
+    if s.flush { return }
+    if msg.len() >= 37 && (msg.byte(36) == 'k' || msg.byte(36) == 'i') && s.keys.len() < 1024 {
+        s.keys.push(PendingKey { key: msg[37..msg.len()].clone(), mutation: msg.byte(36) == 'i' })
+    } else {
+        s.keys.clear()
+        s.flush = true
+    }
+}
+
+pub fn RedisCache.connect_background<V>(options: RedisCacheConfig) -> RedisCache<V>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Threads }
+    fails { RedisCacheError } {
+    if !options.subscribe || options.redis_only { fail .InvalidConfig }
+    let c = redis_open<V>(options, false)?
+    errdefer c.close()
+    let config = redis.Config.from_url(options.url) catch { _ => fail .InvalidConfig }
+    config.read_timeout_ms = 86400000
+    config.write_timeout_ms = 500
+    config.connect_timeout_ms = 1000
+    let job = RedisListener { state: c.inbox.share(), config: move config, channel: c.channel.clone(), sender: c.sender.clone() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => listener_loop(move j) }) {
+        .Ok(thread) => {
+            let old = std.mem.replace(mut c.listener, .Some(move thread))
+            if move old is .Some(previous) { previous.join() }
+        },
+        .Err(e) => {
+            std.sync.Shared.release_mutex(move e.arg.state)
+            fail .Backend
+        },
+    }
+    c.sync_invalidations()?
+    move c
+}
+
+priv fn request_marker<V>(mut c: RedisCache<V>, now: u64) -> u64 {
+    c.renew_at = std.u64.saturating_add(now, c.trust_ns)
+    std.sync.Shared.with_mutex(c.inbox, { mut s =>
+        s.requested += 1
+        s.requested
+    })
+}
+
+priv fn apply_events<V>(mut c: RedisCache<V>, now: u64, barrier: bool = false) -> bool {
+    if !c.listener.is_some() { return false }
+    let (live, flush, keys) = std.sync.Shared.with_mutex(c.inbox, { mut s =>
+        let live = s.healthy && s.ack == s.requested
+        let flush = s.flush || !s.healthy
+        s.flush = false
+        (live, flush, std.mem.take(mut s.keys))
+    })
+    if flush {
+        c.hot.clear()
+    } else {
+        for pending in keys {
+            if pending.mutation { note_mutation(mut c, pending.key, now) }
+            let _ = c.hot.remove_at(pending.key, now)
+        }
+    }
+    live && (barrier || now < c.renew_at)
+}

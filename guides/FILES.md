@@ -16,21 +16,27 @@ api.limit_body(4259840)
 
 Here `member` verifies access and returns `bloodline.Public`. For a custom context use matching typed features. The registered path is `/api/v1/assets/new`. Mounting flattens paths at registration. An unguarded child inherits its parent's context. A guarded child runs its own verifier after all outer checks and supplies the context for that branch. An outer refusal stops dispatch. Response hooks run from route through child, parent and app, including after denial. The inventory retains the outer owner.
 
-Use `.mount(prefix, move child)` for an existing feature, `.scope(prefix, build)` to inherit a verifier, or `.group(prefix, verify, build)` to add one. A builder takes a borrowed feature and can start a chain with `g.clone().get(...)`. See [typed grouping tests](../bloodline/group_tests.blood) and [depth fixture](../sample/nested.blood).
+Use `.mount(prefix, move child)` for an existing feature, `.scope(prefix, build)` to inherit a verifier, or `.group(prefix, verify, build)` to add one. A builder takes a borrowed feature and can start a chain with `g.clone().get(...)`. See [typed grouping tests](../bloodline/routing/group_tests.blood) and [depth fixture](../examples/sample/features/nested.blood).
 
 The root defaults to 64 KiB. Explicit child and route limits can only narrow it. Set an appropriate server `http.Config.max_body` too. Budget for all files, fields and framing. A transport or route size rejection can precede authentication. Verifiers and checks run before multipart parsing.
 
 ## Buffered forms
 
-[Example](../sample/files.blood) · [Parser](../bloodline/http/multipart.blood) · [Tests](../bloodline/upload_tests.blood)
+[Example](../examples/sample/transport/files.blood) · [Parser](../bloodline/http/multipart.blood) · [Tests](../bloodline/http/uploads/upload_tests.blood)
 
 ```sh
 blood run sample.files.main
-# In a second terminal
+```
+
+In a second terminal, upload a file.
+
+```sh
 curl -fsS -F 'file=@README.md;type=application/octet-stream' http://127.0.0.1:18490/upload
 ```
 
 A handler takes `(req: http.Request, ctx: C, form: bloodline.Form)` and returns `Result<http.Response, bloodline.Fault>`. Read `form.files` in order and borrow content with `file.bytes(req.body_bytes())`. Never persist client filenames as paths. Use `form.text("title")?` or `form.uint("count", 1, 10)?` for required unique scalar fields. Inspect `form.fields` for repetitions. Extra text fields are accepted by the route helper. For different file fields call `bloodline.multipart(req, limits)` inside a guarded handler and explicitly check each part.
+
+Enable `image-validation` and call `.max_pixels()` for the default 16 million pixel limit or supply a smaller limit. Without that call, the fluent route refuses PNG and JPEG files.
 
 The fluent route requires at least one file, an allowed media type and the declared field name. Defaults are one file, 64 KiB per file, 16 million pixels per image and an empty allowlist. The parser defaults to 64 parts, 56 fields, 8 KiB per text field and 8 KiB of part headers. Framing uses CRLF, quoted names and simple filenames. Boundaries accept up to 70 ASCII letters, digits or `-_.+`. Extended filenames, nested forms, transfer encodings and arbitrary part headers are outside this subset. Invalid input maps to 422 and exceeded limits to 413.
 
@@ -38,16 +44,19 @@ Use canonical lowercase media types. PNG and JPEG checks inspect signatures, fra
 
 ## Incremental uploads and storage
 
-[Count only](../sample/stream_files.blood) · [Private storage](../sample/store_files.blood) · [Disconnect checks](../tests/integration/store.blood)
+[Count only](../examples/sample/transport/stream_files.blood) · [Private storage](../extensions/file-storage/example/main.in) · [Disconnect checks](../tests/integration/store.blood)
 
 ```sh
-blood build sample.store_files.main -o bin/store-files
+./bloodline-cli new ../storage-demo --template minimal --with file-storage
+cp extensions/file-storage/example/main.in ../storage-demo/api/worker.blood
+(cd ../storage-demo && blood build api.worker.main -o store-files)
+cp ../storage-demo/store-files bin/store-files
 (cd tests/integration && blood run integration.store.main -- "$OLDPWD/bin/store-files")
 ```
 
 Blood 0.0.25 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
 
-The [concurrent example](../sample/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
+The [concurrent example](../examples/sample/transport/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
 
 Authorize the head in `UploadHandler.receive` before starting storage. The decoder retains only incomplete headers or a possible delimiter across feeds. It checks the field and declared type. It does **not** perform buffered image checks. Synchronous writes apply backpressure. The default append limit allows 64 KiB plus delimiter carry. `Storage.receive` commits only after a complete body. A parse, read or write failure aborts the temporary file. A dropped response after commit does not roll back the object.
 
@@ -55,7 +64,7 @@ Configure a trusted, private directory outside the web root. Keep its ancestors 
 
 ## Cookies, sessions and CSRF
 
-[Cookie helpers](../bloodline/cookies.blood) · [Session API](../bloodline/session.blood) · [Executable examples](../bloodline/session_tests.blood)
+[Cookie helpers](../bloodline/security/cookies.blood) · [Session API](../bloodline/security/session.blood) · [Executable examples](../bloodline/security/session_tests.blood)
 
 ```blood
 let theme = bloodline.cookie(req, "theme")
@@ -70,9 +79,3 @@ Default cookies are host-only, Secure, HttpOnly, SameSite=Lax and Path=/. Use HT
 4. Unsafe requests require both the exact Origin and X-CSRF-Token. Missing origin configuration fails closed. GET and HEAD must be read-only. Handle browser preflight in an outer CORS layer. The default __Host-sid expires after 900 seconds. Clear it with `sessions.detach(mut reply)?` on logout. Stateless cookies remain replayable until expiry if copied. Use a server-side revocation check when immediate invalidation is required.
 
 Additional guidance from OWASP covers [file uploads](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html), [session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) and [CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html).
-
-## Outbound streaming
-
-For a dedicated HTTP/1.1 GET transport, see the [Bloodflow export integration](../integrations/bloodflow/README.md).
-It exercises NDJSON and CSV with a disposable PostgreSQL database. The listener
-has its own authorization handler and leaves ordinary application responses unchanged.

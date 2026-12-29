@@ -1,0 +1,231 @@
+namespace bloodline
+
+
+priv const MAX_REPLAY_CAPACITY: u64 = 65_536
+priv const MAX_REPLAY_TTL_MS: u64 = 86_400_000
+priv const MAX_REPLAY_SCOPE_BYTES: u64 = 64
+priv const MAX_REPLAY_KEY_BYTES: u64 = 256
+priv const MAX_REPLAY_FINGERPRINT_BYTES: u64 = 128
+priv const MAX_REPLAY_BODY_BYTES: u64 = 65_536
+priv const MIN_REPLAY_STATUS: u16 = 100
+priv const MAX_REPLAY_STATUS: u16 = 599
+priv const NO_TICKET: u64 = 0
+priv const FIRST_TICKET: u64 = 1
+
+@derive(Eq)
+pub struct SavedReply {
+    pub status: u16,
+    pub body: str,
+    pub revision: u64,
+}
+
+@derive(Eq)
+pub enum Claim {
+    Fresh(u64),
+    Replay(SavedReply),
+    Busy,
+    Conflict,
+    Full,
+    Invalid,
+}
+
+priv enum ReplayRecord {
+    InFlight { fingerprint: str },
+    Saved { fingerprint: str, reply: SavedReply, expires_ms: u64 },
+}
+
+priv struct ReplayProbe {
+    present: bool = false,
+    same: bool = false,
+    live: bool = false,
+    reply: Option<SavedReply> = .None,
+}
+
+priv struct ReplayTable {
+    next_ticket: u64 = FIRST_TICKET,
+    earliest_saved_ms: u64 = std.u64.MAX,
+    entries: std.Map<str, ReplayRecord> = std.Map.new<str, ReplayRecord>(),
+    tickets: std.Map<u64, str> = std.Map.new<u64, str>(),
+}
+
+pub struct ReplayStore {
+    priv capacity: u64,
+    priv ttl_ms: u64,
+    priv shared: std.sync.Shared<std.sync.Mutex<ReplayTable>>,
+}
+
+pub fn ReplayStore.new(capacity: u64, ttl_ms: u64) -> ReplayStore {
+    ReplayStore {
+        capacity,
+        ttl_ms,
+        shared: std.sync.Shared.new_mutex<ReplayTable>(ReplayTable {}),
+    }
+}
+
+pub fn ReplayStore.usable(s: ReplayStore) -> bool {
+    s.capacity > 0 && s.capacity <= MAX_REPLAY_CAPACITY &&
+        s.ttl_ms > 0 && s.ttl_ms <= MAX_REPLAY_TTL_MS
+}
+
+pub fn ReplayStore.tracked(s: ReplayStore) -> u64 {
+    std.sync.Shared.with_mutex(s.shared, { mut t => t.entries.len() })
+}
+
+pub fn ReplayStore.pending(s: ReplayStore) -> u64 {
+    std.sync.Shared.with_mutex(s.shared, { mut t => t.tickets.len() })
+}
+
+pub fn ReplayStore.share(s: ReplayStore) -> ReplayStore {
+    ReplayStore {
+        capacity: s.capacity,
+        ttl_ms: s.ttl_ms,
+        shared: s.shared.share(),
+    }
+}
+
+pub fn ReplayStore.release(move s: ReplayStore) {
+    std.sync.Shared.release_mutex(move s.shared)
+}
+
+pub fn ReplayStore.claim(s: ReplayStore, scope: str, key: str, fingerprint: str,
+    now_ms: u64) -> Claim {
+    if !s.usable() || !replay_keys_ok(scope, key, fingerprint) { return .Invalid }
+    let joined = "${scope} ${key}"
+    std.sync.Shared.with_mutex(s.shared, { mut t =>
+        replay_claim(mut t, s.capacity, joined, fingerprint, now_ms)
+    })
+}
+
+pub fn ReplayStore.complete(s: ReplayStore, ticket: u64, reply: SavedReply, now_ms: u64) -> bool {
+    if !s.usable() || ticket == NO_TICKET || !replay_reply_ok(reply) { return false }
+    std.sync.Shared.with_mutex(s.shared, { mut t =>
+        replay_complete(mut t, s.ttl_ms, ticket, reply, now_ms)
+    })
+}
+
+pub fn ReplayStore.abort(s: ReplayStore, ticket: u64) -> bool {
+    if !s.usable() || ticket == NO_TICKET { return false }
+    std.sync.Shared.with_mutex(s.shared, { mut t => replay_abort(mut t, ticket) })
+}
+
+priv fn replay_claim(mut table: ReplayTable, capacity: u64, joined: str,
+    fingerprint: str, now_ms: u64) -> Claim {
+    let hit = replay_probe(table, joined, fingerprint, now_ms)
+    if hit.live && !hit.same { return .Conflict }
+    if hit.live {
+        return match move hit.reply { .Some(reply) => .Replay(move reply), _ => .Busy }
+    }
+    if !hit.present && !replay_room(mut table, capacity, now_ms) { return .Full }
+    let ticket = replay_ticket(mut table)
+    if ticket == NO_TICKET { return .Full }
+    table.entries.insert_str_view(joined, .InFlight { fingerprint: fingerprint.clone() })
+    table.tickets.insert(ticket, joined.clone())
+    .Fresh(ticket)
+}
+
+priv fn replay_complete(mut table: ReplayTable, ttl_ms: u64, ticket: u64, reply: SavedReply,
+    now_ms: u64) -> bool {
+    let key = match table.tickets.shift_remove(ticket) { .Some(k) => move k, .None => return false }
+    let held = match replay_held(table, key) { .Some(f) => move f, .None => {
+        table.tickets.insert(ticket, move key)
+        return false
+    } }
+    let expires_ms = std.u64.saturating_add(now_ms, ttl_ms)
+    table.earliest_saved_ms = std.num.min(table.earliest_saved_ms, expires_ms)
+    table.entries.insert_str_view(key, .Saved { fingerprint: move held, reply: reply.clone(),
+        expires_ms: expires_ms })
+    true
+}
+
+priv fn replay_abort(mut table: ReplayTable, ticket: u64) -> bool {
+    match table.tickets.shift_remove(ticket) {
+        .Some(key) => table.entries.shift_remove(key).is_some(),
+        .None => false,
+    }
+}
+
+priv fn replay_probe(table: ReplayTable, joined: str, fingerprint: str,
+    now_ms: u64) -> ReplayProbe {
+    match table.entries.get_view_str(joined) {
+        .None => ReplayProbe {},
+        .Some(record) => match record {
+            .InFlight { fingerprint: held } => ReplayProbe {
+                present: true, same: held == fingerprint, live: true
+            },
+            .Saved { fingerprint: held, reply, expires_ms } => {
+                let same = held == fingerprint
+                let live = now_ms < expires_ms
+                ReplayProbe { present: true, same: same, live: live,
+                    reply: if same && live { .Some(reply.clone()) } else { .None } }
+            },
+        },
+    }
+}
+
+priv fn replay_held(table: ReplayTable, key: str) -> Option<str> {
+    match table.entries.get_view_str(key) {
+        .Some(record) => match record {
+            .InFlight { fingerprint } => .Some(fingerprint.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn replay_room(mut table: ReplayTable, capacity: u64, now_ms: u64) -> bool {
+    if table.entries.len() < capacity { return true }
+    if now_ms < table.earliest_saved_ms { return false }
+    let next = replay_sweep(mut table, now_ms)
+    table.earliest_saved_ms = next
+    table.entries.len() < capacity
+}
+
+priv fn replay_sweep(mut table: ReplayTable, now_ms: u64) -> u64 {
+    let next = std.u64.MAX
+    table.entries.retain { _, record =>
+        let keep = replay_keep(record, now_ms)
+        if keep { next = std.num.min(next, replay_expiry(record)) }
+        keep
+    }
+    next
+}
+
+priv fn replay_keep(record: ReplayRecord, now_ms: u64) -> bool {
+    match record {
+        .InFlight { .. } => true,
+        .Saved { expires_ms, .. } => now_ms < expires_ms,
+    }
+}
+
+priv fn replay_expiry(record: ReplayRecord) -> u64 {
+    match record {
+        .InFlight { .. } => std.u64.MAX,
+        .Saved { expires_ms, .. } => expires_ms,
+    }
+}
+
+priv fn replay_ticket(mut table: ReplayTable) -> u64 {
+    if table.next_ticket == std.u64.MAX { return NO_TICKET }
+    let ticket = table.next_ticket
+    table.next_ticket += 1
+    ticket
+}
+
+priv fn replay_id_ok(id: str, max_bytes: u64) -> bool {
+    if id.is_empty() || id.len() > max_bytes { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn replay_keys_ok(scope: str, key: str, fingerprint: str) -> bool {
+    replay_id_ok(scope, MAX_REPLAY_SCOPE_BYTES) && replay_id_ok(key, MAX_REPLAY_KEY_BYTES) &&
+        replay_id_ok(fingerprint, MAX_REPLAY_FINGERPRINT_BYTES)
+}
+
+priv fn replay_reply_ok(reply: SavedReply) -> bool {
+    reply.status >= MIN_REPLAY_STATUS && reply.status <= MAX_REPLAY_STATUS &&
+        reply.body.len() <= MAX_REPLAY_BODY_BYTES
+}
