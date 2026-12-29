@@ -46,7 +46,7 @@ See the [development guide](guides/DEVELOPMENT.md) to generate a protected featu
 
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and Clang 16 or newer.
 
-**The CLI, starter and server use Blood.** The launcher uses a POSIX shell. The optional OTLP forwarder uses curl for transport. Building the documentation requires Pandoc 3.
+**The CLI, starter and server use Blood.** The launcher uses a POSIX shell. The optional OTLP forwarder uses curl for transport. Blood also builds the documentation site.
 
 Already using Blood? Run `blood toolchain install 0.0.26` to install the pinned version alongside your current one. The workspace selects it automatically.
 

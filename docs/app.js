@@ -1,4 +1,69 @@
 const all = selector => [...document.querySelectorAll(selector)];
+const motion = matchMedia('(prefers-reduced-motion: no-preference)');
+const settle = 'cubic-bezier(.16,1,.3,1)';
+function animate(element, frames, duration) {
+  if (motion.matches && element.animate) element.animate(frames, {duration, easing: settle});
+}
+
+// The underline follows the selected tab, including after web fonts load.
+for (const tabs of all('.tabs')) {
+  const marker = document.createElement('span');
+  marker.className = 'marker';
+  marker.setAttribute('aria-hidden', 'true');
+  const position = () => {
+    const selected = tabs.querySelector('[aria-pressed=true]');
+    marker.style.transform = 'translateX(' + selected.offsetLeft + 'px)';
+    marker.style.width = selected.offsetWidth + 'px';
+  };
+  position();
+  tabs.append(marker);
+  tabs.addEventListener('click', position);
+  if (window.ResizeObserver) {
+    const resize = new ResizeObserver(position);
+    tabs.querySelectorAll('[aria-pressed]').forEach(tab => resize.observe(tab));
+  }
+}
+
+function setupCopy(button, getCode) {
+  const original = button.innerHTML;
+  const label = button.getAttribute('aria-label');
+  let timer;
+  button.onclick = async () => {
+    const code = getCode();
+    let message;
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      message = 'Copied';
+    } catch {
+      window.getSelection().selectAllChildren(code);
+      message = 'Selected';
+    }
+    button.textContent = message;
+    button.dataset.feedback = message;
+    button.setAttribute('aria-label', message);
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      button.innerHTML = original;
+      button.setAttribute('aria-label', label);
+      delete button.dataset.feedback;
+    }, 1600);
+  };
+}
+
+const copy = document.querySelector('.copy');
+if (copy) setupCopy(copy, () => document.querySelector('.editor pre:not([hidden]) code'));
+for (const block of all('article pre')) {
+  const code = block.querySelector('code');
+  if (!code) continue;
+  const button = document.createElement('button');
+  button.className = 'copy-snippet';
+  button.type = 'button';
+  button.textContent = 'Copy';
+  button.setAttribute('aria-label', 'Copy code');
+  setupCopy(button, () => code);
+  block.prepend(button);
+}
+
 function select(button) {
   for (const sibling of button.parentElement.querySelectorAll('[aria-pressed]')) {
     sibling.setAttribute('aria-pressed', String(sibling === button));
@@ -12,39 +77,35 @@ const examples = [
 ];
 for (const button of all('[data-tab]')) {
   button.onclick = () => {
+    if (button.getAttribute('aria-pressed') === 'true') return;
     select(button);
+    const previous = document.querySelector('.editor pre:not([hidden])');
     const i = Number(button.dataset.tab);
     all('.editor pre').forEach((pre, j) => pre.hidden = j !== i);
+    const active = document.querySelector('.editor pre:not([hidden])');
+    const direction = active.compareDocumentPosition(previous) & Node.DOCUMENT_POSITION_PRECEDING ? 1 : -1;
+    animate(active, [{opacity:.4, transform:'translateX(' + direction * 16 + 'px)'}, {opacity:1, transform:'none'}], 290);
+    const wave = document.querySelector('.hero');
+    if (motion.matches && wave.getAnimations) {
+      for (const effect of wave.getAnimations({subtree:true})) {
+        if (effect.animationName === 'current-wave') { effect.currentTime = 0; effect.play(); }
+      }
+    }
     const link = document.querySelector('#example-link');
     link.href = examples[i][0];
     link.textContent = examples[i][1] + ' →';
   };
 }
 
-const copy = document.querySelector('.copy');
-if (copy) {
-  const icon = copy.innerHTML;
-  let timer;
-  copy.onclick = async () => {
-    const code = document.querySelector('.editor pre:not([hidden]) code');
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      copy.textContent = 'Copied';
-    } catch {
-      window.getSelection().selectAllChildren(code);
-      copy.textContent = 'Selected';
-    }
-    clearTimeout(timer);
-    timer = setTimeout(() => copy.innerHTML = icon, 1800);
-  };
-}
-
 for (const button of all('[data-mode]')) {
   button.onclick = () => {
+    if (button.getAttribute('aria-pressed') === 'true') return;
     select(button);
     const chart = document.querySelector('#chart');
     const rate = row => Number(row.dataset[button.dataset.mode]);
     const rows = all('.bar').sort((a,b) => rate(b) - rate(a));
+    const before = rows.map(row => row.getBoundingClientRect().top);
+    const widths = rows.map(row => row.querySelector('b').getBoundingClientRect().width);
     const reference = rate(chart.querySelector('.ours'));
     for (const row of rows) {
       row.querySelector('small').textContent = (rate(row) / reference).toFixed(2) + '×';
@@ -52,6 +113,16 @@ for (const button of all('[data-mode]')) {
       row.querySelector('b').style.width = 100 * rate(row) / rate(rows[0]) + '%';
       chart.append(row);
     }
+    chart.classList.remove('chart-enter');
+    rows.forEach((row, i) => {
+      const bar = row.querySelector('b');
+      row.getAnimations?.().forEach(animation => animation.cancel());
+      bar.getAnimations?.().forEach(animation => animation.cancel());
+      const delta = before[i] - row.getBoundingClientRect().top;
+      const scale = widths[i] / bar.getBoundingClientRect().width;
+      animate(row, [{transform:'translateY(' + delta + 'px)'}, {transform:'none'}], 450);
+      animate(bar, [{transform:'scaleX(' + scale + ')'}, {transform:'none'}], 450);
+    });
   };
 }
 
@@ -98,24 +169,46 @@ if (guides) {
   compact.addEventListener('change', updateGuides);
 }
 
-if (navigator.clipboard && window.isSecureContext) {
-  for (const block of document.querySelectorAll('article pre')) {
-    const code = block.querySelector('code');
-    if (!code) continue;
-    const button = document.createElement('button');
-    button.className = 'copy-snippet';
-    button.type = 'button';
-    button.textContent = 'Copy';
-    button.setAttribute('aria-label', 'Copy code');
-    button.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(code.textContent);
-        button.textContent = 'Copied';
-      } catch {
-        button.textContent = 'Select text to copy';
-      }
-      setTimeout(() => { button.textContent = 'Copy'; }, 2000);
-    };
-    block.prepend(button);
+const chart = document.querySelector('#chart');
+if (chart && motion.matches && window.IntersectionObserver) {
+  const observer = new IntersectionObserver(entries => {
+    if (!entries[0].isIntersecting) return;
+    chart.classList.add('chart-enter');
+    observer.disconnect();
+  });
+  observer.observe(chart);
+}
+
+const article = document.querySelector('.layout article');
+if (article) {
+  const line = document.createElement('div');
+  line.className = 'reading-line';
+  line.setAttribute('aria-hidden', 'true');
+  document.body.append(line);
+  const links = all('.toc a');
+  const headings = links.map(link => document.getElementById(decodeURIComponent(link.hash.slice(1))));
+  let current = -1;
+  let scheduled = false;
+  function track() {
+    scheduled = false;
+    const rect = article.getBoundingClientRect();
+    const progress = (innerHeight - rect.top) / rect.height;
+    line.style.transform = 'scaleX(' + Math.max(0, Math.min(1, progress)) + ')';
+    let index = -1;
+    for (const [i, heading] of headings.entries()) {
+      if (heading && heading.getBoundingClientRect().top <= 70) index = i;
+    }
+    if (index === current) return;
+    links[current]?.removeAttribute('aria-current');
+    current = index;
+    links[current]?.setAttribute('aria-current', 'location');
   }
+  function schedule() {
+    if (!scheduled) requestAnimationFrame(track);
+    scheduled = true;
+  }
+  addEventListener('scroll', schedule, {passive:true});
+  addEventListener('resize', schedule);
+  if (window.ResizeObserver) new ResizeObserver(schedule).observe(article);
+  track();
 }
