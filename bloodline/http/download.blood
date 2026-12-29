@@ -4,7 +4,8 @@ namespace bloodline
 pub enum DownloadType { Ndjson, Csv }
 
 priv const CHUNK_PREFIX: u64 = 6
-priv const CHUNK_END: u64 = CHUNK_PREFIX + 16384
+priv const DOWNLOAD_CHUNK_BYTES: u64 = 16384
+priv const CHUNK_END: u64 = CHUNK_PREFIX + DOWNLOAD_CHUNK_BYTES
 
 pub struct Download {
     priv started: bool = false,
@@ -39,27 +40,18 @@ priv fn send_download(fd: std.os.Fd, budget: Budget, buf: std.bytes.Bytes)
     .Ok(())
 }
 
-priv fn download_start(mut d: Download, fd: std.os.Fd, budget: Budget, kind: DownloadType)
-    -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
-    if d.started {
-        if d.kind != kind { return .Err(.Internal) }
-        return .Ok(())
-    }
+priv fn download_headers(mut d: Download, kind: DownloadType) {
     d.started = true
     d.kind = kind
     let mime = match kind { .Ndjson => "application/x-ndjson", .Csv => "text/csv; charset=utf-8" }
     d.wire.clear()
     d.wire.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: $mime\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n")
-    let result = send_download(fd, budget, d.wire)
-    d.wire.clear()
-    // Keep the size field and CRLF in place between chunks.
-    d.wire.push_str("0000\r\n")
-    result
 }
 
 priv fn frame_download_chunk(mut wire: std.bytes.Bytes, n: u64) {
+    let prefix = wire.len() - n - CHUNK_PREFIX
     for i in 0..4 {
-        wire.set(3 - i, std.enc.hex_digit_lower((n >> (i * 4)) & 15))
+        wire.set(prefix + 3 - i, std.enc.hex_digit_lower((n >> (i * 4)) & 15))
     }
     wire.push_str("\r\n")
 }
@@ -83,16 +75,45 @@ pub fn Download.write(mut d: Download, fd: std.os.Fd, budget: Budget, kind: Down
     -> Result<(), Fault> needs { std.sys.Net, std.sys.Clock } {
     if budget.exhausted() { return .Err(.Internal) }
     if data.len == 0 { return .Ok(()) }
-    download_start(mut d, fd, budget, kind)?
     let offset: u64 = 0
+    if !d.started {
+        // Send the first payload immediately, in the same write as the headers.
+        download_headers(mut d, kind)
+        offset = std.num.min(data.len, DOWNLOAD_CHUNK_BYTES)
+        d.wire.push_str("0000\r\n")
+        d.wire.push_bytes(data[..offset])
+        frame_download_chunk(mut d.wire, offset)
+        let result = send_download(fd, budget, d.wire)
+        d.wire.clear()
+        d.wire.push_str("0000\r\n")
+        result?
+        d.sent = offset
+        d.last_flush = std.sys.Clock.now()
+    } else if d.kind != kind { return .Err(.Internal) }
     while offset < data.len {
         let end = offset + std.num.min(data.len - offset, CHUNK_END - d.wire.len())
         d.wire.push_bytes(data[offset..end])
         offset = end
-        if d.sent == 0 || d.wire.len() == CHUNK_END || std.sys.Clock.now() - d.last_flush >= 16000000 {
+        if d.wire.len() == CHUNK_END || std.sys.Clock.now() - d.last_flush >= 16000000 {
             d.flush(fd, budget)?
         }
     }
+    .Ok(())
+}
+
+priv fn finish_download(mut out: Download, kind: DownloadType) -> Result<(), Fault> {
+    if !out.started {
+        download_headers(mut out, kind)
+    } else if out.kind != kind {
+        return .Err(.Internal)
+    } else if out.wire.len() > CHUNK_PREFIX {
+        let n = out.wire.len() - CHUNK_PREFIX
+        frame_download_chunk(mut out.wire, n)
+        out.sent += n
+    } else {
+        out.wire.clear()
+    }
+    out.wire.push_str("0\r\n\r\n")
     .Ok(())
 }
 
@@ -124,10 +145,7 @@ priv fn download_request(fd: std.os.Fd, budget: Budget, mut out: Download)
         let wire = http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }
         let req = http.Request.from_wire(wire, move buf)
         let kind = DownloadHandler.download(req, fd, budget, mut out)?
-        download_start(mut out, fd, budget, kind)?
-        out.flush(fd, budget)?
-        out.wire.clear()
-        out.wire.push_str("0\r\n\r\n")
+        finish_download(mut out, kind)?
         return send_download(fd, budget, out.wire)
     }
 }
