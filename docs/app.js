@@ -155,18 +155,75 @@ if (query) {
     }
     if (!matches.length) results.textContent = 'No matching sections';
   };
+  results.onkeydown = event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      query.focus();
+      query.value = '';
+      query.oninput();
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const link = event.target;
+      if (event.key === 'ArrowDown') link.nextElementSibling?.focus();
+      else (link.previousElementSibling || query).focus();
+    }
+  };
   query.onkeydown = event => {
     if (event.key === 'Enter') results.querySelector('a')?.click();
-    if (event.key === 'Escape') { query.value = ''; query.oninput(); }
+    if (event.key === 'Escape' && query.value) {
+      event.preventDefault();
+      query.value = '';
+      query.oninput();
+    }
+    if (event.key === 'ArrowDown' && results.firstElementChild) {
+      event.preventDefault();
+      results.firstElementChild.focus();
+    }
   };
 }
 
 const guides = document.querySelector('#guide-list');
+const outline = document.querySelector('#outline');
 if (guides) {
-  const compact = window.matchMedia('(max-width: 820px)');
-  const updateGuides = () => { guides.open = !compact.matches; };
+  const compact = matchMedia('(max-width: 820px)');
+  const updateGuides = () => {
+    guides.open = !compact.matches;
+    if (outline) outline.open = false;
+  };
   updateGuides();
   compact.addEventListener('change', updateGuides);
+  const menus = [guides, outline].filter(Boolean);
+  for (const menu of menus) {
+    menu.addEventListener('toggle', () => {
+      if (!menu.open || !compact.matches) return;
+      for (const other of menus) if (other !== menu) other.open = false;
+    });
+  }
+  function closeMenus() {
+    if (outline) outline.open = false;
+    if (compact.matches) guides.open = false;
+  }
+  document.addEventListener('click', event => {
+    if (!event.target.closest('aside') || event.target.closest('aside a')) closeMenus();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === '/' && event.target instanceof Element && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        !event.target.closest('input,textarea,select,[contenteditable]')) {
+      event.preventDefault();
+      closeMenus();
+      guides.open = true;
+      query.focus({preventScroll:true});
+      query.select();
+    }
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      const menu = menus.find(item => item.open && (item !== guides || compact.matches));
+      if (menu) {
+        closeMenus();
+        menu.querySelector('summary').focus({preventScroll:true});
+      } else if (document.activeElement === query) query.blur();
+    }
+  });
 }
 
 const chart = document.querySelector('#chart');
@@ -186,6 +243,7 @@ if (article) {
   line.setAttribute('aria-hidden', 'true');
   document.body.append(line);
   const links = all('.toc a');
+  const mobileLinks = all('#outline a');
   const headings = links.map(link => document.getElementById(decodeURIComponent(link.hash.slice(1))));
   let current = -1;
   let scheduled = false;
@@ -194,13 +252,16 @@ if (article) {
     const rect = article.getBoundingClientRect();
     const progress = (innerHeight - rect.top) / rect.height;
     line.style.transform = 'scaleX(' + Math.max(0, Math.min(1, progress)) + ')';
+    const threshold = innerWidth <= 820 ? 160 : 110;
     let index = -1;
     for (const [i, heading] of headings.entries()) {
-      if (heading && heading.getBoundingClientRect().top <= 110) index = i;
+      if (heading && heading.getBoundingClientRect().top <= threshold) index = i;
     }
     if (index === current) return;
     links[current]?.removeAttribute('aria-current');
+    mobileLinks[current]?.removeAttribute('aria-current');
     current = index;
+    mobileLinks[current]?.setAttribute('aria-current', 'location');
     links[current]?.setAttribute('aria-current', 'location');
   }
   function schedule() {
@@ -213,9 +274,9 @@ if (article) {
   track();
 }
 
-// A new document may open at the top even with a benchmark fragment.
+// A new document may open at the top even with a section fragment.
 // Leave history restoration and any scrolling the reader has done alone.
-if (chart && ['#benchmarks', '#managed-api', '#net11'].includes(location.hash)) {
+if ((article || chart) && location.hash.length > 1) {
   const target = document.getElementById(location.hash.slice(1));
   addEventListener('load', () => {
     if (target && !scrollY && location.hash === '#' + target.id) {

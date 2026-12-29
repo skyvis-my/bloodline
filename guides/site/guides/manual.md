@@ -1,6 +1,6 @@
 # Bloodline documentation
 
-Build an HTTP service in Blood, prove who can use it, and decide what happens when a request fails. These guides cover the experimental 0.3 development tree on Blood 0.0.26. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
+New to Bloodline? [Run your first API](start.md). If you already have a project, [find a task](#find-a-task) or [search the API explorer](https://skyvis-my.github.io/bloodline/explorer.html).
 
 ## Learn by building
 
@@ -24,6 +24,8 @@ Build an HTTP service in Blood, prove who can use it, and decide what happens wh
 | Cache project titles | [Cache](https://skyvis-my.github.io/bloodline/cache.html) | [Two-tenant exercise](tenancy.md) |
 | Operate a service | [Reference app](https://skyvis-my.github.io/bloodline/operations.html) and [Kubernetes](https://skyvis-my.github.io/bloodline/kubernetes.html) | [Release checklist](release.md) |
 | Diagnose an unexpected response | [Troubleshooting](diagnose.md) | [Security and telemetry](https://skyvis-my.github.io/bloodline/security.html) |
+
+These guides cover Bloodline 0.4.0 on Blood 0.0.26. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
 
 ## Look up an interface
 
