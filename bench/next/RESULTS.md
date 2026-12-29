@@ -4,7 +4,7 @@ These are loopback measurements from one Apple M4 Pro with 24 GiB of memory and 
 
 ## Findings
 
-In the [five-round public comparison](../comparison/README.md), Bloodline ranked second by throughput on both routes. It served **212,428 plaintext requests/s** and **206,694 JSON requests/s**. That is **0.99× and 0.96× Blust** respectively. Median JSON p99 was 0.47 ms for Bloodline and 0.50 ms for Blust. Their plaintext ranges overlap. Blust led in every JSON round. Across the eight implementations, all 14.5 million measured requests completed without reported transport or status errors.
+In the [28 December comparison](https://github.com/skyvis-my/bloodline/tree/469ce8b3/bench/comparison), Bloodline ranked second by throughput on both routes. It served **212,428 plaintext requests/s** and **206,694 JSON requests/s**. That is **0.99× and 0.96× Blust** respectively. Median JSON p99 was 0.47 ms for Bloodline and 0.50 ms for Blust. Their plaintext ranges overlap. Blust led in every JSON round. Across the eight implementations, all 14.5 million measured requests completed without reported transport or status errors.
 
 In the [four-route comparison](core.md), all three servers passed 14 parity cases apiece before load. Across **22,666,231 measured requests**, wrk reported no socket or HTTP status errors. Median readiness was 4.20 ms for Bloodline, 2.99 ms for plain Blood and 32.63 ms for Elysia. Bloodline's first observed start took 311 ms, so the median should not be used as a cold-start guarantee.
 
@@ -23,7 +23,7 @@ The [guarded GET](guarded.md) served 184,801 requests/s at 362 µs p99, **1.14×
 
 | Change | Evidence and limits |
 |---|---|
-| 1. Default denial | The [starter](../../skills/bloodline/assets/starter/api/main.blood) permits anonymous health checks and otherwise denies until a verifier is supplied. CI compares both applications against separate public allowlists. The policy suite passed 40 tests. Presence of a verifier says nothing about its business rules. |
+| 1. Default denial | The [starter](../../tools/skills/bloodline/assets/starter/api/main.blood) permits anonymous health checks and otherwise denies until a verifier is supplied. CI compares both applications against separate public allowlists. The policy suite passed 40 tests. Presence of a verifier says nothing about its business rules. |
 | 2. Request and reply contracts | Route declarations validate path, query, headers, nested objects and arrays. Tests cover success responses changed by hooks. OpenAPI uses the same declarations. Applications still provide their own domain types and validators. |
 | 3. Feature composition | The [three-route app](../dx/features/bloodline.blood) fell from 26 to **20 nonblank lines**, tied with Elysia. It uses a policy-only identity. The ten-peer median was 25.5 lines. Larger heterogeneous apps still need a concrete HTTP layer. |
 | 4. In-process tests | The client exercises dispatch, response headers, cookies and faults. The live fixture passed **27 generated cases**. Socket tests still cover transport behavior separately. |

@@ -7,6 +7,8 @@ old=$(mktemp -d)
 trap 'rm -rf "$old"' EXIT
 git -C "$(git rev-parse --show-toplevel)" archive 352f4ab bloodline sample plain workspace.blood package.lock >"$old/baseline.tar"
 tar -xf "$old/baseline.tar" -C "$old"
+# The historical storage demo requires an optional extension and is outside this suite.
+rm "$old/sample/store_files.blood"
 cp examples/sample/benchmarks/route_scale.blood "$old/sample/"
 build_suite() {
     blood pkg fetch

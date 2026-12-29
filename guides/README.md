@@ -20,7 +20,7 @@
 
 | Task | Guide |
 | --- | --- |
-| Run or deploy the sample | [Operations](OPERATIONS.md) and [Kubernetes](../examples/kubernetes/README.md) |
+| Run or deploy the sample | [Operations](OPERATIONS.md) and [Kubernetes](../deploy/kubernetes/README.md) |
 | Inspect routes, contracts or service lifecycle | [CLI and contracts](DEVELOPMENT.md) |
 | Review defaults, logs and traces | [Security](../SECURITY.md) |
 | Investigate a failure | [Troubleshooting](site/guides/diagnose.md) |

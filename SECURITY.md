@@ -1,8 +1,8 @@
 # Security and observability defaults
 
-Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination or durable audit store. The optional [process-local quota](sample/quota.blood) requires an application-verified subject. The optional [session guard](guides/FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
+Bloodline is experimental. It provides application policies and a local example. It has no built-in identity provider, TLS termination or durable audit store. The optional [process-local quota](examples/sample/features/quota.blood) requires an application-verified subject. The optional [session guard](guides/FILES.md#cookies-sessions-and-csrf) enforces CSRF checks for unsafe methods.
 
-See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
+See the [security regression report](https://github.com/skyvis-my/bloodline/blob/main/tests/security/README.md) for the OWASP coverage map, ten-framework comparison and raw test results.
 
 ## Decide who can call the feature
 
@@ -18,7 +18,7 @@ The default sample rejects every order request. The benchmark and test programs 
 
 ## Access logs and traces
 
-Wrap your application in the same provide block as [the sample](sample/main.blood). An example configuration for local trace output is
+Wrap your application in the same provide block as [the sample](examples/sample/main.blood). An example configuration for local trace output is
 
 ```blood
 bloodline.Observe(bloodline.Telemetry {
@@ -39,7 +39,7 @@ When enabled, stdout carries newline-delimited OTLP/JSON ExportTraceServiceReque
 
 ## Optional buffered delivery
 
-[The native worker example](sample/buffered.blood) supplies PoolTasks and calls `bloodline.serve_async` in place of `http.serve` and Observe. Use this on native targets with a worker available. The example exports every span for testing. Keep the default sampling policy for a lower volume. Only sanitized records enter the 1,024-slot queue. On saturation the newest access event and its possible span are dropped together. The request still gets its ID. Serialization and normal writes happen on the worker. Entropy diagnostics remain synchronous.
+[The native worker example](examples/sample/transport/buffered.blood) supplies PoolTasks and calls `bloodline.serve_async` in place of `http.serve` and Observe. Use this on native targets with a worker available. The example exports every span for testing. Keep the default sampling policy for a lower volume. Only sanitized records enter the 1,024-slot queue. On saturation the newest access event and its possible span are dropped together. The request still gets its ID. Serialization and normal writes happen on the worker. Entropy diagnostics remain synchronous.
 
 Use `serve_async_counted` to inspect queue losses during service through an application-owned counter. On listener return or error the server closes the queue, joins the worker and reports any overflow count to stderr. A stalled sink can delay that join. Abrupt termination can lose queued events and the drop count. Neither delivery mode is a durable audit log.
 
@@ -54,6 +54,6 @@ See [file handling and sessions](guides/FILES.md) for the multipart subset, priv
 
 ## Explicit policies
 
-The [starter](skills/bloodline/assets/starter/api/main.blood) uses `locked` so registration accepts only the health endpoint without an explicit verifier. `secure` supports additional reviewed declarations. A request check used for validation or telemetry does not make a public route private. Guard implementation and resource authorization remain the application's responsibility.
+The [starter](tools/skills/bloodline/assets/starter/api/main.blood) uses `locked` so registration accepts only the health endpoint without an explicit verifier. `secure` supports additional reviewed declarations. A request check used for validation or telemetry does not make a public route private. Guard implementation and resource authorization remain the application's responsibility.
 
-`Allowed` applies opt-in [CORS](bloodline/origin.blood) to an inner HTTP app. Declare the exact origins and headers the application needs. Keep CORS headers in one layer. CORS does not establish caller identity. The [quota example](sample/quota.blood) uses the verified context as its subject and returns a bounded retry interval on 429. Deadlines need explicit checks before work and during long operations.
+`Allowed` applies opt-in [CORS](bloodline/security/origin.blood) to an inner HTTP app. Declare the exact origins and headers the application needs. Keep CORS headers in one layer. CORS does not establish caller identity. The [quota example](examples/sample/features/quota.blood) uses the verified context as its subject and returns a bounded retry interval on 429. Deadlines need explicit checks before work and during long operations.

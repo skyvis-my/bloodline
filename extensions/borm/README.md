@@ -1,6 +1,6 @@
 # Borm for Core and Critical
 
-[Headless commerce example](commerce/README.md) · [Medusa feature comparison and benchmark](commerce/compare.md)
+[Headless commerce example](../../high_pressure/commerce/README.md) · [Medusa feature comparison and benchmark](../../high_pressure/commerce/compare.md)
 
 [Enforcement criteria C7–C14](design/CRITICAL_NEXT.md) · [Ten-framework comparison](design/CRITICAL_RESEARCH.md)
 

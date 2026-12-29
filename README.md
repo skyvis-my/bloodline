@@ -2,7 +2,7 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**206,694 JSON requests/s** · **2.4 MiB RSS** · **10 ms to first response** in our [five-round loopback benchmark](#performance).
+**199,771 JSON requests/s** · **2.5 MiB RSS** · **7 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
@@ -102,7 +102,7 @@ HTTP validators, conditional responses, content negotiation and sensitive values
 ./bloodline-cli new ../release-api --with auth
 ```
 
-See the [auth setup guide](extensions/auth/README.md) for email codes, verification with an existing session store, PostgreSQL migrations and the [Better Auth comparison](bench/auth/README.md).
+See the [auth setup guide](extensions/auth/README.md) for email codes, verification with an existing session store, PostgreSQL migrations.
 
 ## Build beyond the first route
 
@@ -123,17 +123,17 @@ See the [security regression report](https://github.com/skyvis-my/bloodline/blob
 
 ## Performance
 
-[HTTP benchmark results](bench/http/RESULTS.md) cover four request types, 10 to 10,000 static routes and the cost of opt-in instrumentation.
+[HTTP benchmark results](bench/http/774f749/RESULTS.md) cover four request types, 10 to 10,000 static routes and the cost of opt-in instrumentation.
 
 [Managed API latency](#managed-api-latency) · [.NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
-Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine.
+Bloodline ranked **second of eight** for median JSON throughput on 29 December 2026. It served **0.94× Blust**, **1.21× Axum**, **1.61× Fastify** and **2.56× Express**. Bloodline and Blust had overlapping trial ranges.
 
-[![JSON requests per second on an M4 Pro. Blust 214,417, Bloodline 206,694, Axum 179,248, Gin 141,714, Fastify 114,679, Hono 111,379, Express 78,778, FastAPI 24,308.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
+[![Median JSON requests per second on an M4 Pro. Blust 211,754, Bloodline 199,771, Axum 164,465, Gin 128,681, Fastify 124,019, Hono 115,057, Polka 100,513, Express 78,156.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.47 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.50 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
-[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
+[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
 
 ### Managed API latency
 
@@ -169,16 +169,16 @@ The [full report](bench/net11-matrix/native/RESULTS.md) covers 87 measurements, 
 
 | I want to… | Start here |
 | --- | --- |
-| See a request from registration to handler | [Sample application](examples/sample/main.blood), [its tests](examples/sample/tests.blood) and [all examples](examples/README.md) |
+| See a request from registration to handler | [Sample application](examples/sample/main.blood), [its tests](examples/sample/tests.blood) and [all examples](examples/) |
 | Change the HTTP framework | [Source map](bloodline/README.md) and [public API](bloodline/main.blood) |
 | Generate an app or change a CLI command | [CLI dispatch](tools/cli.blood) and [generators](tools/skills/bloodline/scripts/) |
 | Add an optional feature or database | [Extensions](extensions/README.md) and [Borm integration](extensions/borm/README.md) |
-| Work on Commerce | [Admin](examples/commerce/README.md) owns commerce logic. [Storefront](examples/commerce/storefront/main.blood) runs it. The [Critical checkout fixture](extensions/borm/commerce/README.md) tests a separate database workflow. |
+| Work on Commerce | [Admin](commerce/README.md) owns commerce logic. [Storefront](commerce/shop/main.blood) runs it. The [Critical checkout fixture](high_pressure/commerce/README.md) tests a separate database workflow. |
 | Reproduce a performance result | [Benchmark instructions](bench/README.md) and [plain HTTP baseline](examples/plain/main.blood) |
 | Edit documentation | [Guides](guides/README.md) and [site sources](guides/site/README.md). The build publishes HTML into `docs/`. |
 | Verify a change | [Contributing](CONTRIBUTING.md) and [checks by subsystem](AGENTS.md) |
 
-[Admin commerce example](examples/commerce/README.md) · [Headless storefront](examples/commerce/storefront/checkout.http) · [Medusa Store API comparison](examples/commerce/guides/BENCHMARK.md)
+[Admin commerce example](commerce/README.md) · [Headless storefront](commerce/shop/checkout.http) · [Medusa Store API comparison](commerce/BENCHMARK.md)
 
 ## Developer guide
 

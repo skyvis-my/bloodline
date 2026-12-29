@@ -1,6 +1,6 @@
 # HTTP execution, scale and telemetry
 
-[See the measured results](RESULTS.md). These are single-machine loopback measurements. Run from a checkout with the history for `352f4ab`, Blood 0.0.25, Bun 1.5.0, curl and wrk 4.2.0. The comparison uses Elysia 2.0.0-rc.13, a release candidate. Check the pinned lockfile under `bench/elysia`.
+See the [774f749 rerun](774f749/RESULTS.md) and the [earlier results](RESULTS.md). These are single-machine loopback measurements. Run from a checkout with the history for `352f4ab`, Blood 0.0.25, Bun 1.5.0, curl and wrk 4.2.0. The comparison uses Elysia 2.0.0-rc.13, a release candidate. Check the pinned lockfile under `bench/elysia`.
 
 ## Reproduce
 
@@ -29,7 +29,7 @@ Each server starts alone for each trial. The harness checks the responses before
 
 The `initial/` folder preserves the first application and route-count runs, which overlapped parallel development and showed substantial shared slowdown. The tables use the complete repeat in `core/` and `counts/` and the final instrumentation run in `telemetry/`. No individual trials were replaced within a matrix.
 
-## Interpretation
+## Interpretation of the earlier 5b24d89 run
 
 On the Apple M4 Pro repeat, the two read routes measured 1.16× and 1.09× the earlier Bloodline build. Validated POST measured 0.67× and the guarded order measured 0.62×. POST also ran slower in the initial matrix (0.94×). It now checks JSON key uniqueness before typed decoding. A dedicated parser profile would be needed to separate the cost of that check from scheduler noise. The guarded result changed direction between runs (1.15× initially). There is no evidence here for a general dispatch speedup.
 

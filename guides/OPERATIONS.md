@@ -89,16 +89,16 @@ For application spans see the [asynchronous Blood writer](../examples/sample/tra
 
 ## Distroless Docker sample
 
-The [Compose sample](../examples/docker/compose.yaml) runs a private catalog worker with no published port. Run these commands from the repository root with Docker Compose v2 or later. The test creates and removes its own Compose project. A temporary client shares only the worker's network namespace.
+The [Compose sample](../deploy/compose.yaml) runs a private catalog worker with no published port. Run these commands from the repository root with Docker Compose v2 or later. The test creates and removes its own Compose project. A temporary client shares only the worker's network namespace.
 
 ```sh
-docker compose -f examples/docker/compose.yaml build
+docker compose -f deploy/compose.yaml build
 sh tests/catalog/catalog_container.sh
 ```
 
-To leave a worker running, use `docker compose -f examples/docker/compose.yaml up -d --no-build`. Get the container ID with `docker compose -f examples/docker/compose.yaml ps -q catalog`. A client in its network namespace can reach `http://127.0.0.1:18670/health/ready`. Stop it with `docker compose -f examples/docker/compose.yaml down`.
+To leave a worker running, use `docker compose -f deploy/compose.yaml up -d --no-build`. Get the container ID with `docker compose -f deploy/compose.yaml ps -q catalog`. A client in its network namespace can reach `http://127.0.0.1:18670/health/ready`. Stop it with `docker compose -f deploy/compose.yaml down`.
 
-The [multi-stage build](../examples/docker/Catalog.Dockerfile) verifies Blood, caches locked dependencies separately from source edits and strips the release binary. The digest-pinned distroless Debian runtime provides libc. It contains no shell, compiler or package manager. The process runs as UID and GID 65532. Compose drops all capabilities, prevents privilege escalation and mounts a read-only root. It limits the worker to one CPU, 16 processes, 8,448 file descriptors and 32 MiB by default with no extra swap. These limits apply to this sample. A different application needs its own load test and memory budget.
+The [multi-stage build](../deploy/Catalog.Dockerfile) verifies Blood, caches locked dependencies separately from source edits and strips the release binary. The digest-pinned distroless Debian runtime provides libc. It contains no shell, compiler or package manager. The process runs as UID and GID 65532. Compose drops all capabilities, prevents privilege escalation and mounts a read-only root. It limits the worker to one CPU, 16 processes, 8,448 file descriptors and 32 MiB by default with no extra swap. These limits apply to this sample. A different application needs its own load test and memory budget.
 
 | Worker limit | Behavior |
 |---|---|
@@ -162,7 +162,7 @@ Compose sets the container limit with `CATALOG_MEMORY_MIB` (32 to 512). The cata
 Allow 1,024 simultaneous connections with 64 MiB.
 
 ```sh
-CATALOG_MEMORY_MIB=64 docker compose -f examples/docker/compose.yaml up -d --build
+CATALOG_MEMORY_MIB=64 docker compose -f deploy/compose.yaml up -d --build
 ```
 
 Exercise the selected limit in a temporary container.

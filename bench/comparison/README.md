@@ -1,21 +1,27 @@
-# Two-route comparison with Blust
+# Eight frameworks on two public routes
 
-See [per-route ranges and percentiles](RESULTS.md) and [all five rounds](runs.tsv). The [published table](https://github.com/amragaey/blust/tree/18c4009b44c66e1880827f2dd3f7b24e55fa1c11/bench/results) was measured on an M4 Max. These local results use an M4 Pro. Compare frameworks within each run.
+On 29 December 2026, Bloodline [774f749](https://github.com/skyvis-my/bloodline/commit/774f7491d03fc38b8712975b06243b01ec7eff0f) ranked second of eight for both JSON and plaintext throughput on an Apple M4 Pro. Blust led throughput. Axum had the lowest JSON p99 at 0.48 ms, followed by Bloodline at 0.50 ms and Blust at 0.59 ms.
 
 | Framework | Language | Plaintext req/s | JSON req/s | JSON p99 ms | RSS MiB | First response ms |
 |---|---|---:|---:|---:|---:|---:|
-| Blust | Blood | 215,538 | 214,417 | 0.50 | 2.3 | 9 |
-| Bloodline | Blood | 212,428 | 206,694 | 0.47 | 2.4 | 10 |
-| Axum | Rust | 173,136 | 179,248 | 0.45 | 3.9 | 8 |
-| Gin | Go | 152,098 | 141,714 | 0.95 | 17.0 | 9 |
-| Fastify | Node | 119,955 | 114,679 | 1.05 | 100.9 | 68 |
-| Hono | Node | 118,693 | 111,379 | 1.08 | 97.6 | 47 |
-| Express | Node | 84,834 | 78,778 | 1.55 | 100.5 | 58 |
-| FastAPI | Python | 34,231 | 24,308 | 5.13 | 48.6 | 168 |
+| Blust | Blood | 222,395 | 211,754 | 0.59 | 2.3 | 7 |
+| Bloodline | Blood | 199,011 | 199,771 | 0.50 | 2.5 | 7 |
+| Axum | Rust | 167,466 | 164,465 | 0.48 | 4.0 | 7 |
+| Gin | Go | 134,368 | 128,681 | 1.06 | 16.9 | 7 |
+| Fastify | Node | 128,552 | 124,019 | 0.88 | 100.8 | 84 |
+| Hono | Node | 117,768 | 115,057 | 0.95 | 97.6 | 47 |
+| Polka | Node | 123,324 | 100,513 | 1.14 | 86.1 | 35 |
+| Express | Node | 85,891 | 78,156 | 1.42 | 100.6 | 60 |
 
-Bloodline served **0.96× Blust**, **1.15× Axum**, **1.80× Fastify** and **2.62× Express** JSON throughput on the same machine. Blust led both throughput medians. Bloodline’s JSON p99 was 0.47 ms versus 0.50 ms for Blust. Across 14.5 million measured requests the load generator recorded zero transport failures and zero non-2xx responses. The [Bloodline fixture](../../sample/comparison.blood) uses chained response writers and a positional ID capture.
+Bloodline delivered 0.94× Blust, 1.21× Axum, 1.55× Gin, 1.61× Fastify, 1.74× Hono, 1.99× Polka and 2.56× Express JSON throughput. The five Bloodline rounds ranged from 156,118 to 229,333 JSON requests/s. Blust ranged from 173,296 to 250,996. These ranges overlap on a shared machine. All 16 million measured requests completed with zero reported transport failures or non-2xx responses.
 
-See the [previous implementation](https://github.com/skyvis-my/bloodline/tree/49188dd/bench/comparison) and the [integration experiments](../next/RESULTS.md). Host load changed between runs. These measurements cannot isolate the contribution of any one optimization.
+[Trial ranges and latency](RESULTS.md) · [Raw measurements](runs.tsv) · [Environment](env.jsonl) · [Bloodline fixture](../../examples/sample/benchmarks/comparison.blood)
+
+## How does Bloodline compare with Elysia?
+
+The [four-route application test](../http/774f749/RESULTS.md) used a different client and three rounds. Bloodline led Elysia on the greeting, user lookup and creation routes. Elysia led on the guarded order. Compare rates within each experiment.
+
+This run used the existing local Blust, Axum and Gin release binaries and rebuilt Bloodline. The current Node fixture set includes Polka. See the [earlier FastAPI run](https://github.com/skyvis-my/bloodline/tree/469ce8b3/bench/comparison) for the previous lineup.
 
 ## Reproduce
 
