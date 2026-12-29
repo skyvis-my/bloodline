@@ -50,11 +50,14 @@ pub fn slots_as<T: std.Json>(req: http.Request, move slots: Vec<Slot>) -> Result
 priv fn extract<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>) -> Result<T, Fault> {
     declared_slots(shape, slots)?
     let fields = if wanted(slots, .Query) { query_fields(req)? } else { Fields { form: Form {} } }
-    extract_fields<T>(req, shape, slots, false, fields)
+    extract_fields<T>(req, shape, slots, .Unchecked, fields)
 }
 
+@derive(std.Eq)
+priv enum BodyCheck { Unchecked, Validated, Strict }
+
 priv fn extract_fields<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>,
-    checked: bool, fields: Fields, headers: CheckedHeaders = CheckedHeaders {}, paths: [Option<u64>] = []) -> Result<T, Fault> {
+    check: BodyCheck, fields: Fields, headers: CheckedHeaders = CheckedHeaders {}, paths: [Option<u64>] = []) -> Result<T, Fault> {
     let doc_bytes = std.bytes.Bytes.new()
     let path: u64 = 0
     for bound in slots {
@@ -86,15 +89,28 @@ priv fn extract_fields<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<
         }
         for name in bound.fields { append_binding(mut doc_bytes, name, value) }
     }
-    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return .Err(.Invalid)
+    let bytes = req.body_bytes()
+    // A required strict object is nonempty and its keys cannot overlap declared slots.
+    // Keep the envelope parser for escapes (surrogate checks) and outer whitespace.
+    if check == .Strict && bytes.len > 2 && bytes[0] == '{' && bytes[bytes.len - 1] == '}'
+        && std.bytes.find_byte(bytes, 0, bytes.len, '\\') == bytes.len {
+        if doc_bytes.len() == 0 {
+            let body = std.json.decode_bytes<T>(bytes) ?? return .Err(.Invalid)
+            return .Ok(move body)
+        }
+        doc_bytes.push_byte(',')
+        doc_bytes.push_bytes(bytes[1..bytes.len - 1])
+        return decode_bindings<T>(mut doc_bytes)
+    }
+    let raw = std.text.from_utf8_slice(bytes) ?? return .Err(.Invalid)
     if !raw.trim().is_empty() {
-        if !checked { require_json(req)? }
+        if check == .Unchecked { require_json(req)? }
         let doc = std.json.Doc.parse_with(raw, ENVELOPE_PARSE) ?? return .Err(.Invalid)
         let root = doc.root()
         if !root.is_object() { return .Err(.Invalid) }
         if !slots.is_empty() { reject_slot_fields(root, slots)? }
         if duplicate_path(root) is .Some(_) { return .Err(.Invalid) }
-        if !checked { scan(shape, root, "")? }
+        if check == .Unchecked { scan(shape, root, "")? }
         if doc_bytes.len() == 0 {
             let body = std.json.decode<T>(raw) ?? return .Err(.Invalid)
             return .Ok(move body)
@@ -204,7 +220,7 @@ priv fn strict_tree(shape: Shape) -> bool {
 priv struct TypedInput {
     shape: Shape,
     slots: Vec<Slot>,
-    checked: bool,
+    check: BodyCheck,
     query: bool,
     declaration: Result<(), Fault>,
 }
@@ -214,8 +230,8 @@ pub fn Chain.typed<C, B: std.Json + std.Storable + TypedModel, H: TypedRoute<C, 
     let required = demanded(shape)
     let slots = TypedModel.typed_slots<B>()
     // Each schema level adds at most an object and its enclosing array.
-    let covered = required && slots.is_empty() && shape.depth * 2 < ENVELOPE_DEPTH && strict_tree(shape)
-    if covered {
+    let covered = required && shape.depth * 2 < ENVELOPE_DEPTH && strict_tree(shape)
+    if covered && slots.is_empty() {
         chain.policy.contract.input = .Some(shape)
         return chain.handle({ req, ctx =>
             let bytes = req.body_bytes()
@@ -252,9 +268,10 @@ pub fn Chain.typed<C, B: std.Json + std.Storable + TypedModel, H: TypedRoute<C, 
     let declaration = declared_slots(shape, slots)
     let query = wanted(slots, .Query)
     let input = std.Box.new(TypedInput { shape: move shape, slots: move slots,
-        checked: required, query, declaration: move declaration })
+        check: if covered { .Strict } else if required { .Validated } else { .Unchecked },
+        query, declaration: move declaration })
     finish(move chain, .Typed(move input, { req, ctx, binding, fields, headers, paths =>
-        match extract_fields<B>(req, binding.shape, binding.slots, binding.checked, fields, headers, paths) {
+        match extract_fields<B>(req, binding.shape, binding.slots, binding.check, fields, headers, paths) {
             .Ok(body) => TypedRoute.call<H>(req, ctx, move body),
             .Err(fault) => .Err(fault),
         }
