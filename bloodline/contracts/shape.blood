@@ -1,6 +1,7 @@
 namespace bloodline
 
 priv const LINEAR_MEMBERS: u64 = 8
+priv const LINEAR_PULL_MEMBERS: u64 = 16
 priv const MAX_MEMBERS: u64 = 64
 priv const MEMBER_BUCKETS: u64 = 2 * MAX_MEMBERS
 priv const MAX_NODES: u64 = 512
@@ -186,6 +187,15 @@ priv fn member_bucket(shape: Shape, key: [u8]) -> u64 {
     slot
 }
 
+// Only schemas above LINEAR_MEMBERS have a table. Return the member
+// count for an unknown key, including keys longer than any declaration.
+priv fn indexed_slot(shape: Shape, key: [u8]) -> u64 {
+    if key.len > MAX_NAME { return shape.members.len() }
+    let position = shape.positions[member_bucket(shape, key)]
+    if position == 0 { return shape.members.len() }
+    position.to_u64() - 1
+}
+
 priv fn index_member(mut shape: Shape, name: str) {
     if shape.repeated_names { return }
     let count = shape.members.len()
@@ -306,12 +316,7 @@ priv fn scan_indexed(shape: Shape, node: std.json.DocNode, trail: str) -> Result
             slot = 0
             while slot < count && !field.key_eq(shape.members[slot].name) { slot += 1 }
         } else if slot >= count || !field.key_eq(shape.members[slot].name) {
-            let key = field.key()
-            slot = count
-            if key.len <= MAX_NAME {
-                let position = shape.positions[member_bucket(shape, key)]
-                if position != 0 { slot = position.to_u64() - 1 }
-            }
+            slot = indexed_slot(shape, field.key())
         }
         if slot == count {
             if shape.strict { return .Ok(false) }
@@ -512,8 +517,11 @@ priv fn pull_matches(shape: Shape, raw: [u8]) -> bool fails { std.json.Bad } {
 // Recursion follows the bounded schema. Any mismatch falls back to the
 // document validator for duplicate detection and ordered field errors.
 priv fn pull_object(shape: Shape, mut reader: std.json.Pull, mut scratch: std.bytes.Bytes, skip_unknown: bool = false) -> bool fails { std.json.Bad } {
-    if shape.members.len() > 16 || shape.repeated_names { return false }
-    let seen: [bool; 16] = [false; 16]
+    // Each declaration needs a distinct bit in seen.
+    if shape.members.len() > 64 || shape.repeated_names { return false }
+    // Wide permissive contracts can require a second parse for extra fields.
+    if !shape.strict && shape.members.len() > LINEAR_PULL_MEMBERS { return false }
+    let seen: u64 = 0
     // Only distinct declared fields count. Their count predicts the next
     // slot in ordered JSON and proves completeness when all are present.
     let matched: u64 = 0
@@ -522,24 +530,27 @@ priv fn pull_object(shape: Shape, mut reader: std.json.Pull, mut scratch: std.by
         let .Some(key) = reader.next_field_key_bytes(mut scratch)? else { break }
         let slot = matched
         if slot >= shape.members.len() || !std.bytes.eq(key, shape.members[slot].name) {
-            slot = shape.members.len()
-            for i in 0..shape.members.len() {
-                if std.bytes.eq(key, shape.members[i].name) { slot = i; break }
-            }
+            if shape.members.len() <= LINEAR_PULL_MEMBERS {
+                slot = shape.members.len()
+                for i in 0..shape.members.len() {
+                    if std.bytes.eq(key, shape.members[i].name) { slot = i; break }
+                }
+            } else { slot = indexed_slot(shape, key) }
         }
         if slot == shape.members.len() {
             if shape.strict || !skip_unknown { return false }
             reader.skip_value()?
             continue
         }
-        if seen[slot] { return false }
-        seen[slot] = true
+        let bit: u64 = 1 << slot
+        if (seen & bit) != 0 { return false }
+        seen = seen | bit
         matched += 1
         if !pull_member(shape.members[slot], mut reader, mut scratch)? { return false }
     }
     if matched == shape.members.len() { return true }
     for i in 0..shape.members.len() {
-        if shape.members[i].required && !seen[i] { return false }
+        if shape.members[i].required && (seen & (1u64 << i)) == 0 { return false }
     }
     true
 }
