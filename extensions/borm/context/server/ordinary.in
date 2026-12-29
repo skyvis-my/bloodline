@@ -1,0 +1,98 @@
+namespace hp
+
+pub struct Member {}
+
+priv fn verify(req: http.Request) -> Result<Member, bloodline.Fault> { .Err(.Denied) }
+
+priv fn prepare(req: http.Request, who: Member) -> Result<str, bloodline.Fault> {
+    let id = std.num.parse_i64(bloodline.param(req, "id")?) ?? return .Err(.Invalid)
+    .Ok("$id")
+}
+
+pub fn application() -> bloodline.Locked<Member> { application_with(verify) }
+
+priv fn application_with(verifier: fn(http.Request) -> Result<Member, bloodline.Fault>) -> bloodline.Locked<Member> {
+    let feature = bloodline.guarded<Member>("projects", "/projects", verifier)
+    feature.service_route(.Get, "/{id}", prepare)
+    bloodline.locked(move feature)
+}
+
+priv layer ProjectApp(move site: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn db_fault(error: borm.Error) -> Result<http.Response, bloodline.Fault> {
+    match error {
+        .Database(.NotFound) => .Err(.Missing),
+        .Database(.Timeout) | .Database(.Busy) | .Database(.Connection) =>
+            .Ok(http.Response.text(503, "unavailable")),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn project_lookup(id: i64) -> Result<http.Response, bloodline.Fault> needs { sql.Db } {
+    let tx = sql.Db.begin(.Deferred) catch { error => return db_fault(.Database(error)) }
+    let result = provide { borm.Pinned(tx) } {
+        provide { RequestSavepoints, BormProjects } {
+            let outcome = try project_handler(id)
+            if !Savepoints.healthy() { outcome = .Err(borm.Error.Database(.Transaction)) }
+            outcome
+        }
+    }
+    match result {
+        .Ok(response) => {
+            if response.status < 200 || response.status >= 400 {
+                sql.Db.rollback(tx) catch { _ => return .Err(.Internal) }
+                return .Ok(response.clone())
+            }
+            sql.Db.commit(tx) catch { error => {
+                let _ = (try sql.Db.rollback(tx)).ok()
+                return db_fault(.Database(error))
+            } }
+            .Ok(response.clone())
+        },
+        .Err(error) => {
+            sql.Db.rollback(tx) catch { _ => return .Err(.Internal) }
+            db_fault(error)
+        },
+    }
+}
+
+priv layer ProjectBackend: bloodline.Backend needs { sql.Db, std.sys.Random } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let id = std.num.parse_i64(key) ?? return .Err(.Internal)
+        let .Ok(trace) = bloodline.Trace.begin(false) else { return .Ok(http.Response.text(503, "unavailable")) }
+        let response = project_lookup(id)?
+        bloodline.header(mut response, "X-Request-Id", trace.ctx.span_id.to_hex())
+        .Ok(move response)
+    }
+}
+
+priv layer ProjectWorkers(pool: bloodline_borm.Pool): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        provide { bloodline_borm.Session(pool) } {
+            provide { ProjectBackend, ProjectApp(application()) } {
+                http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+            }
+        }
+    }
+}
+
+test "project lookup denies access without verified membership" {
+    provide { bloodline.Unconfigured, ProjectApp(application()) } {
+        assert http.call_req(http.TestReq.get("/projects/1")).status == 403
+    }
+}
+
+pub fn main() fails { sql.Error, NotFound, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = runtime_pool(std.os.env("HP_DATABASE_URL")?)?
+        defer pool.close()
+        provide { ProjectWorkers(pool) } {
+            bloodline.serve_parallel(runtime_port()?, runtime_workers()?, bloodline.StopRequest.new())?
+        }
+    }
+}

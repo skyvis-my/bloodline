@@ -1,0 +1,83 @@
+namespace hp
+
+/// Install this template beside the application's tenant_handler. Keep all
+/// table policy arguments in trusted wiring, never in route input.
+pub struct TenantPolicy {
+    pub column: str
+    pub tables: Vec<str>
+    pub deleted_at: Option<str> = .None
+}
+
+pub struct TenantReply {
+    pub response: Result<http.Response, bloodline.Fault>
+    pub events: Vec<borm.Observation>
+    pub dropped: u64
+}
+
+pub fn dispatch_tenant(ctx: bloodline_borm.RequestContext, policy: TenantPolicy, command: str)
+    -> TenantReply needs { sql.Db, std.sys.Clock } {
+    let identity = ctx.identity()
+    let trace = match ctx.trace() {
+        .Some(span) => span.trace_id.to_hex()
+        .None => ctx.request_id()
+    }
+    let meta = borm.RequestContext.checked(identity.actor_id(), ctx.request_id(), trace,
+        ctx.deadline_ns(), .Some(identity.workspace_id())) ?? return refused_context()
+    let app = borm.App.of(policy.column, .Text(identity.tenant_id())) ?? return refused_context()
+    if policy.deleted_at is .Some(marker) {
+        app = app.deleting(marker) ?? return refused_context()
+    }
+    provide { borm.Observed(meta), borm.RequestMeta.Bound(meta) } {
+        let response = in_request(app, policy.tables, command)
+        TenantReply { response, events: borm.Observations.events(), dropped: borm.Observations.dropped() }
+    }
+}
+
+priv fn refused_context() -> TenantReply {
+    TenantReply { response: .Err(.Denied), events: [], dropped: 0 }
+}
+
+priv fn db_fault(error: borm.Error) -> Result<http.Response, bloodline.Fault> {
+    match error {
+        .Database(.NotFound) => .Err(.Missing),
+        .Database(.Timeout) | .Database(.Busy) | .Database(.Connection) =>
+            .Ok(http.Response.text(503, "unavailable")),
+        _ => .Err(.Internal),
+    }
+}
+
+priv fn in_request(app: borm.App, tables: Vec<str>, command: str)
+    -> Result<http.Response, bloodline.Fault> needs { sql.Db, std.sys.Clock, borm.RequestMeta } {
+    let tx = sql.Db.begin(.Deferred) catch { error => return db_fault(.Database(error)) }
+    let result = provide { borm.Pinned(tx) } {
+        provide { RequestSavepoints } {
+            let outcome = try run_tenant(app, tables, command)
+            if !Savepoints.healthy() { outcome = .Err(borm.Error.Database(.Transaction)) }
+            outcome
+        }
+    }
+    let commit = match result {
+        .Ok(response) => response.status >= 200 && response.status < 400,
+        .Err(_) => false,
+    }
+    if commit {
+        sql.Db.commit(tx) catch { error => {
+            let _ = (try sql.Db.rollback(tx)).ok()
+            return db_fault(.Database(error))
+        } }
+    } else {
+        sql.Db.rollback(tx) catch { _ => return .Err(.Internal) }
+    }
+    match result {
+        .Ok(response) => .Ok(response.clone()),
+        .Err(error) => db_fault(error),
+    }
+}
+
+priv fn run_tenant(app: borm.App, tables: Vec<str>, command: str)
+    -> http.Response needs { sql.Db, std.sys.Clock, borm.TransactionPin, borm.RequestMeta, Savepoints } fails { borm.Error } {
+    borm.install_request(app, tables.view_of())?
+    provide { borm.TenantDb.For(app, tables) } {
+        tenant_handler(command)?
+    }
+}

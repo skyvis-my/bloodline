@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+
+admin_url=${HP_TEST_DATABASE_URL:-}
+unset HP_TEST_DATABASE_URL
+case "$admin_url" in
+    postgres://*|postgresql://*) ;;
+    *)
+        echo "Set HP_TEST_DATABASE_URL to a TCP PostgreSQL admin URI for a disposable server." >&2
+        exit 2
+        ;;
+esac
+uri=${admin_url%%\?*}
+query=${admin_url#"$uri"}
+target=${uri#*://}
+authority=${target%%/*}
+endpoint=${authority##*@}
+uri_usage() {
+    echo "Use a URI with a TCP host and database and optional sslmode=disable or sslmode=require." >&2
+    exit 2
+}
+case "$target" in */?*) ;; *) uri_usage ;; esac
+case "$endpoint" in ''|*%*|*,*) uri_usage ;; esac
+case "$query" in ''|\?sslmode=disable|\?sslmode=require) ;; *) uri_usage ;; esac
+
+for command in blood psql openssl; do
+    command -v "$command" >/dev/null || {
+        echo "The isolation test requires $command on PATH." >&2
+        exit 2
+    }
+done
+test -f sql/01_projects.sql && test -f hp/isolation_tests.blood || {
+    echo "Run this test from the generated tenant project." >&2
+    exit 2
+}
+
+# Never inherit routing or session overrides from an unrelated libpq client.
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSWORD PGSERVICE PGSERVICEFILE PGOPTIONS PGTARGETSESSIONATTRS
+suffix=$(openssl rand -hex 12)
+password=$(openssl rand -hex 24)
+database=hp_isolation_$suffix
+role=hp_runtime_$suffix
+role_created=
+database_created=
+maintenance() { psql -Xq -v ON_ERROR_STOP=1 -d "$admin_url" "$@"; }
+cleanup() {
+    status=$?
+    if [ -n "$database_created" ]; then
+        maintenance -c "DROP DATABASE $database" || status=1
+    fi
+    if [ -n "$role_created" ]; then
+        maintenance -c "DROP ROLE $role" || status=1
+    fi
+    exit "$status"
+}
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+
+maintenance -c "CREATE ROLE $role LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password'"
+role_created=yes
+maintenance -c "CREATE DATABASE $database TEMPLATE template0"
+database_created=yes
+fixture_url="${admin_url%%://*}://$authority/$database$query"
+
+psql -Xq -v ON_ERROR_STOP=1 -d "$fixture_url" -v runtime="$role" -f sql/01_projects.sql -f - <<'SQL'
+BEGIN;
+SET LOCAL app.tenant_id = 'alpha';
+INSERT INTO projects (tenant_id, id, title) VALUES ('alpha', 1, 'Alpha'), ('alpha', 3, 'Cancelled');
+SET LOCAL app.tenant_id = 'beta';
+INSERT INTO projects (tenant_id, id, title) VALUES ('beta', 1, 'Beta'), ('beta', 2, 'Private');
+COMMIT;
+
+CREATE TABLE unguarded (tenant_id text);
+CREATE TABLE isolation_reads (tenant_id text, project_id bigint, actor text);
+CREATE SEQUENCE isolation_rollbacks;
+
+-- The probe writes on a read solely to observe the adapter's transaction
+-- without adding a test endpoint to the generated application.
+CREATE FUNCTION isolation_lookup(project_id bigint) RETURNS boolean
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO isolation_reads
+    VALUES (current_setting('app.tenant_id'), project_id, current_setting('app.actor'));
+    IF project_id = 3 THEN
+        PERFORM nextval('isolation_rollbacks');
+        RETURN false;
+    END IF;
+    RETURN true;
+END;
+$$;
+
+CREATE POLICY isolation_probe ON projects AS RESTRICTIVE FOR SELECT TO :"runtime"
+USING (CASE WHEN tenant_id = current_setting('app.tenant_id', true) THEN isolation_lookup(id) ELSE false END);
+GRANT USAGE ON SCHEMA public TO :"runtime";
+GRANT SELECT ON projects, unguarded TO :"runtime";
+GRANT SELECT, INSERT ON isolation_reads TO :"runtime";
+GRANT SELECT, USAGE ON SEQUENCE isolation_rollbacks TO :"runtime";
+SQL
+
+HP_ISOLATION_DATABASE_URL="postgresql://$role:$password@$endpoint/$database$query" \
+    BLOOD_NO_VERDICT_CACHE=1 blood test hp -k 'generated tenant isolation'

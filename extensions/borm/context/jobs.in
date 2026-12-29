@@ -1,0 +1,47 @@
+namespace hp
+
+/// Supply the identity verified and authorized for this operation by the worker.
+/// The operation also selects the exact command the tenant handler receives.
+pub fn dispatch_tenant_job(job: bloodline_borm.JobScope, current: bloodline_borm.VerifiedIdentity,
+    policy: TenantPolicy, operation: str, request_id: str, deadline_ns: u64,
+    trace: Option<std.log.SpanContext> = .None) -> TenantReply needs { sql.Db, std.sys.Clock } {
+    let ctx = job.resume(current, operation, request_id, trace, deadline_ns, std.sys.Clock.now())
+        ?? return refused_context()
+    dispatch_tenant(ctx, policy, operation)
+}
+
+priv layer JobDbOffline: sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, query: str, params: [sql.Val], stmt_id: u64)
+        -> sql.BatchOut fails { sql.Error } { fail .Connection }
+    fn exec_script(query: str) fails { sql.Error } { fail .Connection }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Connection }
+    fn commit(id: u64) fails { sql.Error } { fail .Connection }
+    fn rollback(id: u64) fails { sql.Error } { fail .Connection }
+}
+
+test "tenant job dispatch refuses invalid scope before entering the database" {
+    let who = bloodline_borm.VerifiedIdentity.from_verified("actor", "workspace", "tenant").get()?
+    let other_actor = bloodline_borm.VerifiedIdentity.from_verified("other", "workspace", "tenant").get()?
+    let other_workspace = bloodline_borm.VerifiedIdentity.from_verified("actor", "other", "tenant").get()?
+    let other_tenant = bloodline_borm.VerifiedIdentity.from_verified("actor", "workspace", "other").get()?
+    let parent = bloodline_borm.RequestContext.from_verified(who, "parent").get()?
+    let job = parent.capture("publish").get()?
+    let policy = TenantPolicy { column: "tenant_id", tables: ["projects"] }
+    provide { std.sys.Clock = std.sys.Clock.Fixed, JobDbOffline } {
+        let now = std.sys.Clock.now()
+        let deadline = now + 1u64
+        for current in [other_actor, other_workspace, other_tenant] {
+            let denied = dispatch_tenant_job(job, current, policy, "publish", "job-request", deadline)
+            assert denied.response is .Err(.Denied)
+            assert denied.events.is_empty() && denied.dropped == 0
+        }
+        assert dispatch_tenant_job(job, who, policy, "delete", "job-request", deadline).response is .Err(.Denied)
+        assert dispatch_tenant_job(job, who, policy, "publish", "parent", deadline).response is .Err(.Denied)
+        assert dispatch_tenant_job(job, who, policy, "publish", "", deadline).response is .Err(.Denied)
+        assert dispatch_tenant_job(job, who, policy, "publish", "job-request", now).response is .Err(.Denied)
+        let live = dispatch_tenant_job(job, who, policy, "publish", "job-request", deadline)
+        let .Ok(response) = live.response else { assert false }
+        assert response.status == 503
+    }
+}

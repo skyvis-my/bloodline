@@ -1,0 +1,72 @@
+namespace hp
+
+priv fn isolation_member(req: http.Request) -> Result<Member, bloodline.Fault> {
+    let token = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Authorization")
+        ?? return .Err(.Denied)
+    let identity = match token {
+        "fixture-a" => bloodline_borm.VerifiedIdentity.from_verified("alice", "workspace-a", "alpha")
+        "fixture-b" => bloodline_borm.VerifiedIdentity.from_verified("bob", "workspace-b", "beta")
+        _ => return .Err(.Denied),
+    } ?? return .Err(.Denied)
+    .Ok(Member { identity: move identity })
+}
+
+test "generated tenant isolation uses verified membership and a pinned transaction" {
+    provide { std.sys.Host } {
+        let url = std.os.env("HP_ISOLATION_DATABASE_URL") ?? return
+        let pool = bloodline_borm.Pool.open(url, "1", "1000")?
+        defer pool.close()
+        provide { bloodline_borm.Session(pool), ProjectBackend, ProjectApp(application_with(isolation_member)) } {
+            preflight_projects()?
+            assert http.call_req(http.TestReq.get("/projects/1")).status == 403
+            let spoofed = http.TestReq.get("/projects/1?tenant=beta&id=2").header("Authorization", "fixture-a")
+                .header("X-Tenant", "beta").header("X-Actor", "bob").header("X-Workspace", "workspace-b")
+            let own = http.call_req(spoofed)
+            assert own.status == 200 && own.body == b"Alpha"
+            assert own.headers_all("X-Request-Id").len() == 1
+            let other = http.call_req(http.TestReq.get("/projects/1").header("Authorization", "fixture-b"))
+            assert other.status == 200 && other.body == b"Beta"
+            assert http.call_req(http.TestReq.get("/projects/2").header("Authorization", "fixture-a")).status == 404
+            let beta_only = http.call_req(http.TestReq.get("/projects/2").header("Authorization", "fixture-b"))
+            assert beta_only.status == 200 && beta_only.body == b"Private"
+            let cancelled = http.call_req(http.TestReq.get("/projects/3").header("Authorization", "fixture-a"))
+            assert cancelled.status == 404
+
+            assert sql.scalar<i64>("SELECT count(*) FROM isolation_reads WHERE tenant_id = 'alpha' AND project_id = 1 AND actor = 'alice'", [])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM isolation_reads WHERE tenant_id = 'beta' AND project_id = 1 AND actor = 'bob'", [])? == 1
+            assert sql.scalar<bool>("SELECT is_called FROM isolation_rollbacks", [])?
+            assert sql.scalar<i64>("SELECT count(*) FROM isolation_reads WHERE project_id = 3", [])? == 0
+            assert sql.scalar<i64>("SELECT count(*) FROM projects", [])? == 0
+            assert sql.scalar_opt<str>("SELECT NULLIF(current_setting('app.actor', true), '')", [])?.is_none()
+            assert sql.scalar_opt<str>("SELECT NULLIF(current_setting('app.tenant_id', true), '')", [])?.is_none()
+
+            let identity = bloodline_borm.VerifiedIdentity.from_verified("alice", "workspace-a", "alpha").get()?
+            let ctx = bloodline_borm.RequestContext.from_verified(identity, "fixture-request").get()?
+            // The test policy writes one audit row per read. The failed
+            // savepoint must undo only its own read before the next succeeds.
+            let tx = sql.Db.begin(.Deferred)?
+            let app = borm.App.of("tenant_id", .Text("alpha"))?
+            provide { borm.Pinned(tx) } {
+                borm.install_tenant(app)?
+                provide { RequestSavepoints, borm.TenantDb.For(app, ["projects"]) } {
+                    provide { BormProjects } { nested_lookup()? }
+                    assert Savepoints.healthy()
+                }
+            }
+            sql.Db.commit(tx)?
+            assert sql.scalar<i64>("SELECT count(*) FROM isolation_reads WHERE tenant_id = 'alpha' AND project_id = 1", [])? == 2
+            let reply = dispatch_tenant(ctx, TenantPolicy { column: "tenant_id", tables: ["unguarded"] }, "1")
+            assert reply.response is .Err(.Internal)
+        }
+    }
+}
+
+priv fn nested_lookup() needs { Projects, Savepoints } fails { borm.Error } {
+    let recovered: bool = nested(|| {
+        let _ = Projects.find(1)?
+        fail borm.Error.Database(.Constraint)
+    }) catch { borm.Error.Database(.Constraint) => true, e => fail e }
+    assert recovered
+    let row: Project = nested(|| { Projects.find(1)? })?
+    assert row.title == "Alpha"
+}
