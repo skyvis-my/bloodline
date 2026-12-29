@@ -1,8 +1,15 @@
 -- Promotion changes and redemptions for a tenant take this lock before reading
 -- the promotion or campaign. Checkout then recalculates on a fresh snapshot.
-CREATE FUNCTION shop.pricing_lock_promotions(t text) RETURNS void
-LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT pg_advisory_xact_lock(hashtextextended('pricing:promotions:' || t, 0))
+CREATE FUNCTION shop.pricing_lock_promotions(t text, writing boolean DEFAULT true) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE lock_id bigint := hashtextextended('pricing:promotions:' || t, 0);
+BEGIN
+    IF writing THEN
+        PERFORM pg_advisory_xact_lock(lock_id);
+    ELSE
+        PERFORM pg_advisory_xact_lock_shared(lock_id);
+    END IF;
+END;
 $$;
 
 CREATE FUNCTION shop.pricing_budget_cost(kind text, discount numeric)

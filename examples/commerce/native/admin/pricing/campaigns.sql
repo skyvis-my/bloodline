@@ -23,7 +23,7 @@ DECLARE
     defaults text[] := ARRAY['name','description','campaign_identifier','starts_at','ends_at',
                              'created_at','updated_at','currency','budget','promotions'];
     allowed text[] := defaults || ARRAY['id','budget.id','budget.type','budget.limit','budget.currency_code',
-                                        'budget.used','*promotions','promotions.id','promotions.code',
+                                        'budget.used','budget.attribute','*promotions','promotions.id','promotions.code',
                                         'promotions.status','promotions.type'];
     selected text[] := ARRAY[]::text[];
     path text;
@@ -65,9 +65,10 @@ BEGIN
 
     IF 'budget' = ANY(fields) OR EXISTS (SELECT FROM unnest(fields) AS f WHERE starts_with(f, 'budget.')) THEN
         IF budget.id IS NOT NULL THEN
-            SELECT jsonb_object_agg(k, v) INTO wallet FROM jsonb_each(jsonb_build_object(
+            SELECT jsonb_object_agg(k, v) FILTER (WHERE k <> 'attribute' OR v <> 'null'::jsonb) INTO wallet FROM jsonb_each(jsonb_build_object(
                 'id', shop.pricing_campaigns_external(t, budget.id), 'type', budget.type,
-                'limit', budget."limit", 'currency_code', budget.currency_code, 'used', budget.used)) AS members(k, v)
+                'limit', budget."limit", 'currency_code', budget.currency_code, 'used', budget.used,
+                'attribute', budget.attribute)) AS members(k, v)
             WHERE 'budget' = ANY(fields) OR ('budget.' || k) = ANY(fields);
         END IF;
         doc := doc || jsonb_build_object('budget', wallet);
@@ -217,12 +218,16 @@ BEGIN
     END IF;
     IF budget IS NULL OR (making AND budget = 'null'::jsonb) THEN RETURN; END IF;
     IF jsonb_typeof(budget) <> 'object'
-       OR budget - (CASE WHEN making THEN ARRAY['limit','type','currency_code'] ELSE ARRAY['limit'] END) <> '{}'::jsonb
+       OR budget - (CASE WHEN making THEN ARRAY['limit','type','currency_code','attribute'] ELSE ARRAY['limit'] END) <> '{}'::jsonb
        OR (ceiling IS NOT NULL AND ceiling <> 'null'::jsonb AND
            (jsonb_typeof(ceiling) <> 'number' OR ceiling::text COLLATE "C" !~ '^(0|[1-9][0-9]{0,7}|100000000)$'))
-       OR (making AND (kind IS NULL OR kind NOT IN ('usage','spend')))
-       OR (kind = 'usage' AND budget ? 'currency_code')
-       OR (kind = 'spend' AND (jsonb_typeof(budget->'currency_code') IS DISTINCT FROM 'string'
+       OR (making AND (kind IS NULL OR kind NOT IN ('usage','spend','use_by_attribute','spend_by_attribute')))
+       OR (kind IN ('usage','use_by_attribute') AND budget ? 'currency_code')
+       OR (kind IN ('use_by_attribute','spend_by_attribute') AND
+           (jsonb_typeof(budget->'attribute') IS DISTINCT FROM 'string' OR
+            shop.pricing_budget_attribute(budget->>'attribute') IS NULL))
+       OR (kind IN ('usage','spend') AND budget ? 'attribute')
+       OR (kind IN ('spend','spend_by_attribute') AND (jsonb_typeof(budget->'currency_code') IS DISTINCT FROM 'string'
            OR (budget->>'currency_code') COLLATE "C" !~ '^[a-z]{2,8}$')) THEN
         PERFORM shop.reject(400);
     END IF;
@@ -253,9 +258,9 @@ BEGIN
             shop.pricing_campaigns_stamp(body->'starts_at'), shop.pricing_campaigns_stamp(body->'ends_at'));
     IF jsonb_typeof(budget) = 'object' THEN
         ceiling := (budget->>'limit')::numeric;
-        INSERT INTO public.promotion_campaign_budget (id, campaign_id, type, "limit", raw_limit, currency_code)
+        INSERT INTO public.promotion_campaign_budget (id, campaign_id, type, "limit", raw_limit, currency_code, attribute)
         VALUES (shop.pid(t, left(shop.uid('probudg_'), 32)), shop.pid(t, external_id),
-                budget->>'type', ceiling, shop.raw(ceiling), budget->>'currency_code');
+                budget->>'type', ceiling, shop.raw(ceiling), budget->>'currency_code', budget->>'attribute');
     END IF;
     RETURN shop.pricing_campaigns_entry(t, external_id, raw_fields);
 EXCEPTION WHEN unique_violation THEN

@@ -1,35 +1,3 @@
-CREATE FUNCTION shop.pricing_item_facts(t text, p public.product)
-RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object(
-        'product', jsonb_build_array(p.id, p.metadata->>'external_id', shop.pricing_rules_external(t, p.id)),
-        'product_category', coalesce((
-            SELECT jsonb_agg(alias.id)
-            FROM public.product_category_product link
-            JOIN public.product_category c ON c.id = link.product_category_id
-                AND c.deleted_at IS NULL AND c.metadata->>'tenant' = t
-            CROSS JOIN LATERAL (VALUES (c.id), (shop.pricing_rules_external(t, c.id))) alias(id)
-            WHERE link.product_id = p.id
-        ), '[]'::jsonb),
-        'product_collection', coalesce((
-            SELECT jsonb_build_array(c.id, shop.pricing_rules_external(t, c.id))
-            FROM public.product_collection c
-            WHERE c.id = p.collection_id AND c.deleted_at IS NULL AND c.metadata->>'tenant' = t
-        ), '[]'::jsonb),
-        'product_type', coalesce((
-            SELECT jsonb_build_array(y.id, shop.pricing_rules_external(t, y.id))
-            FROM public.product_type y
-            WHERE y.id = p.type_id AND y.deleted_at IS NULL AND y.metadata->>'tenant' = t
-        ), '[]'::jsonb),
-        'product_tag', coalesce((
-            SELECT jsonb_agg(alias.id)
-            FROM public.product_tags link
-            JOIN public.product_tag tag ON tag.id = link.product_tag_id
-                AND tag.deleted_at IS NULL AND tag.metadata->>'tenant' = t
-            CROSS JOIN LATERAL (VALUES (tag.id), (shop.pricing_rules_external(t, tag.id))) alias(id)
-            WHERE link.product_id = p.id
-        ), '[]'::jsonb))
-$$;
-
 CREATE FUNCTION shop.pricing_discount(method public.promotion_application_method, basis numeric)
 RETURNS numeric LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     SELECT CASE method.type
@@ -235,7 +203,8 @@ BEGIN
     END IF;
 
     RETURN jsonb_build_object('promotion_id', promotion.id, 'code', config->>'code', 'discount', discount,
-        'budget_key', budget_key, 'line_discounts', savings, 'shipping_discount', shipping_discount);
+        'budget_key', budget_key, 'budget_id', budget.id, 'campaign_id', promotion.campaign_id,
+        'line_discounts', savings, 'shipping_discount', shipping_discount);
 END
 $$;
 

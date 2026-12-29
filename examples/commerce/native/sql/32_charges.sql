@@ -11,6 +11,7 @@ DECLARE
     line_discounts jsonb;
     line_taxes jsonb;
     line_tax jsonb;
+    promotion_code text;
     rate numeric;
     legacy_rate numeric;
     allocated_discount numeric := 0;
@@ -27,6 +28,8 @@ BEGIN
     line_discounts := snapshot.metadata->'pricing_line_discounts';
     line_taxes := snapshot.metadata->'pricing_line_taxes';
     shipping_discount := coalesce((snapshot.metadata->>'pricing_shipping_discount')::numeric, 0) / 100;
+    promotion_code := coalesce(snapshot.metadata->>'pricing_promotion_code',
+        nullif(snapshot.metadata->'details'->>'coupon', ''));
 
     IF line_taxes IS NULL AND tax > 0 THEN
         legacy_rate := 100 * tax / (subtotal - discount);
@@ -53,7 +56,7 @@ BEGIN
         END IF;
         IF line_discount > 0 THEN
             INSERT INTO public.order_line_item_adjustment (id, item_id, code, amount, raw_amount, version)
-            VALUES ('adj_' || line.id, line.id, nullif(snapshot.metadata->'details'->>'coupon', ''),
+            VALUES ('adj_' || line.id, line.id, promotion_code,
                     line_discount, shop.raw(line_discount), snapshot.version);
         END IF;
         line_tax := line_taxes->line.cart_line_id;
@@ -72,7 +75,7 @@ BEGIN
     VALUES ('os_' || rid, rid, snapshot.version, 'ship_' || rid);
     IF shipping_discount > 0 THEN
         INSERT INTO public.order_shipping_method_adjustment (id, shipping_method_id, code, amount, raw_amount, version)
-        VALUES ('adj_ship_' || rid, 'ship_' || rid, nullif(snapshot.metadata->'details'->>'coupon', ''),
+        VALUES ('adj_ship_' || rid, 'ship_' || rid, promotion_code,
                 shipping_discount, shop.raw(shipping_discount), snapshot.version);
     END IF;
 END;
