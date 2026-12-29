@@ -47,10 +47,15 @@ pub fn slots_as<T: std.Json>(req: http.Request, move slots: Vec<Slot>) -> Result
     extract<T>(req, Shape.new(), slots)
 }
 
-priv fn extract<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>, checked: bool = false) -> Result<T, Fault> {
+priv fn extract<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>) -> Result<T, Fault> {
     declared_slots(shape, slots)?
+    extract_fields<T>(req, shape, slots, false, wanted(slots, .Query))
+}
+
+priv fn extract_fields<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>,
+    checked: bool, query: bool) -> Result<T, Fault> {
     let doc_bytes = std.bytes.Bytes.new()
-    let fields = if wanted(slots, .Query) { query_fields(req)? } else { Fields { form: Form {} } }
+    let fields = if query { query_fields(req)? } else { Fields { form: Form {} } }
     for bound in slots {
         let .Some(value) = read_slot(req, fields, bound)? else {
             if !bound.required { continue }
@@ -60,7 +65,7 @@ priv fn extract<T: std.Json>(req: http.Request, shape: Shape, slots: Vec<Slot>, 
     }
     let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return .Err(.Invalid)
     if !raw.trim().is_empty() {
-        require_json(req)?
+        if !checked { require_json(req)? }
         let doc = std.json.Doc.parse_with(raw, ENVELOPE_PARSE) ?? return .Err(.Invalid)
         let root = doc.root()
         if !root.is_object() { return .Err(.Invalid) }
@@ -171,14 +176,22 @@ priv fn strict_tree(shape: Shape) -> bool {
     true
 }
 
+priv struct TypedInput {
+    shape: Shape,
+    slots: Vec<Slot>,
+    checked: bool,
+    query: bool,
+    declaration: Result<(), Fault>,
+}
+
 pub fn Chain.typed<C, B: std.Json + std.Storable + TypedModel, H: TypedRoute<C, B>>(move chain: Chain<C>) -> Feature<C> {
     let shape = TypedModel.typed_shape<B>()
     let required = demanded(shape)
     let slots = TypedModel.typed_slots<B>()
     // Each schema level adds at most an object and its enclosing array.
     let covered = required && slots.is_empty() && shape.depth * 2 < ENVELOPE_DEPTH && strict_tree(shape)
-    if required { chain.policy.contract.input = .Some(shape) }
     if covered {
+        chain.policy.contract.input = .Some(shape)
         return chain.handle({ req, ctx =>
             let bytes = req.body_bytes()
             // Escaped strings still need the envelope parser's surrogate policy.
@@ -192,6 +205,7 @@ pub fn Chain.typed<C, B: std.Json + std.Storable + TypedModel, H: TypedRoute<C, 
         })
     }
     if required && slots.is_empty() {
+        chain.policy.contract.input = .Some(shape)
         // The route contract already checked the media type and shape.
         // Keep the stricter depth, surrogate and duplicate checks for typed input.
         return chain.handle({ req, ctx =>
@@ -209,13 +223,18 @@ pub fn Chain.typed<C, B: std.Json + std.Storable + TypedModel, H: TypedRoute<C, 
             .Header => declare_argument(mut chain, bound, .Header),
         }
     }
-    chain.handle({ req, ctx =>
-        let declared = TypedModel.typed_shape<B>()
-        match extract<B>(req, declared, TypedModel.typed_slots<B>(), demanded(declared)) {
+    if required { chain.policy.contract.input = .Some(shape.clone()) }
+    let declaration = declared_slots(shape, slots)
+    let query = wanted(slots, .Query)
+    let input = std.Box.new(TypedInput { shape: move shape, slots: move slots,
+        checked: required, query, declaration: move declaration })
+    finish(move chain, .Typed(move input, { req, ctx, binding =>
+        if binding.declaration is .Err(fault) { return .Err(fault.clone()) }
+        match extract_fields<B>(req, binding.shape, binding.slots, binding.checked, binding.query) {
             .Ok(body) => TypedRoute.call<H>(req, ctx, move body),
             .Err(fault) => .Err(fault),
         }
-    })
+    }), .None)
 }
 
 priv fn declare_argument<C>(mut chain: Chain<C>, bound: Slot, at: Location) {
