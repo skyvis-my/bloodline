@@ -26,11 +26,13 @@ a CPU utilization percentage. Missing or invalid readings stop the run.
 Use `--check` for contract checks without this timing requirement.
 
 The seven-framework comparison repeats the check before rounds 2–5.
-Readings and mid-run rejections appear in the console and `env.jsonl`. If load rises
-above the limit, the runner exits with the reading and leaves partial
-measurements for diagnosis. Wait for the host to settle and start a full
-run in a fresh directory. A rejected preflight leaves the original path
-available. Short bursts can still affect a round, so review the ranges.
+When load exceeds the limit, the runner sleeps for 10 seconds and samples
+again until the load is at or below the limit. Press Ctrl-C to cancel.
+Preflight waits before creating the output directory. Between rounds the
+runner keeps completed measurements and resumes with the next round.
+The console shows each retry. `env.jsonl` records the accepted load, CPU
+count, limit and wait duration. Short bursts can still affect a round,
+so review the ranges.
 
 Run the parser and threshold tests with `(cd bench/harness && blood test run_load_tests.blood)`.
 
