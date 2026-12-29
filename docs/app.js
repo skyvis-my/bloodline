@@ -196,7 +196,7 @@ if (article) {
     line.style.transform = 'scaleX(' + Math.max(0, Math.min(1, progress)) + ')';
     let index = -1;
     for (const [i, heading] of headings.entries()) {
-      if (heading && heading.getBoundingClientRect().top <= 70) index = i;
+      if (heading && heading.getBoundingClientRect().top <= 110) index = i;
     }
     if (index === current) return;
     links[current]?.removeAttribute('aria-current');
@@ -211,4 +211,15 @@ if (article) {
   addEventListener('resize', schedule);
   if (window.ResizeObserver) new ResizeObserver(schedule).observe(article);
   track();
+}
+
+// A new document may open at the top even with a benchmark fragment.
+// Leave history restoration and any scrolling the reader has done alone.
+if (chart && ['#benchmarks', '#managed-api', '#net11'].includes(location.hash)) {
+  const target = document.getElementById(location.hash.slice(1));
+  addEventListener('load', () => {
+    if (target && !scrollY && location.hash === '#' + target.id) {
+      target.scrollIntoView({behavior: 'instant'});
+    }
+  }, {once: true});
 }
