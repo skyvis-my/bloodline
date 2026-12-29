@@ -106,17 +106,6 @@ priv fn execute(handler: admin.routes.Handler, mut db: pg.Conn, store: Store, ac
         let stmt = restock_plan(actor,cmd) ?? fail .Unavailable
         return checked_result(admin.db.query_row(mut db,stmt)?)?
     }
-    if req.route_id == admin.routes.COMPLETE {
-        let expand = critical.empty_command(req.body_bytes()) ?? fail .Invalid
-        let tag = admin.headers.single(req,"If-Match") ?? fail .Invalid
-        let version = admin.headers.version(tag) ?? fail .Invalid
-        let cmd = trade.checkout(.{ tenant: actor.tenant.clone(), subject: actor.subject.clone(),
-            cart: req.param(0) ?? fail .Missing, currency: store.currency.clone() },version) ?? fail .Invalid
-        let stmt = checkout_plan(cmd) ?? fail .Unavailable
-        let result = checked_result(admin.db.query_row(mut db,stmt)?)?
-        if expand { return checkout_result(mut db,actor,cmd.cart)? }
-        return result
-    }
     let .Some(action) = operation(req.route_id) else { return native_admin(mut db,actor,req)? }
     if req.route_id == admin.routes.CREDIT_ISSUE {
         let _ = admin.credit.parse(req.body_bytes()) ?? fail .Invalid
@@ -125,10 +114,10 @@ priv fn execute(handler: admin.routes.Handler, mut db: pg.Conn, store: Store, ac
     let route = req.route_id
     let privileged = route == admin.routes.BACKOFFICE_GET || route == admin.routes.BACKOFFICE_LIST ||
         route == admin.routes.GET_PRODUCTS || route == admin.routes.GET_PRODUCTS_ONE
-    let flag = if privileged && actor.admin { "true" } else { "false" }
+    let flag = privileged && actor.admin
     let id = req.param(0) ?? ""
     invoke(mut db,actor, id: id.clone(), action: action.clone(), input: input.clone(), child: req.param(1) ?? "",
-        flag: flag.clone())?
+        flag: flag)?
 }
 
 priv fn restock_plan(actor: admin.identity.Actor, cmd: trade.Restock) -> Option<bf_pg_tx.Bound> {
@@ -138,6 +127,11 @@ priv fn restock_plan(actor: admin.identity.Actor, cmd: trade.Restock) -> Option<
             clauses: []
         }
     }, [pg.Param.text(actor.subject), pg.Param.text(cmd.product), pg.Param.text("${cmd.quantity}")])
+}
+
+priv fn prepared_checkout(cmd: admin.authority.Checkout, currency: str) -> Option<trade.Checkout> {
+    trade.checkout(.{ tenant: cmd.tenant.clone(), subject: cmd.subject.clone(),
+        cart: cmd.cart.clone(), currency: currency.clone() }, cmd.version)
 }
 
 priv fn checkout_plan(cmd: trade.Checkout) -> Option<bf_pg_tx.Bound> {
@@ -156,15 +150,43 @@ test "native stock and checkout bind command values outside the SQL text" {
     let stock = restock_plan(actor,restock).get()?
     assert stock.params.len() == 4 && stock.sql.contains("'quantity',$4::bigint")
     assert !stock.sql.contains("green_tea") && !stock.sql.contains("9247")
-    let order = trade.checkout(.{ tenant: "east", subject: "customer", cart: "cart_123", currency: "myr" },9876).get()?
+    let command = admin.authority.Checkout { tenant:"east", subject:"customer", cart:"cart_123", version:9876, expand:false }
+    let order = prepared_checkout(command,"myr").get()?
+    assert order.tenant == command.tenant && order.subject == command.subject
+    assert order.cart == command.cart && order.version == command.version
     let checkout = checkout_plan(order).get()?
     assert checkout.params.len() == 4 && checkout.sql.contains("'version',$4::bigint")
     assert !checkout.sql.contains("cart_123") && !checkout.sql.contains("9876")
 }
 
-priv fn checkout_result(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+priv fn execute_checkout(mut db: pg.Conn, store: Store, scoped: admin.authority.Scoped) -> CheckoutEvidence
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
-    invoke(mut db,actor, id: id.clone(), action: "order_get", input: "{}", child: "", flag: "false")?
+    let cmd = scoped.command()?
+    let order = prepared_checkout(cmd,store.currency) ?? fail .Invalid
+    let stmt = checkout_plan(order) ?? fail .Unavailable
+    // shop.checkout writes the order and enqueues order.placed before returning.
+    let reply = checked_result(admin.db.query_row(mut db,stmt)?)?
+    if !checkout_applied(reply) { fail .Unavailable }
+    CheckoutEvidence { intent: scoped.plan().intent().to_owned(), reply }
+}
+
+priv fn checkout_applied(reply: str) -> bool {
+    let doc = std.json.Value.parse(reply) ?? return false
+    doc.is_object() && doc.len() == 1 && (doc.get("decision") ?? return false).as_str() == .Some("applied")
+}
+
+test "only an applied checkout document can advance to receipt recording" {
+    assert checkout_applied(r#"{"decision": "applied"}"#)
+    for raw in ["", "503", "null", "{}", r#"{"decision":"denied"}"#, r#"{"decision":"applied","error":true}"#] {
+        assert !checkout_applied(raw)
+    }
+}
+
+priv fn checkout_result(mut db: pg.Conn, scoped: admin.authority.Scoped) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let actor = scoped.plan().actor()
+    let id = scoped.plan().intent().resource
+    invoke(mut db,actor, id: id.clone(), action: "order_get", input: "{}", child: "", flag: false)?
 }
 
 priv struct Invocation {
@@ -172,16 +194,15 @@ priv struct Invocation {
     action: str,
     input: str,
     child: str,
-    flag: str,
+    flag: bool,
 }
 
 priv fn invoke(mut db: pg.Conn, actor: admin.identity.Actor, args: Invocation) -> str
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
     let Invocation { id, action, input, child, flag } = args
     let stmt = admin.db.scoped_call(actor.tenant, "shop", "request",
-        ["$1", "$2", "$3", "$4", "$5", "$6", "$7::boolean"],
-        [pg.Param.text(actor.subject), pg.Param.text(id), pg.Param.text(action),
-            pg.Param.text(input), pg.Param.text(child), pg.Param.text(flag)])?
+        [.Text(actor.subject.clone()), .Text(id.clone()), .Text(action.clone()),
+            .Text(input.clone()), .Text(child.clone()), .Boolean(flag)])?
     checked_result(admin.db.query_row(mut db,stmt)?)?
 }
 

@@ -14,16 +14,16 @@ priv fn matched_authorization(intent: std.json.Value, job: StripeJob) -> bool {
     collection_binding(intent,job) == .Some(true) && stripe_id(text_value(intent,"id"),"pi_") &&
         (intent.get_view("livemode") ?? return false).as_bool() == .Some(false) &&
         metadata(intent,"market_authorization_id") == job.key &&
-        bloodline.json_uint(intent,"amount") == .Some(job.amount)
+        bloodline.json_uint(intent,"amount") == .Some(job.amount.minor())
 }
 
-priv fn read_authorization(intent: std.json.Value, job: StripeJob) -> PaymentOutcome {
+priv fn read_authorization(intent: std.json.Value, job: StripeJob) -> AuthorizationOutcome {
     if !matched_authorization(intent,job) { return .Retry { status:202 } }
     let amounts = intent_amounts(intent) ?? return .Retry { status:202 }
     if amounts.received != 0 { return .Retry { status:202 } }
     let status = text_value(intent,"status")
-    if status == "requires_capture" && amounts.capturable == job.amount {
-        return .Confirmed { status:200, reference:.Some(text_value(intent,"id")) }
+    if status == "requires_capture" && amounts.capturable == job.amount.minor() {
+        return .Confirmed { reference:text_value(intent,"id") }
     }
     if amounts.capturable == 0 && (status == "requires_payment_method" || status == "canceled") {
         return .Declined
@@ -31,14 +31,14 @@ priv fn read_authorization(intent: std.json.Value, job: StripeJob) -> PaymentOut
     .Retry { status:202 }
 }
 
-priv fn find_authorization(config: storefront.provider.Config, job: StripeJob) -> PaymentOutcome
+priv fn find_authorization(config: storefront.provider.Config, job: StripeJob) -> AuthorizationOutcome
     needs { http.Client } {
     // Stripe search is eventually consistent. Only an exact match followed by
     // retrieval can reconcile an old attempt. An empty response never permits a POST.
     let endpoint = "/v1/payment_intents/search?limit=2&query="
     std.url.encode_component(mut endpoint,"metadata[\"market_authorization_id\"]:\"${job.key}\"")
     let response = stripe_request(config,.Get,endpoint) ?? return .Retry { status:0 }
-    if response.status != 200 { return retry_status(response.status) }
+    if response.status != 200 { return .Retry { status:stripe_retry_status(response.status) } }
     let list = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
     let more = list.get_view("has_more") ?? return .Retry { status:0 }
     let data = list.get_view("data") ?? return .Retry { status:0 }
@@ -48,35 +48,38 @@ priv fn find_authorization(config: storefront.provider.Config, job: StripeJob) -
     if !matched_authorization(match_row,job) { return .Retry { status:202 } }
     let id = text_value(match_row,"id")
     let found = stripe_request(config,.Get,"/v1/payment_intents/$id") ?? return .Retry { status:0 }
-    if found.status != 200 { return retry_status(found.status) }
+    if found.status != 200 { return .Retry { status:stripe_retry_status(found.status) } }
     let intent = std.json.Value.parse_bytes(found.bytes()) ?? return .Retry { status:0 }
     if text_value(intent,"id") != id { return .Retry { status:202 } }
     read_authorization(intent,job)
 }
 
 priv fn stripe_authorize(config: storefront.provider.Config, key: str, doc: std.json.Value, collection: str,
-    may_write: bool) -> PaymentOutcome needs { http.Client } {
+    may_write: bool) -> AuthorizationOutcome needs { http.Client } {
     let method = text_value(doc,"payment_method")
-    let amount = bloodline.json_uint(doc,"amount_minor") ?? return .Declined
+    let raw = bloodline.json_uint(doc,"amount_minor") ?? return .Declined
+    let amount = storefront.stripe_amount.parse(raw) ?? return .Declined
     let job = StripeJob {
         key:key.clone(), reference:"", tenant:text_value(doc,"tenant"), order:text_value(doc,"order_id"),
         collection:collection.clone(), currency:text_value(doc,"currency"), amount,
         first_attempt:false, may_write, capture_key:""
     }
     if config.kind != "stripe" || !stripe_id(key,"payauth_") || !payment_method_id(method) ||
-        job.amount == 0 || job.amount > 99999999 || !stripe_currency(job.currency) ||
+        !stripe_currency(job.currency) ||
         job.tenant.is_empty() || job.order.is_empty() || job.collection.is_empty() {
         return .Declined
     }
     if !may_write { return find_authorization(config,job) }
-    let body = "amount=${job.amount}&currency=${job.currency}&confirm=true&capture_method=manual&error_on_requires_action=true&allowed_payment_method_types%5B%5D=card&payment_method=$method&metadata%5Bmarket_authorization_id%5D=$key&metadata%5Bmarket_tenant%5D="
+    let body = "amount=${job.amount.minor()}&currency=${job.currency}&confirm=true&capture_method=manual&error_on_requires_action=true&allowed_payment_method_types%5B%5D=card&payment_method=$method&metadata%5Bmarket_authorization_id%5D=$key&metadata%5Bmarket_tenant%5D="
     std.url.encode_component(mut body,job.tenant)
     body.push("&metadata%5Bmarket_order_id%5D=")
     std.url.encode_component(mut body,job.order)
     body.push("&metadata%5Bmarket_collection_id%5D=")
     std.url.encode_component(mut body,job.collection)
     let response = stripe_request(config,.Post,"/v1/payment_intents",key,body) ?? return .Retry { status:0 }
-    if response.status != 200 && response.status != 402 { return retry_status(response.status) }
+    if response.status != 200 && response.status != 402 {
+        return .Retry { status:stripe_retry_status(response.status) }
+    }
     let result = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
     if response.status == 402 {
         let error = result.get_view("error") ?? return .Retry { status:0 }
@@ -88,10 +91,23 @@ priv fn stripe_authorize(config: storefront.provider.Config, key: str, doc: std.
     read_authorization(result,job)
 }
 
+test "Stripe authorization returns the exact confirmed intent ID" {
+    let job = StripeJob {
+        key:"payauth_Intent", reference:"", tenant:"shop", order:"order", collection:"collection",
+        currency:"usd", amount:storefront.stripe_amount.parse(2568)?, first_attempt:false, may_write:true, capture_key:""
+    }
+    let intent = std.json.Value.parse(r#"{"id":"pi_Confirmed42","object":"payment_intent","status":"requires_capture","livemode":false,"currency":"usd","capture_method":"manual","amount":2568,"amount_capturable":2568,"amount_received":0,"metadata":{"market_tenant":"shop","market_order_id":"order","market_collection_id":"collection","market_authorization_id":"payauth_Intent"}}"#)?
+    let reference = match read_authorization(intent,job) {
+        .Confirmed { reference } => reference,
+        _ => "",
+    }
+    assert reference == "pi_Confirmed42"
+}
+
 test "Stripe authorization requires explicit zero balances for a decline" {
     let job = StripeJob {
         key:"payauth_Intent", reference:"", tenant:"shop", order:"order", collection:"collection",
-        currency:"usd", amount:2568, first_attempt:false, may_write:true, capture_key:""
+        currency:"usd", amount:storefront.stripe_amount.parse(2568)?, first_attempt:false, may_write:true, capture_key:""
     }
     let base = r#""id":"pi_Intent","object":"payment_intent","status":"requires_payment_method","livemode":false,"currency":"usd","capture_method":"manual","amount":2568,"metadata":{"market_tenant":"shop","market_order_id":"order","market_collection_id":"collection","market_authorization_id":"payauth_Intent"}"#
     let incomplete = std.json.Value.parse("{$base,\"amount_received\":0}")?

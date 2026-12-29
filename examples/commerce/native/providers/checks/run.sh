@@ -102,6 +102,8 @@ SQL
     deliver
     payment_phase settled
     payment_proof verify
+    psql -XqAt -v ON_ERROR_STOP=1 -f native/payments/reconciliation/monitor.sql
+    psql -Xq -v ON_ERROR_STOP=1 -f native/payments/reconciliation/check.sql
 )
 psql -Xq -v ON_ERROR_STOP=1 -f native/checks/storage.sql
 blood run checks/provider_keys.blood -- "$work/requests"

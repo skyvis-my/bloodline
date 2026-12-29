@@ -1,0 +1,105 @@
+namespace bank
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let routes = bloodline.guarded<bloodline.Public>("bank", "/bank", credentials)
+    routes.limit_body(0)
+    routes.service_route(.Get, "/balance/{reference}", balance)
+    routes.service_route(.Get, "/reconcile", reconcile)
+    routes.service_route(.Post, "/{op}/{source}/{target}/{currency}/{amount}", request)
+    routes.service_route(.Post, "/{op}/{reference}", transition)
+    provide { std.sys.Host, Site(bloodline.pair(bloodline.health(),move routes)) } {
+        let env = bloodline.EnvConfig.new()
+        let value = env.port("BANK_PORT", .Some("19631"))
+        let port = bloodline.EnvConfig.finish<u16>(move env, value)?
+        let listener = http.listen_on(http.LOOPBACK,port)?
+        defer std.sys.Net.close_quiet(move listener)
+        http.serve_on(listener, http.ServeOptions { max_conns: 32 }, |ms: u64| -> http.TickAction { .Continue })?
+    }
+}
+
+priv layer Site(move site: bloodline.Pair<bloodline.Public>): http.App
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let token = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Authorization") ?? ""
+        let actor = bank.identity.actor(token)
+        if req.pattern != "/health" && actor.name().is_empty() {
+            return bloodline.error(.Denied).with_header("Cache-Control","no-store")
+        }
+        provide { Database(actor) } { return site.handle(req) }
+    }
+}
+
+priv fn credentials(req: http.Request) -> Result<bloodline.Public,bloodline.Fault> {
+    if req.header("Cookie").is_some() || req.header("Authorization").is_none() { return .Err(.Denied) }
+    if req.query().len != 0 || !req.body_bytes().is_empty() { return .Err(.Invalid) }
+    bloodline.permit(true)
+}
+
+priv fn command_key(req: http.Request) -> Result<str,bloodline.Fault> {
+    let k = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") ?? return .Err(.Invalid)
+    if !bank.input.identifier(k) { return .Err(.Invalid) }
+    .Ok(move k)
+}
+
+priv fn balance(req: http.Request, ctx: bloodline.Public) -> Result<str,bloodline.Fault> {
+    let account = bloodline.param(req,"reference")?
+    if account != "alice" && account != "bob" { return .Err(.Denied) }
+    .Ok(std.json.encode(bank.database.Command { op: .Balance, reference: account }))
+}
+
+priv fn reconcile(req: http.Request, ctx: bloodline.Public) -> Result<str,bloodline.Fault> {
+    .Ok(std.json.encode(bank.database.Command { op: .Reconcile }))
+}
+
+priv fn request(req: http.Request, ctx: bloodline.Public) -> Result<str,bloodline.Fault> {
+    let op: bank.database.Action = match bloodline.param(req,"op")? {
+        "hold" => .Hold, "propose" => .Propose,
+        _ => return .Err(.Missing),
+    }
+    let key = command_key(req)?
+    let source = bloodline.param(req,"source")?
+    let target = bloodline.param(req,"target")?
+    if source != "alice" || target != "bob" { return .Err(.Denied) }
+    let units = bank.input.amount(bloodline.param(req,"amount")?)
+    let .Ok(amount) = ledger.positiveMyr(bloodline.param(req,"currency")?,units) else { return .Err(.Invalid) }
+    let .Ok(debit) = try ledger.accountId(source) else { return .Err(.Invalid) }
+    let .Ok(credit) = try ledger.accountId(target) else { return .Err(.Invalid) }
+    let .Ok(pair) = ledger.balanced(move debit,move credit,move amount) else { return .Err(.Invalid) }
+    .Ok(std.json.encode(bank.database.Command {
+        op,key,source: ledger.accountText(pair.debit()),target: ledger.accountText(pair.credit()),
+        amount: ledger.minor(pair.amount()),
+    }))
+}
+
+priv fn transition(req: http.Request, ctx: bloodline.Public) -> Result<str,bloodline.Fault> {
+    let op: bank.database.Action = match bloodline.param(req,"op")? {
+        "approve" => .Approve, "transfer" => .Transfer, "reverse" => .Reverse,
+        "settle" => .Settle, "release" => .Release,
+        _ => return .Err(.Missing),
+    }
+    let key = command_key(req)?
+    let reference = bloodline.param(req,"reference")?
+    if !bank.input.identifier(reference) { return .Err(.Invalid) }
+    .Ok(std.json.encode(bank.database.Command { op,key,reference }))
+}
+
+priv layer Database(actor: bank.identity.Principal): bloodline.Backend
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response,bloodline.Fault> {
+        let cmd = std.json.decode<bank.database.Command>(key) ?? return .Err(.Internal)
+        let is_balance = cmd.op == .Balance
+        let permit = bank.database.authorize(actor,move cmd)?
+        let value = bank.database.execute(move permit)
+        if value == "denied" { return .Err(.Denied) }
+        if value == "invalid" { return .Err(.Invalid) }
+        if value == "missing" { return .Err(.Missing) }
+        if value == "outcome_unknown" { return .Ok(http.Response.text(503,value)) }
+        if value == "conflict" || value == "funds" { return .Ok(http.Response.text(409,value)) }
+        if value == "ok" { return .Ok(http.Response.text(200,value)) }
+        if is_balance && value.starts_with("{") {
+            return .Ok(http.Response.ok(value).with_content_type("application/json"))
+        }
+        return .Ok(http.Response.text(503,"unavailable"))
+    }
+}

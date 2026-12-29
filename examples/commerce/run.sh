@@ -3,20 +3,23 @@ set -eu
 cd "$(dirname "$0")"
 export PATH="${PG_BIN:-$(pg_config --bindir)}:$PATH"
 prototype=false
+verify_contracts=false
 models=false
+ledger_enabled=${MARKET_LEDGER:-false}
+case "$ledger_enabled" in true|false) ;; *) echo 'MARKET_LEDGER must be true or false' >&2; exit 2 ;; esac
 # Keep the former broad admin and worker suites available explicitly.
 case ${1:-verify} in
     legacy) shift ;;
     migration) shift; exec sh native/migration/verify.sh "$@" ;;
-    preflight|serve|verify|models|blood) set -- native "$@" ;;
+    preflight|compiler|serve|verify|models|blood) set -- native "$@" ;;
 esac
 if [ "${1:-}" = native ]; then
     shift
     case "${1:-verify}" in
         preflight) exec blood run checks/coverage.blood -- --preflight ;;
-        verify) set -- prototype trial ;;
-        models|serve|blood) set -- prototype "$@" ;;
-        *) echo 'Usage: sh run.sh native [preflight|verify|models|serve|blood COMMAND...]' >&2; exit 2 ;;
+        verify) verify_contracts=true; set -- prototype trial ;;
+        models|serve|blood|compiler) set -- prototype "$@" ;;
+        *) echo 'Usage: sh run.sh native [preflight|compiler|verify|models|serve|blood COMMAND...]' >&2; exit 2 ;;
     esac
 fi
 if [ "${1:-}" = prototype ]; then
@@ -35,8 +38,8 @@ if [ "${1:-}" = prototype ]; then
                 *) echo 'Usage: sh run.sh prototype models [serve]' >&2; exit 2 ;;
             esac ;;
         verify) set -- trial ;;
-        trial|serve|blood) ;;
-        *) echo 'Usage: sh run.sh prototype [models|trial|serve|verify|blood COMMAND...]' >&2; exit 2 ;;
+        trial|serve|blood|compiler) ;;
+        *) echo 'Usage: sh run.sh prototype [models|trial|serve|verify|compiler|blood COMMAND...]' >&2; exit 2 ;;
     esac
 fi
 if [ "${1:-}" = confirmed ]; then
@@ -100,8 +103,9 @@ mkdir -p "$build"
 cp workspace.blood.in "$build/workspace.blood"
 cp -R ../../bloodline "$build/"
 cp -R package.lock admin storefront "$build/"
+blood run checks/mount.blood -- "$build/admin/operations.blood"
 if [ "$prototype" = true ]; then
-    cp native/worker/*.blood native/providers/*.blood native/payments/*.blood "$build/storefront/"
+    cp native/worker/*.blood native/workflow/recover*.blood native/providers/*.blood native/payments/*.blood "$build/storefront/"
     cp native/storage.blood native/admin_bridge.blood "$build/admin/"
     cp -R prototype/trade "$build/"
     sed 's/"admin", "storefront"/"trade", "admin", "storefront"/' workspace.blood.in > "$build/workspace.blood"
@@ -132,6 +136,10 @@ install_extensions() (
 install_extensions vendor critical
 commerce_blood() (cd "$build" && blood "$@")
 commerce_blood pkg fetch
+if [ "${1:-}" = compiler ] || [ "$verify_contracts" = true ]; then
+    blood run checks/compiler.blood -- "$build"
+    if [ "${1:-}" = compiler ]; then exit 0; fi
+fi
 if [ "${1:-}" = metrics ]; then
     install_extensions enable instrumentation
     cp checks/metrics_tests.blood "$build/admin/"
@@ -163,9 +171,13 @@ if [ "$prototype" = true ]; then
 CREATE ROLE shop_worker LOGIN PASSWORD '$worker_password';
 SQL
     worker_url="postgresql://shop_worker:$worker_password@127.0.0.1:$PGPORT/postgres?sslmode=disable"
-    for ddl in native/sql/*.sql native/admin/*/*.sql native/seed.sql native/grants.sql native/worker/*.sql native/payments/*.sql; do
+    for ddl in native/sql/*.sql native/admin/*/*.sql native/seed.sql native/grants.sql native/worker/*.sql native/payments/*.sql native/workflow/store.sql native/workflow/compensate.sql; do
         psql -Xq -v ON_ERROR_STOP=1 -f "$ddl"
     done
+    if [ "$ledger_enabled" = true ]; then
+        psql -Xq -1 -v ON_ERROR_STOP=1 -f ../../extensions/ledger/ledger.sql
+        psql -Xq -v ON_ERROR_STOP=1 -f native/ledger/install.sql
+    fi
 else
     for migration in admin/migrations/*/*.sql storefront/sql/seed.sql; do psql -Xq -v ON_ERROR_STOP=1 -f "$migration"; done
     psql -Xq -v ON_ERROR_STOP=1 -f storefront/sql/runtime_grants.sql
@@ -208,9 +220,13 @@ case ${1:-verify} in
     trial)
         echo "Commerce lifecycle trial (native=$prototype)"
         if [ "$prototype" = true ]; then
+            for proof in native/workflow/checks/*.sql; do
+                psql -Xq -v ON_ERROR_STOP=1 -f "$proof"
+            done
             psql -Xq -v ON_ERROR_STOP=1 -f native/fault.sql
             commerce_blood run storefront.trial.main --release
             psql -Xq -v ON_ERROR_STOP=1 -c 'DROP TRIGGER checkout_fault ON public.notification; DROP TRIGGER capture_fault ON public.capture;'
+            . ./native/workflow/restart.sh
             for proof in prototype/medusa/checks/structure.sql prototype/medusa/checks/permissions.sql native/checks/*.sql; do
                 psql -Xq -v ON_ERROR_STOP=1 -f "$proof"
             done
@@ -228,6 +244,10 @@ case ${1:-verify} in
             psql -Xq -v ON_ERROR_STOP=1 -f native/worker/checks/verify.sql
             echo 'Verified native admin API, worker delivery and recovery'
             . ./native/providers/checks/run.sh
+            if [ "$ledger_enabled" = true ]; then
+                psql -Xq -v ON_ERROR_STOP=1 -f native/ledger/verify.sql
+            fi
+            . ./native/workflow/operator.sh
         else
             psql -Xq -v ON_ERROR_STOP=1 -f prototype/sql/fault.sql
             psql -Xq -v ON_ERROR_STOP=1 -f prototype/sql/payment_fault.sql

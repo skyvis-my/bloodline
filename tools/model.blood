@@ -54,29 +54,32 @@ priv struct Field {
     pub blood_type: str
     pub args: str
     pub width: u64
+    pub optional: bool
 }
 
 priv fn parse_field(spec: str) -> Field fails { DeclarationError } {
-    let parts = spec.split(":")
+    let optional = spec.ends_with(":optional")
+    let base = if optional { spec[0..spec.len() - ":optional".len()].clone() } else { spec.clone() }
+    let parts = base.split(":")
     if parts.len() < 2 || !snake_case(parts[0]) || !snake_case(parts[1]) {
         reject("field '$spec' is not 'name:type' or 'name:type:minimum:maximum'")?
     }
     let name = parts[0]
     let kind = parts[1]
     let blood_type = match kind {
-        "text" => "str"
+        "text" | "text_bytes" => "str"
         "uint" => "u64"
         "int" => "i64"
         "real" => "f64"
         "flag" => "bool"
         _ => {
-            reject("field $name has type '$kind'; choose text uint int real flag")?
+            reject("field $name has type '$kind'; choose text uint int real flag text_bytes")?
             ""
         }
     }
     if kind == "flag" {
         if parts.len() != 2 { reject("field $name is flag, which takes no bounds")? }
-        return Field { name: name.clone(), kind: kind.clone(), blood_type, args: std.json.encode(name), width: 5 }
+        return Field { name: name.clone(), kind: kind.clone(), blood_type, args: std.json.encode(name), width: 5, optional }
     }
     if parts.len() == 2 { reject("field $name is $kind, which needs minimum:maximum")? }
     if parts.len() == 3 { reject("field $name has one bound '${parts[2]}'; $kind needs minimum:maximum")? }
@@ -110,7 +113,7 @@ priv fn parse_field(spec: str) -> Field fails { DeclarationError } {
             minimum = "$lo"
             maximum = "$hi"
             if lo > hi { reject("field $name has minimum $minimum above maximum $maximum")? }
-            if kind == "text" {
+            if kind == "text" || kind == "text_bytes" {
                 if hi > (std.u64.MAX - 2) / 6 {
                     reject("these bounds allow a body above the 65536-byte feature default; lower a maximum or raise the feature limit before registering this model")?
                 }
@@ -118,7 +121,7 @@ priv fn parse_field(spec: str) -> Field fails { DeclarationError } {
             }
         }
     }
-    Field { name: name.clone(), kind: kind.clone(), blood_type, args: "\"$name\", $minimum, $maximum", width }
+    Field { name: name.clone(), kind: kind.clone(), blood_type, args: "\"$name\", $minimum, $maximum", width, optional }
 }
 
 priv fn parse_unsigned(text: str, name: str, kind: str) -> u64 fails { DeclarationError } {
@@ -248,6 +251,10 @@ pub fn build_source(ns: str, name: str, specs: Vec<str>) -> str fails { Declarat
 }
 
 pub fn build_model(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries: Vec<str>, headers: Vec<str>) -> str fails { DeclarationError } {
+    generate(ns, name, specs, paths, queries, headers, false)?
+}
+
+priv fn generate(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries: Vec<str>, headers: Vec<str>, body_only: bool) -> str fails { DeclarationError } {
     if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) {
         reject("model '$name' is not a PascalCase name such as CreateUser")?
     }
@@ -263,7 +270,10 @@ pub fn build_model(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries
         if !snake_case(part) { reject("namespace '$ns' is not dotted snake_case such as api.users")? }
         if part == "bloodline" || part == "std" || part == "http" { reject("namespace '$ns' would shadow $part")? }
     }
-    if specs.is_empty() && paths.is_empty() && queries.is_empty() && headers.is_empty() {
+    let has_slots = !paths.is_empty() || !queries.is_empty() || !headers.is_empty()
+    if body_only && has_slots { reject("--body-only cannot be combined with --path, --query or --header slots")? }
+    if specs.is_empty() && !has_slots {
+        if body_only { reject("declare at least one --field for --body-only")? }
         reject("declare at least one --field or one --path, --query or --header slot")?
     }
     let fields = parse_fields(specs)?
@@ -297,19 +307,48 @@ pub fn build_model(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries
         members.push("    ${slot.field}: $declared,\n")
     }
     let steps: Vec<str> = []
+    let visibility = if body_only { "pub " } else { "" }
     for field in fields {
-        if field.width > std.u64.MAX - cap - 4 - field.name.len() {
+        if cap > 65536 || field.width > std.u64.MAX - cap - 4 - field.name.len() {
             reject("these bounds allow a body above the 65536-byte feature default; lower a maximum or raise the feature limit before registering this model")?
         }
         cap += 4 + field.name.len() + field.width
-        members.push("    ${field.name}: ${field.blood_type},\n")
-        steps.push(".${field.kind}(${field.args})")
+        let declared = if field.optional { "Option<${field.blood_type}> = .None" } else { field.blood_type.clone() }
+        let suffix = if field.optional { ".optional()" } else { "" }
+        members.push("    $visibility${field.name}: $declared,\n")
+        steps.push(".${field.kind}(${field.args})$suffix")
     }
     if cap > 65536 { reject("these bounds allow a $cap-byte body, above the 65536-byte feature default; lower a maximum or raise the feature limit before registering this model")? }
     let body_cap = std.num.max(4096, cap)
     let shape = "    bloodline.Shape.new()${std.text.join(steps, "")}"
     if shape.len() > 100 { shape = "    bloodline.Shape.new()\n        ${std.text.join(steps, "\n        ")}" }
     let stem = snake(name)
+    let access = if body_only { "pub" } else { "priv" }
+    let declaration = """
+namespace $ns
+
+@derive(std.Json)
+$access struct $name {
+$members}
+
+pub fn ${stem}_shape() -> bloodline.Shape {
+$shape
+}
+"""
+    if body_only {
+        let source = """
+$declaration
+
+impl bloodline.Representation for $name {
+    fn schema() -> bloodline.Shape { ${stem}_shape() }
+}
+
+pub fn ${stem}_input(body: [u8]) -> Result<$name, bloodline.Fault> {
+    bloodline.decode<$name>(body, ${stem}_shape())
+}
+"""
+        return "$source\n"
+    }
     let wires: Vec<str> = []
     let given: Vec<str> = []
     for slot in slots {
@@ -332,20 +371,12 @@ pub fn build_model(ns: str, name: str, specs: Vec<str>, paths: Vec<str>, queries
     } else {
         "    bloodline.Contract {\n        input: $input,\n        arguments: [\n            ${std.text.join(given, ",\n            ")}\n        ]\n    }"
     }
-    "${emit(ns, name, stem, members, shape, slot_block, contract, body_cap)}\n"
+    "${emit(declaration, name, stem, slot_block, contract, body_cap)}\n"
 }
 
-priv fn emit(ns: str, name: str, stem: str, members: str, shape: str, slot_block: str, contract: str, cap: u64) -> str {
+priv fn emit(declaration: str, name: str, stem: str, slot_block: str, contract: str, cap: u64) -> str {
     """
-namespace $ns
-
-@derive(std.Json)
-priv struct $name {
-$members}
-
-pub fn ${stem}_shape() -> bloodline.Shape {
-$shape
-}
+$declaration
 
 impl bloodline.TypedModel for $name {
     fn typed_shape() -> bloodline.Shape {
@@ -386,7 +417,7 @@ pub fn ${stem}_route<C>(move chain: bloodline.Chain<C>) -> bloodline.Feature<C> 
 """
 }
 
-priv const HELP: str = "Usage: model --namespace NAMESPACE --name NAME [--field NAME:TYPE:MIN:MAX]... [--path CAPTURE[:FIELD]]... [--query KEY[:FIELD]]... [--header NAME[:FIELD]]...\n\nEmit one Bloodline source file for a single typed request model: --field members build the guarded JSON body shape, while --path, --query and --header declare typed slots merged into the same decode and the same contract. Repeat any flag. A body flag field uses NAME:flag. A slot writes WIRE, optionally WIRE:FIELD, and a trailing ? lets a request omit it, so --query 'coupon?' fills an Option<str> field. A path slot names a {capture} without braces and needs no contract argument.\n"
+priv const HELP: str = "Usage: model --namespace NAMESPACE --name NAME [--field NAME:TYPE:MIN:MAX]... [--path CAPTURE[:FIELD]]... [--query KEY[:FIELD]]... [--header NAME[:FIELD]]...\n       model --namespace NAMESPACE --name NAME --body-only --field NAME:TYPE:MIN:MAX [--field NAME:TYPE:MIN:MAX]...\n\nEmit one Bloodline source file for a single typed request model: --field members build the guarded JSON body shape, while --path, --query and --header declare typed slots merged into the same decode and the same contract. Repeat --field or slot flags as needed. A body flag field uses NAME:flag. Append :optional to any body field (for example live:flag:optional or title:text:1:80:optional) to allow omission as .None. Explicit null is invalid. Use NAME:text_bytes:MIN:MAX to bound a string by its UTF-8 byte length. A slot writes WIRE, optionally WIRE:FIELD, and a trailing ? lets a request omit it, so --query 'coupon?' fills an Option<str> field. A path slot names a {capture} without braces and needs no contract argument.\n\n--body-only generates a public struct implementing bloodline.Representation, a shared shape and a decoder that takes a raw JSON body as [u8]. It excludes --path, --query and --header slots. Check the request size and JSON media type before calling the decoder.\n"
 
 priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
     let ns: Option<str> = .None
@@ -395,10 +426,16 @@ priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
     let paths: Vec<str> = []
     let queries: Vec<str> = []
     let headers: Vec<str> = []
+    let body_only = false
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
         if arg == "--help" || arg == "-h" { return HELP.clone() }
+        if arg == "--body-only" {
+            body_only = true
+            i += 1
+            continue
+        }
         let split = arg.find("=") ?? arg.len()
         let flag = arg[0..split]
         if flag != "--namespace" && flag != "--name" && flag != "--field" && flag != "--path" && flag != "--query" && flag != "--header" {
@@ -429,7 +466,7 @@ priv fn command(args: Vec<str>) -> str fails { DeclarationError } {
         reject("the following arguments are required: --name")?
         return ""
     }
-    build_model(namespace_name, model_name, fields, paths, queries, headers)?
+    generate(namespace_name, model_name, fields, paths, queries, headers, body_only)?
 }
 
 pub fn main() -> u8 {

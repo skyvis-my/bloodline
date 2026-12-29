@@ -6,7 +6,22 @@ Run `sh examples/commerce/run.sh blood test` from the repository root for the li
 
 The external Borm repository owns `features/run-transactions/postgres`. The [example runner](../run.sh) fetches the transaction, select and mutation packages pinned in [package.lock](../package.lock). Admin uses the [standalone Critical runtime](../../../extensions/critical/README.md) to reserve receipts within its transactions, evaluate command policy, select retries and reconcile outcomes. Borm owns the PostgreSQL transaction, lock ordering, database timeouts, guarded mutations and rollback. The separate HTTP receipts extension supports delivery workflows such as webhooks.
 
-Admin reserves a receipt before dispatching a write. Handlers use that same connection and leave the commit to `finish_with_budget`. Use `tenant_delete` for a known row count and `tenant_clear_links` when a parent may have zero or more links. For dependent PostgreSQL stages, `tenant_plan` binds the tenant as `$1`. Each stage still needs an explicit tenant predicate or a join to a scoped row.
+Admin prepares the command once. `critical.run` reserves its receipt and owns the transaction through commit or rollback. The adapter uses the same connection for the domain write and evidence. Use `tenant_delete` for a known row count and `tenant_clear_links` when a parent may have zero or more links. For dependent PostgreSQL stages, `tenant_plan` binds the tenant as `$1`. Each stage still needs an explicit tenant predicate or a join to a scoped row.
+
+### Declaring a policy
+
+Choose the audience and permitted input explicitly in [the operation table](../admin/operations.blood).
+Use `get` for a read with empty input or a query. The `post` and `delete`
+constructors require a key policy. Use `.Required` for a retriable write
+and `.Optional` only when an unkeyed attempt is acceptable. Keep unusual
+combinations such as a GET probe explicit with `endpoint`.
+A probe always needs a key. A read or refresh has no key argument.
+The runtime retains `critical.policy` for existing callers.
+
+These declarations describe what the server must check. The server still
+authenticates the caller and checks permissions on every attempt, including
+replays. The [route tests](../admin/route_contract_tests.blood) independently
+check the audience against the route and its explicit exceptions.
 
 ### Executing a statement
 
@@ -26,7 +41,7 @@ The [boundary check](../checks/boundary.blood) detects direct driver calls in Ad
 | 4. Ordered locks | `lock_plan and hold` | Use the same resource names across competing commands. Take gates inside the transaction, before row locks. |
 | 5. Original response | [retain and stored](../../../extensions/critical/runtime/responses/response.blood) | [Cart creation and native capture and refund](../admin/receipts.blood) support a 24-hour window with explicit representation requests. Reauthorize each replay. |
 | 6. Reconciliation | [reconcile](../../../extensions/critical/runtime/commands/reconcile.blood) | GET checks identity and version. POST to `/store/commands/status` also checks the submitted payload. |
-| 7. Retry | [Attempt.backoff](../../../extensions/critical/runtime/commands/retry.blood) | Retry confirmed serialization or deadlock aborts after rollback. Reconcile uncertain commits. [Fixtures](../storefront/sql/admin_seed.sql) exercise retry and exhaustion. |
+| 7. Retry | [Attempt.after_abort](../../../extensions/critical/runtime/commands/retry.blood) | Retry confirmed serialization or deadlock aborts after rollback. Reconcile uncertain commits. [Fixtures](../storefront/sql/admin_seed.sql) exercise retry and exhaustion. |
 | 8. Time budget | [remaining](../admin/receipts.blood) and [Execution](../../../extensions/critical/runtime/commands/deadline.blood) | Admin charges authentication and connection acquisition against five seconds. PostgreSQL transaction timeouts depend on server support. |
 | 9. State transitions | [Machine](../admin/states.blood) | [Aftersales](../admin/operations/aftersales.blood) resolves allowed edges and expected state. |
 | 10. Invariants | `apply` | [Refunds](../admin/returns/refunds.blood) enforce the available balance. Partial or oversized writes roll back. |
@@ -107,4 +122,37 @@ Use [tenant_keys](../../../extensions/critical/runtime/commands/operations.blood
 
 [critical.call_result](../../../extensions/critical/runtime/commands/calls.blood) binds the authenticated tenant first and supplies consecutive placeholders for the other arguments. Pass fixed schema and function names from application code. The function must enforce its tenant argument. A rejected plan returns `.None`, database errors propagate and the caller decides how to handle empty rows or business status values. See [index jobs](../admin/jobs/indexjobs.blood).
 
-Use an explicit tenant plan when a call needs casts or SQL expressions. For a bound statement returning a required first cell, [admin.db.query_row](../admin/db.blood) preserves the distinction between a missing row and an unreadable cell.
+For casts and empty-value handling, use [critical.tenant_procedure](../../../extensions/critical/runtime/commands/procedures.blood). Each argument carries its value and determines the SQL expression for its slot. For example, `[.Text(id.clone()), .Jsonb(body.clone()), .Boolean(creating)]` follows the tenant with `$2, $3::jsonb, $4::boolean`. Use `.JsonbOrEmptyObject` when empty input means `{}` and `.NullIfEmpty` when it means SQL null.
+
+For a bound statement returning a required first cell, [admin.db.query_row](../admin/db.blood) preserves the distinction between a missing row and an unreadable cell.
+
+## Transaction ownership and recovery
+
+[Dispatch](../admin/server.blood) passes the verified request through
+[admission](../admin/admission.blood) before preparing a command. Admission
+checks the matched operation, access, input and resource in that order.
+Only an `Admitted` value can enter `prepare`. Dispatch then calls
+`plan.run(pool, started, apply, replay, confirm)`. The
+[plan](../admin/receipts.blood) supplies both the intent and the replay policy
+to [critical.run](../../../extensions/critical/runtime/commands/run.blood).
+Critical acquires the lease, reserves the receipt, owns the linear transaction
+and finishes or rolls it back. Each attempt enters the application scope before
+domain work or replay disclosure. Each callback has its own result type. Only an
+applied command can commit. An authenticated replay may return a fresh view,
+a stored response or a decision alone.
+
+Every checkout attempt must obtain a [scoped capability](../admin/authority.blood)
+before placement or replay refresh. Its command method derives the identity
+and version without database access. The [adapter](../admin/engine.blood)
+consumes [checkout evidence](../admin/cart/checkout_evidence.blood) once
+to record the receipt evidence before returning success. Native SQL records
+[order progress](../native/workflow/README.md)
+in the same transaction as each local effect. The database adapter can still
+access the connection. Keep transaction control inside Critical.
+
+Only retry a confirmed abort within both time budgets. A lost commit response
+requires a status check with the original identity and key. Never compensate
+an external effect based on a timeout. Follow the [review procedure](../native/payments/reconciliation/README.md)
+when the provider outcome remains uncertain. Run
+`MARKET_LEDGER=true sh examples/commerce/run.sh verify` to include the
+[settlement journal](../native/ledger/README.md) and its rollback checks.

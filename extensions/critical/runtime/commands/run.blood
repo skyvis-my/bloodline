@@ -1,0 +1,177 @@
+namespace critical
+
+// Only a representation has a retention window, expressed in seconds.
+@derive(Copy)
+pub enum Replay { DecisionOnly, Representation(u64) }
+
+@derive(Copy)
+pub struct RunOptions {
+    priv mode: Mode
+    priv started: u64
+    priv total_ms: u64
+    priv replay: Replay
+}
+
+pub fn run_options(mode: Mode, started: u64, total_ms: u64, replay: Replay) -> RunOptions {
+    RunOptions { mode, started, total_ms, replay }
+}
+
+priv fn Replay.permits(replay: Replay, mode: Mode, key: str) -> bool {
+    match replay {
+        .DecisionOnly => true,
+        .Representation(seconds) => mode == .Write && key_valid(key) && seconds > 0 && seconds <= REPLY_WINDOW,
+    }
+}
+
+test "representation replay requires a keyed write and a bounded window" {
+    let replay = Replay.Representation(REPLY_WINDOW)
+    assert replay.permits(.Write, "order-1")
+    assert !replay.permits(.Read, "order-1")
+    assert !replay.permits(.Write, "")
+    assert !replay.permits(.Write, "bad key")
+    assert !Replay.Representation(0).permits(.Write, "order-1")
+    assert !Replay.Representation(REPLY_WINDOW + 1).permits(.Write, "order-1")
+    assert Replay.DecisionOnly.permits(.Read, "")
+}
+
+// Each callback can return only the responses legal for its decision.
+pub enum Applied<E> {
+    Reject(E),
+    Database(pg.Error),
+    Complete { status: u16, body: str },
+}
+
+pub enum Replayed<E> { Reject(E), Database(pg.Error), Refreshed(str), Continue }
+pub enum Confirmed<E> { Reject(E), Database(pg.Error), Continue }
+
+pub enum Outcome<E> {
+    Rejected(E),
+    Completed { status: u16, body: str },
+    Refreshed(str),
+    Stored(Response),
+    Receipt(Decision),
+    Failed(Fault),
+}
+
+// A lost commit acknowledgement is a terminal result, outside the retry path.
+priv fn committed<E>(result: Decision, status: u16, move body: str) -> Outcome<E> {
+    match result {
+        .Applied => .Completed { status, body: move body },
+        .Unknown => .Failed(.Unknown),
+        _ => .Failed(.Unavailable),
+    }
+}
+
+test "only a confirmed commit releases the application response" {
+    assert committed<str>(.Unknown, 202, "accepted") is .Failed(.Unknown)
+    assert committed<str>(.Unavailable, 202, "accepted") is .Failed(.Unavailable)
+    match committed<str>(.Applied, 202, "accepted") {
+        .Completed { status, body } => { assert status == 202 && body == "accepted" },
+        _ => { assert false },
+    }
+}
+
+priv fn resolve_applied<E>(move tx: Transaction, mut db: pg.Conn, cmd: Intent, options: RunOptions,
+    move action: Applied<E>) -> Outcome<E>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    match move action {
+        .Reject(reply) => {
+            abort_transaction(move tx, mut db)
+            .Rejected(move reply)
+        },
+        .Database(error) => {
+            abort_transaction(move tx, mut db)
+            fail move error
+        },
+        .Complete { status, body } => {
+            if !response_approved(status) {
+                abort_transaction(move tx, mut db)
+                return .Failed(.Internal)
+            }
+            let saved: Option<Response> = .None
+            let window = 0u64
+            if options.replay is .Representation(seconds) {
+                window = seconds
+                saved = .Some(Response { status, body: body.clone(), resource: cmd.resource.clone() })
+            }
+            let outcome = finish_transaction(move tx, mut db, saved, window)?
+            committed<E>(outcome, status, move body)
+        },
+    }
+}
+
+@inline
+priv fn run_once<E>(mut db: pg.Conn, cmd: Intent, options: RunOptions,
+    apply: (mut pg.Conn) -> Applied<E>,
+    replay: (mut pg.Conn) -> Replayed<E>,
+    confirm: (mut pg.Conn) -> Confirmed<E>) -> Outcome<E>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, InputError } {
+    let tx = open_transaction(mut db, cmd, options.mode, options.started, options.total_ms)?
+    let result = tx.decision()
+    if result == .Applied {
+        let action = apply(mut db)
+        return resolve_applied<E>(move tx, mut db, cmd, options, move action)?
+    }
+    defer abort_transaction(move tx, mut db)
+    if result == .Unavailable { return .Failed(.Unavailable) }
+    if (result == .Replayed || result == .Confirmed) && cmd.key.is_empty() { return .Failed(.Internal) }
+    if result == .Replayed {
+        match replay(mut db) {
+            .Database(error) => fail move error,
+            .Reject(reply) => return .Rejected(move reply),
+            .Refreshed(body) => return .Refreshed(move body),
+            .Continue => {},
+        }
+        if options.replay is .Representation(_) {
+            let found = stored(mut db, cmd)?
+            if disclose(cmd, found) is .Serve(reply) { return .Stored(reply) }
+        }
+    } else if result == .Confirmed {
+        match confirm(mut db) {
+            .Database(error) => fail move error,
+            .Reject(reply) => return .Rejected(move reply),
+            .Continue => {},
+        }
+    }
+    .Receipt(result)
+}
+
+// For writes guarded by a single-use domain grant, such as a file upload.
+// Reject keyed commands instead of silently discarding their replay policy.
+@inline
+pub fn run_unkeyed_write<E>(pool: sql.pg.Pool, cmd: Intent, started: u64, total_ms: u64,
+    apply: (mut pg.Conn) -> Applied<E>) -> Outcome<E>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !cmd.key.is_empty() { return .Failed(.Invalid) }
+    run<E>(pool,cmd,run_options(.Write,started,total_ms,.DecisionOnly),apply,
+        |mut db| { .Continue }, |mut db| { .Continue })
+}
+
+// Each callback must enter application scope on every attempt, including
+// before authorizing stored receipt lookup with Continue.
+@inline
+pub fn run<E>(pool: sql.pg.Pool, cmd: Intent, options: RunOptions,
+    apply: (mut pg.Conn) -> Applied<E>,
+    replay: (mut pg.Conn) -> Replayed<E>,
+    confirm: (mut pg.Conn) -> Confirmed<E>) -> Outcome<E>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !options.replay.permits(options.mode, cmd.key) { return .Failed(.Invalid) }
+    if remaining_budget(options.started, std.sys.Clock.now(), options.total_ms).is_none() {
+        return .Failed(.Unavailable)
+    }
+    let lease = pool.acquire() ?? return .Failed(.Unavailable)
+    defer pool.release(move lease)
+    let attempt = Attempt.start(Budget.standard(), options.started)
+    loop {
+        return run_once<E>(mut lease.conn, cmd, options, apply, replay, confirm) catch {
+            InputError.InvalidIntent => return .Failed(.Invalid),
+            pg.Error.Server(server) => {
+                let next = attempt.after_abort(mut lease.conn, pg.Error.Server(server), options.total_ms * NS_PER_MS)
+                if next is .Again(_) { continue }
+                if next is .Stop(.Limited) { return .Failed(.Limited) }
+                return .Failed(.Unavailable)
+            },
+            _ => return .Failed(.Unavailable),
+        }
+    }
+}

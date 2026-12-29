@@ -21,17 +21,27 @@ pub fn cart_route(route: u32) -> bool {
     }
 }
 
-pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+// Parse the requested scope once. Database membership and revocation are checked
+// again inside each attempt, including replays.
+pub struct Selection {
+    pub route: u32
+    pub key: str
+    pub cart_id: str
+    pub storefront: bool
+    priv selected: Vec<str>
+    priv channel: str
+}
+
+pub fn prepare(req: http.Request) -> Selection fails { admin.db.Error } {
     let route = req.route_id
     let cart = cart_route(route)
     let catalog = route==admin.routes.DISCOVERY_FIND || route==admin.routes.PRODUCTS || route==admin.routes.PRODUCT ||
         route==admin.routes.DISCOVERY_VARIANTS || route==admin.routes.DISCOVERY_VARIANT
-    if !cart && !catalog && route!=admin.routes.CREATE { return }
-    let key = selector(req)?
+    let key = if admin.TRADE_ENGINE || cart || catalog || route == admin.routes.CREATE { selector(req)? } else { "" }
+    let cart_id = if cart { req.param(0) ?? fail .Missing } else { "" }
     let selected: Vec<str> = []
     // Each endpoint validates its own filters. Only project the shared channel selector here.
-    if catalog && req.query().len>0 {
+    if !admin.TRADE_ENGINE && catalog && req.query().len>0 {
         let pairs = http.parse_query_pairs(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
         for pair in pairs {
             if channel_field(pair.0) {
@@ -40,6 +50,20 @@ pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
             }
         }
     }
+    let channel = ""
+    if !admin.TRADE_ENGINE && !key.is_empty() && (route==admin.routes.CREATE || route==admin.routes.CONTACT_UPDATE) && req.body_bytes().len>0 {
+        let data = std.json.Value.parse_bytes(req.body_bytes()) ?? fail .Invalid
+        if data.get_view("sales_channel_id") is .Some(field) {
+            channel = field.as_str() ?? fail .Invalid
+            if channel.is_empty() { fail .Invalid }
+        }
+    }
+    Selection { route, key, cart_id, storefront: req.pattern.starts_with("/store/"), selected, channel }
+}
+
+pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, selection: Selection)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let Selection { route, key, cart_id, selected, channel, .. } = selection
     if !key.is_empty() || !selected.is_empty() {
         let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
             stages:[
@@ -75,14 +99,6 @@ pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
         if status=="scope" { fail .ChannelScope }
     }
     if !key.is_empty() && (route==admin.routes.CREATE || route==admin.routes.CONTACT_UPDATE) {
-        let channel = ""
-        if req.body_bytes().len>0 {
-            let data = std.json.Value.parse_bytes(req.body_bytes()) ?? fail .Invalid
-            if data.get_view("sales_channel_id") is .Some(field) {
-                channel = field.as_str() ?? fail .Invalid
-                if channel.is_empty() { fail .Invalid }
-            }
-        }
         if !channel.is_empty() || route==admin.routes.CREATE {
             let match_channel = bf_select.Fragment.from_sql(
                 "channel_id=coalesce(nullif(?,''),market.default_cart_channel(?))",
@@ -93,8 +109,8 @@ pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
             if valid.rows.is_empty() { fail .CartScope }
         }
     }
-    if cart {
-        let id = req.param(0) ?? fail .Missing
+    if cart_route(route) {
+        let id = cart_id
         let selected_key = bf_select.Fragment.from_sql("coalesce(c.store_key,'')=?",
             [.Text(key.clone())]) ?? fail .Invalid
         let channel = critical.tenant_join("c", "e",

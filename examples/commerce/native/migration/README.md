@@ -15,7 +15,7 @@ pg_dump --format=custom --file="$BACKUP_DIR/legacy.backup" "$LEGACY_DSN"
 pg_dump --schema=market --no-owner --no-acl --file="$BACKUP_DIR/market.sql" "$LEGACY_DSN"
 
 psql -X "$TARGET_DSN" -1 -v ON_ERROR_STOP=1 -f prototype/medusa/schema.sql
-for ddl in native/sql/*.sql native/admin/*/*.sql native/grants.sql native/worker/*.sql native/payments/*.sql; do
+for ddl in native/sql/*.sql native/admin/*/*.sql native/grants.sql native/worker/*.sql native/payments/*.sql native/workflow/store.sql native/workflow/compensate.sql; do
     psql -X "$TARGET_DSN" -v ON_ERROR_STOP=1 -f "$ddl" || exit 1
 done
 psql -X "$TARGET_DSN" -1 -v ON_ERROR_STOP=1 -f "$BACKUP_DIR/market.sql"

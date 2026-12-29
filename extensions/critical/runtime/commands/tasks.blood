@@ -89,7 +89,39 @@ pub fn settle_task(mut db: pg.Conn, task: LeasedTask, outcome: Settlement, answe
     if accepted == "true" { .Applied } else { .Stale }
 }
 
-pub fn deliver_local(mut db: pg.Conn, subscriber: str, task: LeasedTask, effect: bf_pg_tx.Bound) -> Decision
+@derive(Copy, Eq, Show)
+pub enum LocalDelivery { Applied, Replayed, Conflict, Stale, Unknown, Internal }
+
+// A stale holder cannot settle. An uncertain commit needs a new lease and
+// another inbox check before the worker can acknowledge the effect.
+pub fn LocalDelivery.settlement(result: LocalDelivery) -> Option<Settlement> {
+    match result {
+        .Applied | .Replayed => .Some(.Done),
+        .Conflict => .Some(.Quarantine),
+        .Internal => .Some(.Retry),
+        .Stale | .Unknown => .None,
+    }
+}
+
+priv fn local_commit(commit: bf_pg_tx.Commit, replayed: bool) -> LocalDelivery {
+    match commit {
+        .Committed => if replayed { .Replayed } else { .Applied },
+        .Unknown => .Unknown,
+        .NotActive => .Internal,
+    }
+}
+
+test "a lost commit acknowledgement leaves both first delivery and replay unsettled" {
+    for replayed in [false, true] {
+        let result = local_commit(.Unknown, replayed)
+        assert result == .Unknown && result.settlement().is_none()
+    }
+    assert LocalDelivery.Stale.settlement().is_none()
+    assert LocalDelivery.Conflict.settlement() is .Some(.Quarantine)
+    assert local_commit(.NotActive, false).settlement() is .Some(.Retry)
+}
+
+pub fn deliver_local(mut db: pg.Conn, subscriber: str, task: LeasedTask, effect: bf_pg_tx.Bound) -> LocalDelivery
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
     if db.tx_status() != .Idle { return .Internal }
     if !bf_pg_tx.begin(mut db,false,2000,5000)? { return .Internal }
@@ -98,6 +130,9 @@ pub fn deliver_local(mut db: pg.Conn, subscriber: str, task: LeasedTask, effect:
     if decision == .Applied {
         let count = db.exec(effect.sql,effect.params,0,.None)?
         if count != 1 { bf_pg_tx.rollback(mut db); return .Internal }
-    } else if decision != .Replayed { bf_pg_tx.rollback(mut db); return decision }
-    match bf_pg_tx.commit(mut db) { .Committed => decision, .Unknown => .Unknown, .NotActive => .Internal }
+    } else if decision != .Replayed {
+        bf_pg_tx.rollback(mut db)
+        return match decision { .Stale => .Stale, .Conflict => .Conflict, _ => .Internal }
+    }
+    local_commit(bf_pg_tx.commit(mut db), decision == .Replayed)
 }

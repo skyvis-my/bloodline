@@ -36,6 +36,7 @@ priv enum Action<C> {
     Lookup(fn(C, u64, mut http.Response) -> Result<(), Fault>),
     WriteCapture(u64, fn(C, u64, mut http.Response) -> Result<(), Fault>),
     Typed(std.Box<TypedInput>, fn(http.Request, C, TypedInput, Fields, CheckedBindings, [Option<u64>]) -> Result<http.Response, Fault>),
+    LoadInput(bool, fn(http.Request, C, Policy<C>, RoutePlan, bool) -> Result<http.Response, Fault>),
     Return(fn(http.Request, C) -> Result<http.Response, Fault>),
     // Internal renderers must run even when a static table claims the route.
     Page(fn(C, PageWindow, mut http.Response) -> Result<(), Fault>),
@@ -216,14 +217,18 @@ pub fn RouteInfo.metadata(row: RouteInfo) -> str {
     move line
 }
 
-pub fn App.inventory(app: App) -> str {
+pub fn App.inventory(app: App, detailed: bool = false) -> str {
     let app_checks = app.checks.len()
     let app_hooks = app.hooks.len()
     let text = ""
     for r in app.entries {
         let line = route_head(r.method, r.path, r.owner, r.verified, r.hooks)
-        if r.feature_checks + r.route_checks + r.route_hooks + app_checks + app_hooks > 0 {
+        if detailed || r.feature_checks + r.route_checks + r.route_hooks + app_checks + app_hooks > 0 {
             line.push(route_counts(app_checks, r.feature_checks, r.route_checks, r.route_hooks, app_hooks))
+        }
+        if detailed {
+            let operation = match r.operation { .Some(id) => "$id", .None => "none" }
+            line.push(" operation=$operation max_body=${r.max_body}")
         }
         text.push(line)
         text.push("\n")
@@ -336,21 +341,14 @@ priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mu
     let scopes = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes
     if at >= scopes.len() { return dispatch(m, req, ctx, mut execution) }
     let scope = scopes[at]
-    if !scope.verifies {
-        for rule in scope.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
-        for check in scope.checks {
-            if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
-        }
-        return walk(m, req, ctx, at + 1u64, mut execution)
-    }
+    if !scope.verifies { return entered(m, req, ctx, scope, at, mut execution) }
     let verify = scope.guard
     let verified = verify(req).clone()
     let fresh = verified?
-    entered(m, req, fresh, at, mut execution)
+    entered(m, req, fresh, scope, at, mut execution)
 }
 
-priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
-    let scope = m.feature.routes[req.route_id.to_u64() - m.start].policy.scopes[at]
+priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, scope: Scope<C>, at: u64, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
     for rule in scope.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
     for check in scope.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
@@ -361,6 +359,28 @@ priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64,
 priv fn dispatch<C>(m: Mounted<C>, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
     let index = req.route_id.to_u64() - m.start
     dispatch_table<C, Dynamic>(m.feature.routes[index], index, req, ctx, mut execution)
+}
+
+priv fn validate_request<C>(policy: Policy<C>, plan: RoutePlan, req: http.Request,
+    mut bindings: CheckedBindings, mut typed_query: TypedQuery, mut validated: Option<u64>) -> Result<Option<http.Response>, Fault> {
+    let checked = check_arguments(policy.contract, req, plan.slots, plan.capture, mut bindings, mut typed_query)
+    if policy.detailed_validation && policy.contract.input is .Some(shape) {
+        // Body issues take precedence over argument failures only for JSON.
+        let media = require_json(req)
+        if media.is_ok() {
+            let issues = collect_issues(shape, req.body_bytes(), true)
+            if !issues.is_ok() { return .Ok(.Some(issues.json())) }
+        }
+        validated = checked?
+        media?
+    } else {
+        validated = checked?
+        if policy.contract.input is .Some(shape) {
+            require_json(req)?
+            shape.validate_bytes(req.body_bytes())?
+        }
+    }
+    .Ok(.None)
 }
 
 priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
@@ -380,24 +400,9 @@ priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: 
     // Only Feature.crud constructs Page. A complete plain window satisfies
     // both generated arguments. Preserve contract error order on fallback.
     let page: Option<PageWindow> = if route.action is .Page(_) { plain_page(req.query(), DEFAULT_PAGE, MAX_PAGE) } else { .None }
-    if route.plan.input && page.is_none() {
-        let checked = check_arguments(route.policy.contract, req, route.plan.slots, route.plan.capture, mut bindings, mut typed_query)
-        if route.policy.detailed_validation && route.policy.contract.input is .Some(shape) {
-            // Body issues take precedence over argument failures only for JSON.
-            let media = require_json(req)
-            if media.is_ok() {
-                let issues = collect_issues(shape, req.body_bytes(), true)
-                if !issues.is_ok() { return .Ok(issues.json()) }
-            }
-            validated = checked?
-            media?
-        } else {
-            validated = checked?
-            if route.policy.contract.input is .Some(shape) {
-                require_json(req)?
-                shape.validate_bytes(req.body_bytes())?
-            }
-        }
+    if route.plan.input && page.is_none() && !(route.action is .LoadInput) {
+        let rejection = validate_request(route.policy, route.plan, req, mut bindings, mut typed_query, mut validated)?
+        if move rejection is .Some(reply) { return .Ok(move reply) }
     }
     match route.action {
         .Commands => run_command(route.policy, req, ctx, mut execution.selected),
@@ -437,6 +442,7 @@ priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: 
             let positions = route.plan.slots[start..route.plan.slots.len()]
             handler(req, ctx, binding, fields, bindings, positions).clone()
         },
+        .LoadInput(covered, handler) => handler(req, ctx, route.policy, route.plan, covered).clone(),
         .Return(handler) => handler(req, ctx).clone(),
         .Page(handler) => {
             let window = match page {

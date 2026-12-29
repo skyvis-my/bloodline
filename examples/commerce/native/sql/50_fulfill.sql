@@ -24,7 +24,7 @@ BEGIN
     LOOP
         new_refunds := 0;
         FOR payment IN
-            SELECT p.id, p.provider_id, captured.amount AS captured,
+            SELECT p.id, p.provider_id, p.payment_session_id, captured.amount AS captured,
                    refunded.amount AS refunded, refunded.pending
             FROM public.payment p
             CROSS JOIN LATERAL (
@@ -41,7 +41,15 @@ BEGIN
               AND p.currency_code = collection.currency_code AND p.canceled_at IS NULL
             ORDER BY p.id FOR UPDATE OF p
         LOOP
-            IF payment.provider_id <> 'pp_system_default' OR payment.pending
+            -- A worker may close a fully refunded external session. Never
+            -- synthesize a local refund for an external charge.
+            IF (payment.provider_id <> 'pp_system_default' AND NOT (
+                   payment.provider_id = 'pp_external' AND payment.captured > 0
+                   AND payment.refunded = payment.captured AND EXISTS (
+                       SELECT FROM public.payment_session s WHERE s.id = payment.payment_session_id
+                         AND s.payment_collection_id = collection.id AND s.deleted_at IS NULL
+                         AND s.provider_id = 'pp_external' AND s.status = 'canceled'
+                   ))) OR payment.pending
                OR payment.refunded > payment.captured THEN
                 PERFORM shop.reject(409);
             END IF;
@@ -175,8 +183,11 @@ BEGIN
 
     IF next_status = 'cancelled' THEN
         PERFORM shop.cancel_payments(placed, who);
+        PERFORM shop.place_order_record(t, rid, 'cancellation', 'confirmed', rid);
     ELSE
         PERFORM shop.ship(rid, next_status);
+        PERFORM shop.place_order_record(t, rid, 'fulfillment',
+            CASE next_status WHEN 'shipped' THEN 'created' ELSE 'confirmed' END, 'ful_' || rid);
     END IF;
     PERFORM shop.event(t, who, rid, 'order.' || next_status);
     RETURN shop.order_get(t, who, rid, '{"admin":true}');

@@ -106,6 +106,7 @@ BEGIN
     IF (placed.metadata->>'status' IN ('placed', 'shipped')) IS NOT TRUE THEN
         PERFORM shop.reject(409);
     END IF;
+    PERFORM shop.place_order_require_dispatch(t, oid);
 
     SELECT l.* INTO location FROM public.stock_location l
     WHERE l.deleted_at IS NULL AND (
@@ -327,6 +328,9 @@ BEGIN
           AND i.item_id = used.line_item_id AND i.deleted_at IS NULL;
     END IF;
 
+    IF action = 'ship' AND first_shipment THEN
+        PERFORM shop.place_order_record(t, oid, 'fulfillment', 'created', dispatch_id);
+    END IF;
     IF action = 'ship' AND placed.metadata->>'status' = 'placed' THEN
         UPDATE public."order" o SET status = 'pending', updated_at = now(),
             metadata = placed.metadata || '{"status":"shipped"}'::jsonb
@@ -344,6 +348,7 @@ BEGIN
         UPDATE public."order" o SET status = 'completed', updated_at = now(),
             metadata = placed.metadata || '{"status":"delivered"}'::jsonb
         WHERE o.id = oid;
+        PERFORM shop.place_order_record(t, oid, 'fulfillment', 'confirmed', dispatch_id);
         PERFORM shop.event(t, who, oid, 'order.delivered');
     END IF;
     RETURN jsonb_build_object('fulfillment', shop.fulfilladmin_document(dispatch, oid));

@@ -54,10 +54,19 @@ BEGIN
 END;
 $$;
 
+-- The optional settlement journal replaces this hook in the private schema.
+CREATE FUNCTION shop.record_settlement(transaction_id text) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    RETURN;
+END $$;
+
 CREATE FUNCTION shop.settle(order_id text, kind text, reference_id text, amount numeric)
 RETURNS void LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     signed_amount numeric;
+    tenant text;
+    transaction_id text := 'ordtrx_' || kind || '_' || reference_id;
 BEGIN
     IF kind IS NULL OR kind NOT IN ('capture', 'refund')
        OR amount IS NULL OR amount <= 0 OR amount >= 'Infinity'::numeric
@@ -69,7 +78,7 @@ BEGIN
     INSERT INTO public.order_transaction (
         id, order_id, version, amount, raw_amount, currency_code, reference, reference_id
     )
-    SELECT 'ordtrx_' || kind || '_' || settle.reference_id, placed.id, placed.version,
+    SELECT transaction_id, placed.id, placed.version,
            signed_amount, shop.raw(signed_amount), placed.currency_code, kind, settle.reference_id
     FROM public."order" AS placed
     WHERE placed.id = settle.order_id AND placed.deleted_at IS NULL;
@@ -78,6 +87,10 @@ BEGIN
         PERFORM shop.reject(404);
     END IF;
 
+    PERFORM shop.record_settlement(transaction_id);
     PERFORM shop.refresh_order_summary(settle.order_id);
+    SELECT o.metadata->>'tenant' INTO STRICT tenant FROM public."order" o WHERE o.id = settle.order_id;
+    PERFORM shop.place_order_record(tenant, settle.order_id, kind, 'confirmed', settle.reference_id);
+    PERFORM shop.place_order_record(tenant, settle.order_id, 'settlement', 'confirmed', transaction_id);
 END;
 $$;

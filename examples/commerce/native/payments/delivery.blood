@@ -1,46 +1,54 @@
 namespace storefront.payment_provider
 
 @derive(Copy, Eq)
-priv enum PaymentOperation { Authorize, Capture, Refund }
+priv enum PaymentOperation { Authorize, VoidHold, Capture, Refund }
 
-priv enum PaymentOutcome {
-    Confirmed { status: u16, reference: Option<str> },
+priv enum AuthorizationOutcome {
+    Confirmed { reference: str },
     Declined,
     Retry { status: u16 },
 }
 
-priv fn generic_outcome(status: u16) -> PaymentOutcome {
+priv enum SettlementOutcome {
+    Confirmed,
+    NoContent,
+    Declined,
+    Retry { status: u16 },
+}
+
+priv fn generic_outcome(status: u16) -> SettlementOutcome {
     match status {
-        200 | 204 => .Confirmed { status, reference:.None },
+        200 => .Confirmed,
+        204 => .NoContent,
         422 => .Declined,
         _ => .Retry { status },
     }
 }
 
-// Only this boundary encodes a domain outcome for the existing SQL settlement API.
-priv fn settlement(operation: PaymentOperation, result: PaymentOutcome) -> (u16, pg.Param)
-    fails { critical.InputError } {
+// SQL treats these three statuses as terminal, even when a provider asks for a retry.
+priv fn retry_code(status: u16) -> u16 fails { critical.InputError } {
+    if status == 200 || status == 204 || status == 422 { fail .InvalidIntent }
+    if status < 100 || status > 599 { return 0 }
+    status
+}
+
+priv fn authorization(result: AuthorizationOutcome) -> (u16, pg.Param) fails { critical.InputError } {
     match result {
-        .Confirmed { status, reference } => {
-            if status != 200 && status != 204 { fail .InvalidIntent }
-            match operation {
-                .Authorize => {
-                    let id = reference ?? fail .InvalidIntent
-                    if !stripe_id(id,"pi_") { fail .InvalidIntent }
-                    (status, pg.Param.text(id))
-                },
-                .Capture | .Refund => {
-                    if reference.is_some() { fail .InvalidIntent }
-                    (status, pg.Param.null())
-                },
-            }
+        .Confirmed { reference } => {
+            if !stripe_id(reference,"pi_") { fail .InvalidIntent }
+            (200u16, pg.Param.text(reference))
         },
         .Declined => (422u16, pg.Param.null()),
-        .Retry { status } => {
-            if status == 200 || status == 204 || status == 422 { fail .InvalidIntent }
-            let code = if status < 100 || status > 599 { 0u16 } else { status }
-            (code, pg.Param.null())
-        },
+        .Retry { status } => (retry_code(status)?, pg.Param.null()),
+    }
+}
+
+priv fn settlement(result: SettlementOutcome) -> u16 fails { critical.InputError } {
+    match result {
+        .Confirmed => 200u16,
+        .NoContent => 204u16,
+        .Declined => 422u16,
+        .Retry { status } => retry_code(status)?,
     }
 }
 
@@ -65,15 +73,19 @@ pub fn dispatch_next(mut db: pg.Conn, config: storefront.provider.Config) -> boo
     }
     let claimed = admin.db.query(mut db, take)?
     let job = decode_job(claimed.rows)? ?? return false
-    let outcome = match job.operation {
-        .Authorize => stripe_authorize(config, job.id, job.payload, job.collection, job.may_write),
+    let (status, reference) = match job.operation {
+        .Authorize => authorization(stripe_authorize(config, job.id, job.payload, job.collection, job.may_write))?,
+        .VoidHold => {
+            if config.kind != "stripe" { fail .InvalidIntent }
+            (settlement(stripe(config, job))?, pg.Param.null())
+        },
         .Capture | .Refund => {
-            if config.kind == "stripe" { stripe(config, job) }
+            let outcome = if config.kind == "stripe" { stripe(config, job) }
             else { generic_outcome(storefront.provider.post(url: config.url.clone(), token: config.token.clone(),
                 key: job.id.clone(), body: job.document.clone())) }
+            (settlement(outcome)?, pg.Param.null())
         },
     }
-    let (status, reference) = settlement(job.operation, outcome)?
     let finish = bf_pg_tx.Bound {
         sql: "SELECT provider_payment.finish($1,$2::uuid,$3::integer,$4)",
         params: [pg.Param.text(job.id), pg.Param.text(job.lease), pg.Param.text("${status}"), move reference]
@@ -98,6 +110,7 @@ priv fn decode_job(rows: Vec<Vec<Option<Vec<u8>>>>) -> Option<PaymentJob> fails 
     if text_value(payload,"operation") != name { fail .InvalidIntent }
     let operation: PaymentOperation = match name {
         "authorize" => .Authorize,
+        "void" => .VoidHold,
         "capture" => .Capture,
         "refund" => .Refund,
         _ => fail .InvalidIntent,
@@ -137,8 +150,8 @@ priv fn claimed_row(operation: str, may_write: str) -> Vec<Option<Vec<u8>>> {
 }
 
 test "payment claims decode their operation, lease, and retry flags" {
-    let operations: Vec<PaymentOperation> = [.Authorize, .Capture, .Refund]
-    let names = ["authorize", "capture", "refund"]
+    let operations: Vec<PaymentOperation> = [.Authorize, .VoidHold, .Capture, .Refund]
+    let names = ["authorize", "void", "capture", "refund"]
     for index in 0..names.len() {
         match decode_job([claimed_row(names[index], "false")])? {
             .Some(job) => {
@@ -176,25 +189,36 @@ test "payment claim refuses a missing or conflicting payload operation before de
     }
 }
 
+test "authorization requires a valid Stripe intent and preserves non-success statuses" {
+    let (confirmed, reference) = authorization(.Confirmed { reference:"pi_Intent" })?
+    assert confirmed == 200
+    assert reference.bytes == .Some(std.bytes.of_str("pi_Intent"))
+    for id in ["", "ch_Intent", "pi_Intent_secret_value"] {
+        assert (try authorization(.Confirmed { reference:id.clone() })).is_err()
+    }
+    let (declined, declined_reference) = authorization(.Declined)?
+    assert declined == 422 && declined_reference.bytes.is_none()
+    let (pending, pending_reference) = authorization(.Retry { status:202 })?
+    assert pending == 202 && pending_reference.bytes.is_none()
+}
+
 test "generic settlement preserves provider statuses and rejects contradictory outcomes" {
     for status in [0u16, 200u16, 202u16, 204u16, 422u16, 503u16] {
-        let (stored, _) = settlement(.Refund, generic_outcome(status))?
-        assert stored == status
+        assert settlement(generic_outcome(status))? == status
     }
-    assert (try settlement(.Authorize, generic_outcome(200))).is_err()
-    assert (try settlement(.Capture, .Confirmed { status:200, reference:.Some("pi_123") })).is_err()
+    assert generic_outcome(200) is .Confirmed
+    assert generic_outcome(204) is .NoContent
     for status in [200u16, 204u16, 422u16] {
-        assert (try settlement(.Refund, .Retry { status })).is_err()
+        assert (try settlement(.Retry { status })).is_err()
+        assert (try authorization(.Retry { status })).is_err()
     }
 }
 
 test "settlement treats an out-of-range retry status as an ambiguous failure" {
     for status in [99u16, 600u16, 999u16] {
-        let (stored, _) = settlement(.Refund, .Retry { status })?
-        assert stored == 0
+        assert settlement(.Retry { status })? == 0
     }
     for status in [100u16, 599u16] {
-        let (stored, _) = settlement(.Refund, .Retry { status })?
-        assert stored == status
+        assert settlement(.Retry { status })? == status
     }
 }

@@ -78,15 +78,47 @@ pub fn Attempt.start(b: Budget, now: u64) -> Attempt {
     Attempt { budget: b, opened: now, taken: 0 }
 }
 
+priv fn retry_plan_at(a: Attempt, now: u64, cause: bf_pg_tx.RetryFault, ended: bf_pg_tx.Ended, draw: u64, command_ns: u64 = MAX_WINDOW_NS) -> Step {
+    let spent = if now < a.opened { a.budget.window_ns } else { now - a.opened }
+    let next = retry_plan(a.budget,a.taken,spent,cause,ended,draw)
+    if next is .Again(wait) && std.u64.saturating_add(spent,wait) >= command_ns {
+        return .Stop(.Unavailable)
+    }
+    next
+}
+
+priv fn retry_after_wait(mut a: Attempt, before: u64, now: u64, wait: u64) -> Step {
+    if now < before || now < a.opened || now - a.opened >= a.budget.window_ns {
+        return .Stop(.Limited)
+    }
+    a.taken += 1
+    .Again(wait)
+}
+
 pub fn Attempt.backoff(mut a: Attempt, mut db: pg.Conn, cause: bf_pg_tx.RetryFault) -> Step
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let ended = bf_pg_tx.rewind(mut db)
+    a.wait_for_retry(cause, bf_pg_tx.rewind(mut db))
+}
+
+// open_transaction, abort_transaction and finish_transaction unwind before
+// propagating server errors. Only retry on the same, now idle connection.
+// A commit with an unknown outcome returns a Decision, never a server error.
+pub fn Attempt.after_abort(mut a: Attempt, mut db: pg.Conn, err: pg.Error, command_ns: u64 = MAX_WINDOW_NS) -> Step
+    needs { std.sys.Clock, std.sys.Random } {
+    let cause = bf_pg_tx.fault(err)
+    if !cause.retryable() { return .Foreign }
+    if db.tx_status() != .Idle { return .Stop(.Unavailable) }
+    a.wait_for_retry(cause, .RolledBack, command_ns)
+}
+
+priv fn Attempt.wait_for_retry(mut a: Attempt, cause: bf_pg_tx.RetryFault, ended: bf_pg_tx.Ended, command_ns: u64 = MAX_WINDOW_NS) -> Step
+    needs { std.sys.Clock, std.sys.Random } {
     let draw = entropy()
-    let spent = std.u64.saturating_sub(std.sys.Clock.now(),a.opened)
-    let next = retry_plan(a.budget,a.taken,spent,cause,ended,draw)
+    let before = std.sys.Clock.now()
+    let next = retry_plan_at(a,before,cause,ended,draw,command_ns)
     if next is .Again(wait) {
         std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
-        a.taken += 1
+        return retry_after_wait(mut a,before,std.sys.Clock.now(),wait)
     }
     next
 }
@@ -121,6 +153,39 @@ test "the window budget refuses a wait it cannot fit" {
     assert retry_plan(tight,0,7_000_000,.Deadlock,.RolledBack,0) is .Stop(.Limited)
     assert retry_plan(tight,0,10_000_000,.Deadlock,.RolledBack,0) is .Stop(.Limited)
     assert retry_plan(tight,0,9_999_999_999_999,.Deadlock,.RolledBack,0) is .Stop(.Limited)
+}
+
+test "a retry must fit both the command deadline and the contention window" {
+    let a = Attempt.start(Budget.standard(),1_000_000)
+    let limit = 100 * NS_PER_MS
+    assert retry_plan_at(a,96_000_000,.Serialization,.RolledBack,0,limit) == .Again(4_000_000)
+    assert retry_plan_at(a,97_000_000,.Serialization,.RolledBack,0,limit) is .Stop(.Unavailable)
+    assert retry_plan_at(a,100_000_000,.Serialization,.RolledBack,0,limit) is .Stop(.Unavailable)
+    assert retry_plan_at(a,2_000_000_000,.Serialization,.RolledBack,0,5_000_000_000) is .Stop(.Limited)
+}
+
+test "a clock before the retry window never authorizes a wait" {
+    let a = Attempt.start(Budget.standard(),1_000)
+    assert retry_plan_at(a,1_000,.Deadlock,.RolledBack,0) is .Again(_)
+    assert retry_plan_at(a,999,.Deadlock,.RolledBack,0) is .Stop(.Limited)
+    assert retry_plan_at(a,999,.Serialization,.Unknown,0) is .Stop(.Unknown)
+}
+
+test "waking at or beyond the retry deadline refuses the next attempt" {
+    let b = Budget { attempts: 2, window_ns: 10, base_ns: 4, cap_ns: 4 }
+    let a = Attempt.start(b,100)
+    assert retry_plan_at(a,106,.Deadlock,.RolledBack,0) == .Again(2)
+    assert retry_after_wait(mut a,106,110,2) is .Stop(.Limited)
+    assert retry_after_wait(mut a,106,111,2) is .Stop(.Limited)
+    assert a.taken == 0
+    assert retry_after_wait(mut a,106,109,2) == .Again(2)
+    assert a.taken == 1
+}
+
+test "a backwards clock during sleep refuses a retry even inside the window" {
+    let a = Attempt.start(Budget.standard(),1_000)
+    assert retry_after_wait(mut a,2_000,1_999,4_000_000) is .Stop(.Limited)
+    assert a.taken == 0
 }
 
 test "an unhonourable budget stops rather than retrying" {

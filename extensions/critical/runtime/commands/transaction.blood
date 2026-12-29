@@ -1,0 +1,49 @@
+namespace critical
+
+// The caller leases one connection exclusively for this attempt. Keep the
+// reservation and its original deadline together until exactly one terminal call.
+pub linear struct Transaction {
+    priv intent: Intent
+    priv mode: Mode
+    priv started: u64
+    priv total_ms: u64
+    priv result: Decision
+    priv active: bool
+    priv backend: u32
+}
+
+pub fn Transaction.decision(tx: Transaction) -> Decision { tx.result }
+
+pub fn open_transaction(mut db: pg.Conn, cmd: Intent, mode: Mode, started: u64, total_ms: u64) -> Transaction
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, InputError } {
+    let remaining = remaining_budget(started, std.sys.Clock.now(), total_ms) ?? 0
+    let idle = db.tx_status() == .Idle
+    let result = begin_with_budget(mut db, cmd, mode, remaining)?
+    let active = idle && db.tx_status() == .InTx
+    if active && remaining_budget(started, std.sys.Clock.now(), total_ms).is_none() {
+        result = .Unavailable
+    }
+    Transaction { intent: cmd.clone(), mode, started, total_ms, result, active, backend: db.backend_pid() }
+}
+
+pub fn abort_transaction(move tx: Transaction, mut db: pg.Conn)
+    needs { std.sys.Net, std.sys.Poll } {
+    let Transaction { active, backend, .. } = move tx
+    if active && backend == db.backend_pid() { bf_pg_tx.rollback(mut db) }
+}
+
+pub fn finish_transaction(move tx: Transaction, mut db: pg.Conn, saved: Option<Response>, window: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    let Transaction { intent, mode, started, total_ms, result, active, backend } = move tx
+    if backend != db.backend_pid() { return .Internal }
+    if !active { return result }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    if result != .Applied || (saved.is_some() && mode != .Write) {
+        bf_pg_tx.rollback(mut db)
+        if result == .Applied { return .Internal }
+        return result
+    }
+    let outcome = finish_with_budget(mut db, intent, mode, started, total_ms, saved, window)?
+    if outcome != .Applied { bf_pg_tx.rollback(mut db) }
+    outcome
+}

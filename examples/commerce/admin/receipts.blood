@@ -1,14 +1,43 @@
 namespace admin.receipts
 
 pub struct Plan {
-    pub cmd: critical.Intent
-    pub mode: critical.Mode
-    pub replay_seconds: u64
+    priv cmd: critical.Intent
+    priv principal: admin.identity.Actor
+    priv selection: admin.scope.Selection
+    priv mode: critical.Mode
+    priv replay: critical.Replay
+    priv expand_checkout: Option<bool>
 }
 
-pub fn prepare(req: http.Request, actor: admin.identity.Actor, policy: critical.Policy) -> Plan fails { admin.db.Error } {
+pub fn Plan.mode(plan: Plan) -> critical.Mode { plan.mode }
+pub fn Plan.run_options(plan: Plan, started: u64) -> critical.RunOptions {
+    critical.run_options(plan.mode, started, TOTAL_MS, plan.replay)
+}
+
+// The receipt identity and the replay policy always come from the same plan.
+@inline
+pub fn Plan.run(plan: Plan, pool: sql.pg.Pool, started: u64,
+    apply: (mut pg.Conn) -> critical.Applied<http.Response>,
+    replay: (mut pg.Conn) -> critical.Replayed<http.Response>,
+    confirm: (mut pg.Conn) -> critical.Confirmed<http.Response>) -> critical.Outcome<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    critical.run<http.Response>(pool,plan.intent(),plan.run_options(started),apply,replay,confirm)
+}
+
+pub fn Plan.expand_checkout(plan: Plan) -> Option<bool> { plan.expand_checkout }
+pub fn Plan.intent(plan: Plan) -> view critical.Intent { plan.cmd }
+pub fn Plan.actor(plan: Plan) -> view admin.identity.Actor { plan.principal }
+pub fn Plan.scope(plan: Plan) -> view admin.scope.Selection { plan.selection }
+
+pub fn prepare(admitted: admin.admission.Admitted) -> Plan fails { admin.db.Error } {
+    let req = admitted.request()
+    let actor = admitted.actor()
+    let bound = admitted.binding()
+    let policy = bound.policy
+    let selection = admin.scope.prepare(req)?
     let route = req.route_id
     let checkout = route == admin.routes.COMPLETE || route == admin.routes.STATUS
+    if checkout && !admin.keys.cart(selection.cart_id) { fail .Missing }
     let mode = policy.mode
     let probe = mode == .Probe
     let key = ""
@@ -21,25 +50,17 @@ pub fn prepare(req: http.Request, actor: admin.identity.Actor, policy: critical.
     let expected = 0i64
     // A repeated If-Match is present but has no single value, so presence and the value stay two
     // reads. Each is taken at most once here and shared by the version check and the probe below.
-    let drafts = admin.drafts.handles(route)
-    let present = (probe || drafts) && req.header("If-Match").is_some()
-    let ordered = checkout || admin.orderactions.handles(route) || admin.aftersales.handles(route)
-    let tag = ""
-    if ordered || present { tag = admin.headers.single(req,"If-Match") ?? fail .Invalid }
-    // Only an explicit Prefer request can store or retrieve the original reply.
-    let payment = admin.TRADE_ENGINE && (route == admin.routes.POST_PAYMENTS_ONE_CAPTURE ||
-        route == admin.routes.POST_PAYMENTS_ID_REFUND)
-    let contract = critical.Contract {
-        policy, version_required: ordered || (drafts && present),
-        replay_seconds: if route == admin.routes.CREATE || payment { 86400u64 } else { 0u64 }
-    }
+    let present = (bound.version == .Probe || bound.version == .Optional) && req.header("If-Match").is_some()
+    let required = bound.version == .Required || (bound.version == .Optional && present)
+    let tag = if required || present { admin.headers.single(req,"If-Match") ?? fail .Invalid } else { "" }
+    let contract = critical.Contract { policy, version_required: required, replay_seconds: bound.replay_seconds }
     if contract.version_required {
         let version = admin.headers.version(tag) ?? fail .Invalid
         expected = version.to_i64()
     }
     if checkout {
         operation = critical.CHECKOUT_OPERATION
-        resource = req.param(0) ?? fail .Invalid
+        resource = selection.cart_id.clone()
     } else if probe {
         operation = admin.headers.single(req,"Command-Method") ?? fail .Invalid
         resource = admin.headers.single(req,"Command-Path") ?? fail .Invalid
@@ -61,18 +82,30 @@ pub fn prepare(req: http.Request, actor: admin.identity.Actor, policy: critical.
     if route == admin.routes.LOCATIONS_CREATE {
         cmd.semantic = critical.batch_evidence(cmd.semantic,admin.locations.BATCH_LIMIT) ?? fail .Invalid
     }
-    if route != admin.routes.STATUS && !cmd.key.is_empty() && (checkout || cmd.resource.starts_with("/store/carts")) {
-        let scope = admin.scope.selector(req)?
+    // Preserve conflict precedence for a changed body under an existing key.
+    // Reject a nonempty checkout object only if the command will be applied.
+    let expand_checkout: Option<bool> = .Some(false)
+    if route == admin.routes.COMPLETE || (!cmd.key.is_empty() && cmd.resource.starts_with("/store/carts") && route != admin.routes.STATUS) {
+        // Legacy command probes describe a cart through Command-Path, outside
+        // the storefront routes where the database applies channel selection.
+        let scope = if !admin.TRADE_ENGINE && probe { admin.scope.selector(req)? } else { selection.key.clone() }
         if !cmd.semantic.is_empty() {
-            let parsed = std.json.Value.parse_bytes(req.body_bytes()) ?? fail .Invalid
+            let parsed = std.json.Value.parse(cmd.semantic) ?? fail .Invalid
             if parsed.get_view("store_scope").is_some() { fail .Invalid }
+            if route == admin.routes.COMPLETE {
+                expand_checkout = if parsed.is_object() && parsed.len() == 0 { .Some(true) } else { .None }
+            }
         }
         if !scope.is_empty() {
             let payload = if cmd.semantic.is_empty() { "null" } else { cmd.semantic.clone() }
             cmd.semantic = "{\"store_scope\":${std.json.encode(scope)},\"payload\":$payload}"
         }
     }
-    Plan { mode, cmd, replay_seconds: contract.replay_seconds }
+    let replay: critical.Replay = if contract.replay_seconds > 0 && !cmd.key.is_empty() &&
+        admin.headers.single(req,"Prefer") == .Some("return=representation") {
+        .Representation(contract.replay_seconds)
+    } else { .DecisionOnly }
+    Plan { mode, cmd, principal: actor.to_owned(), selection, replay, expand_checkout }
 }
 
 pub fn reply(result: critical.Decision) -> str {

@@ -4,7 +4,7 @@
 
 **166,899 JSON requests/s** · **2.5 MiB RSS** · **8 ms to first response** in our [five-round loopback benchmark](#performance).
 
-Experimental 0.4.1 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
+Experimental 0.5.0 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
 - [Run your first API](#run-your-first-api)
 - [Build or deploy an API](guides/README.md)

@@ -35,12 +35,37 @@ same operation.
 ## Commerce runtime
 
 The [runtime package](runtime/package.blood) provides PostgreSQL command receipts, tenant scoping,
-retry decisions and recovery. The application owns authorization, migrations and
-transaction boundaries. See the [commerce integration](../../examples/commerce/guides/CRITICAL.md)
-for the required database behavior.
+retry decisions and recovery. The application owns authorization and migrations.
+Use [critical.run](runtime/commands/run.blood) to acquire a pooled connection,
+open a transaction, resolve the receipt and commit or abort each attempt.
+Prepare the command once before calling the runner.
+
+Construct options with `critical.run_options(mode, started, total_ms, replay)`.
+Use `.DecisionOnly` for a decision or `.Representation(seconds)` for a
+stored response. The latter requires a keyed write and a bounded retention
+window. For a single-use upload grant, `critical.run_unkeyed_write` selects
+decision-only behavior and rejects any supplied command key.
+
+The trusted database adapter now supplies three callbacks in place of the
+old single `Action<E>` callback. Recheck scope on every invocation. Each
+callback can return `.Reject` or `.Database`. The compiler restricts its
+other choices according to the transaction decision.
+
+| Callback result | Allowed success path |
+| --- | --- |
+| `Applied<E>` | Return `.Complete` after writing evidence and outbox entries on the same connection. |
+| `Replayed<E>` | Return `.Continue` for authorized receipt lookup or `.Refreshed` for a current view. |
+| `Confirmed<E>` | Return `.Continue` to disclose the decision. |
+
+`run_unkeyed_write` takes just the applied callback. A confirmed abort can invoke the adapter again,
+so keep external calls outside it. On `.Failed(.Unknown)`, reconcile with the
+original command identity before taking further action.
+
+See the [Commerce adapter](../../examples/commerce/admin/server.blood) and
+[database requirements](../../examples/commerce/guides/CRITICAL.md).
 
 Stage the [runtime directory](runtime/) as the `critical` workspace member alongside the Borm
-transaction, select and mutation packages. The [commerce runner](../../examples/commerce/run.sh)
+transaction, select and mutation packages and the SQL PostgreSQL pool. The [commerce runner](../../examples/commerce/run.sh)
 shows the layout. Run `sh examples/commerce/run.sh blood test critical` from
 the repository root to test the package.
 
@@ -51,15 +76,20 @@ The service uses its own Borm coordinator and excludes the direct PostgreSQL ada
 
 ## Local delivery
 
-[deliver_local](runtime/commands/tasks.blood) opens its own transaction on an idle connection
-and commits the inbox claim together with the bound effect. The effect must change exactly one
-row, so scope it to the task ID. A wider or no-op statement rolls the transaction back and
+[deliver_local](runtime/commands/tasks.blood) returns a `LocalDelivery`. It opens its own
+transaction on an idle connection and commits the inbox claim together with the bound effect.
+The effect must change exactly one row, so scope it to the task ID.
+A wider or no-op statement rolls the transaction back and
 returns `Internal`, which leaves the task in the outbox for redelivery. A first delivery
 returns `Applied`. The same tenant, subscriber, task and payload digest returns `Replayed`
-without running the effect again, and a changed payload under the same task returns `Conflict`;
-investigate the receiver's recorded outcome instead of retrying. An expired or replaced lease
+without running the effect again. A changed payload under the same task returns `Conflict`.
+Investigate the receiver's recorded outcome before retrying. An expired or replaced lease
 returns `Stale`. `Unknown` after commit means the claim and the effect are both durable or both
-absent, so deliver again and read the decision rather than assuming failure.
+absent. Let the lease expire and check the inbox again on redelivery.
+
+Use `outcome.settlement()` to select the acknowledgement. It returns `Done` for
+`Applied` and `Replayed`, `Quarantine` for `Conflict` and `Retry` for `Internal`.
+Both `Stale` and `Unknown` return `None`. Leave the task untouched in either case.
 
 deliver_local does not retire the outbox task. Acknowledge with `settle_task` once the consumer
 has recorded the outcome, and expect a crash before that acknowledgement to arrive as a second

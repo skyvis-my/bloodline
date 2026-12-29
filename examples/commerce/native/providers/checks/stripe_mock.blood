@@ -7,10 +7,12 @@ priv struct Fixture {
     order: str,
     collection: str,
     authorization_key: str,
+    reference: str,
 }
 
 priv struct Effects {
     authorized: bool,
+    canceled: bool,
     capture_key: str,
     refund_key: str,
 }
@@ -19,12 +21,12 @@ priv fn json_reply(body: str) -> http.Response {
     http.Response.text(200,body.clone()).with_header("Content-Type","application/json")
 }
 
-priv fn intent(fixture: Fixture, reference: str, key: str) -> str {
+priv fn intent(fixture: Fixture, reference: str, key: str, canceled: bool = false) -> str {
     let tenant = if reference == "pi_Decline" { "different-tenant" } else { fixture.tenant }
     let captured = !key.is_empty()
-    let status = if captured { "succeeded" } else { "requires_capture" }
+    let status = if canceled { "canceled" } else if captured { "succeeded" } else { "requires_capture" }
     let received: u64 = if captured { 2568 } else { 0 }
-    let capturable: u64 = if captured { 0 } else { 2568 }
+    let capturable: u64 = if captured || canceled { 0 } else { 2568 }
     let binding = "\"market_tenant\":\"$tenant\",\"market_order_id\":\"${fixture.order}\",\"market_collection_id\":\"${fixture.collection}\""
     "{\"id\":\"$reference\",\"object\":\"payment_intent\",\"status\":\"$status\",\"capture_method\":\"manual\",\"amount\":2568,\"amount_capturable\":$capturable,\"amount_received\":$received,\"currency\":\"usd\",\"livemode\":false,\"client_secret\":\"pi_Recover_secret_fixture\",\"metadata\":{$binding,\"market_capture_id\":\"$key\",\"market_authorization_id\":\"${fixture.authorization_key}\"}}"
 }
@@ -41,7 +43,7 @@ priv fn trace(action: str, key: str) -> bool needs { std.sys.Stdio } {
 priv layer Receiver(fixture: Fixture): http.App
     needs { std.sys.Stdio } {
     let effects: std.sync.Shared<std.sync.Mutex<Effects>> = std.sync.Shared.new_mutex<Effects>(Effects {
-        authorized:false, capture_key:"", refund_key:""
+        authorized:false, canceled:false, capture_key:"", refund_key:""
     })
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add(.Get,"/ready",1)?
@@ -51,6 +53,7 @@ priv layer Receiver(fixture: Fixture): http.App
         routes.add(.Get,"/v1/refunds",5)?
         routes.add(.Post,"/v1/payment_intents",6)?
         routes.add(.Get,"/v1/payment_intents/search",7)?
+        routes.add(.Post,"/v1/payment_intents/{reference}/cancel",8)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -65,11 +68,12 @@ priv layer Receiver(fixture: Fixture): http.App
             if !key.is_empty() || !trace("intent-get",reference) { return http.Response.empty(400) }
             if reference == "pi_Retry" { return http.Response.empty(503) }
             if reference == "pi_Decline" { return json_reply(intent(fixture,reference,"")) }
-            if reference != REFERENCE { return http.Response.empty(404) }
+            if reference != fixture.reference { return http.Response.empty(404) }
             let authorized = std.sync.Shared.with_mutex(effects, { mut state => state.authorized })
             if !authorized { return http.Response.empty(404) }
             let capture_key = std.sync.Shared.with_mutex(effects, { mut state => state.capture_key.clone() })
-            return json_reply(intent(fixture,reference,capture_key))
+            let canceled = std.sync.Shared.with_mutex(effects, { mut state => state.canceled })
+            return json_reply(intent(fixture,reference,capture_key,canceled))
         }
         if req.route_id == 7 {
             let query = std.text.from_utf8_slice(req.query()) ?? return http.Response.empty(400)
@@ -77,7 +81,7 @@ priv layer Receiver(fixture: Fixture): http.App
             if !key.is_empty() || query != expected { return http.Response.empty(400) }
             let authorized = std.sync.Shared.with_mutex(effects, { mut state => state.authorized })
             if !trace("authorize-search",fixture.authorization_key) { return http.Response.empty(500) }
-            let item = if authorized { intent(fixture,REFERENCE,"") } else { "" }
+            let item = if authorized { intent(fixture,fixture.reference,"") } else { "" }
             return json_reply("{\"object\":\"search_result\",\"has_more\":false,\"data\":[$item]}")
         }
         if req.route_id == 5 {
@@ -92,6 +96,14 @@ priv layer Receiver(fixture: Fixture): http.App
             return http.Response.empty(400)
         }
         let form = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.empty(400)
+        if req.route_id == 8 {
+            if req.param(0) != .Some("pi_Abandon") || !key.starts_with("payvoid_") ||
+                form != "cancellation_reason=abandoned" { return http.Response.empty(400) }
+            if !trace("void-post",key) { return http.Response.empty(500) }
+            std.sync.Shared.with_mutex(effects, { mut state => state.canceled = true })
+            // Lose the response after applying the effect. Recovery must probe first.
+            return http.Response.empty(503)
+        }
         if req.route_id == 3 {
             let reference = req.param(0) ?? return http.Response.empty(400)
             if !trace("capture-post",key) { return http.Response.empty(500) }
@@ -110,7 +122,7 @@ priv layer Receiver(fixture: Fixture): http.App
                 first
             })
             if fresh && !trace("authorize-effect",key) { return http.Response.empty(500) }
-            return json_reply(intent(fixture,REFERENCE,""))
+            return json_reply(intent(fixture,fixture.reference,""))
         }
         if req.route_id == 4 {
             if !trace("refund-post",key) { return http.Response.empty(500) }
@@ -133,6 +145,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             tenant:env.text("MARKET_STRIPE_TENANT",.None,1,128),
             order:env.text("MARKET_STRIPE_ORDER",.None,1,128),
             collection:env.text("MARKET_STRIPE_COLLECTION",.None,1,128),
+            reference:env.text("MARKET_STRIPE_REFERENCE",.Some(REFERENCE),1,128),
             authorization_key:env.text("MARKET_STRIPE_AUTHORIZATION_KEY",.None,1,128),
         }
         let settings = storefront.finish_settings(move env,fixture)?

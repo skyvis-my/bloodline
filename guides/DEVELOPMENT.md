@@ -53,11 +53,35 @@ bloodline.guard("/projects", guard)
 
 The terminal `input` installs the request schema and calls `TypedRoute.call` with the decoded value. `output` installs the response schema. A later `contract` replaces both, so declare arguments first. The compiler needs explicit context, model and adapter types. The JSON struct and shape must agree. A body still requires a decoding pass after structural validation.
 
+### Reuse a route policy
+
+Use `.with` to apply a function that takes and returns a linear chain with the
+same identity. The function runs during registration. For example, two project
+commands can share the ownership check and request limit.
+
+```blood
+priv fn project_write(move route: bloodline.Chain<Member>) -> bloodline.Chain<Member> {
+    route.require(owns_project).limit_body(4096)
+}
+```
+
+Use `.post("/{id}/preview").with(project_write)` before the terminal handler.
+A policy can apply another policy with `.with`. Checks run in declaration order
+and response hooks unwind in reverse order, including on an early fault.
+The [permit example](../examples/sample/routing/chains.blood) composes two policies.
+
 ### Load and present a resource
 
 An `AuthorizedLoader<C, Record>` receives the request and verified identity. Scope the lookup to that identity and return a fault on failure. `.load<C, Record, Loader, Handler>()` passes the owned result to `LoadedRoute.call_loaded`. For a read endpoint, `.show_loaded<C, Record, View, Loader, Presenter>()` projects it to a JSON `Representation` and checks the output after response hooks. The stored record can contain private fields and needs no JSON implementation. See the [working examples](../bloodline/contracts/endpoints_tests.blood).
 
-Loading runs once at the handler boundary after contract checks. Use `.require` for ownership checks that must precede body validation. `bloodline.context(req, member)` optionally pairs a cloned identity with the unique caller-supplied request ID. Treat that ID as untrusted metadata.
+Ordinary `.load` runs once at the handler boundary after contract checks.
+For a write that needs an authorized record before validation, use
+`.load_input<C, Record, Draft, Loader, Handler>()`. On success,
+`LoadedInputRoute.call_loaded_input` receives both the record and decoded draft.
+Models generated with `model --body-only` implement `Representation` using the
+same shape as their standalone decoder. Use `.require` for an ownership check
+that needs no record. `bloodline.context(req, member)` optionally pairs a cloned
+identity with the unique caller-supplied request ID. Treat that ID as untrusted metadata.
 
 Implement `Permission<Member>.rule()` with your feature's catalog and use `.allow<Member, EditProject>()` or `.revise_as<Member, ApproveDeal>(...)`. The [approval example](../examples/sample/features/business.blood) combines the permission with an ownership check. Registration still requires a verifier.
 
@@ -187,6 +211,7 @@ From the framework checkout, save an OpenAPI baseline before editing a route. Af
 ```sh
 mkdir -p bin
 ./bloodline-cli openapi > bin/baseline.json
+./bloodline-cli routes --detailed > bin/routes.txt
 ./bloodline-cli routes --explain
 ./bloodline-cli inspect GET /users/42 --json
 ./bloodline-cli policy check
@@ -199,7 +224,24 @@ mkdir -p bin
 
 Route inspection uses offline templates. It displays registration metadata, including the declared route timeout, before a site default clamps it. Use the policy check alongside the diff to catch changes in public access. Pass `--allowlist FILE` for a custom application. The contract command runs native tests filtered by `contract` and emits offline vectors. Applications still need fixtures that exercise their own identities and business outcomes. Smoke builds the current workspace and measures sequential requests against its local server. In a generated app, `doctor` and `bench --smoke` follow [the startup port](site/guides/configuration.md#change-the-listener-port). Reserve the full interleaved harness for load comparisons. Gate artifact bytes with `size --max-bytes N`.
 
-For a body-only model, review the generated handler before adding the file to your application. For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/validation/typed_tests.blood` for a four-source request and its generated contract.
+### Review route bindings
+
+`routes` keeps its compact format. Use `routes --detailed` for a whole-application snapshot in mount order. Each row includes all hook and check counts, the service operation ID (`operation=none` when absent) and the effective mounted body limit in bytes (`max_body`). Review the diff when changing a registration. Swapping two operations can leave the paths, guards and even the set of operation IDs unchanged.
+
+Call `app.inventory(true)` in a contract test. For an older application, update the library and pass `std.os.args().contains("--detailed")` to `inventory()` in the inventory entry point. Keep a reviewed snapshot independent of the registration code.
+
+### Generate a partial update
+
+```sh
+./bloodline-cli model --body-only --namespace sample.notes --name EditNote \
+  --field text:text_bytes:1:80:optional --field pinned:flag:optional
+```
+
+Body fields are required by default. Append `:optional` to any field declaration to generate an `Option<T>` and omit the field from the schema's required list. Omission decodes to `.None` and an explicit `false` to `.Some(false)`. Present values still have to satisfy the declared bounds. Explicit `null`, duplicate keys and unknown fields fail validation. An all-optional shape accepts `{}`. Decide in the handler whether an empty update is meaningful.
+
+`--body-only` emits a public struct, shape and raw body decoder. Check the media type and request size before decoding. Omit that flag to generate the route adapter and contract too. Review the generated handler before adding it to your application.
+
+For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/validation/typed_tests.blood` for a four-source request and its generated contract.
 
 ## Opt-in HTTP modules
 

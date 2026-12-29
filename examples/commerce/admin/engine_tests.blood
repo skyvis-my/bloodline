@@ -1,0 +1,65 @@
+namespace admin
+
+priv fn identify_test_actor(token: str) -> Option<admin.identity.Actor> {
+    .Some(admin.identity.Actor { tenant:"east", subject:token.clone(), admin:token == "staff" })
+}
+
+priv fn no_discount(code: str, amount: u64) -> Option<u64> { .None }
+
+// Exercise preparation through the real router, then change the request
+// before entering a database attempt, as a retry must use the original command.
+priv layer AdmissionFixture(move host: Site, token: str, operation: Option<u32>): http.App {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } { host.app.register(mut routes)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let bound = host.mounted.handler(req) ?? return http.Response.text(404,"binding")
+        req.route_id = operation ?? bound.id
+        let store = Store {
+            identify: identify_test_actor, discount: no_discount, payment: admin.payment.offline,
+            currency: "usd", tax_bps: 0,
+            delivery: admin.shipping.Rate { id: "ground", country: "us", fee: 0, free_at: 0 },
+        }
+        let admitted = admin.admission.admit(req,bound,store,token) catch {
+            admin.db.Error.Denied => return http.Response.text(403,"denied"),
+            admin.db.Error.Missing => return http.Response.text(404,"missing"),
+            admin.db.Error.Invalid => return http.Response.text(400,"invalid"),
+            _ => return http.Response.text(500,"unexpected"),
+        }
+        let plan = admin.receipts.prepare(admitted) catch { _ => return http.Response.text(400,"prepare") }
+        req.route_id = admin.routes.STATUS
+        let cmd = plan.intent()
+        if plan.expand_checkout() != .Some(true) || plan.scope().key != "store_1" || plan.actor().tenant != cmd.tenant ||
+            plan.actor().subject != cmd.subject || plan.intent().key != "checkout-1" ||
+            plan.intent().semantic != r#"{"store_scope":"store_1","payload":{}}"# {
+            return http.Response.text(400,"binding changed")
+        }
+        http.Response.ok("${cmd.tenant}/${cmd.subject}/${cmd.resource}/${cmd.expected}")
+    }
+}
+
+test "checkout retains its original principal, scope, cart, key, version and representation" {
+    provide { AdmissionFixture(site(),"buyer",.None) } {
+        let id = "cart_0123456789abcdef0123456789abcdef"
+        let reply = http.call_req(http.TestReq.post("/store/carts/$id/complete")
+            .header("Idempotency-Key","checkout-1").header("If-Match","\"91\"")
+            .header("x-publishable-api-key","store_1").body_json("{}"))
+        assert reply.body_text()? == "east/buyer/$id/91"
+    }
+}
+
+test "shopper admission rejects an admin request before validating its query" {
+    provide { AdmissionFixture(site(),"buyer",.None) } {
+        let reply = http.call_req(http.TestReq.get("/admin/orders/order_1?fields=invalid"))
+        assert reply.status == 403
+    }
+    provide { AdmissionFixture(site(),"staff",.None) } {
+        let reply = http.call_req(http.TestReq.get("/admin/orders/order_1?fields=invalid"))
+        assert reply.status == 400 && reply.body_text()? == "invalid"
+    }
+}
+
+test "a storefront binding cannot admit a different operation" {
+    provide { AdmissionFixture(site(),"buyer",.Some(admin.routes.BACKOFFICE_GET)) } {
+        let reply = http.call_req(http.TestReq.get("/store/products"))
+        assert reply.body_text()? == "missing"
+    }
+}

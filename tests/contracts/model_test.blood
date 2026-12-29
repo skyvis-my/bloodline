@@ -70,11 +70,30 @@ pub fn records() -> bloodline.Feature<bloodline.Public> {
     api.full.add_record_route(bloodline.public_group("records", "/records").post(""))
 }
 
-pub fn site() -> bloodline.Compose<bloodline.Public, bloodline.Public, bloodline.Public, bloodline.Unset> {
-    bloodline.compose3(typed(), callback(), records())
+priv struct ShowLabel {}
+
+impl bloodline.TypedRoute<bloodline.Public, api.body.Label> for ShowLabel {
+    fn call(req: http.Request, ctx: bloodline.Public, move input: api.body.Label) -> Result<http.Response, bloodline.Fault> {
+        .Ok(http.Response.json(200, input.code))
+    }
 }
 
-priv layer Live(move site: bloodline.Compose<bloodline.Public, bloodline.Public, bloodline.Public, bloodline.Unset>): http.App needs { bloodline.Backend } {
+priv fn raw_label(req: http.Request, ctx: bloodline.Public) -> Result<http.Response, bloodline.Fault> {
+    let input = api.body.label_input(req.body_bytes())?
+    .Ok(http.Response.json(200, input.code))
+}
+
+pub fn site() -> bloodline.Compose<bloodline.Public, bloodline.Public, bloodline.Public, bloodline.Public> {
+    let labels = bloodline.public_group("labels", "/labels").post("")
+        .limit_body(4096)
+        .input<bloodline.Public, api.body.Label, ShowLabel>()
+        .post("/raw").limit_body(4096)
+        .contract(bloodline.Contract { input: .Some(api.body.label_shape()) })
+        .handle(raw_label)
+    bloodline.compose4(typed(), callback(), records(), move labels)
+}
+
+priv layer Live(move site: bloodline.Compose<bloodline.Public, bloodline.Public, bloodline.Public, bloodline.Public>): http.App needs { bloodline.Backend } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
     fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
 }
@@ -85,6 +104,48 @@ pub fn main() fails { std.sys.IoError } {
 "###
 
 priv const BEHAVIOUR: str = r###"namespace api.model
+
+test "a body-only decoder exposes typed fields and validates decoded UTF-8 bytes" {
+    assert bloodline.Representation.schema<api.body.Label>().schema() == api.body.label_shape().schema()
+    let input: api.body.Label = api.body.label_input(r#"{"code":"\u00e9","count":2}"#)?
+    assert input.code == "é" && input.count == 2
+    assert input.live.is_none() && input.note.is_none()
+    let off = api.body.label_input(r#"{"code":"ok","count":2,"live":false,"note":""}"#)?
+    assert off.live == .Some(false) && off.note == .Some("")
+    provide { bloodline.Unconfigured, Live(site()) } {
+        let response = http.call_req(http.TestReq.post("/labels").body_json(r#"{"code":"\u00e9","count":2}"#))
+        assert response.status == 200 && response.body_text()? == r#""é""#
+        let raw_response = http.call_req(http.TestReq.post("/labels/raw").body_json(r#"{"code":"\u00e9","count":2}"#))
+        assert raw_response.status == 200 && raw_response.body_text()? == response.body_text()?
+        for body in [
+            r#"{"code":"ok","count":2,"note":"éé"}"#
+            r#"{"code":"ok","count":2,"live":null}"#
+            r#"{"code":"ok","count":2,"live":true,"live":false}"#
+            r#"{"code":"a","count":2}"#
+            r#"{"code":"éé","count":2}"#
+            r#"{"code":"ok","count":3}"#
+            r#"{"code":"ok"}"#
+            r#"{"code":"ok","count":2,"extra":1}"#
+            r#"{"code":"ok","count":2"#
+        ] {
+            assert api.body.label_input(std.bytes.of_str(body)).is_err()
+            assert http.call_req(http.TestReq.post("/labels").body_json(body)).status == 422
+        }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(r#"{"code":"a"#)
+        raw.push_byte(255)
+        raw.push_str(r#"","count":2}"#)
+        assert api.body.label_input(raw.view_of()).is_err()
+        assert http.call_req(http.TestReq.post("/labels").header("Content-Type", "application/json").body_bytes(raw.view_of())).status == 422
+        let valid = r#"{"code":"ok","count":2}"#
+        assert http.call_req(http.TestReq.post("/labels").body_text(valid)).status == 422
+        let padded = std.text.repeat(" ", 4096 - valid.len())
+        padded.push(valid)
+        assert http.call_req(http.TestReq.post("/labels").body_json(padded)).status == 200
+        padded.push(" ")
+        assert http.call_req(http.TestReq.post("/labels").body_json(padded)).status == 413
+    }
+}
 
 test "the generated route serves its declared document" {
     provide { bloodline.Unconfigured, Live(site()) } {
@@ -99,6 +160,8 @@ test "the generated route serves its declared document" {
         let record = http.call_req(http.TestReq.post("/records").body_json(every))
         assert record.status == 201
         assert record.body_text()? == every
+        let partial = r#"{"title":"ok","count":9,"offset":-10,"ratio":1.25}"#
+        assert http.call_req(http.TestReq.post("/records").body_json(partial)).status == 201
     }
 }
 
@@ -155,13 +218,16 @@ priv fn emitted(script: str, ns: str, name: str, fields: Vec<str>) -> str needs 
 priv fn first_checks(script: str) -> (str, str) needs { std.sys.Process } fails { TestFailure, std.sys.IoError } {
     let users = emitted(script, "api.users", "CreateUser", ["name:text:1:80", "age:uint:1:130"])?
     require(users == USERS_MODEL, "documented model fixture differs (${users.len()} versus ${USERS_MODEL.len()} bytes)")?
-    let records = emitted(script, "api.full", "AddRecord", ["title:text:0:20", "count:uint:0:9", "offset:int:-10:10", "ratio:real:0.5:1.25", "live:flag"])?
-    require(records.contains("    title: str,\n    count: u64,\n    offset: i64,\n    ratio: f64,\n    live: bool,"), "record fields and types in declaration order")?
+    let records = emitted(script, "api.full", "AddRecord", ["title:text:0:20", "count:uint:0:9", "offset:int:-10:10", "ratio:real:0.5:1.25", "live:flag:optional"])?
+    require(records.contains("    title: str,\n    count: u64,\n    offset: i64,\n    ratio: f64,\n    live: Option<bool> = .None,"), "record fields and types in declaration order")?
     require(records.contains("Shape.new()\n        .text(\"title\", 0, 20)\n        .uint(\"count\", 0, 9)\n        .int(\"offset\", -10, 10)\n        .real(\"ratio\", 0.5, 1.25)\n        .flag(\"live\")"), "each shape method and multiline layout")?
     let wide = emitted(script, "api.notes", "CreateHTTPUser2Draft", ["body:text:0:10000"])?
     require(wide.contains("pub fn create_http_user2_draft_route"), "acronyms and digits in snake case")?
     require(wide.contains("limit_body(60012)"), "body limit accounts for the widest JSON-escaped input")?
+    let exact = emitted(script, "api.notes", "Note", ["id:text_bytes:0:10921:optional"])?
+    require(exact.contains("limit_body(65536)"), "byte-bounded fields can reach the feature limit exactly")?
     let v2 = emitted(script, "api.notes", "V2Draft", ["ready:flag"])?
+    require(v2.contains("ready: bool,"), "flags remain required by default")?
     require(v2.contains("pub fn v2_draft_route"), "digits remain part of an acronym")?
     (users, records)
 }
@@ -178,7 +244,13 @@ priv fn refusal_checks(script: str) needs { std.sys.Process } fails { TestFailur
         ("a:text:5:1", "above maximum")
         ("a:text", "needs minimum:maximum")
         ("a:text:0", "one bound")
+        ("a:text_bytes:5:1", "above maximum")
+        ("a:text_bytes:-1:1", "outside 0..")
+        ("a:text_bytes:0:1.5", "not a whole number bound")
+        ("a:text_bytes:0:10922", "65536")
         ("a:flag:0:1", "takes no bounds")
+        ("a:flag:optional:optional", "takes no bounds")
+        ("a:text:optional", "needs minimum:maximum")
         ("type:uint:0:1", "reserved word")
         ("1a:uint:0:1", "is not")
         ("a:real:1e-5:1", "plain decimals")
@@ -191,7 +263,14 @@ priv fn refusal_checks(script: str) needs { std.sys.Process } fails { TestFailur
         let (field, needle) = item
         rejected(script, "api.users", "CreateUser", [field.clone()], needle)?
     }
+    for item in [("--path", "id"), ("--query", "tag"), ("--header", "X-Trace:trace")] {
+        let (flag, slot) = item
+        let output = run("", ["blood", "run", script.clone(), "--", "--namespace", "api.users", "--name", "CreateUser", "--field", "a:uint:0:1", "--body-only", flag.clone(), slot.clone()])?
+        let err = std.text.from_utf8(output.stderr) ?? ""
+        require(output.status == .Code { code: 2 } && output.stdout.is_empty() && err.starts_with("model: --body-only cannot be combined"), "expected --body-only to reject $flag, got $err")?
+    }
     rejected(script, "api.users", "CreateUser", [], "declare at least one --field")?
+    rejected(script, "api.users", "CreateUser", ["a:text_bytes:0:3074457345618258601", "b:flag"], "65536")?
     rejected(script, "api.users", "CreateUser", ["a:uint:0:1", "a:uint:0:2"], "declared twice")?
     for ns in ["bloodline.core", "std.users", "api.http"] {
         rejected(script, ns, "CreateUser", ["a:uint:0:1"], "shadow")?
@@ -220,7 +299,7 @@ priv fn schemas(workspace: str) needs { std.sys.Process } fails { TestFailure, s
     let result = run(workspace, ["$workspace/bin/model"])?
     success(result, "run emitted module")?
     let paths = std.json.Cursor.new(result.stdout).field("paths")?
-    for path in ["/users", "/drafts", "/records"] {
+    for path in ["/users", "/drafts", "/records", "/labels", "/labels/raw"] {
         let route = paths.field(path)?.field("post")?
         require(route.field("x-bloodline-max-body")?.as_u64()? == 4096, "declared body cap")?
         let body = route.field("requestBody")?
@@ -229,12 +308,17 @@ priv fn schemas(workspace: str) needs { std.sys.Process } fails { TestFailure, s
         require(schema.field("type")?.as_str()? == "object" && !schema.field("additionalProperties")?.as_bool()?, "closed OpenAPI object")?
         let required = schema.field("required")?
         let properties = schema.field("properties")?
-        if path == "/records" {
-            let expected = [("title", "string"), ("count", "integer"), ("offset", "integer"), ("ratio", "number"), ("live", "boolean")]
-            for i in 0..5 {
+        if path == "/labels" || path == "/labels/raw" {
+            let code = properties.field("code")?
+            require(required.index(0)?.as_str()? == "code" && required.index(1)?.as_str()? == "count" && (try required.index(2)).is_err(), "only required fields in the generated representation")?
+            require(code.field("x-bloodline-utf8-min-bytes")?.as_u64()? == 2 && code.field("x-bloodline-utf8-max-bytes")?.as_u64()? == 2, "decoded byte bounds in the route contract")?
+        } else if path == "/records" {
+            let expected = [("title", "string"), ("count", "integer"), ("offset", "integer"), ("ratio", "number")]
+            for i in 0..expected.len {
                 let (field, kind) = expected[i]
                 require(required.index(i)?.as_str()? == field && properties.field(field)?.field("type")?.as_str()? == kind, "record OpenAPI reflects $field")?
             }
+            require((try required.index(4)).is_err() && properties.field("live")?.field("type")?.as_str()? == "boolean", "optional flag stays typed and out of required")?
             require(properties.field("title")?.field("minLength")?.as_u64()? == 0 && properties.field("title")?.field("maxLength")?.as_u64()? == 20, "text bounds")?
             require(properties.field("count")?.field("minimum")?.as_u64()? == 0 && properties.field("count")?.field("maximum")?.as_u64()? == 9, "unsigned bounds")?
             require(properties.field("offset")?.field("minimum")?.as_i64()? == -10 && properties.field("offset")?.field("maximum")?.as_i64()? == 10, "signed bounds")?
@@ -263,6 +347,12 @@ priv fn suite(root: str, workspace: str) needs { std.sys.Fs, std.sys.Process } f
     std.sys.write_text("$workspace/api/package.blood", manifest.replace(r#"entry: "api.main""#, r#"entry: "api.model""#))?
     std.sys.write_text("$workspace/api/users.blood", users)?
     std.sys.write_text("$workspace/api/full.blood", records)?
+    let body = run(root, ["$root/bloodline-cli", "model", "--body-only", "--namespace", "api.body", "--name", "Label",
+        "--field", "code:text_bytes:2:2", "--field", "note:text_bytes:0:2:optional", "--field", "count:uint:1:2", "--field", "live:flag:optional"])?
+    success(body, "generate a standalone decoder")?
+    let source = std.text.from_utf8(body.stdout) ?? ""
+    require(!source.contains("http.") && !source.contains("TypedModel") && !source.contains("_contract("), "body-only output must omit request and route wiring")?
+    std.sys.write_text("$workspace/api/body.blood", source)?
     std.sys.write_text("$workspace/api/model.blood", WIRING)?
     std.sys.write_text("$workspace/api/model_tests.blood", BEHAVIOUR)?
     success(run(workspace, ["blood", "pkg", "fetch"])?, "fetch generated workspace dependencies")?
@@ -270,8 +360,8 @@ priv fn suite(root: str, workspace: str) needs { std.sys.Fs, std.sys.Process } f
     let tests = run(workspace, ["blood", "test", "api.model"])?
     success(tests, "serve and refuse requests under the generated input contract")?
     let report = std.text.from_utf8(tests.stdout) ?? ""
-    require(report.contains("picked=2") && report.contains("failed=0") && report.contains("refused=0"), report)?
-    let lint = run(workspace, ["blood", "lint", "api/users.blood", "api/full.blood"])?
+    require(report.contains("picked=3") && report.contains("failed=0") && report.contains("refused=0"), report)?
+    let lint = run(workspace, ["blood", "lint", "api/users.blood", "api/full.blood", "api/body.blood"])?
     success(lint, "lint generated module")?
     require((std.text.from_utf8(lint.stdout) ?? "").contains("0 lint findings") || (std.text.from_utf8(lint.stderr) ?? "").contains("0 lint findings"), "unexpected lint findings")?
     schemas(workspace)?

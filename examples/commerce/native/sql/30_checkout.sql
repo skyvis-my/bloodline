@@ -71,6 +71,7 @@ BEGIN
     END IF;
 
     PERFORM provider_payment.require_authorized(t, who, rid, version);
+    PERFORM shop.place_order_start(t, who, rid);
     FOR offer IN SELECT value FROM jsonb_array_elements(
         coalesce(prices #> '{applied,offers}', jsonb_build_array(prices->'applied')))
     LOOP
@@ -122,6 +123,8 @@ BEGIN
     SET completed_at = now(), updated_at = now(),
         metadata = locked_cart.metadata || jsonb_build_object('version', version + 1)
     WHERE id = rid;
+    PERFORM shop.place_order_record(t, rid, 'stock', 'confirmed', rid);
+    PERFORM shop.place_order_record(t, rid, 'order', 'confirmed', rid);
     PERFORM shop.event(t, who, rid, 'order.placed');
     RETURN jsonb_build_object('decision', 'applied');
 END;

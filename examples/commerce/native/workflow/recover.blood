@@ -1,0 +1,84 @@
+namespace storefront.recovery
+
+pub struct Target {
+    tenant: str
+    actor: str
+    cart: str
+    revision: u64
+}
+
+pub linear struct Claim {
+    priv target: Target
+    priv token: str
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { ReconcilePayment, Unavailable, RefundQueued, Compensated }
+
+priv fn parameters(target: Target) -> Vec<pg.Param> {
+    [pg.Param.text(target.tenant), pg.Param.text(target.actor), pg.Param.text(target.cart),
+     pg.Param.text("${target.revision}")]
+}
+
+priv fn scalar(mut db: pg.Conn, sql: str, params: Vec<pg.Param>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, critical.InputError } {
+    let result = admin.db.query(mut db,bf_pg_tx.Bound { sql: sql.clone(), params: params.clone() })?
+    if result.rows.len() != 1 || result.rows[0].len() != 1 { fail .InvalidIntent }
+    bf_pg_tx.cell(result,0,0) ?? fail .InvalidIntent
+}
+
+// A read never authorizes a write. claim fences competing operators, then
+// compensate rechecks the scoped revision, token and effects under lock.
+priv fn claim(mut db: pg.Conn, target: Target) -> Claim
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, critical.InputError } {
+    let token = scalar(mut db,"SELECT place_order.claim($1,$2,$3,$4::bigint)::text",parameters(target))?
+    if token.len() != 36 { fail .InvalidIntent }
+    Claim { target: target.clone(), token: move token }
+}
+
+pub fn reconcile(mut db: pg.Conn, move claim: Claim) -> Outcome
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, critical.InputError } {
+    let Claim { target, token } = move claim
+    let params = parameters(target)
+    params.push(pg.Param.text(token))
+    let state = scalar(mut db,"SELECT place_order.finish_recovery($1,$2,$3,$4::bigint,$5::uuid)",params)?
+    match state {
+        "waiting" => .RefundQueued,
+        "compensated" => .Compensated,
+        _ => fail .InvalidIntent,
+    }
+}
+
+priv fn decision(state: str) -> Option<Outcome> fails { critical.InputError } {
+    match state {
+        "failed" => .None,
+        "unknown" | "waiting" => .Some(.ReconcilePayment),
+        "unavailable" | "running" | "completed" | "compensating" | "compensated" => .Some(.Unavailable),
+        _ => fail .InvalidIntent,
+    }
+}
+
+pub fn recover(mut db: pg.Conn, target: Target) -> Outcome
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, critical.InputError } {
+    if db.tx_status() != .Idle { fail .InvalidIntent }
+    let state = scalar(mut db,"SELECT place_order.recovery_state($1,$2,$3,$4::bigint)",parameters(target))?
+    match decision(state)? {
+        .Some(outcome) => outcome,
+        .None => {
+            let held = claim(mut db,target)?
+            reconcile(mut db,move held)?
+        },
+    }
+}
+
+test "only failed orders may acquire a recovery claim" {
+    assert decision("failed")?.is_none()
+    for state in ["unknown","waiting"] {
+        assert decision(state)? == .Some(.ReconcilePayment)
+    }
+    for state in ["running","completed","compensating","compensated","unavailable"] {
+        assert decision(state)? == .Some(.Unavailable)
+    }
+    assert (try decision("")).is_err()
+    assert (try decision("FAILED")).is_err()
+}

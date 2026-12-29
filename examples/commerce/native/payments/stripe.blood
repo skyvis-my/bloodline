@@ -9,7 +9,7 @@ priv struct StripeJob {
     order: str,
     collection: str,
     currency: str,
-    amount: u64,
+    amount: storefront.stripe_amount.StripeAmount,
     first_attempt: bool,
     may_write: bool,
     capture_key: str,
@@ -65,9 +65,9 @@ priv fn stripe_request(config: storefront.provider.Config, method: http.Method, 
     .Some(http.Client.execute(req) ?? return .None)
 }
 
-priv fn retry_status(status: u16) -> PaymentOutcome {
-    if status == 408 || status == 409 || status == 429 || status >= 500 { return .Retry { status } }
-    .Retry { status:0 }
+priv fn stripe_retry_status(status: u16) -> u16 {
+    if status == 408 || status == 409 || status == 429 || status >= 500 { return status }
+    0
 }
 
 priv fn order_binding(intent: std.json.Value, job: StripeJob) -> Option<bool> {
@@ -104,24 +104,24 @@ priv fn capture_state(intent: std.json.Value, job: StripeJob) -> CaptureState {
     let status = text_value(intent,"status")
     if status != "requires_capture" && status != "succeeded" && status != "canceled" { return .Pending }
     if !owned { return if job.first_attempt { .Declined } else { .Pending } }
-    if status == "succeeded" && amounts.total == job.amount && amounts.received == job.amount &&
+    if status == "succeeded" && amounts.total == job.amount.minor() && amounts.received == job.amount.minor() &&
         !job.capture_key.is_empty() && metadata(intent,"market_capture_id") == job.capture_key { return .Confirmed }
     if amounts.received != 0 { return .Pending }
     if status == "canceled" && amounts.capturable == 0 { return .Declined }
     if status != "requires_capture" { return .Pending }
-    if amounts.total != job.amount || amounts.capturable != job.amount {
+    if amounts.total != job.amount.minor() || amounts.capturable != job.amount.minor() {
         return if job.first_attempt { .Declined } else { .Pending }
     }
     .Ready
 }
 
-priv fn capture_error(doc: std.json.Value, job: StripeJob) -> PaymentOutcome {
+priv fn capture_error(doc: std.json.Value, job: StripeJob) -> SettlementOutcome {
     let error = doc.get_view("error") ?? return .Retry { status:202 }
     if !job.first_attempt || text_value(error,"type") != "card_error" { return .Retry { status:202 } }
     let intent = error.get_view("payment_intent") ?? return .Retry { status:202 }
     if order_binding(intent,job) != .Some(true) { return .Retry { status:202 } }
     let amounts = intent_amounts(intent) ?? return .Retry { status:202 }
-    if amounts.total != job.amount || amounts.received != 0 { return .Retry { status:202 } }
+    if amounts.total != job.amount.minor() || amounts.received != 0 { return .Retry { status:202 } }
     let status = text_value(intent,"status")
     if amounts.capturable == 0 && (status == "canceled" || status == "requires_payment_method") {
         return .Declined
@@ -130,34 +130,65 @@ priv fn capture_error(doc: std.json.Value, job: StripeJob) -> PaymentOutcome {
 }
 
 priv fn stripe_capture(config: storefront.provider.Config, job: StripeJob, endpoint: str,
-    intent: std.json.Value) -> PaymentOutcome needs { http.Client } {
+    intent: std.json.Value) -> SettlementOutcome needs { http.Client } {
     match capture_state(intent,job) {
-        .Confirmed => return .Confirmed { status:200, reference:.None },
+        .Confirmed => return .Confirmed,
         .Declined => return .Declined,
         .Pending => return .Retry { status:202 },
         .Ready => {},
     }
     if !job.may_write { return .Retry { status:202 } }
-    let body = "amount_to_capture=${job.amount}&metadata%5Bmarket_capture_id%5D=${job.key}"
+    let body = "amount_to_capture=${job.amount.minor()}&metadata%5Bmarket_capture_id%5D=${job.key}"
     let response = stripe_request(config,.Post,"$endpoint/capture",job.key,body) ?? return .Retry { status:0 }
     if response.status == 402 {
         let doc = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
         return capture_error(doc,job)
     }
-    if response.status != 200 { return retry_status(response.status) }
+    if response.status != 200 { return .Retry { status:stripe_retry_status(response.status) } }
     let updated = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
-    if capture_state(updated,job) is .Confirmed { return .Confirmed { status:200, reference:.None } }
+    if capture_state(updated,job) is .Confirmed { return .Confirmed }
     .Retry { status:202 }
 }
 
-priv fn refund_status(refund: std.json.Value, job: StripeJob) -> PaymentOutcome {
+@derive(Copy)
+priv enum VoidState { Released, Held, Unknown }
+
+priv fn void_state(intent: std.json.Value, job: StripeJob, authorization_id: str) -> VoidState {
+    if !stripe_id(authorization_id,"payauth_") || order_binding(intent,job) != .Some(true) ||
+        metadata(intent,"market_authorization_id") != authorization_id ||
+        (intent.get_view("livemode") ?? return .Unknown).as_bool() != .Some(false) { return .Unknown }
+    let amounts = intent_amounts(intent) ?? return .Unknown
+    if amounts.total != job.amount.minor() || amounts.received != 0 { return .Unknown }
+    let status = text_value(intent,"status")
+    if status == "canceled" && amounts.capturable == 0 { return .Released }
+    if status == "requires_capture" && amounts.capturable == amounts.total { return .Held }
+    .Unknown
+}
+
+priv fn stripe_void(config: storefront.provider.Config, job: StripeJob, endpoint: str,
+    intent: std.json.Value, authorization_id: str) -> SettlementOutcome needs { http.Client } {
+    match void_state(intent,job,authorization_id) {
+        .Released => return .Confirmed,
+        .Unknown => return .Retry { status:202 },
+        .Held => {},
+    }
+    if !job.may_write { return .Retry { status:202 } }
+    let response = stripe_request(config,.Post,"$endpoint/cancel",job.key,"cancellation_reason=abandoned") ??
+        return .Retry { status:0 }
+    if response.status != 200 { return .Retry { status:stripe_retry_status(response.status) } }
+    let updated = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
+    if void_state(updated,job,authorization_id) is .Released { return .Confirmed }
+    .Retry { status:202 }
+}
+
+priv fn refund_status(refund: std.json.Value, job: StripeJob) -> SettlementOutcome {
     if text_value(refund,"object") != "refund" || !stripe_id(text_value(refund,"id"),"re_") ||
         text_value(refund,"payment_intent") != job.reference || text_value(refund,"currency") != job.currency ||
-        bloodline.json_uint(refund,"amount") != .Some(job.amount) || metadata(refund,"market_refund_id") != job.key {
+        bloodline.json_uint(refund,"amount") != .Some(job.amount.minor()) || metadata(refund,"market_refund_id") != job.key {
         return .Retry { status:202 }
     }
     match text_value(refund,"status") {
-        "succeeded" => .Confirmed { status:200, reference:.None },
+        "succeeded" => .Confirmed,
         "failed" => .Declined,
         "canceled" => .Declined,
         _ => .Retry { status:202 },
@@ -165,20 +196,20 @@ priv fn refund_status(refund: std.json.Value, job: StripeJob) -> PaymentOutcome 
 }
 
 priv fn stripe_refund(config: storefront.provider.Config, job: StripeJob, intent: std.json.Value)
-    -> PaymentOutcome needs { http.Client } {
+    -> SettlementOutcome needs { http.Client } {
     let owned = order_binding(intent,job) ?? return .Retry { status:202 }
     let amounts = intent_amounts(intent) ?? return .Retry { status:202 }
     if text_value(intent,"status") != "succeeded" { return .Retry { status:202 } }
     if !owned { return if job.first_attempt { .Declined } else { .Retry { status:202 } } }
     if job.capture_key.is_empty() ||
         metadata(intent,"market_capture_id") != job.capture_key ||
-        amounts.received < job.amount { return .Retry { status:202 } }
+        amounts.received < job.amount.minor() { return .Retry { status:202 } }
     // On replay, read the current refund status. The original POST can stay
     // cached as pending even after Stripe completes the refund.
     if !job.first_attempt {
         let url = "/v1/refunds?limit=25&payment_intent=${job.reference}"
         let listed = stripe_request(config,.Get,url) ?? return .Retry { status:0 }
-        if listed.status != 200 { return retry_status(listed.status) }
+        if listed.status != 200 { return .Retry { status:stripe_retry_status(listed.status) } }
         let doc = std.json.Value.parse_bytes(listed.bytes()) ?? return .Retry { status:0 }
         let data = doc.get_view("data") ?? return .Retry { status:0 }
         if text_value(doc,"object") != "list" || !data.is_array() || data.len() > 25 {
@@ -194,38 +225,52 @@ priv fn stripe_refund(config: storefront.provider.Config, job: StripeJob, intent
     // Stripe can remove idempotency keys after 24 hours. Keep probing for
     // existing effects after this deadline, with no further writes.
     if !job.may_write { return .Retry { status:202 } }
-    let body = "payment_intent=${job.reference}&amount=${job.amount}&metadata%5Bmarket_refund_id%5D=${job.key}"
+    let body = "payment_intent=${job.reference}&amount=${job.amount.minor()}&metadata%5Bmarket_refund_id%5D=${job.key}"
     let response = stripe_request(config,.Post,"/v1/refunds",job.key,body) ?? return .Retry { status:0 }
-    if response.status != 200 { return retry_status(response.status) }
+    if response.status != 200 { return .Retry { status:stripe_retry_status(response.status) } }
     let refunded = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
     refund_status(refunded,job)
 }
 
-priv fn stripe(config: storefront.provider.Config, claim: PaymentJob) -> PaymentOutcome needs { http.Client } {
+priv fn stripe(config: storefront.provider.Config, claim: PaymentJob) -> SettlementOutcome needs { http.Client } {
     let prefix = match claim.operation {
         .Authorize => return .Declined,
+        .VoidHold => "payvoid_",
         .Capture => "paycap_",
         .Refund => "refund_",
     }
     let doc = claim.payload
-    let amount = bloodline.json_uint(doc,"amount_minor") ?? return .Declined
+    let raw = bloodline.json_uint(doc,"amount_minor") ?? return .Declined
+    let amount = storefront.stripe_amount.parse(raw) ?? return .Declined
     let job = StripeJob {
         key:claim.id.clone(), reference:text_value(doc,"payment_reference"), tenant:text_value(doc,"tenant"),
         order:text_value(doc,"order_id"), collection:claim.collection.clone(), currency:text_value(doc,"currency"),
         amount, first_attempt:claim.first_attempt, may_write:claim.may_write, capture_key:claim.capture_key.clone()
     }
-    if !stripe_id(job.reference,"pi_") || !stripe_id(job.key,prefix) || job.amount == 0 ||
+    if !stripe_id(job.reference,"pi_") || !stripe_id(job.key,prefix) ||
         job.tenant.is_empty() || job.order.is_empty() || job.collection.is_empty() ||
         !stripe_currency(job.currency) { return .Declined }
     let endpoint = "/v1/payment_intents/${job.reference}"
     let response = stripe_request(config,.Get,endpoint) ?? return .Retry { status:0 }
-    if response.status != 200 { return retry_status(response.status) }
+    if response.status != 200 { return .Retry { status:stripe_retry_status(response.status) } }
     let intent = std.json.Value.parse_bytes(response.bytes()) ?? return .Retry { status:0 }
     match claim.operation {
         .Authorize => .Declined,
+        .VoidHold => stripe_void(config,job,endpoint,intent,text_value(doc,"authorization_id")),
         .Capture => stripe_capture(config,job,endpoint,intent),
         .Refund => stripe_refund(config,job,intent),
     }
+}
+
+test "Stripe retry status preserves retryable codes and maps others to zero" {
+    assert stripe_retry_status(408) == 408
+    assert stripe_retry_status(409) == 409
+    assert stripe_retry_status(429) == 429
+    assert stripe_retry_status(500) == 500
+    assert stripe_retry_status(503) == 503
+    assert stripe_retry_status(400) == 0
+    assert stripe_retry_status(422) == 0
+    assert stripe_retry_status(499) == 0
 }
 
 test "Stripe IDs are safe path segments and exclude client secrets" {
@@ -238,10 +283,10 @@ test "Stripe IDs are safe path segments and exclude client secrets" {
     assert !stripe_id("pi_セ","pi_")
 }
 
-priv fn capture_test_job(first_attempt: bool = true) -> StripeJob {
+priv fn capture_test_job(first_attempt: bool = true) -> StripeJob fails { critical.InputError } {
     StripeJob {
         key:"paycap_Capture", reference:"pi_Intent", tenant:"shop", order:"order", collection:"collection",
-        currency:"usd", amount:2568, first_attempt, may_write:true, capture_key:"paycap_Capture"
+        currency:"usd", amount:storefront.stripe_amount.parse(2568)?, first_attempt, may_write:true, capture_key:"paycap_Capture"
     }
 }
 
@@ -251,7 +296,7 @@ priv fn capture_test_intent(amounts: str, status: str = "requires_capture",
 }
 
 test "Stripe capture keeps malformed amounts pending on the first attempt" {
-    let job = capture_test_job()
+    let job = capture_test_job()?
     for fields in [
         r#""amount":2568,"amount_received":0"#,
         r#""amount":"2568","amount_capturable":2568,"amount_received":0"#,
@@ -264,11 +309,11 @@ test "Stripe capture keeps malformed amounts pending on the first attempt" {
     let short_hold = std.json.Value.parse(capture_test_intent(
         r#""amount":2568,"amount_capturable":2500,"amount_received":0"#))?
     assert capture_state(short_hold,job) is .Declined
-    assert capture_state(short_hold,capture_test_job(false)) is .Pending
+    assert capture_state(short_hold,capture_test_job(false)?) is .Pending
 }
 
 test "Stripe capture distinguishes malformed ownership from a different tenant" {
-    let job = capture_test_job()
+    let job = capture_test_job()?
     let amounts = r#""amount":2568,"amount_capturable":2568,"amount_received":0"#
     let matched = std.json.Value.parse(capture_test_intent(amounts))?
     let malformed = std.json.Value.parse(capture_test_intent(amounts,"requires_capture","null"))?
@@ -276,16 +321,39 @@ test "Stripe capture distinguishes malformed ownership from a different tenant" 
     assert capture_state(matched,job) is .Ready
     assert capture_state(malformed,job) is .Pending
     assert capture_state(mismatched,job) is .Declined
-    assert capture_state(mismatched,capture_test_job(false)) is .Pending
+    assert capture_state(mismatched,capture_test_job(false)?) is .Pending
 }
 
 test "Stripe capture declines a card error only with a matching terminal intent" {
     let bare = std.json.Value.parse(r#"{"error":{"type":"card_error"}}"#)?
-    match capture_error(bare,capture_test_job()) {
+    match capture_error(bare,capture_test_job()?) {
         .Retry { status } => assert status == 202,
         _ => assert false,
     }
     let intent = capture_test_intent(r#""amount":2568,"amount_capturable":0,"amount_received":0"#,"canceled")
     let error = std.json.Value.parse("{\"error\":{\"type\":\"card_error\",\"payment_intent\":$intent}}")?
-    assert capture_error(error,capture_test_job()) is .Declined
+    assert capture_error(error,capture_test_job()?) is .Declined
+}
+
+test "Stripe capture reconciliation requires the full requested amount and matching key" {
+    let job = capture_test_job(false)?
+    let intent = std.json.Value.parse(capture_test_intent(
+        r#""amount":2568,"amount_capturable":0,"amount_received":2568"#,"succeeded"))?
+    let partial = std.json.Value.parse(capture_test_intent(
+        r#""amount":2568,"amount_capturable":0,"amount_received":2567"#,"succeeded"))?
+    assert capture_state(intent,job) is .Confirmed
+    assert capture_state(partial,job) is .Pending
+    job.capture_key = "paycap_Other"
+    assert capture_state(intent,job) is .Pending
+}
+
+
+test "Stripe void only accepts the original test authorization with no received funds" {
+    let job = capture_test_job()?
+    let fields = r#""amount":2568,"amount_capturable":0,"amount_received":0,"livemode":false"#
+    let unbound = std.json.Value.parse(capture_test_intent(fields,"canceled"))?
+    assert void_state(unbound,job,"payauth_Abandoned") is .Unknown
+    let canceled = std.json.Value.parse(r#"{"object":"payment_intent","id":"pi_Intent","status":"canceled","currency":"usd","capture_method":"manual","metadata":{"market_tenant":"shop","market_order_id":"order","market_collection_id":"collection","market_authorization_id":"payauth_Abandoned"},"amount":2568,"amount_capturable":0,"amount_received":0,"livemode":false}"#)?
+    assert void_state(canceled,job,"payauth_Abandoned") is .Released
+    assert void_state(canceled,job,"payauth_Other") is .Unknown
 }

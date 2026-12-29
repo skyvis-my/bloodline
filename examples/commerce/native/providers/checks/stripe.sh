@@ -79,3 +79,36 @@ grep -Fxq "refund-get $stripe_refund_key" "$work/stripe-requests"
 [ "$(grep -c '^intent-get pi_Recover$' "$work/stripe-requests")" -eq 5 ]
 psql -Xq -v ON_ERROR_STOP=1 -f native/providers/checks/stripe.sql
 echo 'Verified Stripe authorization, capture, refund and interrupted settlement on loopback'
+
+# A second cart never reaches placement. Start a clean provider with its own
+# PaymentIntent so prior capture and refund evidence remains independent.
+kill "$mock_pid"
+wait "$mock_pid" 2>/dev/null || true
+mock_pid=
+payment_phase stripe-abandon
+abandoned_fixture() {
+    psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT $1 FROM provider_payment.outbox
+        WHERE operation='authorize' AND state='pending'"
+}
+MARKET_STRIPE_ORDER=$(abandoned_fixture order_id)
+MARKET_STRIPE_COLLECTION=$(abandoned_fixture collection_id)
+MARKET_STRIPE_AUTHORIZATION_KEY=$(abandoned_fixture id)
+PGPASSWORD= MARKET_MOCK_PORT="$mock_port" MARKET_STRIPE_TENANT="$MARKET_STRIPE_TENANT" \
+    MARKET_STRIPE_REFERENCE=pi_Abandon "$work/stripe-receiver" >"$work/void-requests" &
+mock_pid=$!
+curl -fs --retry 6 --retry-connrefused --retry-delay 1 --max-time 3 "$mock_base/ready" >/dev/null
+kill -0 "$mock_pid"
+(
+    export MARKET_PROVIDER_TEST=true MARKET_PAYMENT_PROVIDER_KIND=stripe
+    export MARKET_PAYMENT_PROVIDER_URL="$mock_base" MARKET_PAYMENT_PROVIDER_TOKEN=fixture-stripe
+    deliver
+    stripe_proof void_request
+    deliver
+    stripe_proof void_unknown
+    deliver
+    stripe_proof void_confirmed
+)
+void_key=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT id FROM provider_payment.outbox WHERE operation='void'")
+[ "$(grep -Fxc "void-post $void_key" "$work/void-requests")" -eq 1 ]
+[ "$(grep -Fxc 'intent-get pi_Abandon' "$work/void-requests")" -eq 2 ]
+echo 'Verified abandoned authorization cancellation after a lost response on loopback'

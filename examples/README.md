@@ -15,5 +15,6 @@ For extension and pack examples, [install their dependencies](extensions/README.
 | [PostgreSQL APIs](extensions/POSTGRES.md) | Run Borm, Critical receipt lookup and a versioned command service. | Follow the disposable database walkthrough. |
 | [Critical](critical/README.md) | Exercise versioned writes, receipt recovery and transactional delivery. | `sh examples/critical/setup.sh ../commands` |
 | [Commerce](commerce/README.md) | Exercise Market and Shop against a disposable PostgreSQL database with external Borm. | `sh examples/commerce/run.sh verify` |
+| [Banking](banking/README.md) | Post approved transfers, reserve funds and reconcile a disposable ledger. | `sh examples/banking/run.sh verify` |
 
 Sample and Plain are members of the [root workspace](../workspace.blood). Commerce builds in its own temporary workspace. See the [benchmark guide](../bench/README.md) for matched performance runs.
