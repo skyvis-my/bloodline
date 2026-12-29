@@ -1,4 +1,4 @@
-FROM ubuntu:24.04 AS toolchain
+FROM ubuntu:26.04 AS toolchain
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang git binutils
 RUN set -eu; case "$TARGETARCH" in \
