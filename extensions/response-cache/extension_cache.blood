@@ -61,22 +61,28 @@ priv fn cache_request(req: http.Request) -> Option<CacheRequest> {
     let begin = req.head.headers.off.to_u64()
     let stop = begin + req.head.headers.len.to_u64()
     if stop > rx.len { return .None }
+    // Even ignored header values must be valid before sharing a response.
+    std.bytes.validate_utf8(rx[begin..stop]) ?? return .None
     let info = CacheRequest {}
     let at = begin
     while at < stop {
         let edge = std.bytes.find_byte(rx, at, stop, CACHE_LF)
-        let line = http.text(rx, at, edge) ?? return .None
-        let colon = line.find(":") ?? line.len()
-        if colon < line.len() {
-            let key = line[..colon].trim()
+        let colon = std.bytes.find_byte(rx, at, edge, ':')
+        if colon < edge {
+            let raw = http.text(rx, at, colon) ?? return .None
+            let key = raw.trim_view()
             if key.eq_ignore_ascii_case("Authorization") || key.eq_ignore_ascii_case("Proxy-Authorization") ||
                 key.eq_ignore_ascii_case("Cookie") { return .None }
             if key.eq_ignore_ascii_case("If-None-Match") {
-                if info.tags.len() < CACHE_MAX_FIELDS { info.tags.push(line[colon + 1..].trim().clone()) }
+                if info.tags.len() < CACHE_MAX_FIELDS {
+                    let value = http.text(rx, colon + 1, edge) ?? return .None
+                    info.tags.push(value.trim_view().to_owned())
+                }
             } else if key.eq_ignore_ascii_case("If-Modified-Since") {
                 info.dated = true
-            } else if key.eq_ignore_ascii_case("Cache-Control") && refuses_storage(line[colon + 1..].trim()) {
-                info.no_store = true
+            } else if !info.no_store && key.eq_ignore_ascii_case("Cache-Control") {
+                let value = http.text(rx, colon + 1, edge) ?? return .None
+                info.no_store = refuses_storage(value)
             }
         }
         at = edge + 1
@@ -86,11 +92,13 @@ priv fn cache_request(req: http.Request) -> Option<CacheRequest> {
 
 pub fn credential_free(req: http.Request) -> bool { cache_request(req).is_some() }
 
-priv fn refuses_storage(field: str) -> bool {
-    for part in field.split(",") {
-        if part.trim().eq_ignore_ascii_case("no-store") { return true }
+priv fn refuses_storage(field: view str) -> bool {
+    let at: u64 = 0
+    loop {
+        let part = header_piece(field, ",", mut at)
+        if part.is_empty() { return false }
+        if part.eq_ignore_ascii_case("no-store") { return true }
     }
-    false
 }
 
 priv struct CacheDecision { request: CacheRequest, advertise: bool }
@@ -99,10 +107,16 @@ priv fn Cacheable.decision(c: Cacheable, req: http.Request, res: http.Response) 
     if !conditional_method(req.method()) || res.status != 200 { return .None }
     let .Some(info) = cache_request(req) else { return .None }
     if info.no_store || varies_on_everything(res.headers) { return .None }
-    if !reply_values(res.headers, "Set-Cookie").is_empty() { return .None }
-    let policies = reply_values(res.headers, "Cache-Control")
-    for field in policies { if refuses_storage(field) { return .None } }
-    .Some(CacheDecision { request: move info, advertise: !c.directive.is_empty() && policies.is_empty() })
+    let at: u64 = 0
+    if next_response_field(res.headers, "Set-Cookie", mut at).is_some() { return .None }
+    at = 0
+    let advertise = !c.directive.is_empty()
+    for _ in 0..CACHE_MAX_FIELDS {
+        let .Some((start, end)) = next_response_field(res.headers, "Cache-Control", mut at) else { break }
+        if refuses_storage(res.headers[start..end]) { return .None }
+        advertise = false
+    }
+    .Some(CacheDecision { request: move info, advertise })
 }
 
 pub fn Cacheable.admits(c: Cacheable, req: http.Request, res: http.Response) -> bool {
