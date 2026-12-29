@@ -71,14 +71,23 @@ For each advisory affecting a deployed component, record the affected and fixed 
 
 ## Blood advisory review
 
-The [upstream Blood notices](https://github.com/anomalyco/blood/security/advisories) contained seven published records on 28 December 2026. Each listed 0.0.23 as patched. The reviewed toolchain is 0.0.25. None of the seven records supplied a CVE identifier. The [review snapshot](blood-review.json) records each GHSA ID and modification timestamp.
+The [upstream Blood notices](https://github.com/anomalyco/blood/security/advisories) contained 16 published records on 29 December 2026 UTC. Seven list 0.0.23 as patched and nine list 0.0.24. The reviewed toolchain is 0.0.26. None of these records supplied a CVE identifier. The [review snapshot](blood-review.json) records each GHSA ID and modification timestamp.
 
+- [GHSA-28cp-gxh2-gvj6](https://github.com/anomalyco/blood/security/advisories/GHSA-28cp-gxh2-gvj6)
+- [GHSA-3fm7-8g2x-5g6g](https://github.com/anomalyco/blood/security/advisories/GHSA-3fm7-8g2x-5g6g)
+- [GHSA-43mg-34j6-59rp](https://github.com/anomalyco/blood/security/advisories/GHSA-43mg-34j6-59rp)
 - [GHSA-6hgx-547f-566m](https://github.com/anomalyco/blood/security/advisories/GHSA-6hgx-547f-566m)
 - [GHSA-6hmg-c4g4-8mvr](https://github.com/anomalyco/blood/security/advisories/GHSA-6hmg-c4g4-8mvr)
+- [GHSA-7v7q-6j9q-867j](https://github.com/anomalyco/blood/security/advisories/GHSA-7v7q-6j9q-867j)
+- [GHSA-8f2p-m5hr-pj66](https://github.com/anomalyco/blood/security/advisories/GHSA-8f2p-m5hr-pj66)
+- [GHSA-8rpm-297q-vcrf](https://github.com/anomalyco/blood/security/advisories/GHSA-8rpm-297q-vcrf)
 - [GHSA-fpr7-g92f-9774](https://github.com/anomalyco/blood/security/advisories/GHSA-fpr7-g92f-9774)
+- [GHSA-g3q9-9p8c-499c](https://github.com/anomalyco/blood/security/advisories/GHSA-g3q9-9p8c-499c)
+- [GHSA-grfh-x6xf-757m](https://github.com/anomalyco/blood/security/advisories/GHSA-grfh-x6xf-757m)
 - [GHSA-hx98-jqvw-jc2w](https://github.com/anomalyco/blood/security/advisories/GHSA-hx98-jqvw-jc2w)
 - [GHSA-jg86-mxm3-g2xj](https://github.com/anomalyco/blood/security/advisories/GHSA-jg86-mxm3-g2xj)
 - [GHSA-rwhq-j9vj-42q8](https://github.com/anomalyco/blood/security/advisories/GHSA-rwhq-j9vj-42q8)
+- [GHSA-wgh9-v49f-7gq7](https://github.com/anomalyco/blood/security/advisories/GHSA-wgh9-v49f-7gq7)
 - [GHSA-xmp2-4vp4-q4ch](https://github.com/anomalyco/blood/security/advisories/GHSA-xmp2-4vp4-q4ch)
 
 The verify workflow checks the installed compiler version and exact content of the library manifest, workspace and lockfile. The scheduled workflow compares the public feed weekly. The live command fails on an unreadable, empty or possibly truncated feed or a changed notice set. On a change, review the vendor's scope and patched releases, update affected dependencies, run the regression suite and update the reviewed metadata in the same reviewed change. Do not automatically accept a changed snapshot.
