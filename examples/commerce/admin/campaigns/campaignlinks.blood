@@ -1,0 +1,192 @@
+namespace admin.campaignlinks
+
+priv const CODES_LIMIT: u64 = 24
+
+priv const PROMOTIONS_LIMIT: u64 = 128
+
+priv struct Batch {
+    linking: Vec<str>,
+    unlinking: Vec<str>,
+    named: Vec<str>,
+}
+
+priv fn shown(doc: std.json.Value, key: str, backup: str) -> Option<std.json.Value> {
+    if doc.get_view(key).is_some() { return .Some(doc.get(key) ?? return .None) }
+    if doc.get_view(backup).is_some() { return .Some(doc.get(backup) ?? return .None) }
+    .None
+}
+
+priv fn side(doc: std.json.Value, key: str, backup: str) -> Option<Vec<str>> {
+    let .Some(held) = shown(doc, key, backup) else {
+        let none: Vec<str> = []
+        return .Some(none)
+    }
+    if !held.is_array() { return .None }
+    if held.len() > CODES_LIMIT { return .None }
+    let out: Vec<str> = []
+    for at in 0..held.len() {
+        let code = (held.at_view(at) ?? return .None).as_str() ?? return .None
+        if !admin.campaigns.valid_handle(code) { return .None }
+        out.push(code.clone())
+    }
+    .Some(out)
+}
+
+priv fn parse(body: [u8]) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    if !critical.unexpected_fields(body, ["add","remove","link","unlink"]).is_empty() { return .None }
+    let legacy = doc.get_view("link").is_some() || doc.get_view("unlink").is_some()
+    if legacy {
+        if doc.len() != 2 || doc.get_view("link").is_none() || doc.get_view("unlink").is_none() { return .None }
+    }
+    let linking = side(doc, "add", "link") ?? return .None
+    let unlinking = side(doc, "remove", "unlink") ?? return .None
+    let named: Vec<str> = []
+    for code in linking.clone() {
+        if named.contains(code) { return .None }
+        named.push(code.clone())
+    }
+    for code in unlinking.clone() {
+        if named.contains(code) { return .None }
+        named.push(code.clone())
+    }
+    if named.is_empty() { return .None }
+    .Some(Batch { linking, unlinking, named })
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, id: str, batch: Batch, fields: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db,"campaigns","id",tenant,"id",id,.Update)?
+    if held.rows.is_empty() { fail .Missing }
+    // Lock promotions in ID order before checking ownership across campaigns.
+    admin.db.lock_required_ids(mut db,"price_rules",tenant,batch.named)?
+    if !batch.linking.is_empty() {
+        let codes: Vec<bf_select.Bind> = []
+        for code in batch.linking.clone() { codes.push(.Text(code.clone())) }
+        let claim = critical.tenant_filter(tenant.clone(),[
+            bf_select.compare(bf_select.column<str>("campaign_id"),.Ne,.Text(id.clone())),
+            bf_select.in_values(bf_select.column<str>("promotion_id"),codes)]) ?? fail .Invalid
+        let held_elsewhere = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(
+            bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+            .from_table("market.campaign_promotions").r#where(claim).limit(1))
+            ?? fail admin.db.Error.Unavailable
+        if !admin.db.query(mut db, held_elsewhere)?.rows.is_empty() { fail .Missing }
+    }
+    let links = bf_pg_tx.Membership { schema:"market", table:"campaign_promotions",
+        owner:"campaign_id", member:"promotion_id" }
+    let delta = critical.MemberDelta { tenant:tenant.clone(), parent:id.clone(),
+        add:batch.linking.clone(), remove:batch.unlinking.clone(), cap:PROMOTIONS_LIMIT }
+    match critical.membership_delta(mut db,links,delta)? {
+        .Applied => {},
+        .Invalid | .Over => fail admin.db.Error.Invalid,
+        .Internal => fail admin.db.Error.Unavailable,
+    }
+    admin.campaigns.entry(mut db, tenant, id, fields)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let id = req.param(0) ?? fail .Invalid
+    if !admin.campaigns.valid_handle(id) { fail .Invalid }
+    let batch = parse(req.body_bytes()) ?? fail .Invalid
+    let query = bloodline.query_text(req) ?? fail .Invalid
+    apply(mut db, actor.tenant, id, batch, admin.campaigns.picked(query) ?? fail .Invalid)?
+}
+
+priv fn request(link: str, unlink: str) -> str { ("{\"link\":$link,\"unlink\":$unlink}") }
+
+priv fn modern(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn codes(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"${prefix}$at\"") }
+    "[${std.text.join(items, ",")}]"
+}
+
+test "a batch names both sides in the order they arrived" {
+    let .Some(batch) = parse(request(r#"["SAVE10","TEN_OFF"]"#, r#"["GONE"]"#)) else {
+        assert false
+        return
+    }
+    assert std.text.join(batch.linking,",") == "SAVE10,TEN_OFF"
+    assert batch.unlinking[0] == "GONE"
+    assert parse(request("[]", r#"["SAVE10"]"#)).get()?.linking.is_empty()
+    assert parse(request(r#"["SAVE10"]"#, "[]")).get()?.unlinking.is_empty()
+}
+
+test "a batch that names no code asks for no change" {
+    assert parse(request("[]", "[]")).is_none()
+    assert parse("{}").is_none()
+    assert parse("{\"add\":[],\"remove\":[]}").is_none()
+}
+
+test "a code is named once across both sides" {
+    assert parse(request(r#"["SAVE10","TEN"]"#, "[]")).is_some()
+    assert parse(request(r#"["SAVE10","TEN","SAVE10"]"#, "[]")).is_none()
+    assert parse(request("[]", r#"["TEN","TEN"]"#)).is_none()
+    assert parse(request(r#"["SAVE10"]"#, r#"["SAVE10"]"#)).is_none()
+}
+
+test "a promotion batch spells both sides the way the campaign route sends them" {
+    let .Some(batch) = parse(modern(r#"["promo_1"]"#, "[]")) else {
+        assert false
+        return
+    }
+    assert batch.linking[0] == "promo_1"
+    assert batch.unlinking.is_empty()
+    let .Some(released) = parse(modern("[]", r#"["promo_1","promo_2"]"#)) else {
+        assert false
+        return
+    }
+    assert released.linking.is_empty()
+    assert std.text.join(released.unlinking,",") == "promo_1,promo_2"
+    assert parse(modern(r#"["promo_1"]"#, "")).is_none()
+    assert parse("{\"add\":[\"promo_1\"]}").get()?.unlinking.is_empty()
+    assert parse("{\"remove\":[\"promo_1\"]}").get()?.linking.is_empty()
+    assert parse("{\"add\":[\"promo_1\"],\"link\":[\"promo_1\"]}").is_none()
+    assert parse("{\"add\":[\"promo_1\"],\"unlink\":[]}").is_none()
+    assert parse("{\"add\":[\"promo_1\"],\"remove\":[],\"campaign\":\"SPRING\"}").is_none()
+    assert parse("{\"add\":[\"promo_1\"],\"add\":[]}").is_none()
+    assert parse("{\"add\":null}").is_none()
+    assert parse("{\"add\":\"promo_1\"}").is_none()
+    assert parse("{\"add\":[1]}").is_none()
+    assert parse("{\"add\":[null]}").is_none()
+    assert parse("{\"add\":[\"promo 1\"]}").is_none()
+}
+
+test "a code stays inside one path segment" {
+    for code in ["", "SAVE 10", "SAVE/10", "SAVE.10", "SAVE%", "SAVE+10", "SAVE#1", "SAVE?a", "súb", "SAVE,10",
+        "p%20"] {
+        assert parse(request("[\"$code\"]", "[]")).is_none()
+        assert parse(request("[]", "[\"$code\"]")).is_none()
+        assert parse(modern("[\"$code\"]", "[]")).is_none()
+    }
+    assert parse(request(r#"["save10","SAVE10","-","_"]"#, "[]")).is_some()
+    let widest = std.text.repeat("A", admin.campaigns.MAX_ID_BYTES)
+    assert parse(request("[\"$widest\"]", "[]")).get()?.linking[0] == widest
+    assert parse(request("[\"${widest}x\"]", "[]")).is_none()
+}
+
+test "a body carries the two sides and no other spelling of them" {
+    for body in ["[]", "null", "\"link\"", "", r#"{"link":["SAVE10"]}"#, r#"{"unlink":["SAVE10"]}"#,
+        r#"{"link":["SAVE10"],"unlink":["TEN"],"campaign":"SPRING"}"#,
+        r#"{"link":["SAVE10"],"link":["TEN"]}"#, r#"{"link":null,"unlink":[]}"#,
+        r#"{"link":"SAVE10","unlink":[]}"#, r#"{"link":{},"unlink":[]}"#, r#"{"link":3,"unlink":[]}"#,
+        r#"{"link":[1],"unlink":[]}"#, r#"{"link":[null],"unlink":[]}"#, r#"{"link":[["SAVE10"]],"unlink":[]}"#,
+        r#"{"link":[{"id":"SAVE10"}],"unlink":[]}"#, r#"{"link":["SAVE10",1],"unlink":[]}"#] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"unlink":["TEN"],"link":["SAVE10"]}"#).is_some()
+    assert parse(r#"{"remove":["TEN"],"add":["SAVE10"]}"#).is_some()
+}
+
+test "each side takes the ceiling and no further" {
+    assert parse(request(codes("L", CODES_LIMIT), "[]")).is_some()
+    assert parse(request("[]", codes("U", CODES_LIMIT))).is_some()
+    assert parse(request(codes("L", CODES_LIMIT + 1), "[]")).is_none()
+    assert parse(request("[]", codes("U", CODES_LIMIT + 1))).is_none()
+    assert parse(request(codes("L", CODES_LIMIT), codes("U", CODES_LIMIT))).is_some()
+    assert parse(modern(codes("A", CODES_LIMIT), "[]")).is_some()
+    assert parse(modern("[]", codes("R", CODES_LIMIT + 1))).is_none()
+}

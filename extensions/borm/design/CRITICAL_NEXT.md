@@ -1,8 +1,8 @@
 # Critical enforcement and acceptance criteria
 
-[Research and primary sources](CRITICAL_RESEARCH.md) · [Implemented baseline](CRITICAL_IMPLEMENTATION.md) · [Generated application guide](../starter/README.md#critical-commands)
+[Research and primary sources](CRITICAL_RESEARCH.md) · [Implemented baseline](CRITICAL_IMPLEMENTATION.md) · [Generated application guide](../../../examples/critical/README.md#critical-commands)
 
-The generated starter now binds grants and receipt ownership to matched actions (C7), checks credentials before provider calls (C8), distinguishes transaction phases (C9) and projects bounded responses and observations (C10). C11 covers process-local admission. C13 checks delivery leases and C14 requires migration-owner evidence. The sections below specify the acceptance criteria for changes to these primitives.
+The example now binds grants and receipt ownership to matched actions (C7), checks credentials before provider calls (C8), distinguishes transaction phases (C9) and projects bounded responses and observations (C10). C11 covers process-local admission. C13 checks delivery leases and C14 requires migration-owner evidence. The sections below specify the acceptance criteria for changes to these primitives.
 
 **Current scope** — [C15–C22](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) add a strictly typed state command and its status route. Both require live grants. Archive retains its original bodyless contract and verified claims policy. Restore remains a fixture. New payload formats and resource mappings need explicit declarations.
 
@@ -12,7 +12,7 @@ The generated starter now binds grants and receipt ownership to matched actions 
 
 ## C7 · P0 · Bind dispatch to the matched operation
 
-**Start here.** Edit [registry](../../critical/starter/policy/registry.in), [command](../../critical/starter/commands/command.in), [archive](../../critical/starter/commands/archive.in) and [contract](../../critical/critical_contract.in). Test in [HTTP tests](../../critical/starter/tests/http_tests.in) and [transaction tests](../../critical/starter/commands/atomic_tests.in).
+**Start here.** Edit [registry](../../critical/service/policy/registry.in), [command](../../critical/service/commands/command.in), [archive](../../critical/service/commands/archive.in) and [contract](../../../examples/critical/profile_contract.in). Test in [HTTP tests](../../critical/service/tests/http_tests.in) and [transaction tests](../../critical/service/commands/atomic_tests.in).
 
 1. Introduce a private operation descriptor with a stable receipt namespace, resource mapping, closed change type and one entry per action. Each entry declares its method, canonical path, unique public operation ID, permission, input bound, result variants and admission class. Keep health separate. Reject incomplete or duplicate entries before opening the listener.
 2. Bind the selected action during route registration. Derive permission, execution and recovery from that binding. Remove independent GET/POST decisions from authorization, backend dispatch and admission. Expose only an internally constructed authorized command to the coordinator. Keep route and permission identifiers out of client input.
@@ -23,7 +23,7 @@ The generated starter now binds grants and receipt ownership to matched actions 
 
 ## C8 · P0 · Require current authorization for every disclosure
 
-**After C7.** Edit [starter](../../critical/critical.in), [adapter](../../critical/starter/commands/command.in), [coordinator](../../critical/starter/commands/atomic.in) and [receipt lookup](../../critical/starter/commands/records.in).
+**After C7.** Edit [example](../../../examples/critical/main.in), [adapter](../../critical/service/commands/command.in), [coordinator](../../critical/service/commands/atomic.in) and [receipt lookup](../../critical/service/commands/records.in).
 
 Reject unsupported credentials and duplicate authorization headers before invoking the provider. Verify once. Require a stable issuer-scoped principal mapping. Keep the existing single-issuer identity format unless a migration explicitly changes it. Combine baseline, tenant, action and object policy with AND. Represent provider outage as a typed refusal instead of a special backend string.
 
@@ -35,7 +35,7 @@ For operations declaring live resource policy, require a Borm predicate or trans
 
 ## C9 · P0 · Distinguish preconditions, replay and uncertain commits
 
-**After C7.** Edit [coordinator](../../critical/starter/commands/atomic.in), [adapter](../../critical/starter/commands/command.in) and [contract](../../critical/critical_contract.in).
+**After C7.** Edit [coordinator](../../critical/service/commands/atomic.in), [adapter](../../critical/service/commands/command.in) and [contract](../../../examples/critical/profile_contract.in).
 
 | Evidence | Required decision |
 |---|---|
@@ -51,7 +51,7 @@ Track phase only when supported by Borm. Never infer rollback from an error name
 
 ## C10 · P0 · Enforce safe output and verifiable policy
 
-**After C7.** Edit [responses](../../critical/starter/commands/command.in), [contract](../../critical/critical_contract.in), [contract checker](../../critical/contract_check/verify_contract.blood) and [profile gate](../verify_starters.sh).
+**After C7.** Edit [responses](../../critical/service/commands/command.in), [contract](../../../examples/critical/profile_contract.in), [contract checker](../../critical/contract_check/verify_contract.blood) and [profile gate](../verify_starters.sh).
 
 Generate allowed status/body pairs from closed per-action results, including early denials, capacity refusals and unknown outcomes. Apply no-store and the same security headers before every protected response leaves the framework. Keep independent expected contract fixtures. Reject duplicate JSON keys in both policy and OpenAPI. Use explicit nonzero failures in both development and release builds.
 
@@ -61,7 +61,7 @@ Allow only stable operation IDs, bounded outcome labels, server-issued correlati
 
 ## C11 · P1 · Bound tenant work and reserve recovery capacity
 
-**After C7.** Edit [admission](../../critical/starter/admission.in), [server](../../critical/starter/commands/command.in) and [startup](../../critical/critical.in).
+**After C7.** Edit [admission](../../critical/service/admission.in), [server](../../critical/service/commands/command.in) and [startup](../../../examples/critical/main.in).
 
 Separate health, anonymous admission, authenticated submission and authorized status work. Bound provider work before identity exists. Charge aggregate tenant and principal quotas atomically, with bounded cardinality and no partial debit on refusal. Keep process scope explicit. Require a configured shared provider before claiming a fleet-wide limit. Share one monotonic deadline across admission, verification, acquisition and Borm work. Use remaining time where supported. Cooperative checks cannot cancel a blocked driver.
 
@@ -69,7 +69,7 @@ Separate health, anonymous admission, authenticated submission and authorized st
 
 ## C12 · P2 · Make payload support an explicit capability
 
-**After C8–C10.** Edit [adapter](../../critical/starter/commands/command.in), [record builders](../../critical/starter/commands/records.in) and the operation descriptor. Keep the existing zero-byte default.
+**After C8–C10.** Edit [adapter](../../critical/service/commands/command.in), [record builders](../../critical/service/commands/records.in) and the operation descriptor. Keep the existing zero-byte default.
 
 Require a media type, bounded bytes and nesting, duplicate-key rejection, strict field schema, separate writable-column mapping, response projection and versioned semantic equivalence rule. Reject tenant, owner, permission, version and evidence fields supplied as writable input. Persist equivalence evidence atomically. Define absent, null, ordering and defaults before enabling the operation. Use a forward migration and specify legacy receipt handling.
 
@@ -77,7 +77,7 @@ Require a media type, bounded bytes and nesting, duplicate-key rejection, strict
 
 ## C13 · P1 · Check lease freshness at publication
 
-**Independent.** Edit [delivery](../../critical/starter/delivery/delivery.in) and [delivery tests](../../critical/starter/delivery/delivery_tests.in).
+**Independent.** Edit [delivery](../../critical/service/delivery/delivery.in) and [delivery tests](../../critical/service/delivery/delivery_tests.in).
 
 Read the trusted epoch clock again after candidate selection and before publishing. Bound the publisher timeout by remaining lease time with a safety margin. Decline publication on invalid time or insufficient remaining lease. Preserve conditional generation checks, stable event IDs, quarantine and consumer deduplication. Count a claim even if the worker crashes. Keep delivery opt-in.
 
@@ -85,7 +85,7 @@ Read the trusted epoch clock again after candidate selection and before publishi
 
 ## C14 · P0 · Verify compatibility before accepting writes
 
-**Independent.** Edit [schema probe](../../critical/starter/commands/archive.in), [startup](../../critical/critical.in), [generator](../new.sh) and [migration checker](../../critical/contract_check/verify_contract.blood).
+**Independent.** Edit [schema probe](../../critical/service/commands/archive.in), [startup](../../../examples/critical/main.in), [setup](../../../examples/critical/setup.sh) and [migration checker](../../critical/contract_check/verify_contract.blood).
 
 Require a reviewed schema capability version covering the receipt constraints and delivery migration. Prefer migration-owner evidence exposed via a narrow read-only capability record. Bind that evidence to the target schema and expected migration set. Keep the API role without audit/outbox read access. Do not write a fake command at startup or auto-apply migrations. Emit a stable diagnostic and refuse readiness if required evidence is missing, incompatible or unavailable.
 
@@ -99,7 +99,7 @@ Run from the repository root. The profile gate regenerates projects, checks the 
 set -eu
 sh extensions/borm/verify.sh --borm
 work=$(mktemp -d)
-./bloodline-cli new "$work/minimal" --template minimal
+./bloodline-cli new "$work/minimal" --starter minimal
 (cd "$work/minimal" && test ! -d critical && test ! -d runtime && blood test api)
 ```
 

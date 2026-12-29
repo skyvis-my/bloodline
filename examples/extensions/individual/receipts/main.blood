@@ -1,0 +1,59 @@
+namespace api
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    // The catalog and receipts are local to this process and reset on restart.
+    let latest = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move latest)
+    let store = bloodline.ReplayStore.new(128, 60000)
+    defer bloodline.ReplayStore.release(move store)
+    let routes = bloodline.guarded<bloodline.Public>("catalog", "", example_member)
+    routes.limit_body(1024)
+    routes.service_route(.Post, "/publish", prepare_publish)
+    routes.service_route(.Get, "/publish", prepare_current)
+
+    provide { std.sys.Host, bloodline.LocalReceipts(store), PublishAudit, PublishEffect(latest), Publisher(latest),
+              bloodline.Serve(bloodline.single(move routes)) } {
+        bloodline.serve_auto(example_port()?)?
+    }
+}
+
+@derive(std.Json)
+priv struct Publication { version: u64 }
+
+priv layer PublishAudit: bloodline.AuditSink needs { std.sys.Stdio } {
+    fn record(event: bloodline.AuditEvent) -> bool {
+        std.sys.Stdio.eprintln("publish ${event.stage}")
+        true
+    }
+}
+
+priv layer PublishEffect(latest: std.sync.Shared<std.sync.Mutex<u64>>): bloodline.EffectHandler {
+    fn execute(scope: bloodline.CommandScope, action: str, req: http.Request, ticket: u64) -> bloodline.Effect {
+        let shape = bloodline.Shape.new().uint("version", 1, std.u64.MAX)
+        let .Ok(draft) = bloodline.decode<Publication>(req.body_bytes(), shape) else { return .Rejected(.Invalid) }
+        std.sync.Shared.with_mutex(latest, { mut version => version = draft.version })
+        .Applied(bloodline.SavedReply { status: 201, revision: ticket, body: std.json.encode(draft) })
+    }
+}
+
+priv layer Publisher(latest: std.sync.Shared<std.sync.Mutex<u64>>): bloodline.Backend
+    needs { bloodline.Receipts, bloodline.AuditSink, bloodline.EffectHandler, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        if key == "current" {
+            let version = std.sync.Shared.with_mutex(latest, { mut current => current })
+            if version == 0 { return .Err(.Missing) }
+            return .Ok(http.Response.json(200, Publication { version }))
+        }
+        // This credential can publish one catalog in this application.
+        let scope = bloodline.CommandScope { tenant: "catalog", actor: "publisher", resource: "current" }
+        bloodline.audited_service(scope, "publish", req)
+    }
+}
+
+priv fn prepare_publish(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> {
+    .Ok("publish")
+}
+
+priv fn prepare_current(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> {
+    .Ok("current")
+}

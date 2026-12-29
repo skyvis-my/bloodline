@@ -2,7 +2,7 @@
 
 See [DX workflows](DX_WORKFLOWS.md) for starter templates, generated clients, request fixtures and the local playground.
 
-Use Blood 0.0.25 and run the CLI from this checkout. The CLI finds the workspace from your current directory. You can keep the CLI in the checkout and work in a separate starter.
+Use Blood 0.0.26 and run the CLI from this checkout. The CLI finds the workspace from your current directory. You can keep the CLI in the checkout and work in a separate starter.
 
 ```sh
 cli="$PWD/bloodline-cli"
@@ -197,18 +197,18 @@ mkdir -p bin
 ./bloodline-cli model --namespace sample.notes --name CreateNote --field text:text:1:80 > bin/notes.blood
 ```
 
-Route inspection uses offline templates. It displays registration metadata, including the declared route timeout, before a site default clamps it. Use the policy check alongside the diff to catch changes in public access. Pass `--allowlist FILE` for a custom application. The contract command runs native tests filtered by `contract` and emits offline vectors. Applications still need fixtures that exercise their own identities and business outcomes. Smoke measures sequential requests against a locally built server. Reserve the full interleaved harness for load comparisons. Gate artifact bytes with `size --max-bytes N`.
+Route inspection uses offline templates. It displays registration metadata, including the declared route timeout, before a site default clamps it. Use the policy check alongside the diff to catch changes in public access. Pass `--allowlist FILE` for a custom application. The contract command runs native tests filtered by `contract` and emits offline vectors. Applications still need fixtures that exercise their own identities and business outcomes. Smoke builds the current workspace and measures sequential requests against its local server. In a generated app, `doctor` and `bench --smoke` follow [the startup port](site/guides/configuration.md#change-the-listener-port). Reserve the full interleaved harness for load comparisons. Gate artifact bytes with `size --max-bytes N`.
 
 For a body-only model, review the generated handler before adding the file to your application. For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/validation/typed_tests.blood` for a four-source request and its generated contract.
 
 ## Opt-in HTTP modules
 
-Enable modules individually with `bloodline-cli extensions enable NAME` in the target workspace. Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
+Enable modules individually with `bloodline-cli extensions enable NAME` in the target workspace. Use `bloodline-cli packs enable NAME` to install a group from the [extension catalog](../extensions/CATALOG.md). Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
 
 | Module | Where to use it | Boundary |
 | --- | --- | --- |
 | `instrumentation` | Call `site.instruments(MetricsOptions {})` before moving the site. Share a handle for scraping, then wrap the app with `Instrumented`. | Route labels come from the registered table. Keep the same route order. Expose metrics on an explicitly protected endpoint and release retained handles. Logs and sampled spans still use `Observe`. |
 | `trusted-proxy` | Pass a trusted CIDR list and a hop bound to `Proxy.trust`. Pass the real peer and TLS state in `Transport` to `client`. | Blood HTTP requests lack the original socket address. Use a transport that supplies it. Never populate the peer from a header. |
-| `compression` | Call `encode_reply` for bounded in-process gzip, or `serve_artifact` for prebuilt identity, gzip and Brotli variants. | Use only for public content. Supply Brotli assets at build time. |
+| `compression` | Call `encode_reply` for bounded gzip or opt into live Brotli with `Encoding { allow_brotli: true }`. Use `serve_artifact` for prebuilt variants. | Use only for public content. Brotli wins equal weights and uses its default quality. `level` controls gzip only. |
 | `response-cache` | Wrap a public app with `Cached` or call `Cacheable.answer` on a selected response. Use `last_modified` for known modification times. | Choose the final encoded representation before computing an ETag. Test GET, HEAD, conditional 304s and cache exclusions together. |
 | `auth` | Mount `email_routes(prefix, origin)` and `session_routes(prefix, verify)` on one site, then bind the account, challenge, session and mail ports the flow reads. `new DEST --with auth` also copies the numbered migrations to `sql/`. | The account directory stores the canonical email address. Challenges store code digests and sessions store handle digests. The two email routes are public and origin-checked: the trusted origin, the separate secrets and a real delivery sink come from the application, and a development fixture fails production checks. Read the migrations before any of them runs. |

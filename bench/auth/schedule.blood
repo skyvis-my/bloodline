@@ -1,0 +1,602 @@
+
+priv struct PlanError { message: str }
+
+priv const BLOOD: str = "bloodline"
+priv const PEER: str = "better-auth"
+priv const PEER_VERSION: str = "better-auth 1.7.32"
+priv const RUNTIME: str = "node 22.23.4"
+priv const STORE: str = "postgres 18.7"
+priv const PORT: u16 = 18491
+priv const PEER_PORT_ENV: str = "PEER_PORT"
+priv const RESERVED: u16 = 18483
+priv const MAX_LOAD: u64 = 64
+priv const MAX_THREADS: u64 = 4
+
+@derive(std.Json)
+priv struct Op {
+    name: str,
+    method: str,
+    path: str,
+    stage: str,
+    consumes: str,
+    script: str,
+    reseed: bool,
+}
+
+@derive(std.Json)
+priv struct Entry {
+    id: str,
+    stage: str,
+    workload: str,
+    engine: str,
+    round: u64,
+    order: u64,
+    concurrency: u64,
+    rate: u64,
+    warmup_s: u64,
+    measure_s: u64,
+    cooldown_s: u64,
+    seconds: u64,
+    port: u16,
+    database: str,
+    identities: u64,
+    cookie_jars: u64,
+    reseed: bool,
+    notes: str,
+}
+
+@derive(std.Json)
+priv struct Tally {
+    stage: str,
+    workload: str,
+    concurrency: u64,
+    rate: u64,
+    entries: u64,
+}
+
+@derive(std.Json)
+priv struct Config {
+    mode: str,
+    runs_file: str,
+    records: Vec<str>,
+    artifacts: Vec<str>,
+    reps: u64,
+    warmup_s: u64,
+    measure_s: u64,
+    cooldown_s: u64,
+    loads: Vec<u64>,
+    rates: Vec<u64>,
+    accounts: u64,
+    sessions_per_account: u64,
+    session_cache: str,
+    pairing: str,
+    delivery: str,
+    databases: Vec<str>,
+    base_port: u16,
+    peer_port_env: str,
+    reserved_ports: Vec<u16>,
+}
+
+@derive(std.Json)
+priv struct Totals {
+    entries: u64,
+    cold_runs: u64,
+    wall_s: u64,
+    wall_m: u64,
+}
+
+@derive(std.Json)
+priv struct Schedule {
+    config: Config,
+    ops: Vec<Op>,
+    cells: Vec<Tally>,
+    totals: Totals,
+    warnings: Vec<str>,
+    entries: Vec<Entry>,
+}
+
+priv struct Plan {
+    mode: str,
+    reps: u64,
+    warmup_s: u64,
+    measure_s: u64,
+    cooldown_s: u64,
+    loads: Vec<u64>,
+    rates: Vec<u64>,
+    accounts: u64,
+    out: str,
+    ports: bool,
+}
+
+priv fn require(ok: bool, message: str) fails { PlanError } {
+    if !ok { fail PlanError { message: message.clone() } }
+}
+
+priv fn say(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$message\n"))?
+}
+
+priv fn parse(args: Vec<str>) -> Plan fails { PlanError, std.Malformed, std.Overflow } {
+    let plan = Plan {
+        mode: "full",
+        reps: 5,
+        warmup_s: 30,
+        measure_s: 60,
+        cooldown_s: 15,
+        loads: [1u64, 16, MAX_LOAD],
+        rates: [200u64, 600],
+        accounts: 10000,
+        out: "",
+        ports: true,
+    }
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        if arg == "--smoke" || arg == "--check" {
+            require(plan.mode == "full", "Only one of --smoke and --check is allowed")?
+            plan.mode = if arg == "--smoke" { "smoke" } else { "check" }
+        } else if arg == "--no-port-check" {
+            plan.ports = false
+        } else if arg == "--reps" {
+            index += 1
+            require(index < args.len(), "--reps needs a count")?
+            plan.reps = std.num.parse_u64(args[index])?
+        } else if arg == "--accounts" {
+            index += 1
+            require(index < args.len(), "--accounts needs a count")?
+            plan.accounts = std.num.parse_u64(args[index])?
+        } else if arg.starts_with("--") {
+            fail PlanError { message: "Unknown argument $arg" }
+        } else if plan.out.is_empty() {
+            plan.out = arg.clone()
+        } else {
+            fail PlanError { message: "Only one output directory is accepted" }
+        }
+        index += 1
+    }
+    require(!plan.out.is_empty(), "usage: blood run bench/auth/schedule.blood -- OUTDIR [--smoke|--check] [--reps N] [--accounts N] [--no-port-check]")?
+    require(plan.reps > 0, "--reps must be at least 1")?
+    require(plan.accounts >= 512, "Throttling shows below 512 accounts, so --accounts must be at least 512")?
+    if plan.mode == "smoke" {
+        plan.reps = std.num.min(plan.reps, 2)
+        plan.warmup_s = 2
+        plan.measure_s = 5
+        plan.cooldown_s = 1
+        plan.loads = [1u64, MAX_LOAD]
+        plan.rates = [200u64]
+    } else if plan.mode == "check" {
+        plan.reps = 1
+        plan.warmup_s = 0
+        plan.measure_s = 0
+        plan.cooldown_s = 0
+        plan.loads = [1u64]
+        plan.rates = []
+    } else {
+        require(plan.reps >= 2, "A full run needs at least two repetitions to alternate order")?
+    }
+    plan
+}
+
+priv fn ops() -> Vec<Op> {
+    [
+        Op { name: "bare-json", method: "GET", path: "/bench/json", stage: "single", consumes: "none", script: "bench/auth/ops/bare-json.lua", reseed: false },
+        Op { name: "session-read", method: "GET", path: "/auth/session", stage: "single", consumes: "none", script: "bench/auth/ops/session-read.lua", reseed: false },
+        Op { name: "protected-read", method: "GET", path: "/orders/summary", stage: "single", consumes: "none", script: "bench/auth/ops/protected-read.lua", reseed: false },
+        Op { name: "code-request", method: "POST", path: "/auth/email/request", stage: "single", consumes: "challenge", script: "bench/auth/ops/code-request.lua", reseed: true },
+        Op { name: "code-verify", method: "POST", path: "/auth/email/verify", stage: "single", consumes: "challenge", script: "bench/auth/ops/code-verify.lua", reseed: true },
+        Op { name: "sign-out", method: "POST", path: "/auth/sign-out", stage: "single", consumes: "session", script: "bench/auth/ops/sign-out.lua", reseed: true },
+        Op { name: "lifecycle", method: "FLOW", path: "/auth/email/request", stage: "lifecycle", consumes: "lifecycle", script: "bench/auth/ops/lifecycle.lua", reseed: true },
+    ]
+}
+
+priv fn op(known: Vec<Op>, name: str) -> Op fails { PlanError } {
+    for item in known {
+        if item.name == name { return item.clone() }
+    }
+    fail PlanError { message: "The schedule has no $name operation" }
+}
+
+priv fn lead(round: u64) -> str {
+    if round % 2 == 1 { BLOOD } else { PEER }
+}
+
+priv fn follow(round: u64) -> str {
+    if lead(round) == BLOOD { PEER } else { BLOOD }
+}
+
+priv fn port(engine: str) -> u16 {
+    if engine == BLOOD { PORT + 1 } else { PORT }
+}
+
+priv fn database(engine: str) -> str {
+    if engine == BLOOD { "bench_auth_bloodline" } else { "bench_auth_betterauth" }
+}
+
+priv fn subjects(plan: Plan, o: Op, concurrency: u64) -> u64 {
+    if o.consumes != "none" { plan.accounts } else { std.num.min(plan.accounts, std.num.max(64, concurrency * 8)) }
+}
+
+priv fn entry(plan: Plan, o: Op, engine: str, round: u64, stage: str, concurrency: u64, rate: u64) -> Entry {
+    let timed = stage != "cold" && stage != "check"
+    let pair = stage == "single" || stage == "lifecycle" || stage == "rate"
+    let id = if stage == "cold" {
+        "r${round}-cold-${engine.clone()}"
+    } else if stage == "check" {
+        "check-${o.name.clone()}-${engine.clone()}"
+    } else if rate > 0 {
+        "r${round}-${o.name.clone()}-c${concurrency}-q${rate}-${engine.clone()}"
+    } else {
+        "r${round}-${o.name.clone()}-c${concurrency}-${engine.clone()}"
+    }
+    let notes = if stage == "cold" {
+        "cold process, first response only, startup included"
+    } else if stage == "check" {
+        "semantics, cookie and persisted-state check before any timing"
+    } else if stage == "rate" {
+        "open-loop arrival rate at a shared load, queueing is expected"
+    } else if o.stage == "lifecycle" {
+        "fixture setup sits inside the measured iteration"
+    } else if o.consumes == "challenge" {
+        "one fresh challenge per request, prepared outside the window"
+    } else if o.consumes == "session" {
+        "one fresh session per request, prepared outside the window"
+    } else {
+        "prepared fixtures, uncached read"
+    }
+    Entry {
+        id,
+        stage: stage.clone(),
+        workload: o.name.clone(),
+        engine: engine.clone(),
+        round,
+        order: if !pair { 0 } else if engine == lead(round) { 1 } else { 2 },
+        concurrency,
+        rate,
+        warmup_s: if timed { plan.warmup_s } else { 0 },
+        measure_s: if timed { plan.measure_s } else { 0 },
+        cooldown_s: if stage == "check" { 0 } else { plan.cooldown_s },
+        seconds: if timed { plan.warmup_s + plan.measure_s } else { 0 },
+        port: port(engine.clone()),
+        database: database(engine.clone()),
+        identities: if timed { subjects(plan, o.clone(), concurrency) } else { 1 },
+        cookie_jars: if timed { concurrency } else { 1 },
+        reseed: o.reseed && stage != "check",
+        notes: notes.clone(),
+    }
+}
+
+priv fn push_pair(plan: Plan, o: Op, round: u64, stage: str, concurrency: u64, rate: u64, mut result: Vec<Entry>) {
+    result.push(entry(plan, o.clone(), lead(round), round, stage, concurrency, rate))
+    result.push(entry(plan, o.clone(), follow(round), round, stage, concurrency, rate))
+}
+
+priv fn schedule(plan: Plan) -> Vec<Entry> fails { PlanError } {
+    let all = ops()
+    let result: Vec<Entry> = []
+    if plan.mode == "check" {
+        for o in all {
+            for engine in [BLOOD, PEER] {
+                result.push(entry(plan, o.clone(), engine.clone(), 1, "check", 1, 0))
+            }
+        }
+        return result
+    }
+    let bare = op(all, "bare-json")?
+    for round in 1..plan.reps + 1 {
+        for engine in [BLOOD, PEER] {
+            result.push(entry(plan, bare.clone(), engine.clone(), round, "cold", 1, 0))
+        }
+    }
+    for round in 1..plan.reps + 1 {
+        for o in all {
+            for concurrency in plan.loads {
+                push_pair(plan, o.clone(), round, o.stage.clone(), concurrency, 0, mut result)
+            }
+        }
+        for name in ["session-read", "protected-read"] {
+            let o = op(all, name)?
+            for rate in plan.rates {
+                push_pair(plan, o.clone(), round, "rate", MAX_LOAD, rate, mut result)
+            }
+        }
+    }
+    result
+}
+
+priv fn count(cells: Vec<Tally>, stage: str, name: str, concurrency: u64, rate: u64) -> Option<u64> {
+    for item in cells {
+        if item.stage == stage && item.workload == name && item.concurrency == concurrency && item.rate == rate {
+            return .Some(item.entries)
+        }
+    }
+    .None
+}
+
+priv fn tally(entries: Vec<Entry>) -> Vec<Tally> {
+    let result: Vec<Tally> = []
+    for e in entries {
+        let hit = false
+        for index in 0..result.len() {
+            let item = result[index]
+            if item.stage == e.stage && item.workload == e.workload && item.concurrency == e.concurrency && item.rate == e.rate {
+                result[index].entries += 1
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            result.push(Tally { stage: e.stage.clone(), workload: e.workload.clone(), concurrency: e.concurrency, rate: e.rate, entries: 1 })
+        }
+    }
+    result
+}
+
+priv fn totals(plan: Plan, entries: Vec<Entry>) -> Totals {
+    let cold: u64 = 0
+    let wall: u64 = 0
+    for e in entries {
+        wall += e.seconds
+        if e.stage == "cold" { cold += 1 }
+    }
+    Totals { entries: entries.len(), cold_runs: cold, wall_s: wall, wall_m: wall / 60 }
+}
+
+priv fn expect(ok: bool, message: str) fails { PlanError } {
+    if !ok { fail PlanError { message: "Schedule self-check failed: $message" } }
+}
+
+priv fn paired_stage(stage: str) -> bool {
+    stage == "single" || stage == "lifecycle" || stage == "rate"
+}
+
+priv fn validate(plan: Plan, entries: Vec<Entry>) fails { PlanError } {
+    expect(plan.mode == "check" || plan.loads.contains(MAX_LOAD), "Fixed-rate runs need the highest concurrency level")?
+    let seen: Vec<str> = []
+    for e in entries {
+        expect(!seen.contains(e.id.clone()), "${e.id} occurs twice")?
+        seen.push(e.id.clone())
+        expect(e.port > RESERVED, "${e.id} uses a reserved loopback port")?
+        expect(e.concurrency >= 1 && e.concurrency <= MAX_LOAD, "${e.id} is outside the concurrency ladder")?
+        expect(e.identities >= 1 && e.identities <= plan.accounts, "${e.id} is outside the account cardinality")?
+        expect(e.seconds == e.warmup_s + e.measure_s, "${e.id} window does not match its parts")?
+        expect(e.round >= 1 && e.round <= plan.reps, "${e.id} is outside the planned rounds")?
+        if plan.mode == "check" {
+            expect(e.seconds == 0, "${e.id} applies load in check mode")?
+            continue
+        }
+        if paired_stage(e.stage) {
+            expect(e.warmup_s == plan.warmup_s && e.measure_s == plan.measure_s, "${e.id} skipped warmup or measurement")?
+            expect(e.order == 1 || e.order == 2, "${e.id} is not part of a pair")?
+            expect(e.cookie_jars == e.concurrency, "${e.id} shares a cookie jar between clients")?
+            let want = if e.order == 1 { lead(e.round) } else { follow(e.round) }
+            expect(e.engine == want, "${e.id} makes ${e.engine} order ${e.order}, expected $want")?
+        } else {
+            expect(e.stage == "cold" && e.order == 0 && e.warmup_s == 0, "${e.id} is neither paired nor cold")?
+        }
+    }
+    if plan.reps >= 2 {
+        let last = ""
+        for round in 1..plan.reps + 1 {
+            expect(lead(round) != follow(round), "round $round pairs the same engine against itself")?
+            if !last.is_empty() { expect(lead(round) != last, "round $round repeats the previous leading engine")? }
+            last = lead(round)
+        }
+    }
+    let cells = tally(entries.clone())
+    for o in ops() {
+        let stage = if plan.mode == "check" { "check" } else { o.stage.clone() }
+        let want = if plan.mode == "check" { 2 } else { plan.reps * 2 }
+        for concurrency in plan.loads {
+            let name = o.name.clone()
+            let found = count(cells.clone(), stage.clone(), name.clone(), concurrency, 0)
+            expect((found ?? 0) == want, "${name} at ${concurrency} clients has ${found ?? 0} entries, expected $want")?
+        }
+    }
+    for rate in plan.rates {
+        for name in ["session-read", "protected-read"] {
+            let found = count(cells.clone(), "rate", name.clone(), MAX_LOAD, rate)
+            expect((found ?? 0) == plan.reps * 2, "${name} at $rate req/s has ${found ?? 0} entries, expected ${plan.reps * 2}")?
+        }
+    }
+    expect(totals(plan, entries.clone()).wall_s > 0 || plan.mode == "check", "The schedule measures nothing")?
+}
+
+priv fn warnings(plan: Plan) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result: Vec<str> = []
+    if plan.mode != "check" {
+        result.push("wrk 4.2.0 cannot hold an arrival rate, so fixed-rate entries need wrk2 or an equivalent open-loop driver")
+        result.push("Pin $PEER_VERSION, $RUNTIME, $STORE, the peer lockfile and the Blood commit in env.jsonl before timing, and seed a fresh database for each side")
+        result.push("Session caching stays disabled for the primary run and any cached comparison needs its own directory")
+    }
+    for o in ops() {
+        if !std.sys.Fs.exists(o.script)? {
+            result.push("Load script ${o.script} is not present yet")
+        }
+    }
+    result
+}
+
+priv fn target_path(e: Entry, o: Op) -> str {
+    if e.engine == BLOOD { return o.path.clone() }
+    match o.name {
+        "bare-json" => "/",
+        "session-read" => "/session",
+        "protected-read" => "/account",
+        "code-request" | "lifecycle" => "/api/auth/email-otp/send-verification-otp",
+        "code-verify" => "/api/auth/sign-in/email-otp",
+        "sign-out" => "/api/auth/sign-out",
+        _ => o.path.clone(),
+    }
+}
+
+priv fn wrk(e: Entry, o: Op, seconds: u64) -> str {
+    let threads = std.num.min(MAX_THREADS, e.concurrency)
+    let url = "http://127.0.0.1:${e.port}${target_path(e, o)}"
+    if e.rate > 0 {
+        return "wrk2 -t$threads -c${e.concurrency} -d${seconds}s -R${e.rate} -s ${o.script} $url"
+    }
+    "wrk -t$threads -c${e.concurrency} -d${seconds}s --latency -s ${o.script} $url"
+}
+
+priv fn command(e: Entry, o: Op) -> Vec<str> {
+    let url = "http://127.0.0.1:${e.port}${target_path(e, o)}"
+    if e.stage == "check" {
+        if o.method == "FLOW" {
+            return ["# lifecycle: request a code, read it from the local sink, verify, read the session, sign out, then replay the old cookie and expect 401"]
+        }
+        return ["curl -sS --http1.1 --noproxy '*' --max-time 5 -X ${o.method} -o /dev/null -w '%{http_code} %{content_type} %{size_download}\\n' $url"]
+    }
+    if e.stage == "cold" {
+        return ["curl -sS --http1.1 --noproxy '*' --max-time 5 -o /dev/null -w '%{time_starttransfer}\\n' $url"]
+    }
+    let result: Vec<str> = []
+    if e.warmup_s > 0 { result.push(wrk(e, o.clone(), e.warmup_s)) }
+    result.push(wrk(e, o.clone(), e.measure_s))
+    result
+}
+
+priv fn write(out: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError, PlanError } {
+    let path = std.path.join(out, name)
+    require(!std.sys.Fs.exists(path)?, "$path already exists")?
+    std.sys.write_text(path, body)?
+}
+
+priv fn emit(plan: Plan, entries: Vec<Entry>, warns: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, PlanError, std.Malformed, std.Overflow, std.json.Bad } {
+    let all = ops()
+    let config = Config {
+        mode: plan.mode.clone(),
+        runs_file: "runs.jsonl",
+        records: ["workload", "concurrency", "round", "engine", "order", "rps", "p50_ms", "p95_ms", "p99_ms",
+            "cpu_ms_per_success", "peak_rss_kib", "requests", "errors", "denials", "throttled", "correct", "secure"],
+        artifacts: ["env.jsonl", "histograms", "raw wrk output", "runs.jsonl"],
+        reps: plan.reps,
+        warmup_s: plan.warmup_s,
+        measure_s: plan.measure_s,
+        cooldown_s: plan.cooldown_s,
+        loads: plan.loads.clone(),
+        rates: plan.rates.clone(),
+        accounts: plan.accounts,
+        sessions_per_account: 1,
+        session_cache: "disabled",
+        pairing: "round parity: odd rounds lead with $BLOOD, even rounds lead with $PEER",
+        delivery: "local mail sink, delivery acceptance timed apart from mailbox arrival",
+        databases: [database(BLOOD.clone()), database(PEER.clone())],
+        base_port: PORT,
+        peer_port_env: PEER_PORT_ENV,
+        reserved_ports: [18481u16, 18482, RESERVED],
+    }
+    let schedule = Schedule {
+        config,
+        ops: all.clone(),
+        cells: tally(entries.clone()),
+        totals: totals(plan, entries.clone()),
+        warnings: warns.clone(),
+        entries: entries.clone(),
+    }
+    write(plan.out, "schedule.json", "${std.json.format_pretty(std.json.encode(schedule))?}\n")?
+    let rows: Vec<str> = []
+    let script: Vec<str> = ["# Generated by bench/auth/schedule.blood. Run entries in order and keep each system on its own port."]
+    for e in entries {
+        rows.push(std.json.encode(e))
+        script.push("# ${e.id} stage=${e.stage} workload=${e.workload} engine=${e.engine} order=${e.order} port=${e.port} db=${e.database} identities=${e.identities} jars=${e.cookie_jars} reseed=${e.reseed}")
+        for line in command(e, op(all, e.workload.clone())?) {
+            script.push(line.clone())
+        }
+    }
+    write(plan.out, "entries.jsonl", "${std.text.join(rows, "\n")}\n")?
+    write(plan.out, "commands.txt", "${std.text.join(script, "\n")}\n")?
+}
+
+priv fn report(plan: Plan, entries: Vec<Entry>, warns: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError, PlanError, std.Malformed } {
+    let cells = tally(entries.clone())
+    say("Auth ${plan.mode} schedule: ${entries.len()} entries over ${plan.reps} round(s), odd rounds lead with $BLOOD")?
+    for o in ops() {
+        let stage = if plan.mode == "check" { "check" } else { o.stage.clone() }
+        for concurrency in plan.loads {
+            let found = count(cells.clone(), stage.clone(), o.name.clone(), concurrency, 0) ?? 0
+            say("  ${o.name} at ${concurrency} clients: $found entries")?
+        }
+    }
+    for rate in plan.rates {
+        say("  rate session-read and protected-read at $rate req/s over $MAX_LOAD clients: ${plan.reps * 4} entries")?
+    }
+    let summary = totals(plan, entries.clone())
+    say("  ${summary.cold_runs} cold-start probe(s), ${summary.wall_s} s of warmup and measurement, about ${summary.wall_m} min")?
+    say("  warmup ${plan.warmup_s}s + measure ${plan.measure_s}s + cooldown ${plan.cooldown_s}s per timed entry")?
+    say("Wrote ${plan.out}: schedule.json, entries.jsonl, commands.txt")?
+    for note in warns {
+        say("warning: $note")?
+    }
+}
+
+priv fn occupy(target: u16) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: target }, .Some(std.os.Timespec { sec: 0, nsec: 100000000 })) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let plan = parse(std.os.args()) catch {
+            PlanError { message } => { std.sys.Stdio.eprintln(message); return 2 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Expected a number after --reps or --accounts"); return 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("A schedule number is out of range"); return 2 }
+        }
+        let parent = std.path.parent(plan.out) ?? "."
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Cannot reach $path: ${std.text.show(kind)}"); return 1 }
+        }
+        std.sys.Fs.create_dir(plan.out) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("${plan.out} already exists. Change the output directory for a new run.")
+                return 1 }
+        }
+        plan.out = std.sys.Fs.resolve(plan.out) catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Cannot resolve $path: ${std.text.show(kind)}")
+                return 1 }
+        }
+        if plan.ports {
+            for target in [PORT, PORT + 1] {
+                if occupy(target) {
+                    std.sys.Stdio.eprintln("Port $target already has a listener. Stop the run in progress or pass --no-port-check.")
+                    std.sys.Fs.remove_tree(plan.out) ?? ()
+                    return 1
+                }
+            }
+        }
+        let entries = schedule(plan.clone()) catch {
+            PlanError { message } => { std.sys.Stdio.eprintln(message)
+                std.sys.Fs.remove_tree(plan.out) ?? ()
+                return 1 }
+        }
+        validate(plan.clone(), entries.clone()) catch {
+            PlanError { message } => { std.sys.Stdio.eprintln(message)
+                std.sys.Fs.remove_tree(plan.out) ?? ()
+                return 1 }
+        }
+        let warns = warnings(plan.clone()) catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Cannot inspect $path: ${std.text.show(kind)}")
+                std.sys.Fs.remove_tree(plan.out) ?? ()
+                return 1 }
+        }
+        emit(plan.clone(), entries.clone(), warns.clone()) catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Cannot write $path: ${std.text.show(kind)}")
+                return 1 }
+            PlanError { message } => { std.sys.Stdio.eprintln(message)
+                return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("A schedule record is not valid UTF-8")
+                return 1 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("A schedule number is out of range")
+                return 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("A schedule record failed to encode")
+                return 1 }
+        }
+        report(plan, entries, warns) catch {
+            std.sys.IoError { .. } => { return 1 }
+            PlanError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("A schedule record is not valid UTF-8"); return 1 }
+        }
+        0
+    }
+}

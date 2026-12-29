@@ -1,0 +1,287 @@
+namespace bloodline
+
+priv const LIVE_ORIGIN: str = "http://local.test"
+
+@derive(std.Json, Eq)
+priv struct LiveNote { note: str }
+
+@derive(std.Json, Eq)
+priv struct LiveEcho { note: str, trace: str, auth: str, query: str, sid: str, parts: Vec<str> }
+
+priv fn live_named(who: LiveNote) -> Result<(), Fault> {
+    if who.note.len() == 0 { return .Err(.Field { field: "note" }) }
+    .Ok(())
+}
+
+priv fn live_ping(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("pong"))
+}
+
+priv fn live_who(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok(cookie(req, "sid") ?? "missing"))
+}
+
+priv fn live_echo(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let who = json(req, live_named)?
+    let echo = LiveEcho {
+        note: who.note.clone(),
+        trace: req.header("X-Trace") ?? "",
+        auth: req.header("Authorization") ?? "",
+        query: std.text.from_utf8_slice(req.query()) ?? "(binary)",
+        sid: cookie(req, "sid") ?? "missing",
+        parts: ["a", "b"],
+    }
+    .Ok(http.Response.json(200, echo))
+}
+
+priv fn live_issue(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.ok("issued")
+    set_cookie(mut res, "sid", "s42")?
+    set_cookie(mut res, "theme", "dark")?
+    .Ok(move res)
+}
+
+priv fn live_void(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.ok("voided")
+    delete_cookie(mut res, "sid")?
+    .Ok(move res)
+}
+
+priv fn live_ran(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, LiveNote { note: "first" })
+    header(mut res, "ETag", "\"1\"")
+    .Ok(move res)
+}
+
+priv fn live_kept(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, LiveNote { note: "first" })
+    header(mut res, "ETag", "\"1\"")
+    header(mut res, "Idempotent-Replayed", "true")
+    .Ok(move res)
+}
+
+priv fn live_moved(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.json(200, LiveNote { note: "re-rendered" })
+    header(mut res, "Idempotency-Replayed", "1")
+    .Ok(move res)
+}
+
+priv fn live_denied(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let res = http.Response.text(409, "{\"error\":\"stale_revision\"}").with_content_type("application/json")
+    header(mut res, "X-Error-Code", "stale_revision")
+    .Ok(move res)
+}
+
+priv fn live_later(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let page = "{\"error\":\"stale_revision\",\"note\":\"seen twice\"}"
+    let res = http.Response.text(409, page).with_content_type("application/json")
+    header(mut res, "X-Error-Code", "stale_revision")
+    header(mut res, "Idempotent-Replayed", "true")
+    .Ok(move res)
+}
+
+priv fn live_spoken(move draft: Draft) -> Draft {
+    draft.bearer("t0k").header("X-Trace", "abc").query("tag", "a b").value(LiveNote { note: "held" })
+}
+
+priv fn live_routes() -> Feature<Public> {
+    let group = public_group("live", "")
+    group.add(.Get, "/live-ping", live_ping)
+    group.add(.Post, "/live-ping", live_ping)
+    group.add(.Options, "/live-ping", live_ping)
+    group.add(.Head, "/live-ping", live_ping)
+    group.add(.Post, "/live-echo", live_echo)
+    group.add(.Get, "/live-who", live_who)
+    group.add(.Get, "/live-issue", live_issue)
+    group.add(.Get, "/live-void", live_void)
+    group.add(.Post, "/live-ran", live_ran)
+    group.add(.Post, "/live-kept", live_kept)
+    group.add(.Post, "/live-moved", live_moved)
+    group.add(.Post, "/live-denied", live_denied)
+    group.add(.Post, "/live-later", live_later)
+    move group
+}
+
+test "a live reply framed over the wire answers every in-process assertion" {
+    provide { Unconfigured, Serve(single(live_routes())), http.Call.Loopback } {
+        let near = Client.new().get("/live-ping").send()
+        let far = Client.new().get("/live-ping").send_live(LIVE_ORIGIN)?
+        far.expect_status(200)
+        far.expect_ok()
+        far.expect_body("pong")
+        far.expect_contains("pon")
+        far.expect_content_type("text/plain")
+        far.expect_header("X-Content-Type-Options", "nosniff")
+        far.expect_no_header("Allow")
+        assert far.status() == near.status()
+        assert far.text()? == near.text()?
+        assert std.bytes.eq(far.bytes(), near.bytes())
+        assert far.header("Content-Type") == .Some("text/plain")
+        assert far.content_type() == near.content_type()
+        assert far.headers("Set-Cookie") == near.headers("Set-Cookie")
+        assert far.cookies().len() == 0
+        assert far.call_error() is .None
+        assert !far.continued()
+        let kept = far.take()
+        assert kept.status == 200
+        assert kept.body_text()? == "pong"
+        let gone = Client.new().get("/live-absent").send_live(LIVE_ORIGIN)?
+        gone.expect_status(404)
+        gone.expect_fault("missing")
+        gone.expect_absent("note")
+        gone.expect_no_header("Allow")
+        let wrong = Client.new().delete("/live-ping").send_live(LIVE_ORIGIN)?
+        wrong.expect_status(405)
+        wrong.expect_fault("method")
+        wrong.expect_allowed("GET")
+        assert !wrong.allowed().contains("DELETE")
+        assert !wrong.ok()
+    }
+}
+
+test "one draft sent live carries its headers, query and typed body intact" {
+    provide { Unconfigured, Serve(single(live_routes())), http.Call.Loopback } {
+        let client = Client.new()
+        client.header("Accept", "application/json")
+        let far = live_spoken(client.post("/live-echo")).send_live(LIVE_ORIGIN)?
+        far.expect_status(200)
+        far.expect_content_type("application/json")
+        far.expect_json("note", "held")
+        far.expect_json("trace", "abc")
+        far.expect_json("auth", "Bearer t0k")
+        far.expect_json("query", "tag=a%20b")
+        far.expect_json("sid", "missing")
+        far.expect_raw("parts", r#"["a","b"]"#)
+        far.expect_count("parts", 2)
+        far.expect_raw("parts.0", "\"a\"")
+        far.expect_absent("nickname")
+        far.expect_valid<LiveEcho>()
+        assert far.has("parts.1")
+        assert far.field("note") == .Some("held")
+        assert far.raw("nickname") == .None
+        let spoken = far.json<LiveEcho>()?
+        assert spoken == LiveEcho { note: "held", trace: "abc", auth: "Bearer t0k", query: "tag=a%20b",
+            sid: "missing", parts: ["a", "b"] }
+        let near = live_spoken(client.post("/live-echo")).send()
+        assert std.bytes.eq(far.bytes(), near.bytes())
+        assert near.json<LiveEcho>()? == spoken
+        let blank = client.post("/live-echo").json("{}").send_live(LIVE_ORIGIN)?
+        blank.expect_status(422)
+        blank.expect_fault("invalid")
+        assert !blank.has("note")
+    }
+}
+
+test "cookies a live reply sets seed the jar the next live request sends" {
+    provide { Unconfigured, Serve(single(live_routes())), http.Call.Loopback } {
+        let issued = Client.new().get("/live-issue").send_live(LIVE_ORIGIN)?
+        issued.expect_status(200)
+        issued.expect_cookie("theme", "dark")
+        issued.expect_no_cookie("cart")
+        issued.expect_cookie_held("sid", CookieAttrs { secure: true, http_only: true, path: "/",
+            same_site: "Lax", max_age: .None })
+        issued.expect_cookie_held("theme", CookieAttrs {})
+        assert issued.cookies().len() == 2
+        assert issued.cookie("sid") == .Some("s42")
+        assert issued.headers("Set-Cookie").len() == 2
+        let jar = Client.new()
+        assert jar.count() == 0
+        jar.accept(issued)
+        assert jar.count() == 2
+        let line = jar.cookie_header() ?? "(empty)"
+        assert line.contains("sid=s42")
+        let known = jar.get("/live-who").send_live(LIVE_ORIGIN)?
+        known.expect_body("s42")
+        let same = jar.get("/live-who").send()
+        same.expect_body("s42")
+        let blind = jar.get("/live-who").anonymous().send_live(LIVE_ORIGIN)?
+        blind.expect_body("missing")
+        let voided = jar.get("/live-void").send_live(LIVE_ORIGIN)?
+        voided.expect_cookie_held("sid", CookieAttrs { max_age: .Some(0) })
+        jar.accept(voided)
+        assert jar.count() == 1
+        assert jar.held("sid").is_none()
+        assert jar.held("theme") is .Some(_)
+        let out = jar.post("/live-moved").send_live(LIVE_ORIGIN)?
+        out.expect_status(200)
+        out.expect_no_cookie("sid")
+    }
+}
+
+test "a call the live client refuses answers as an unanswered reply" {
+    let refused = http.StubRoute.err(.Get, http.StubMatch.Exact { path: "/live-ping" },
+        http.RequestError.Connect { detail: "no route to host" })
+    let cfg = http.ClientStubConfig.empty().with_route(refused)
+    provide { http.Client.Stub(move cfg) } {
+        let far = try { Reply.from_live(http.Client.get("${LIVE_ORIGIN}/live-ping")?) }
+            catch { err => Reply.from_refused(err) }
+        far.expect_refused("no route to host")
+        far.expect_status(0)
+        far.expect_body("")
+        far.expect_absent("error")
+        assert !far.ok()
+        assert far.closed()
+        assert !far.continued()
+        assert far.bytes().len == 0
+        assert far.cookies().len() == 0
+        assert far.header("Content-Type").is_none()
+        let spoken = far.call_error() ?? "(none)"
+        assert spoken.contains("connect")
+        assert spoken.contains("GET ${LIVE_ORIGIN}/live-ping")
+        let kept = Client.new()
+        kept.accept(far)
+        assert kept.count() == 0
+        let sealed = http.ClientHeaders.new()
+        sealed.append("Connection", "Keep-Alive, close")?
+        sealed.append("Set-Cookie", "sid=s42; Path=/")?
+        let shut = Reply.from_live(http.ClientResponse { status: 200, headers: move sealed,
+            body: std.bytes.of_str("pong") })
+        shut.expect_status(200)
+        shut.expect_ok()
+        shut.expect_body("pong")
+        shut.expect_cookie("sid", "s42")
+        shut.expect_header("Connection", "Keep-Alive, close")
+        assert shut.closed()
+        assert shut.call_error() is .None
+        let open = http.ClientHeaders.new()
+        open.append("Connection", "keep-alive")?
+        let held = Reply.from_live(http.ClientResponse { status: 204, headers: move open })
+        held.expect_status(204)
+        held.expect_ok()
+        held.expect_no_header("Content-Type")
+        assert !held.closed()
+        assert held.bytes().len == 0
+        assert held.cookies().len() == 0
+        assert held.call_error() is .None
+    }
+}
+
+test "a replayed decision is checked apart from the whole answer" {
+    provide { Unconfigured, Serve(single(live_routes())), http.Call.Loopback } {
+        let client = Client.new()
+        let ran = client.post("/live-ran").idempotent("k1").send()
+        ran.expect_fresh()
+        assert !ran.replayed()
+        let kept = client.post("/live-kept").idempotent("k1").send()
+        kept.expect_replayed(ran)
+        kept.expect_replay_decision(ran)
+        let moved = client.post("/live-moved").idempotent("k1").send()
+        moved.expect_replay_decision(ran)
+        assert moved.replayed()
+        assert moved.header("ETag").is_none()
+        assert !std.bytes.eq(moved.bytes(), ran.bytes())
+        let far = client.post("/live-moved").idempotent("k1").send_live(LIVE_ORIGIN)?
+        far.expect_replay_decision(ran)
+        far.expect_replayed(moved)
+        let denied = client.post("/live-denied").send()
+        denied.expect_problem(409, "stale_revision")
+        assert !denied.replayed()
+        let later = client.post("/live-later").send()
+        later.expect_replay_decision(denied)
+        later.expect_problem(409, "stale_revision")
+        assert !std.bytes.eq(later.bytes(), denied.bytes())
+        let lost = client.post("/live-ran").send()
+        lost.expect_fresh()
+        assert lost.problem_code() == .None
+    }
+}

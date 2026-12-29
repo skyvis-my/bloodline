@@ -4,19 +4,12 @@
 
 **199,771 JSON requests/s** · **2.5 MiB RSS** · **7 ms to first response** in our [five-round loopback benchmark](#performance).
 
-Experimental 0.3.0 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
+Experimental 0.4.0 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
 - [Run your first API](#run-your-first-api)
 - [Build or deploy an API](guides/README.md)
 - [Find code and contribution checks](#find-code-by-task)
 - [Read the benchmark results](#performance)
-
-## Borm repository starters
-
-Run `./bloodline-cli new shop --with-borm` for PostgreSQL. Append `--tenant`
-for tenant isolation. Both starters deny requests until you implement the
-verifier. Git fetches Borm v0.3.0 and the generator checks the pinned commit.
-See the [starter guide](extensions/borm/context/project.md) for prerequisites and verification.
 
 ## One route, one access policy
 
@@ -79,13 +72,13 @@ Ready to build your own? Generate a standalone workspace with a health check, pr
 ```sh
 cli="$PWD/bloodline-cli"
 "$cli" doctor
-"$cli" new ../my-api --template rest
+"$cli" new ../my-api --starter rest
 cd ../my-api
 blood test
 blood run api.main
 ```
 
-Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. See [DX workflows](guides/DX_WORKFLOWS.md) for the minimal and managed templates, contract replay, typed SDKs and the API playground. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
+Check `curl http://127.0.0.1:18486/health` for `ready`. Set `HP_PORT` to override the default port. Generated apps validate [startup settings](guides/site/guides/configuration.md) before listening. The generator copies a snapshot of Bloodline into a new directory. See the [starter reference](guides/site/guides/contracts.md) for the minimal, Borm and Critical options. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
 
 ## Add a guarded feature
 
@@ -103,13 +96,13 @@ See the [framework source map](bloodline/README.md) for routing, authentication,
 
 ## Optional extensions
 
-HTTP validators, conditional responses, content negotiation and sensitive values ship in core. Automatic response caching, Redis, image inspection, file storage, job queues and authentication workflows are optional. Choose modules when creating an app or add them later. [See the dependency table and removal instructions](guides/BUSINESS.md#optional-extensions).
+HTTP validators, conditional responses, content negotiation and sensitive values ship in core. Automatic response caching, Redis, image inspection, file storage, job queues and authentication workflows are optional. Add individual extensions with `--with` and related capabilities with `--pack`. See the [extension catalog and installation guide](extensions/README.md).
 
 ```sh
-./bloodline-cli new ../release-api --with auth
+./bloodline-cli new ../release-api --starter rest --with auth --pack uploads
 ```
 
-See the [auth setup guide](extensions/auth/README.md) for email codes, verification with an existing session store, PostgreSQL migrations.
+See the [auth setup guide](extensions/auth/README.md) for email codes, verification with an existing session store, PostgreSQL migrations and the [Better Auth comparison](bench/auth/README.md).
 
 ## Build beyond the first route
 
@@ -140,7 +133,7 @@ Bloodline ranked **second of eight** for median JSON throughput on 29 December 2
 
 The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.50 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
-[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
+[Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
 
 ### Managed API latency
 
@@ -176,16 +169,16 @@ The [full report](bench/net11-matrix/native/RESULTS.md) covers 87 measurements, 
 
 | I want to… | Start here |
 | --- | --- |
-| See a request from registration to handler | [Sample application](examples/sample/main.blood), [its tests](examples/sample/tests.blood) and [all examples](examples/) |
+| See a request from registration to handler | [Sample application](examples/sample/main.blood), [its tests](examples/sample/tests.blood) and [all examples](examples/README.md) |
 | Change the HTTP framework | [Source map](bloodline/README.md) and [public API](bloodline/main.blood) |
 | Generate an app or change a CLI command | [CLI dispatch](tools/cli.blood) and [generators](tools/skills/bloodline/scripts/) |
 | Add an optional feature or database | [Extensions](extensions/README.md) and [Borm integration](extensions/borm/README.md) |
-| Work on Commerce | [Admin](commerce/README.md) owns commerce logic. [Storefront](commerce/shop/main.blood) runs it. The [Critical checkout fixture](high_pressure/commerce/README.md) tests a separate database workflow. |
+| Work on Commerce | [Admin](examples/commerce/README.md) owns commerce logic. [Storefront](examples/commerce/storefront/main.blood) runs it. The [Critical checkout fixture](extensions/borm/commerce/README.md) tests a separate database workflow. |
 | Reproduce a performance result | [Benchmark instructions](bench/README.md) and [plain HTTP baseline](examples/plain/main.blood) |
 | Edit documentation | [Guides](guides/README.md) and [site sources](guides/site/README.md). The build publishes HTML into `docs/`. |
 | Verify a change | [Contributing](CONTRIBUTING.md) and [checks by subsystem](AGENTS.md) |
 
-[Admin commerce example](commerce/README.md) · [Headless storefront](commerce/shop/checkout.http) · [Medusa Store API comparison](commerce/BENCHMARK.md)
+[Admin commerce example](examples/commerce/README.md) · [Headless storefront](examples/commerce/storefront/checkout.http) · [Medusa Store API comparison](examples/commerce/guides/BENCHMARK.md)
 
 ## Developer guide
 

@@ -1,0 +1,102 @@
+namespace bloodline
+
+priv fn keeper(req: http.Request) -> Result<Public, Fault> {
+    if req.header("x-token") != .Some("keep") { return .Err(.Denied) }
+    .Ok(Public {})
+}
+
+priv fn lost_step(req: http.Request, ctx: Public) -> Result<(), Fault> { .Err(.Missing) }
+
+priv fn slot_key(req: http.Request, ctx: Public) -> Result<str, Fault> {
+    let key = param(req, "key")?
+    .Ok("${key}/${req.route_id.to_u64()}")
+}
+
+priv layer Stamped: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        .Ok(http.Response.ok("${key}@${req.route_id.to_u64()}"))
+    }
+}
+
+priv fn service_board() -> Feature<Public> {
+    let read = guard("/svc", keeper).get("/{key}").named("read").service_operation(41u32, slot_key)
+    let write = read.post("/{key}").named("write").limit_body(4).service_operation(42u32, slot_key)
+    write.get("/plain/{key}").service(slot_key)
+}
+
+priv fn capped_board() -> Feature<Public> {
+    let held = guard("/ops", keeper).post("/{key}").named("mutate").require(lost_step).service_operation(7u32, slot_key)
+    let open = held.post("/open/{key}").named("open").service_operation(8u32, slot_key)
+    open.limit_body(3)
+    move open
+}
+
+test "an operation id is inventoried and named before the chain is mounted" {
+    let board = service_board()
+    let ops = board.service_operations()
+    assert ops.len() == 2
+    assert ops[0] == 41u32
+    assert ops[1] == 42u32
+    let site = single(move board)
+    let rows = site.app.route_inventory()
+    assert rows.len() == 3
+    assert rows[1].operation == .Some(42u32)
+    assert rows[1].max_body == 4
+    assert rows[2].operation.is_none()
+    assert rows[2].method == .Get
+    let listed = site.app.inventory()
+    assert listed.contains("GET /svc/{key} svc guarded hooks=0")
+    assert listed.contains("POST /svc/{key} svc guarded hooks=0")
+    assert listed.contains("GET /svc/plain/{key} svc guarded hooks=0")
+    let links = site.app.links()
+    assert links.url("read", [("key", "a")])? == "/svc/a"
+    assert links.url("write", [("key", "b")])? == "/svc/b"
+}
+
+test "only the backend sees the operation id while the guard and preparation keep the slot" {
+    let site = single(service_board())
+    provide { Stamped, Serve(move site) } {
+        let read = http.call_req(http.TestReq.get("/svc/a").header("x-token", "keep"))
+        assert read.status == 200
+        assert read.body_text()? == "a/0@41"
+        let written = http.call_req(http.TestReq.post("/svc/a").header("x-token", "keep").body_text("1234"))
+        assert written.status == 200
+        assert written.body_text()? == "a/1@42"
+        let plain = http.call_req(http.TestReq.get("/svc/plain/a").header("x-token", "keep"))
+        assert plain.status == 200
+        assert plain.body_text()? == "a/2@2"
+        let denied = http.call_req(http.TestReq.get("/svc/a"))
+        assert denied.status == 403
+        assert denied.body_text()? == r#"{"error":"denied"}"#
+        let too_big = http.call_req(http.TestReq.post("/svc/a").header("x-token", "keep").body_text("12345"))
+        assert too_big.status == 413
+        assert !too_big.body_text()?.contains("@")
+        let anonymous = http.call_req(http.TestReq.get("/svc/plain/a"))
+        assert anonymous.status == 403
+        assert anonymous.body_text()? == r#"{"error":"denied"}"#
+    }
+}
+
+test "a capped chain fails closed before the backend and keeps the operation on the allowed call" {
+    let board = capped_board()
+    let ops = board.service_operations()
+    assert ops.len() == 2
+    assert ops[0] == 7u32
+    assert ops[1] == 8u32
+    let site = single(move board)
+    provide { Stamped, Serve(move site) } {
+        let refused = http.call_req(http.TestReq.post("/ops/a").header("x-token", "keep").body_text("123"))
+        assert refused.status == 404
+        assert !refused.body_text()?.contains("@")
+        let anonymous = http.call_req(http.TestReq.post("/ops/open/a").body_text("123"))
+        assert anonymous.status == 403
+        let allowed = http.call_req(http.TestReq.post("/ops/open/a").header("x-token", "keep").body_text("123"))
+        assert allowed.status == 200
+        assert allowed.body_text()? == "a/1@8"
+        let large = http.call_req(http.TestReq.post("/ops/open/a").header("x-token", "keep").body_text("1234"))
+        assert large.status == 413
+        assert !large.body_text()?.contains("@")
+        let blocked = http.call_req(http.TestReq.post("/ops/a").header("x-token", "keep").body_text("1234"))
+        assert blocked.status == 413
+    }
+}

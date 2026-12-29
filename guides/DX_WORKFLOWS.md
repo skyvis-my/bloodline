@@ -1,16 +1,20 @@
 # From an empty directory to a checked API
 
-Use the Bloodline checkout's launcher from your application directory. The examples use Blood 0.0.25 with its matching standard library and Clang 16 or newer. The CLI finds the enclosing workspace.
+Use the Bloodline checkout's launcher from your application directory. The examples use Blood 0.0.26 with its matching standard library and Clang 16 or newer. The CLI finds the enclosing workspace.
 
 ```sh
 cli="$PWD/bloodline-cli"
 "$cli" doctor
-"$cli" new ../orders-api --template rest
+"$cli" new ../orders-api --starter rest
 cd ../orders-api
 "$cli" dev --fast --once
 ```
 
-Choose `minimal` for a health endpoint, `rest` for the protected project example, or `managed` for service lifecycle management. The following examples use the REST starter. Its running server rejects protected requests until you connect a verifier.
+Choose `minimal` for a health endpoint, `rest` for the protected project example, or `borm` for a PostgreSQL lookup. Use `--pack critical-service` for transactional commands. REST is the default. Use `--template managed` for service lifecycle management. Add optional APIs with `--with NAME` or add a group with `--pack NAME`; both flags can be repeated. See the [extension catalog](../extensions/CATALOG.md).
+
+Set `HP_PORT` to change the listener port. See [startup configuration](site/guides/configuration.md) for typed fields, defaults and validation.
+
+The following examples use the REST starter. Its running server rejects protected requests until you connect a verifier.
 
 ## Generate and inspect a feature
 
@@ -68,7 +72,7 @@ Supply an explicit `--base http://127.0.0.1:PORT` only for a disposable running 
 
 ## Reload a handler in a resident process
 
-The experimental macOS demo keeps the HTTP listener, guard and POST route running while you edit the GET handler. Run from the framework checkout with Blood 0.0.25 and Clang installed. Choose an unused workspace path.
+The experimental macOS demo keeps the HTTP listener, guard and POST route running while you edit the GET handler. Run from the framework checkout with Blood 0.0.26 and Clang installed. Choose an unused workspace path.
 
 ```sh
 cli="$PWD/bloodline-cli"
@@ -89,7 +93,7 @@ Pass `--logic` to both `new.sh` and `dev --reload` in the example above, using a
 
 The logic template writes `read` to `logic/live.module`. Bare `dev` reads this file and selects the resident host. Alternatively run `dev --reload --live read`. The module name must be a simple identifier. Put its `invoke` entry in `logic/read/live.blood`. Changes to neighboring Blood files in that package also rebuild the handler. Host and shared manifest edits require a restart. The resident host uses the fixed local interface above and has its own watcher. Run checks separately for this mode.
 
-Use Blood 0.0.25 on your PATH. The resident host loads dynamic libraries by default. The CLI no longer selects a separate toolchain or enables experimental backends automatically. The [compiler experiments](../bench/dx/toolchain/README.md) have their own setup.
+Use Blood 0.0.26 on your PATH. The resident host loads dynamic libraries by default. The CLI no longer selects a separate toolchain or enables experimental backends automatically. The [compiler experiments](../bench/dx/toolchain/README.md) have their own setup.
 
 ## Reload numeric values and GET paths
 

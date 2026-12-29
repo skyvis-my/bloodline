@@ -1,0 +1,317 @@
+namespace storefront.verify
+
+
+priv const RENAMED: str = r#"{"name":"Autumn","description":"Fall pricing","status":"active","metadata":{"tier":"gold"}}"#
+priv const CLEARED: str = r#"{"name":"Live","description":"","status":"active","metadata":{}}"#
+priv const IDLE: str = r#"{"name":"Autumn","description":"Fall pricing","status":"inactive","metadata":{"tier":"gold"}}"#
+priv const MOVED: str = r#"{"create":[{"product_id":"mint","price":250}],"update":[{"product_id":"tea","price":1100}],"delete":["mug"]}"#
+priv const RESTORED: str = r#"{"create":[{"product_id":"mug","price":900}],"update":[],"delete":[]}"#
+priv const DROPPED: str = r#"{"remove":["mint","mug"]}"#
+
+// A sale list holds quantity tiers rather than product numbers, so the ask names tiers and the list
+// is read back through the sale document. The handles are the ones the batch spells.
+priv const TIER_AREA: str = r#"{"id":"pb-region","name":"Batch region","country":"us","currency":"usd","tax_bps":0}"#
+priv const SEEDED: str = r#"{"title":"Tier sale","type":"sale","status":"active","prices":[{"amount":100,"currency_code":"usd","variant_id":"pbtier","min_quantity":1,"max_quantity":100},{"amount":80,"currency_code":"usd","variant_id":"pbtier","min_quantity":101,"max_quantity":500}]}"#
+priv const TIER_MOVED: str = r#"{"create":[{"amount":30,"currency_code":"usd","variant_id":"pbtier","min_quantity":601,"rules":{"region_id":"pb-region"}}],"update":[{"id":"tp_pbtier.-.1","amount":250}]}"#
+priv const TIER_CUT: str = r#"{"delete":["tp_pbtier.-.101"]}"#
+priv const TIER_LAST: str = r#"{"delete":["tp_pbtier.-.1","tp_pbtier.pb-region.601"]}"#
+priv const TIER_BAD: [str; 11] = [r#"{"create":[{"amount":1,"variant_id":"pbtier","currency_code":"eur"}]}"#,
+    r#"{"create":[{"variant_id":"pbtier"}]}"#,
+    r#"{"update":[{"id":"tp_pbtier..1","amount":1}]}"#,
+    r#"{"update":[{"id":"tp_pbtier.-.1","amount":1,"note":"x"}]}"#,
+    r#"{"update":[{"id":"tp_pbtier.-.1","amount":1000001}]}"#,
+    r#"{"delete":["tp_pbtier.-.01"]}"#,
+    r#"{"create":[{"amount":1,"variant_id":"pbtier","min_quantity":0}]}"#,
+    r#"{"create":[{"amount":1,"variant_id":"pbtier","rules":{"region_id":"PB-Region"}}]}"#,
+    r#"{"create":[{"amount":1,"variant_id":"pbtier"},{"amount":2,"variant_id":"pbtier"}]}"#,
+    r#"{"create":[{"amount":1,"variant_id":"pbtier"},"x"]}"#,
+    r#"{"create":[{"product_id":"tea","price":1}],"remove":["mug"]}"#]
+
+// The live tier list: ranges laid end to end, so the only free ones are past the last one held. The
+// refused ask is whole across the three lanes and names the covered range last, after the withdrawal
+// and the two filings the writer could reach. The retry is the same ask without that range.
+priv const LIVE_SEEDED: str = r#"{"title":"Live tiers","type":"sale","status":"active","prices":[{"amount":700,"currency_code":"usd","variant_id":"pbtier","min_quantity":1,"max_quantity":50},{"amount":600,"currency_code":"usd","variant_id":"pbtier","min_quantity":51,"max_quantity":200}]}"#
+priv const LIVE_WIDE: str = r#"{"create":[{"amount":50,"currency_code":"usd","variant_id":"pbtier","min_quantity":201,"max_quantity":400}]}"#
+priv const LIVE_PARTED: str = r#"{"create":[{"amount":20,"currency_code":"usd","variant_id":"pbtier","min_quantity":401,"max_quantity":600},{"amount":10,"currency_code":"usd","variant_id":"pbtier","min_quantity":700,"max_quantity":900},{"amount":5,"currency_code":"usd","variant_id":"pbtier","min_quantity":301,"max_quantity":900}],"update":[{"id":"tp_pbtier.-.1","amount":111}],"delete":["tp_pbtier.-.51"]}"#
+priv const LIVE_WHOLE: str = r#"{"create":[{"amount":20,"currency_code":"usd","variant_id":"pbtier","min_quantity":401,"max_quantity":600},{"amount":10,"currency_code":"usd","variant_id":"pbtier","min_quantity":700,"max_quantity":900}],"update":[{"id":"tp_pbtier.-.1","amount":111}],"delete":["tp_pbtier.-.51"]}"#
+
+priv fn priced(doc: std.json.Value, product: str, amount: u64) -> bool {
+    for at in 0..doc.len() {
+        let entry = doc.at(at) ?? return false
+        if (entry.get("product_id") ?? return false).as_str() == .Some(product.clone()) {
+            return bloodline.expect_uint(entry, "price", amount)
+        }
+    }
+    false
+}
+
+// The batch replies with each tier it filed, named by the handle the list reads it back with.
+priv fn tiered(doc: std.json.Value, handle: str, amount: f64) -> bool {
+    for at in 0..doc.len() {
+        let entry = doc.at(at) ?? return false
+        if (entry.get("id") ?? return false).as_str() == .Some(handle.clone()) {
+            return (entry.get("amount") ?? return false).as_f64() == .Some(amount)
+        }
+    }
+    false
+}
+
+// The sale document carries the tiers as the columns hold them, without a handle of its own.
+priv fn numbered(doc: std.json.Value, variant: str, minimum: u64, amount: f64) -> bool {
+    for at in 0..doc.len() {
+        let entry = doc.at(at) ?? return false
+        if (entry.get("variant_id") ?? return false).as_str() == .Some(variant.clone()) &&
+            (entry.get("min_quantity") ?? return false).as_u64() == .Some(minimum) {
+            return (entry.get("amount") ?? return false).as_f64() == .Some(amount)
+        }
+    }
+    false
+}
+
+// Whether a read carries a tier under the handle the batch spells, whatever number stands on it, so
+// an absence is reported even when a refused row kept its range and moved its amount.
+priv fn handled(doc: std.json.Value, handle: str) -> bool {
+    for at in 0..doc.len() {
+        let entry = doc.at(at) ?? return false
+        if (entry.get("id") ?? return false).as_str() == .Some(handle.clone()) { return true }
+    }
+    false
+}
+
+// A tier ask is written lane by lane inside the one transaction that took the list row under a write
+// lock, so a batch the store refuses part way through has to answer for none of it. The refused ask
+// here is the widest case the route reaches: the withdrawal lands, two filings land beside it, and the
+// colliding range stops the batch, so the read has to show the tiers as they stood, the key must stay
+// unspent for the ask that follows, and the list must still take the same ask once it is made whole.
+priv fn live_tiers() needs { http.Client } fails { Failure } {
+    let seeded = field(call("admin", .Post, "/admin/price-lists?fields=prices", 200, LIVE_SEEDED)?,
+        "price_list")?
+    let live = field(seeded, "id")?.as_str() ?? fail Failure { detail: "live tier list id" }
+    if !bloodline.expect_text(seeded, "status", "active") { fail Failure { detail: "the tier list is not live" } }
+    if field(seeded, "prices")?.len() != 2 { fail Failure { detail: "live seed" } }
+    let batched = "/admin/price-lists/$live/prices/batch"
+    let widened = field(call("admin", .Post, batched, 200, LIVE_WIDE, "pb-wide")?, "price_list")?
+    if field(widened, "prices")?.len() != 3 { fail Failure { detail: widened.encode() } }
+
+    let _ = call("admin", .Post, batched, 409, LIVE_PARTED, "pb-parted")?
+    let kept = field(field(call("admin", .Get, "/admin/price-lists/$live?fields=prices", 200)?,
+        "price_list")?, "prices")?
+    if kept.len() != 3 { fail Failure { detail: "a refused batch left ${kept.len()} tiers" } }
+    if !tiered(kept, "tp_pbtier.-.1", 700.0) || !tiered(kept, "tp_pbtier.-.51", 600.0) ||
+        !tiered(kept, "tp_pbtier.-.201", 50.0) { fail Failure { detail: "a refused batch moved a tier" } }
+    if handled(kept, "tp_pbtier.-.401") || handled(kept, "tp_pbtier.-.700") ||
+        handled(kept, "tp_pbtier.-.301") { fail Failure { detail: "a refused batch filed a tier" } }
+
+    // A refusal wrote no receipt either, so the same key asks again instead of recovering a batch
+    // that never applied, and answers with the same refusal.
+    let _ = call("admin", .Post, batched, 409, LIVE_PARTED, "pb-parted")?
+    let whole = call("admin", .Post, batched, 200, LIVE_WHOLE, "pb-whole")?
+    if field(whole, "created")?.len() != 2 || field(field(whole, "deleted")?, "ids")?.len() != 1 {
+        fail Failure { detail: whole.encode() }
+    }
+    if !tiered(field(whole, "updated")?, "tp_pbtier.-.1", 111.0) {
+        fail Failure { detail: "the made whole ask did not move the tier" }
+    }
+    let settled = field(field(call("admin", .Get, "/admin/price-lists/$live?fields=prices", 200)?,
+        "price_list")?, "prices")?
+    if settled.len() != 4 { fail Failure { detail: "the made whole ask left ${settled.len()} tiers" } }
+    if !tiered(settled, "tp_pbtier.-.1", 111.0) || !tiered(settled, "tp_pbtier.-.201", 50.0) ||
+        !tiered(settled, "tp_pbtier.-.401", 20.0) || !tiered(settled, "tp_pbtier.-.700", 10.0) {
+        fail Failure { detail: settled.encode() }
+    }
+    if handled(settled, "tp_pbtier.-.51") { fail Failure { detail: "the made whole ask kept a withdrawn tier" } }
+
+    let _ = call("admin", .Delete, "/admin/price-lists/$live", 200)?
+    let _ = call("admin", .Get, "/admin/price-lists/$live", 404)?
+}
+
+priv fn pricebatch() needs { http.Client } fails { Failure } {
+    let live = r#"{"id":"pb-live","name":"Live","currency":"usd","prices":[{"product_id":"tea","price":1000},{"product_id":"mug","price":800}]}"#
+    let drop = r#"{"id":"pb-drop","name":"Drop","currency":"usd","prices":[{"product_id":"tea","price":100}]}"#
+    let mine = r#"{"id":"pb-second","name":"Mine","currency":"usd","prices":[{"product_id":"tea","price":900}]}"#
+    for body in [live.clone(), drop.clone(), mine.clone()] {
+        let _ = call("alice", .Post, "/admin/price-lists", 403, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists", 200, live)?
+    let _ = call("admin", .Post, "/admin/price-lists", 200, drop)?
+    let _ = call("admin", .Post, "/admin/price-lists", 409, live)?
+    let _ = call("second-admin", .Post, "/admin/price-lists", 200, mine)?
+
+    let _ = call("alice", .Post, "/admin/price-lists/pb-live", 403, RENAMED)?
+    let _ = call("alice", .Delete, "/admin/price-lists/pb-live", 403)?
+    let _ = call("alice", .Post, "/admin/price-lists/pb-live/prices/batch", 403, MOVED)?
+    let _ = call("alice", .Post, "/admin/price-lists/pb-live/products", 403, DROPPED)?
+
+    let renamed = field(call("admin", .Post, "/admin/price-lists/pb-live", 200, RENAMED)?, "pricelist")?
+    if !bloodline.expect_text(renamed, "name", "Autumn") { fail Failure { detail: renamed.encode() } }
+    if !bloodline.expect_text(renamed, "description", "Fall pricing") { fail Failure { detail: "note" } }
+    if !bloodline.expect_text(renamed, "status", "active") { fail Failure { detail: "status" } }
+    if !bloodline.expect_text(field(renamed, "metadata")?, "tier", "gold") { fail Failure { detail: "metadata" } }
+    if field(renamed, "updated_at")?.as_str().is_none() { fail Failure { detail: "stamp" } }
+    if !bloodline.expect_text(renamed, "currency", "usd") { fail Failure { detail: "currency moved" } }
+    if !priced(field(renamed, "prices")?, "tea", 1000) { fail Failure { detail: "rename lost a number" } }
+    let shown = field(call("admin", .Get, "/admin/price-lists/pb-live", 200)?, "pricelist")?
+    if !bloodline.expect_text(shown, "name", "Autumn") { fail Failure { detail: shown.encode() } }
+    if field(shown, "prices")?.len() != 2 { fail Failure { detail: "rename moved a price" } }
+
+    for body in ["{}", r#"{"name":"W"}"#, r#"{"name":"W","description":"","status":"active"}"#,
+        r#"{"name":"W","description":"","status":"active","metadata":{},"currency":"eur"}"#,
+        r#"{"name":"W","description":"","status":"active","metadata":{},"id":"pb-live"}"#,
+        r#"{"name":"","description":"","status":"active","metadata":{}}"#,
+        r#"{"name":"   ","description":"","status":"active","metadata":{}}"#,
+        r#"{"name":"W","description":"","status":"archived","metadata":{}}"#,
+        r#"{"name":"W","description":"","status":true,"metadata":{}}"#,
+        r#"{"name":"W","description":"","status":"active","metadata":[]}"#,
+        r#"{"name":"W","description":"","status":"active","metadata":null}"#,
+        r#"{"name":"W","description":null,"status":"active","metadata":{}}"#] {
+        let _ = call("admin", .Post, "/admin/price-lists/pb-live", 400, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-none", 404, RENAMED)?
+    let _ = call("admin", .Post, "/admin/price-lists/Pb-Live", 400, RENAMED)?
+    let _ = call("second-admin", .Post, "/admin/price-lists/pb-live", 404, RENAMED)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-second", 404, RENAMED)?
+    let moved_by = field(call("second-admin", .Post, "/admin/price-lists/pb-second", 200, RENAMED)?,
+        "pricelist")?
+    if !bloodline.expect_text(moved_by, "name", "Autumn") { fail Failure { detail: "second rename" } }
+    if field(moved_by, "prices")?.len() != 1 { fail Failure { detail: "second prices" } }
+
+    let batch = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 200, MOVED, "pb-moved")?
+    if !priced(field(batch, "created")?, "mint", 250) { fail Failure { detail: batch.encode() } }
+    if !priced(field(batch, "updated")?, "tea", 1100) { fail Failure { detail: "update side" } }
+    let gone = field(batch, "deleted")?
+    if field(gone, "ids")?.len() != 1 { fail Failure { detail: "delete ids" } }
+    if !bloodline.expect_text(gone, "object", "price") { fail Failure { detail: "delete object" } }
+    if field(gone, "deleted")?.as_bool() != .Some(true) { fail Failure { detail: "delete flag" } }
+    let replay = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 200, MOVED, "pb-moved")?
+    if !bloodline.expect_text(replay, "decision", "replayed") { fail Failure { detail: replay.encode() } }
+    let held = field(call("admin", .Get, "/admin/price-lists/pb-live/prices", 200)?, "prices")?
+    if held.len() != 2 { fail Failure { detail: held.encode() } }
+    if !priced(held, "tea", 1100) || !priced(held, "mint", 250) { fail Failure { detail: "batch not stored" } }
+
+    for body in ["{}", r#"{"create":[],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":[],"delete":["tea"]}"#,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":[{"product_id":"tea","price":2}],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":1},{"product_id":"tea","price":1}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":1,"note":"x"}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea"}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":"1"}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":null}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":100000001}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea/","price":1}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":"tea","delete":[]}"#,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":[],"delete":[1]}"#,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":[]}"#,
+        r#"{"create":"mint","update":[],"delete":[]}"#] {
+        let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 400, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 409,
+        r#"{"create":[{"product_id":"tea","price":1}],"update":[],"delete":[]}"#)?
+    for body in [r#"{"create":[],"update":[{"product_id":"mug","price":1}],"delete":[]}"#,
+        r#"{"create":[],"update":[],"delete":["mug"]}"#,
+        r#"{"create":[{"product_id":"pb-gone","price":1}],"update":[],"delete":[]}"#] {
+        let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 404, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-none/prices/batch", 404, MOVED)?
+    let _ = call("admin", .Post, "/admin/price-lists/Pb-Live/prices/batch", 400, MOVED)?
+    let _ = call("second-admin", .Post, "/admin/price-lists/pb-live/prices/batch", 404, MOVED)?
+    let _ = call("second-admin", .Post, "/admin/price-lists/pb-second/prices/batch", 404, RESTORED)?
+
+    let idle = field(call("admin", .Post, "/admin/price-lists/pb-live", 200, IDLE)?, "pricelist")?
+    if !bloodline.expect_text(idle, "status", "inactive") { fail Failure { detail: idle.encode() } }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 409, RESTORED)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/products", 409, DROPPED)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live", 200, RENAMED)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 200, RESTORED)?
+
+    let cut = field(call("admin", .Post, "/admin/price-lists/pb-live/products", 200, DROPPED)?, "pricelist")?
+    if field(cut, "prices")?.len() != 1 { fail Failure { detail: cut.encode() } }
+    if !priced(field(cut, "prices")?, "tea", 1100) { fail Failure { detail: "removal moved a number" } }
+    if !bloodline.expect_text(cut, "name", "Autumn") { fail Failure { detail: "removal renamed the list" } }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/products", 404, DROPPED)?
+    for body in ["{}", r#"{"remove":[]}"#, r#"{"remove":[""]}"#, r#"{"remove":["tea","tea"]}"#,
+        r#"{"remove":["tea"],"add":["mug"]}"#, r#"{"remove":"tea"}"#, r#"{"remove":["tea/"]}"#,
+        r#"{"remove":[null]}"#, r#"{"drop":["tea"]}"#] {
+        let _ = call("admin", .Post, "/admin/price-lists/pb-live/products", 400, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/products", 404, r#"{"remove":["pb-gone"]}"#)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-none/products", 404, DROPPED)?
+    let _ = call("admin", .Post, "/admin/price-lists/Pb-Live/products", 400, DROPPED)?
+    let _ = call("second-admin", .Post, "/admin/price-lists/pb-live/products", 404, DROPPED)?
+    let _ = call("second-admin", .Post, "/admin/price-lists/pb-second/products", 404, DROPPED)?
+
+    // The tier lane of the same route moves quantity tiers instead of product numbers.
+    let area = field(call("admin", .Post, "/admin/regions", 200, TIER_AREA, "pb-area")?, "region")?
+    if !bloodline.expect_text(area, "id", "pb-region") { fail Failure { detail: area.encode() } }
+    // A list answers with its tiers only when they are named, so the create and the read both ask.
+    let _ = call("admin", .Post, "/admin/products", 200, r#"{"id":"pbbase","title":"Tier base","unit_price":1500,"stock":2}"#)?
+    let _ = call("admin", .Post, "/admin/products/pbbase/variants", 200,
+        r#"{"id":"pbtier","sku":"pb-tier","title":"Tier tea","unit_price":1500,"options":{"pbsize":"pbtier"}}"#)?
+    let seeded = field(call("admin", .Post, "/admin/price-lists?fields=prices", 200, SEEDED)?, "price_list")?
+    let sale = field(seeded, "id")?.as_str() ?? fail Failure { detail: "sale list id" }
+    if field(seeded, "prices")?.len() != 2 { fail Failure { detail: seeded.encode() } }
+    let batched = "/admin/price-lists/$sale/prices/batch"
+    let filed = call("admin", .Post, batched, 200, TIER_MOVED, "pb-tiers")?
+    if !tiered(field(filed, "created")?, "tp_pbtier.pb-region.601", 30.0) { fail Failure { detail: filed.encode() } }
+    if !tiered(field(filed, "updated")?, "tp_pbtier.-.1", 250.0) { fail Failure { detail: "tier update" } }
+    if field(field(filed, "deleted")?, "ids")?.len() != 0 { fail Failure { detail: "tier delete" } }
+    if !bloodline.expect_text(field(filed, "deleted")?, "object", "price") { fail Failure { detail: "tier object" } }
+    if field(field(filed, "deleted")?, "deleted")?.as_bool() != .Some(true) {
+        fail Failure { detail: "tier flag" }
+    }
+    let kept = field(field(filed, "price_list")?, "prices")?
+    if !numbered(kept, "pbtier", 1, 250.0) || !numbered(kept, "pbtier", 601, 30.0) ||
+        !numbered(kept, "pbtier", 101, 80.0) { fail Failure { detail: "batch document" } }
+    let holds = field(call("admin", .Get, "/admin/price-lists/$sale?fields=prices", 200)?, "price_list")?
+    if field(holds, "prices")?.len() != 3 { fail Failure { detail: holds.encode() } }
+    if !tiered(field(holds, "prices")?, "tp_pbtier.-.1", 250.0) ||
+        !tiered(field(holds, "prices")?, "tp_pbtier.pb-region.601", 30.0) ||
+        !tiered(field(holds, "prices")?, "tp_pbtier.-.101", 80.0) {
+        fail Failure { detail: "the list read names a tier the batch did not" }
+    }
+    let replay = call("admin", .Post, batched, 200, TIER_MOVED, "pb-tiers")?
+    if !bloodline.expect_text(replay, "decision", "replayed") { fail Failure { detail: replay.encode() } }
+    let withdrawn = field(call("admin", .Post, batched, 200, TIER_CUT)?, "deleted")?
+    if field(withdrawn, "ids")?.len() != 1 ||
+        (field(withdrawn, "ids")?.at(0) ?? fail Failure { detail: withdrawn.encode() }).as_str() != .Some("tp_pbtier.-.101") ||
+        field(withdrawn, "deleted")?.as_bool() != .Some(true) { fail Failure { detail: withdrawn.encode() } }
+    let _ = call("admin", .Post, batched, 404, TIER_CUT)?
+    let _ = call("admin", .Post, batched, 404, r#"{"update":[{"id":"tp_pbtier.-.101","amount":90}]}"#)?
+    let _ = call("admin", .Post, batched, 404, r#"{"create":[{"amount":1,"variant_id":"pb-gone"}]}"#)?
+    // A range the list already covers is refused by the tier writer rather than filed beside it.
+    let _ = call("admin", .Post, batched, 409,
+        r#"{"create":[{"amount":1,"currency_code":"usd","variant_id":"pbtier","min_quantity":50,"max_quantity":200}]}"#)?
+    for body in TIER_BAD {
+        let _ = call("admin", .Post, batched, 400, body)?
+    }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-live/prices/batch", 409,
+        r#"{"create":[{"amount":1,"variant_id":"pbtier"}]}"#)?
+    let _ = call("second-admin", .Post, batched, 404, TIER_MOVED)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-none/prices/batch", 404, TIER_MOVED)?
+    let _ = call("admin", .Post, "/admin/price-lists/Pb-Sale/prices/batch", 400, TIER_MOVED)?
+    let emptied = call("admin", .Post, batched, 200, TIER_LAST)?
+    if field(field(emptied, "deleted")?, "ids")?.len() != 2 { fail Failure { detail: emptied.encode() } }
+    if !field(emptied, "price_list")?.is_null() { fail Failure { detail: "tiers left" } }
+    let _ = call("admin", .Delete, "/admin/price-lists/$sale", 200)?
+    let _ = call("admin", .Get, "/admin/price-lists/$sale", 404)?
+
+    // The emptied list is gone, so the variant's handles spell one live list's tiers from here on.
+    live_tiers()?
+
+    let _ = call("admin", .Delete, "/admin/price-lists/pb-drop", 400, RENAMED)?
+    let _ = call("second-admin", .Delete, "/admin/price-lists/pb-live", 404)?
+    let _ = call("admin", .Delete, "/admin/price-lists/Pb-Live", 400)?
+    let retired = field(call("admin", .Delete, "/admin/price-lists/pb-drop", 200)?, "pricelist")?
+    if !bloodline.expect_text(retired, "id", "pb-drop") { fail Failure { detail: retired.encode() } }
+    if field(retired, "deleted")?.as_bool() != .Some(true) { fail Failure { detail: "retire flag" } }
+    let _ = call("admin", .Get, "/admin/price-lists/pb-drop", 404)?
+    let _ = call("admin", .Get, "/admin/price-lists/pb-drop/prices", 404)?
+    let _ = call("admin", .Post, "/admin/price-lists/pb-drop", 404, CLEARED)?
+    let _ = call("admin", .Delete, "/admin/price-lists/pb-drop", 404)?
+    let back = field(call("admin", .Post, "/admin/price-lists", 200, drop)?, "pricelist")?
+    if field(back, "prices")?.len() != 1 { fail Failure { detail: back.encode() } }
+    let _ = call("admin", .Post, "/admin/price-lists/pb-drop", 200, CLEARED)?
+    let _ = call("admin", .Delete, "/admin/price-lists/pb-drop", 200)?
+    let _ = call("admin", .Delete, "/admin/price-lists/pb-live", 200)?
+    let _ = call("admin", .Delete, "/admin/price-lists/pb-second", 404)?
+    let _ = call("second-admin", .Delete, "/admin/price-lists/pb-second", 200)?
+}

@@ -1,0 +1,314 @@
+namespace admin.paymentrefund
+
+priv const SESSION_PREFIX: str = admin.paykeys.SESSION_PREFIX
+
+priv const REASON_LIMIT: u64 = 512
+
+priv const REASON_ID_LIMIT: u64 = 64
+
+priv const AMOUNT_LIMIT: u64 = 9_223_372_036_854_775_807
+
+// An order change that is still proposed holds the money it is reshaping, so a
+// refund cannot be trusted to agree with the order until it is applied or dropped.
+priv const CHANGE: str = "(SELECT CASE WHEN EXISTS (SELECT 1 FROM market.edits e WHERE e.tenant = o.tenant AND e.order_id = o.id AND e.status = 'proposed') THEN 'open' ELSE 'clear' END)"
+
+priv struct Draft {
+    amount: Option<u64>,
+    reason: str,
+    reason_id: str,
+    key: str,
+}
+
+priv fn states(doc: std.json.Value, name: str) -> bool { doc.get_view(name).is_some() }
+
+priv fn cause(doc: std.json.Value, name: str) -> Option<str> {
+    let raw = bloodline.json_member_text(doc, name) ?? return .None
+    bloodline.bounded_text(raw, REASON_LIMIT)
+}
+
+priv const REFUND_KEYS: [str; 5] = ["amount", "reason", "note", "refund_reason_id", "idempotency_key"]
+
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, REFUND_KEYS) { return .None }
+    let asked = states(doc, "amount")
+    let reason = states(doc, "reason")
+    let noted = states(doc, "note")
+    let named = states(doc, "refund_reason_id")
+    let keyed = states(doc, "idempotency_key")
+    if (reason && noted) || (!reason && !noted && !named) { return .None }
+    let amount: Option<u64> = if asked {
+        .Some(bloodline.json_count(doc, "amount", 1, AMOUNT_LIMIT) ?? return .None)
+    } else { .None }
+    let text = ""
+    if reason { text = cause(doc, "reason") ?? return .None }
+    if noted { text = cause(doc, "note") ?? return .None }
+    let reason_id = ""
+    if named {
+        let handle = bloodline.json_member_text(doc, "refund_reason_id") ?? return .None
+        if !bloodline.identifier_part(handle, REASON_ID_LIMIT) { return .None }
+        reason_id = handle
+    }
+    let key = ""
+    if keyed {
+        let claimed = bloodline.json_member_text(doc, "idempotency_key") ?? return .None
+        if !critical.key_valid(claimed) { return .None }
+        key = claimed
+    }
+    .Some(Draft { amount, reason: text, reason_id, key })
+}
+
+// The replay is filed under the header, so a body that names a different key
+// would be booked against one intent and answered from another.
+priv fn agrees(claimed: str, header: str) -> bool { claimed.is_empty() || claimed == header }
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    match req.route_id {
+        admin.routes.POST_PAYMENTS_ID_REFUND => {
+            let draft = parse(req.body_bytes()) ?? fail .Invalid
+            let claimed = admin.headers.single(req, "Idempotency-Key") ?? ""
+            if !agrees(draft.key, claimed) { fail .Invalid }
+            refund(mut db, actor.tenant, req.param(0) ?? "", draft)?
+        },
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn lockable(tenant: str, session: str) -> Option<bf_pg_tx.Bound> {
+    let collected = critical.tenant_join("s","p",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("s.collection_id"))) ?? return .None
+    let ordered = critical.tenant_join("s","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? return .None
+    let captured = critical.tenant_join("s","k",bf_select.all_of([
+        bf_select.equal(bf_select.column<str>("k.session_id"),bf_select.column<str>("s.id")),
+        bf_select.equal(bf_select.column<str>("k.collection_id"),bf_select.column<str>("p.id"))])) ?? return .None
+    let query = bf_select.Select.new(bf_select.row4(bf_select.column<str>("o.id"),
+        bf_select.column<i64>("k.amount"), bf_select.qualified<str>("o","status"),
+        bf_select.expr<str>(bf_select.Fragment.sql(CHANGE))))
+        .from_aliased("market.current_sessions","s")
+        .join(.Inner,bf_select.Source.aliased("market.payment_collections","p"),.Some(collected))
+        .join(.Inner,bf_select.Source.aliased("market.orders","o"),.Some(ordered))
+        .join(.Inner,bf_select.Source.aliased("market.net_captures","k"),.Some(captured))
+        .r#where(bf_select.compare(bf_select.column<str>("s.id"),.Eq,.Text(session.clone())))
+    critical.tenant_read(tenant,"s",move query)
+}
+
+priv fn repaid(tenant: str, session: str) -> Option<bf_pg_tx.Bound> {
+    let total = bf_select.Grouped.grand<i64>().from_table("market.refunds")
+        .append(bf_select.sum_zero(bf_select.column<i64>("amount")))
+        .r#where(bf_select.compare(bf_select.column<str>("session_id"), .Eq, .Text(session.clone())))
+        .into_select()
+    critical.tenant_read(tenant,"refunds",move total)
+}
+
+priv fn returned(mut db: pg.Conn, tenant: str, session: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = repaid(tenant, session) ?? fail .Invalid
+    admin.db.number(admin.db.query(mut db, stmt)?)?
+}
+
+priv fn reason_label(mut db: pg.Conn, tenant: str, handle: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let wanted = admin.db.by_id("refundreasons", tenant, handle, bf_select.column<str>("label"))?
+    let found = admin.db.query(mut db, wanted)?
+    if found.rows.is_empty() { fail .Invalid }
+    admin.db.row(found)?
+}
+
+priv fn refund(mut db: pg.Conn, tenant: str, session: str, draft: Draft) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(session, SESSION_PREFIX) { fail .Missing }
+    let held = lockable(tenant, session) ?? fail .Unavailable
+    let rows = admin.db.locked(mut db, held, .UpdateOrder)?
+    let order = bf_pg_tx.cell(rows, 0, 0) ?? fail .Missing
+    let state = bf_pg_tx.cell(rows, 0, 2) ?? fail .Unavailable
+    let change = bf_pg_tx.cell(rows, 0, 3) ?? fail .Unavailable
+    if state == "cancelled" { fail .Conflict }
+    if change == "open" { fail .Conflict }
+    let back = returned(mut db, tenant, session)?
+    let owed = match draft.amount {
+        .Some(asked) => asked,
+        .None => left(bf_pg_tx.cell(rows, 0, 1), back) ?? fail .Conflict,
+    }
+    let reason = draft.reason.clone()
+    if !draft.reason_id.is_empty() {
+        let stated = reason_label(mut db, tenant, draft.reason_id)?
+        if reason.is_empty() { reason = stated }
+    }
+    admin.refunds.captured(mut db,tenant,order,session,owed,reason)?
+}
+
+priv fn left(remainder: Option<str>, back: u64) -> Option<u64> {
+    let text = remainder ?? return .None
+    let gross = bf_pg_tx.whole(text) ?? return .None
+    if "$gross" != text || gross > std.i64.MAX.to_u64() || gross <= back { return .None }
+    .Some(gross - back)
+}
+
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const CAPTURED: str = "paycap_0123456789abcdef0123456789abcdef"
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+
+priv fn kept(body: str, amount: u64, reason: str) -> bool {
+    match parse(body) {
+        .Some(draft) => draft.amount == .Some(amount) && draft.reason == reason,
+        .None => false,
+    }
+}
+
+priv fn refunds_in_full(body: str, reason: str) -> bool {
+    match parse(body) {
+        .Some(draft) => draft.amount.is_none() && draft.reason == reason,
+        .None => false,
+    }
+}
+
+priv fn refused(body: str) -> bool { parse(body).is_none() }
+
+priv fn reads(body: str, amount: Option<u64>, reason: str, handle: str, key: str) -> bool {
+    match parse(body) {
+        .Some(draft) => draft.amount == amount && draft.reason == reason &&
+            draft.reason_id == handle && draft.key == key,
+        .None => false,
+    }
+}
+
+test "a refund on a captured payment is a bounded amount and a reason" {
+    assert kept("{\"amount\":2568,\"reason\":\"Arrived cracked\"}", 2568, "Arrived cracked")
+    assert kept("{\"reason\":\"Duplicate charge\",\"amount\":1}", 1, "Duplicate charge")
+    assert kept("{\"amount\":9223372036854775807,\"reason\":\"x\"}", AMOUNT_LIMIT, "x")
+    for body in ["{\"amount\":10,\"reason\":\"x\",\"order_id\":\"${CART}\"}",
+        "{\"amount\":10,\"reason\":\"x\",\"currency\":\"usd\"}",
+        "{\"amount\":10,\"reason\":\"x\",\"id\":\"refund_x\"}",
+        "{\"amount\":10,\"reason\":\"x\",\"session_id\":\"${SESSIONED}\"}"] {
+        assert refused(body)
+    }
+}
+
+test "a refund body that is not a reason and at most an amount, each of its own type, is refused" {
+    for body in ["{}", "", "[]", "null", "{\"amount\":10}",
+        "{\"amount\":\"10\",\"reason\":\"x\"}", "{\"amount\":null,\"reason\":\"x\"}",
+        "{\"amount\":10,\"reason\":null}", "{\"amount\":10,\"reason\":5}", "{\"amount\":true}",
+        "{\"amount\":{\"value\":10},\"reason\":\"x\"}",
+        "{\"amount\":10,\"amount\":11,\"reason\":\"x\"}",
+        "{\"reason\":\"x\",\"reason\":\"y\"}",
+        "{\"reason\":\"x\",\"order_id\":\"${CART}\"}",
+        "{\"reason\":\"x\",\"currency\":\"usd\"}",
+        "{\"reason\":\"x\",\"note\":\"Arrived cracked\"}"] {
+        assert refused(body)
+    }
+}
+
+test "a refund that names no amount refunds the payment in full" {
+    assert refunds_in_full("{\"reason\":\"Arrived cracked\"}", "Arrived cracked")
+    assert refunds_in_full("{\"reason\":\" damaged \"}", "damaged")
+    assert kept("{\"reason\":\"x\",\"amount\":2568}", 2568, "x")
+    assert refused("{\"amount\":null}")
+    assert refused("{\"reason\":null}")
+}
+
+test "an amount is a positive whole number of minor units inside the column" {
+    assert kept("{\"amount\":1,\"reason\":\"x\"}", 1, "x")
+    assert refused("{\"amount\":0,\"reason\":\"x\"}")
+    assert refused("{\"amount\":-1,\"reason\":\"x\"}")
+    assert refused("{\"amount\":1.5,\"reason\":\"x\"}")
+    assert refused("{\"amount\":9223372036854775808,\"reason\":\"x\"}")
+    assert refused("{\"amount\":18446744073709551616,\"reason\":\"x\"}")
+}
+
+test "a reason needs text, keeps its width and is stored trimmed" {
+    assert refused("{\"amount\":10,\"reason\":\"\"}")
+    assert refused("{\"amount\":10,\"reason\":\"   \"}")
+    assert refused("{\"amount\":10,\"reason\":\"a\\tb\"}")
+    let wide = std.text.repeat("x", REASON_LIMIT + 1)
+    assert refused("{\"amount\":10,\"reason\":\"${wide}\"}")
+    let full = std.text.repeat("y", REASON_LIMIT)
+    assert kept("{\"amount\":10,\"reason\":\"${full}\"}", 10, full)
+    assert kept("{\"amount\":10,\"reason\":\" damaged \"}", 10, "damaged")
+}
+
+test "a refund is raised on a session and on nothing beside it" {
+    assert critical.minted(SESSIONED, SESSION_PREFIX)
+    assert !critical.minted(COLLECTED, SESSION_PREFIX)
+    assert !critical.minted(CAPTURED, SESSION_PREFIX)
+    assert !critical.minted(CART, SESSION_PREFIX)
+    let long = "${SESSIONED}0"
+    let upper = "paysess_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paysess 0123456789abcdef0123456789abcdef"
+    let short = "paysess_0123456789abcdef0123456789abcde"
+    for bad in ["", "paysess_", SESSION_PREFIX, long, upper, spaced, short] {
+        assert !critical.minted(bad, SESSION_PREFIX)
+    }
+}
+
+test "a note, a refund reason handle and a body key are read as the console sends them" {
+    assert reads("{\"amount\":50,\"refund_reason_id\":\"damaged\",\"note\":\"Do not like it\"}",
+        .Some(50), "Do not like it", "damaged", "")
+    assert reads("{\"note\":\" Arrived cracked \"}", .None, "Arrived cracked", "", "")
+    assert reads("{\"amount\":50,\"refund_reason_id\":\"test\"}", .Some(50), "", "test", "")
+    assert reads("{\"refund_reason_id\":\"test\"}", .None, "", "test", "")
+    assert reads("{\"amount\":50,\"reason\":\"test\",\"refund_reason_id\":\"test\"}",
+        .Some(50), "test", "test", "")
+    assert reads("{\"amount\":50,\"reason\":\"x\",\"idempotency_key\":\"rma_42_refund\"}",
+        .Some(50), "x", "", "rma_42_refund")
+}
+
+test "one cause is named once, and a handle or key that cannot name one is refused" {
+    let wide = std.text.repeat("x", REASON_ID_LIMIT + 1)
+    let long = std.text.repeat("k", 129)
+    for body in ["{\"amount\":50,\"reason\":\"x\",\"note\":\"y\"}",
+        "{\"amount\":50,\"note\":\"\"}", "{\"amount\":50,\"note\":\"   \"}",
+        "{\"amount\":50,\"note\":\"a\\tb\"}", "{\"amount\":50,\"note\":5}",
+        "{\"amount\":50,\"refund_reason_id\":\"\"}", "{\"amount\":50,\"refund_reason_id\":\"-\"}",
+        "{\"amount\":50,\"refund_reason_id\":\"Damaged\"}",
+        "{\"amount\":50,\"refund_reason_id\":\"${wide}\"}", "{\"amount\":50,\"refund_reason_id\":5}",
+        "{\"amount\":50,\"reason\":\"x\",\"idempotency_key\":\"\"}",
+        "{\"amount\":50,\"reason\":\"x\",\"idempotency_key\":\"has space\"}",
+        "{\"amount\":50,\"reason\":\"x\",\"idempotency_key\":42}",
+        "{\"amount\":50,\"reason\":\"x\",\"idempotency_key\":\"${long}\"}",
+        "{\"amount\":50,\"reason\":\"x\",\"note\":\"y\",\"refund_reason_id\":\"test\"}"] {
+        assert refused(body)
+    }
+}
+
+test "a body key that is not the key the replay is filed under is refused" {
+    assert agrees("", "")
+    assert agrees("", "rma_42_refund")
+    assert agrees("rma_42_refund", "rma_42_refund")
+    assert !agrees("rma_42_refund", "")
+    assert !agrees("rma_42_refund", "rma_43_refund")
+}
+
+test "a refund that names no amount takes only what the session has left" {
+    assert left(.Some("1000"), 0) == .Some(1000)
+    assert left(.Some("1000"), 400) == .Some(600)
+    assert left(.Some("1"), 0) == .Some(1)
+    assert left(.Some("0"), 0).is_none()
+    assert left(.Some("1000"), 1000).is_none()
+    assert left(.Some("1000"), 1500).is_none()
+    assert left(.None, 0).is_none()
+    for text in ["", " ", "1.5", "-1", "+1", "1e3", "007", "9223372036854775808"] {
+        assert left(.Some(text.clone()), 0).is_none()
+    }
+}
+
+test "the locked session read carries the order, its state and any open change" {
+    let stmt = lockable("scope-value", SESSIONED).get()?
+    assert stmt.params.len() == 2
+    assert stmt.sql.contains("current_sessions") && stmt.sql.contains("net_captures")
+    assert stmt.sql.contains("edits") && stmt.sql.contains("proposed")
+    assert stmt.sql.contains("status") && stmt.sql.contains("tenant")
+    for value in ["scope-value", SESSIONED] { assert !stmt.sql.contains(value) }
+}
+
+test "the money already given back on a session is summed under its tenant" {
+    let stmt = repaid("scope-value", SESSIONED).get()?
+    assert stmt.params.len() == 2
+    assert stmt.sql.contains("refunds") && stmt.sql.contains("session_id")
+    assert stmt.sql.contains("SUM") && stmt.sql.contains("COALESCE")
+    for value in ["scope-value", SESSIONED] { assert !stmt.sql.contains(value) }
+    for tenant in ["", " ", "  "] { assert repaid(tenant, SESSIONED).is_none() }
+}

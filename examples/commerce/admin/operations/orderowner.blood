@@ -1,0 +1,346 @@
+namespace admin.orderowner
+
+
+priv const NOTE_MAX: u64 = 512
+
+priv const OFFER_KEYS: [str; 4] = ["customer_id", "description", "internal_note", "update_order_email"]
+priv const GUEST_KEYS: [str; 3] = ["email", "description", "internal_note"]
+
+priv struct Filing {
+    to: str,
+    address: str,
+    note: str,
+    internal: str,
+    stamp: bool,
+    stamp_on: str,
+}
+
+priv fn blank(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 11 || byte == 12
+}
+
+priv fn valid_email(email: str) -> bool {
+    if !admin.contact.valid_email(email) { return false }
+    for at in 0..email.len() {
+        if blank(email.byte(at)) { return false }
+    }
+    let parts = email.split("@")
+    let host = parts[1]
+    !(host.byte(0) == '.' || host.byte(host.len() - 1) == '.')
+}
+
+priv fn kept(field: str, max: u64) -> bool {
+    if field.is_empty() || field.len() > max || field.trim().is_empty() { return false }
+    for at in 0..field.len() {
+        let byte = field.byte(at)
+        if byte < ' ' || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn written(doc: std.json.Value, key: str) -> Option<str> {
+    let found = doc.get_view(key) ?? return .Some("")
+    let value = found.as_str() ?? return .None
+    if !kept(value, NOTE_MAX) { return .None }
+    .Some(value)
+}
+
+priv fn flag(doc: std.json.Value, key: str) -> Option<bool> {
+    let found = doc.get_view(key) ?? return .Some(false)
+    let value = found.as_bool() ?? return .None
+    .Some(value)
+}
+
+priv fn offer(body: [u8]) -> Option<Filing> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, OFFER_KEYS) { return .None }
+    let to = bloodline.json_member_text(doc, "customer_id") ?? return .None
+    if to.trim().is_empty() { return .None }
+    let note = written(doc, "description") ?? return .None
+    let internal = written(doc, "internal_note") ?? return .None
+    let stamp = flag(doc, "update_order_email") ?? return .None
+    .Some(Filing { to: to.clone(), address: "", note, internal, stamp, stamp_on: "" })
+}
+
+priv fn guest(body: [u8]) -> Option<Filing> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, GUEST_KEYS) { return .None }
+    let address = bloodline.json_member_text(doc, "email") ?? return .None
+    if !valid_email(address) { return .None }
+    let note = written(doc, "description") ?? return .None
+    let internal = written(doc, "internal_note") ?? return .None
+    .Some(Filing { to: "", address, note, internal, stamp: false, stamp_on: "" })
+}
+
+priv fn notes(note: str, internal: str) -> str {
+    let built = "{"
+    if !note.is_empty() {
+        built.push("\"description\":")
+        built.push(std.json.encode(note))
+    }
+    if !note.is_empty() && !internal.is_empty() { built.push(",") }
+    if !internal.is_empty() {
+        built.push("\"internal_note\":")
+        built.push(std.json.encode(internal))
+    }
+    built.push("}")
+    built
+}
+
+priv fn handle() -> str needs { std.sys.Random } fails { admin.db.Error } {
+    let minted = critical.prefixed_id("guest_") ?? fail admin.db.Error.Unavailable
+    minted
+}
+
+pub struct Holding {
+    pub owner: str,
+    pub status: str
+}
+
+// The one order lock every transfer flow takes: the holder and the order status, under the row lock.
+pub fn hold(mut db: pg.Conn, tenant: str, order: str) -> Holding
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let scope = critical.tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(order.clone()))]) ?? fail .Invalid
+    let stmt = bf_pg_tx.read(bf_select.Select.new(bf_select.row2(
+        bf_select.column<str>("subject"),bf_select.column<str>("status")))
+        .from_table("market.orders").r#where(scope)) ?? fail .Unavailable
+    let held = admin.db.locked(mut db, stmt, .Update)?
+    if held.rows.is_empty() { fail admin.db.Error.Missing }
+    let owner = bf_pg_tx.cell(held, 0, 0) ?? fail admin.db.Error.Invalid
+    let status = bf_pg_tx.cell(held, 0, 1) ?? fail admin.db.Error.Invalid
+    Holding { owner, status }
+}
+
+priv fn file(mut db: pg.Conn, actor: admin.identity.Actor, order: str, filing: Filing, owner: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.transfers (tenant, order_id, from_subject, to_subject, to_email, notes)"),
+            clauses:[
+                .Values("($1, $2, $3, $4, $5, $6::jsonb)"),
+                .Conflict("""
+                    (tenant, order_id) DO UPDATE SET from_subject = excluded.from_subject,
+                    to_subject = excluded.to_subject, to_email = excluded.to_email, notes = excluded.notes,
+                    status = 'pending', created_at = CURRENT_TIMESTAMP
+                """),
+                .Filter("market.transfers.status <> 'pending'")
+            ]
+        }
+    }, [pg.Param.text(order), pg.Param.text(owner),
+                  pg.Param.text(filing.to), admin.customers.optional(filing.address),
+                  pg.Param.text(notes(filing.note, filing.internal))]) ?? fail admin.db.Error.Unavailable
+    let opened = admin.db.exec(mut db, statement)?
+    if opened != 1 { fail admin.db.Error.Conflict }
+    if !filing.stamp {
+        admin.audit.record(mut db, actor, order, "transfer.requested")?
+        admin.events.emit(mut db, actor.tenant, order, "transfer.requested")?
+        return view(mut db, actor.tenant, order)?
+    }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.orders"),
+            clauses:[
+                .Set("details = jsonb_set(details, '{email}', to_jsonb($3::text))"),
+                .Filter("tenant = $1 AND id = $2")
+            ]
+        }
+    }, [pg.Param.text(order), pg.Param.text(filing.stamp_on)]) ?? fail admin.db.Error.Unavailable
+    let taken = admin.db.exec(mut db, statement)?
+    if taken != 1 { fail admin.db.Error.Conflict }
+    admin.audit.record(mut db, actor, order, "transfer.requested")?
+    admin.events.emit(mut db, actor.tenant, order, "transfer.requested")?
+    view(mut db, actor.tenant, order)?
+}
+
+// The whole transfers table as Borm sees it, so the typed write below is checked against the
+// columns market.migrations created rather than rendered as written.
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "transfers", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "order_id", kind: .Text },
+        bf_mutations.Column { name: "from_subject", kind: .Text },
+        bf_mutations.Column { name: "to_subject", kind: .Text },
+        bf_mutations.Column { name: "status", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "to_email", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "notes", kind: .Json, has_default: true }
+    ] }
+}
+
+priv fn close(mut db: pg.Conn, actor: admin.identity.Actor, order: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let _ = hold(mut db, actor.tenant, order)?
+    let action = critical.tenant_update(actor.tenant.clone(), bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("status", .Text("cancelled"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "order_id", .Text(order.clone())),
+                  bf_mutations.Predicate.cmp(.Eq, "status", .Text("pending"))]
+    }, 1) ?? fail admin.db.Error.Unavailable
+    let landed = bf_pg_tx.batch(mut db,[action]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    if landed != .Applied { fail admin.db.Error.Missing }
+    admin.audit.record(mut db, actor, order, "transfer.cancelled")?
+    admin.events.emit(mut db, actor.tenant, order, "transfer.cancelled")?
+    view(mut db, actor.tenant, order)?
+}
+
+priv fn view(mut db: pg.Conn, tenant: str, order: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let link = critical.tenant_join("o","t",
+        bf_select.equal(bf_select.column<str>("t.order_id"),bf_select.column<str>("o.id"))) ?? fail .Unavailable
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('order', json_build_object(
+        'id', o.id, 'subject', o.subject, 'status', o.status, 'payment', o.payment,
+        'currency', o.currency, 'quote', o.quote, 'lines', o.items, 'email', o.details->>'email',
+        'transfer', json_build_object('order_id', t.order_id, 'from_subject', t.from_subject,
+            'to_subject', t.to_subject, 'to_email', t.to_email, 'status', t.status,
+            'notes', t.notes, 'created_at', t.created_at)))
+        """))
+    let selected = bf_select.Select.new(bf_select.row1(document))
+        .from_aliased("market.orders","o")
+        .join(.Inner,bf_select.Source.aliased("market.transfers","t"),.Some(link))
+        .r#where(bf_select.compare(bf_select.column<str>("o.id"),.Eq,.Text(order.clone())))
+    let statement = critical.tenant_read(tenant,"o",move selected) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let order = req.param(0) ?? fail admin.db.Error.Missing
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.ORDEROWNER_TRANSFER => offered(mut db, actor, order, body)?,
+        admin.routes.ORDEROWNER_TRANSFER_GUEST => handed(mut db, actor, order, body)?,
+        admin.routes.ORDEROWNER_TRANSFER_CANCEL => { if !body.is_empty() { fail .Invalid }; close(mut db, actor, order)? },
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn offered(mut db: pg.Conn, actor: admin.identity.Actor, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let filing = offer(body) ?? fail admin.db.Error.Invalid
+    let wanted = admin.identity.Actor { tenant: actor.tenant.clone(), subject: filing.to.clone(), admin: false }
+    if !admin.identity.valid(wanted) { fail admin.db.Error.Invalid }
+    let held = hold(mut db, actor.tenant, order)?
+    if held.status == "cancelled" { fail admin.db.Error.Conflict }
+    if filing.to == held.owner { fail admin.db.Error.Invalid }
+    let named = admin.db.lookup(mut db,"customers","email",actor.tenant,"subject",filing.to,.Read)?
+    if named.rows.is_empty() { fail admin.db.Error.Missing }
+    if filing.stamp { filing.stamp_on = admin.db.row(named)? }
+    file(mut db, actor, order, filing, held.owner)?
+}
+
+priv fn handed(mut db: pg.Conn, actor: admin.identity.Actor, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let filing = guest(body) ?? fail admin.db.Error.Invalid
+    let held = hold(mut db, actor.tenant, order)?
+    if held.status == "cancelled" { fail admin.db.Error.Conflict }
+    let scope = critical.tenant_filter(actor.tenant,[
+        bf_select.compare(bf_select.column<str>("email"),.Eq,.Text(filing.address.clone()))]) ?? fail .Invalid
+    let candidates = bf_select.Select.new(bf_select.row1(bf_select.min(bf_select.column<str>("subject"))))
+        .from_table("market.customers").r#where(scope)
+        .having(bf_select.compare(bf_select.count_star(),.Eq,.I64(1)))
+    let statement = bf_pg_tx.read(candidates) ?? fail .Unavailable
+    let named = admin.db.query(mut db, statement)?
+    let resolved = if named.rows.is_empty() { handle()? } else { admin.db.row(named)? }
+    filing.to = resolved
+    if filing.to == held.owner { fail admin.db.Error.Invalid }
+    file(mut db, actor, order, filing, held.owner)?
+}
+
+test "an offer names one recipient and may say why" {
+    assert offer(r#"{"customer_id":"bob"}"#).is_some()
+    assert offer(r#"{"customer_id":"bob","description":"Moved by support"}"#).is_some()
+    assert offer(r#"{"customer_id":"bob","internal_note":"Ticket 41","update_order_email":true}"#).is_some()
+    assert offer(r#"{"customer_id":"a-b_C"}"#).is_some()
+}
+
+test "an offer refuses a missing, mistyped or surplus recipient" {
+    for body in ["", "{}", r#"{"description":"nobody"}"#, r#"{"customer_id":7}"#, r#"{"customer_id":null}"#,
+        r#"{"customer_id":""}"#, r#"{"customer_id":"bob","extra":1}"#,
+        r#"{"customer_id":"bob","update_order_email":"yes"}"#, r#"{"customer_id":"bob","email":"a@b.co"}"#,
+        r#"{"customer_id":"bob","description":""}"#, r#"{"customer_id":"bob","description":" ","internal_note":""}"#,
+        r#"{"customer_id":"bob","internal_note":"tab	tail"}"#, "[]", r#""bob""#,
+        r#"{"customer_id":"bob","customer_id":"ann"}"#] {
+        assert offer(body).is_none()
+    }
+}
+
+test "a guest offer takes a bounded address and no switch" {
+    assert guest(r#"{"email":"carol@example.test"}"#).is_some()
+    assert guest(r#"{"email":"carol@example.test","description":"Paper ticket"}"#).is_some()
+    assert guest(r#"{"email":"carol@example.test","internal_note":"Desk 2","description":"Seen"}"#).is_some()
+    for body in ["", "{}", r#"{"email":"carol"}"#, r#"{"email":"carol@example"}"#, r#"{"email":"@b.co"}"#,
+        r#"{"email":"a@b.c.co."}"#, r#"{"email":"a b@example.test"}"#, r#"{"email":"a@@b.co"}"#,
+        r#"{"email":"carol@example.test","update_order_email":true}"#,
+        r#"{"email":"carol@example.test","customer_id":"bob"}"#, r#"{"email":7}"#, r#"{"email":""}"#,
+        r#"{"email":"carol@example.test","description":""}"#] {
+        assert guest(body).is_none()
+    }
+}
+
+test "the notes keep the shape the body gave them" {
+    assert notes("", "") == "{}"
+    assert notes("Moved by support", "") == r#"{"description":"Moved by support"}"#
+    assert notes("", "Ticket 41") == r#"{"internal_note":"Ticket 41"}"#
+    assert notes("a\"b", "c:\\d") == r#"{"description":"a\"b","internal_note":"c:\\d"}"#
+    let both = std.json.Value.parse_bytes(notes("Quote \"x\"", "Path \\ y"))?
+    assert both.len() == 2
+    let seen = both.get("description")?
+    assert seen.as_str() == .Some("Quote \"x\"")
+}
+
+test "a note is text the transfer can keep" {
+    assert kept("Moved by support", NOTE_MAX)
+    assert !kept("", NOTE_MAX)
+    assert !kept(" ", NOTE_MAX)
+    assert !kept("tab\ttail", NOTE_MAX)
+    assert !kept("line\nbreak", NOTE_MAX)
+    assert !kept("${std.text.repeat("n", NOTE_MAX + 1)}", NOTE_MAX)
+    let doc = std.json.Value.parse_bytes(r#"{"description":"Seen","internal_note":"","flag":true}"#)?
+    assert written(doc, "description").get()? == "Seen"
+    assert written(doc, "internal_note").is_none()
+    assert written(doc, "absent").get()? == ""
+    assert flag(doc, "flag").get()?
+    assert !flag(doc, "absent").get()?
+    assert flag(doc, "description").is_none()
+    let plain = std.json.Value.parse_bytes("{}")?
+    assert written(plain, "description").get()? == ""
+    assert !flag(plain, "update_order_email").get()?
+}
+
+test "an address is one a profile could hold" {
+    for address in ["a@b.co", "ann.lee@example.test", "a@b.example.museum"] {
+        assert valid_email(address)
+    }
+    for address in ["", "a", "a@", "@b.co", "a@b", "a@.co", "a@b.", "a b@c.co", "a\tb@c.co", "a@b@c.co",
+        "a\nb@c.co"] {
+        assert !valid_email(address)
+    }
+}
+
+test "the owner rule answers as the cart contact rule wherever it is not stricter" {
+    for address in ["a@b.co", "ann.lee@example.test", "a.b@c..co", ".a@b.co", "a.@b.co", "a@bb", "a", "",
+        "a@", "@b.co", "a@b@c.co", "a@@b.co", "ab.test", "a b@c.co", "a@b.test ", "日本@例え.test"] {
+        assert valid_email(address) == admin.contact.valid_email(address)
+    }
+    assert valid_email("${std.text.repeat("e", 249)}@b.co")
+    assert !valid_email("${std.text.repeat("e", 250)}@b.co")
+}
+
+test "the owner rule refuses addresses the cart contact rule would keep" {
+    for address in ["a@.co", "a@b.", "a@.b.co", "a@b..", "a\tb@c.co", "a@b\nc.co", "a@b\rc.co",
+        "a@b.co\t"] {
+        assert admin.contact.valid_email(address)
+        assert !valid_email(address)
+    }
+    assert blank(11) && blank(12)
+    for body in [r#"{"email":"a@.co"}"#, r#"{"email":"a@b."}"#, r#"{"email":"a\tb@c.co"}"#,
+        r#"{"email":"a@b\nc.co"}"#, r#"{"email":"a@b\rc.co"}"#] {
+        assert guest(body).is_none()
+    }
+}

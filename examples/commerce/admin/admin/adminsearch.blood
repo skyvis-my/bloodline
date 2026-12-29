@@ -1,0 +1,171 @@
+namespace admin.adminsearch
+
+pub const WINDOW: u64 = 20
+
+priv const MAX_QUERY_BYTES: u64 = 512
+
+priv const MAX_FIELDS: u64 = 2
+
+priv struct Target { term: str, pattern: str }
+
+priv fn plan(tenant: str, target: Target) -> Option<bf_pg_tx.Bound> {
+    if !critical.identity_shape_ok(tenant, 96) { return .None }
+    let q = bf_select.builder()
+    let input = q.select3(
+        bound_text("tenant", tenant),
+        bound_text("pattern", target.pattern),
+        bound_text("term", target.term))
+    let variant_scope = critical.tenant_join("v", "p",
+        q.equal(q.column<str>("v.product_id"), q.column<str>("p.id"))) ?? return .None
+    let variants = q.select1(q.expr<i64>(bf_select.Fragment.sql("1")))
+        .from_aliased("market.variants", "v")
+        .r#where(variant_scope)
+        .r#where(bf_select.Fragment.sql("v.sku ILIKE target.pattern ESCAPE '!'"))
+    let products = q.select4(q.column<str>("p.id"), q.column<str>("p.title"),
+            q.column<i64>("p.unit_price"), q.column<i64>("p.stock"))
+        .from_aliased("market.products", "p")
+        .r#where(q.equal(q.column<str>("p.tenant"), q.column<str>("target.tenant")))
+        .r#where(q.any_of([
+            bf_select.Fragment.sql("concat_ws(' ', p.id, p.title) ILIKE target.pattern ESCAPE '!'"),
+            bf_select.Fragment.exists(variants.into_query())]))
+        .order(bf_select.Order.asc(q.column<str>("p.id"))).limit(WINDOW)
+    let orders = q.select5(q.column<str>("id"), q.column<str>("subject"), q.column<str>("status"),
+            q.column<str>("payment"), q.column<str>("currency"))
+        .from_table("market.orders")
+        .r#where(q.equal(q.column<str>("tenant"), q.column<str>("target.tenant")))
+        .r#where(bf_select.Fragment.sql("concat_ws(' ', id, subject) ILIKE target.pattern ESCAPE '!'"))
+        .order(bf_select.Order.asc(q.column<str>("id"))).limit(WINDOW)
+    let customers = q.select5(q.column<str>("subject"), q.column<str>("email"), q.column<str>("first_name"),
+            q.column<str>("last_name"), q.column<str>("phone"))
+        .from_table("market.customers")
+        .r#where(q.equal(q.column<str>("tenant"), q.column<str>("target.tenant")))
+        .r#where(bf_select.Fragment.sql(
+            "concat_ws(' ', subject, email, first_name, last_name, phone) ILIKE target.pattern ESCAPE '!'"))
+        .order(bf_select.Order.asc(q.column<str>("subject"))).limit(WINDOW)
+    let doc = bf_select.Fragment.sql("json_build_object('q', target.term, 'window', ${WINDOW}::bigint, 'products', ")
+        .append(results(products.into_query(), "id"))
+        .append(bf_select.Fragment.sql(", 'orders', "))
+        .append(results(orders.into_query(), "id"))
+        .append(bf_select.Fragment.sql(", 'customers', "))
+        .append(results(customers.into_query(), "subject"))
+        .append(bf_select.Fragment.sql(")"))
+    bf_pg_tx.read(q.select1(q.expr<str>(doc)).from_query(input.into_query(), "target"))
+}
+
+priv fn bound_text(label: str, value: str) -> bf_select.Projection<str> {
+    bf_select.expr<str>(bf_select.Fragment.param(.Text(value.clone()))
+        .append(bf_select.Fragment.sql("::text"))).aliased(label)
+}
+
+priv fn results(rows: bf_select.Query, key: str) -> bf_select.Fragment {
+    let projection = bf_select.Fragment.sql("COALESCE(json_agg(result ORDER BY ")
+        .append(bf_select.Fragment.ident("result.$key"))
+        .append(bf_select.Fragment.sql("), '[]'::json)"))
+    let gathered = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(projection)))
+        .from_query(rows, "result")
+    bf_select.Fragment.scalar(gathered.into_query())
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let target = read(raw) ?? fail .Invalid
+    let statement = plan(actor.tenant, target) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn read(raw: str) -> Option<Target> {
+    let pairs = bloodline.QuerySchema {
+        allowed: ["q"],
+        repeated: [],
+        max_bytes: MAX_QUERY_BYTES,
+        max_fields: MAX_FIELDS,
+    }.parse(raw) ?? return .None
+    let term: str = ""
+    let named: bool = false
+    // The catalog search reads a term exactly this way, so the byte cap rides with that check
+    // rather than being restated here.
+    for pair in pairs {
+        term = admin.search.term(pair.1) ?? return .None
+        named = true
+    }
+    if !named { return .None }
+    let pattern = critical.literal_pattern(term) ?? return .None
+    .Some(Target { term: move term, pattern: move pattern })
+}
+
+priv const AT_LIMIT: str = "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const AT_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const PAST_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcde"
+
+priv fn kept(raw: str, term: str) -> bool {
+    match read(raw) {
+        .Some(target) => target.term == term,
+        .None => false,
+    }
+}
+
+priv fn wrapped_as(raw: str, pattern: str) -> bool {
+    match read(raw) {
+        .Some(target) => target.pattern == pattern,
+        .None => false,
+    }
+}
+
+priv fn refused(raw: str) -> bool { read(raw).is_none() }
+
+test "the one accepted name carries the term whole" {
+    assert kept("q=tea", "tea")
+    assert kept("q=hot+tea", "hot tea")
+    assert kept("q=%E5%95%86%E5%93%81", "商品")
+    assert kept("q=a%20b", "a b")
+    assert kept("q=~", "~")
+    assert kept(AT_QUERY, AT_LIMIT)
+}
+
+test "the pattern a search reads as text, never as an instruction" {
+    assert wrapped_as("q=100%25", "%100!%%")
+    assert wrapped_as("q=a_b", "%a!_b%")
+    assert wrapped_as("q=a!b", "%a!!b%")
+    assert wrapped_as("q=%25", "%!%%")
+    assert wrapped_as("q=%25_%21", "%!%!_!!%")
+    assert wrapped_as("q=%E5%95%86%E5%93%81", "%商品%")
+}
+
+test "a query that is not one term is refused whole" {
+    for raw in ["", "q", "q=", "query=tea", "limit=5", "q=tea&limit=5", "q=tea&offset=10", "q=tea&q=mint",
+        "q=tea&%20q=mint", "q=%20", "q=%20tea", "q=tea%20", "q=tea%00", "q=tea%09", "q=tea%7f",
+        "q=tea&%00=1", "q=tea&x=1&y=2", "q=%E5%5C%BF", PAST_QUERY] {
+        assert refused(raw)
+    }
+    assert !refused(AT_QUERY)
+}
+
+priv fn carries(raw: str, sku: str) -> bool {
+    let target = read(raw) ?? return false
+    let stmt = plan("demo", target) ?? return false
+    stmt.sql.contains("EXISTS (SELECT 1 FROM \"market\".\"variants\" AS \"v\"") &&
+        stmt.sql.contains("\"v\".\"tenant\" = \"p\".\"tenant\"") &&
+        stmt.sql.contains("\"v\".\"product_id\" = \"p\".\"id\"") &&
+        stmt.sql.contains("v.sku ILIKE target.pattern ESCAPE '!'") &&
+        stmt.params.len() == 3 && !stmt.sql.contains(sku)
+}
+
+test "a product is found by the sku it carries, under its own tenant" {
+    assert carries("q=MULTI-VAR-SMALL", "MULTI-VAR-SMALL")
+    let stmt = plan("demo", read("q=tea").get()?).get()?
+    assert stmt.sql.contains("concat_ws(' ', p.id, p.title) ILIKE target.pattern ESCAPE '!'")
+    assert stmt.sql.contains("concat_ws(' ', id, subject) ILIKE target.pattern ESCAPE '!'")
+    assert !stmt.sql.contains("%tea%")
+}
+
+test "each result group uses the advertised window and the same bound input" {
+    let stmt = plan("demo", read("q=UPPERCASE-SKU-ABC").get()?).get()?
+    assert stmt.params.len() == 3
+    assert stmt.sql.contains("'window', ${WINDOW}::bigint")
+    assert stmt.sql.contains("ORDER BY \"p\".\"id\" ASC LIMIT ${WINDOW}")
+    assert stmt.sql.contains("ORDER BY \"id\" ASC LIMIT ${WINDOW}")
+    assert stmt.sql.contains("ORDER BY \"subject\" ASC LIMIT ${WINDOW}")
+    assert stmt.sql.contains("\"p\".\"tenant\" = \"target\".\"tenant\"")
+}

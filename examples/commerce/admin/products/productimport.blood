@@ -1,0 +1,690 @@
+namespace admin.productimport
+
+
+pub const CHUNK: u64 = 50
+
+priv const ROW_LIMIT: u64 = 200
+
+priv const ID_LIMIT: u64 = 64
+priv const TITLE_LIMIT: u64 = 512
+priv const PRICE_MAX: u64 = 100_000_000
+priv const STOCK_MAX: u64 = 1_000_000
+
+priv const HANDLE_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 256
+priv const EXT_LIMIT: u64 = 16
+priv const MIME_LIMIT: u64 = 128
+priv const CONTENT_LIMIT: u64 = 65_536
+
+priv const MIME: str = "text/csv"
+priv const EXTENSION: str = "csv"
+
+priv const REPORT_LIMIT: u64 = 20
+
+priv const ABSENT: u64 = 4
+
+priv const QUOTE: u8 = 34
+
+priv struct Claim {
+    file_key: str,
+    originalname: str,
+    extension: str,
+    size: u64,
+    mime_type: str,
+}
+
+@derive(std.Json)
+priv struct Reject {
+    row: u64,
+    reason: str,
+}
+
+priv struct Sheet {
+    staged: Vec<Vec<bf_mutations.Value>>,
+    rejects: Vec<Reject>,
+    accepted: u64,
+    total: u64,
+}
+
+priv struct Columns {
+    id: u64,
+    title: u64,
+    price: u64,
+    stock: u64,
+}
+
+priv struct Cut {
+    malformed: bool,
+    parts: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Summary {
+    total: u64,
+    validated: u64,
+    rejected: u64,
+    chunks: u64,
+    invalid: Vec<Reject>,
+    existing: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Staged {
+    transaction_id: str,
+    summary: Summary,
+}
+
+@derive(std.Json)
+priv struct Applied {
+    transaction_id: str,
+    mode: str,
+    status: str,
+    inserted: u64,
+    total: u64,
+    products: Vec<str>,
+}
+
+priv fn imports_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "product_imports", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "artifact_id", kind: .Text },
+        bf_mutations.Column { name: "filename", kind: .Text },
+        bf_mutations.Column { name: "mode", kind: .Text },
+        bf_mutations.Column { name: "status", kind: .Text },
+        bf_mutations.Column { name: "actor", kind: .Text },
+        bf_mutations.Column { name: "total", kind: .Int },
+        bf_mutations.Column { name: "validated", kind: .Int },
+        bf_mutations.Column { name: "chunks", kind: .Int },
+        bf_mutations.Column { name: "inserted", kind: .Int, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "confirmed_at", kind: .Text, nullable: true },
+    ] }
+}
+
+priv fn rows_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "product_import_rows", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "import_id", kind: .Text },
+        bf_mutations.Column { name: "line", kind: .Int },
+        bf_mutations.Column { name: "chunk", kind: .Int },
+        bf_mutations.Column { name: "product_id", kind: .Text },
+        bf_mutations.Column { name: "title", kind: .Text },
+        bf_mutations.Column { name: "unit_price", kind: .Int },
+        bf_mutations.Column { name: "stock", kind: .Int },
+        bf_mutations.Column { name: "state", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "reason", kind: .Text, has_default: true },
+    ] }
+}
+
+priv fn digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn valid_handle(id: str) -> bool {
+    if id == "-" || id == "_" { return false }
+    admin.products.valid_id(id, HANDLE_LIMIT)
+}
+
+priv fn valid_name(name: str) -> bool {
+    let shown = name.trim()
+    if shown.is_empty() || shown == "." || shown == ".." || shown.len() > NAME_LIMIT { return false }
+    for at in 0..shown.len() {
+        let b = shown.byte(at)
+        if b < ' ' || b == 127 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn valid_extension(ext: str) -> bool {
+    if ext.is_empty() || ext.len() > EXT_LIMIT { return false }
+    for at in 0..ext.len() {
+        let b = ext.byte(at)
+        if !bloodline.lower_ascii(b) && !digit(b) && b != '+' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn suffix(name: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for at in 0..name.len() {
+        if name.byte(at) == '.' { last = at; found = true }
+    }
+    if !found || last + 1 >= name.len() { return "" }
+    name[last + 1..name.len()]
+}
+
+priv fn parse_claim(body: [u8]) -> Option<Claim> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let key = bloodline.json_member_text(doc, "file_key") ?? return .None
+    let name = bloodline.json_member_text(doc, "originalname") ?? return .None
+    let ext = bloodline.json_member_text(doc, "extension") ?? return .None
+    let size = bloodline.json_uint(doc, "size") ?? return .None
+    let mime = bloodline.json_member_text(doc, "mime_type") ?? return .None
+    if !valid_handle(key) || !valid_name(name) || !valid_extension(ext) || size > CONTENT_LIMIT {
+        return .None
+    }
+    if mime.is_empty() || mime.len() > MIME_LIMIT { return .None }
+    .Some(Claim { file_key: key.clone(), originalname: name.trim().clone(), extension: ext.clone(), size,
+        mime_type: mime.clone() })
+}
+
+priv fn stored(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('name', a.name, 'media_type', a.media_type, 'size', a.size, 'content', a.content)"))))
+        .from_aliased("market.artifacts","a")
+        .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))
+    let row_query = critical.tenant_read(tenant,"a",move query) ?? fail .Unavailable
+    let found = admin.db.locked(mut db, row_query, .Share)?
+    admin.db.row(found)?
+}
+
+priv fn cut(line: str) -> Cut {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let quoted = false
+    while at < line.len() {
+        let b = line.byte(at)
+        if quoted {
+            if b != QUOTE { at += 1 }
+            else if at + 1 < line.len() && line.byte(at + 1) == QUOTE { at += 2 }
+            else {
+                at += 1
+                quoted = false
+                if at < line.len() && line.byte(at) != ',' { return Cut { malformed: true, parts } }
+            }
+        } else if b == QUOTE {
+            if at != start { return Cut { malformed: true, parts } }
+            quoted = true
+            at += 1
+        } else {
+            if b == ',' {
+                parts.push(cell(line[start..at]))
+                start = at + 1
+            }
+            at += 1
+        }
+    }
+    if quoted { return Cut { malformed: true, parts } }
+    parts.push(cell(line[start..line.len()]))
+    Cut { malformed: false, parts }
+}
+
+priv fn cell(raw: str) -> str {
+    if raw.len() >= 2 && raw.byte(0) == QUOTE && raw.byte(raw.len() - 1) == QUOTE {
+        return raw[1..raw.len() - 1].clone().replace("\"\"", "\"")
+    }
+    raw.trim().clone()
+}
+
+priv fn whole(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let total: u64 = 0
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if !digit(b) { return .None }
+        let step = (b - '0').to_u64()
+        if total > (std.u64.MAX - step) / 10 { return .None }
+        total = total * 10 + step
+    }
+    .Some(total)
+}
+
+priv fn header(line: str) -> Option<Columns> {
+    let parts = cut(line)
+    if parts.malformed || parts.parts.len() != 4 { return .None }
+    let id_at = ABSENT
+    let title_at = ABSENT
+    let price_at = ABSENT
+    let stock_at = ABSENT
+    for at in 0..4 {
+        let name = parts.parts[at].clone()
+        if name == "id" {
+            if id_at != ABSENT { return .None }
+            id_at = at
+        } else if name == "title" {
+            if title_at != ABSENT { return .None }
+            title_at = at
+        } else if name == "unit_price" {
+            if price_at != ABSENT { return .None }
+            price_at = at
+        } else if name == "stock" {
+            if stock_at != ABSENT { return .None }
+            stock_at = at
+        } else { return .None }
+    }
+    if id_at == ABSENT || title_at == ABSENT || price_at == ABSENT || stock_at == ABSENT { return .None }
+    .Some(Columns { id: id_at, title: title_at, price: price_at, stock: stock_at })
+}
+
+priv fn read(content: str, strict: bool, tenant: str, import_id: str) -> Sheet fails { admin.db.Error } {
+    let lines = content.lines()
+    if lines.is_empty() { fail .Invalid }
+    let columns = header(lines[0].clone()) ?? fail .Invalid
+    let staged: Vec<Vec<bf_mutations.Value>> = []
+    let rejects: Vec<Reject> = []
+    let line: u64 = 1
+    let accepted: u64 = 0
+    let ids: Vec<str> = []
+    for at in 1..lines.len() {
+        let text = lines[at].clone()
+        if text.is_empty() { continue }
+        line += 1
+        if line > ROW_LIMIT + 1 { fail .Invalid }
+        let fields = cut(text)
+        if fields.malformed { refuse(mut rejects, line, "quote", strict)? }
+        else if fields.parts.len() != 4 { refuse(mut rejects, line, "columns", strict)? }
+        else {
+            let id = fields.parts[columns.id].clone()
+            let title = fields.parts[columns.title].clone()
+            let price = fields.parts[columns.price].clone()
+            let stock = fields.parts[columns.stock].clone()
+            let priced = beyond(price, PRICE_MAX)
+            let stocked = beyond(stock, STOCK_MAX)
+            if !admin.products.valid_id(id, ID_LIMIT) { refuse(mut rejects, line, "id", strict)? }
+            else if title.is_empty() || title.len() > TITLE_LIMIT { refuse(mut rejects, line, "title", strict)? }
+            else if priced.is_none() { refuse(mut rejects, line, "unit_price", strict)? }
+            else if stocked.is_none() { refuse(mut rejects, line, "stock", strict)? }
+            else if ids.contains(id) { refuse(mut rejects, line, "duplicate", strict)? }
+            else {
+                let amount = whole(price) ?? fail .Invalid
+                let units = whole(stock) ?? fail .Invalid
+                ids.push(id.clone())
+                staged.push([.Text(tenant.clone()), .Text(import_id.clone()), .Int(line.to_i64()),
+                    .Int(((line - 2) / CHUNK).to_i64()), .Text(id.clone()), .Text(title.clone()),
+                    .Int(amount.to_i64()), .Int(units.to_i64())])
+                accepted += 1
+            }
+        }
+    }
+    if line <= 1 { fail .Invalid }
+    Sheet { staged, rejects, accepted, total: line - 1 }
+}
+
+priv fn parsed(content: str, strict: bool) -> Sheet fails { admin.db.Error } {
+    read(content, strict, "demo", "imp_test")?
+}
+
+priv fn beyond(text: str, limit: u64) -> Option<u64> {
+    let value = whole(text) ?? return .None
+    if value > limit { return .None }
+    .Some(value)
+}
+
+priv fn refuse(mut rejects: Vec<Reject>, line: u64, reason: str, strict: bool)
+    fails { admin.db.Error } {
+    if strict { fail .Invalid }
+    rejects.push(Reject { row: line, reason: reason.clone() })
+}
+
+priv fn chunks(total: u64) -> u64 { (total + CHUNK - 1) / CHUNK }
+
+priv fn report(total: u64, validated: u64, rejects: Vec<Reject>, existing: Vec<str>) -> Summary {
+    let shown: Vec<Reject> = []
+    for at in 0..rejects.len() {
+        if at >= REPORT_LIMIT { break }
+        shown.push(Reject { row: rejects[at].row, reason: rejects[at].reason.clone() })
+    }
+    Summary { total, validated, rejected: total - validated, chunks: chunks(total), invalid: shown, existing: existing.clone() }
+}
+
+priv fn list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    text.split(",")
+}
+
+priv fn stage(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8], mode: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let claim = parse_claim(body) ?? fail .Invalid
+    if claim.mime_type != MIME || claim.extension != EXTENSION { fail .Invalid }
+    let raw = stored(mut db, actor.tenant, claim.file_key)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let name = (doc.get("name") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    let mime = (doc.get("media_type") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    let size = (doc.get("size") ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+    let content = (doc.get("content") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    if name != claim.originalname || mime != claim.mime_type || size != claim.size { fail .Invalid }
+    if suffix(name) != EXTENSION { fail .Invalid }
+    let id = critical.prefixed_id("imp_") ?? fail .Unavailable
+    let sheet = read(content, mode == "whole", actor.tenant, id.clone())?
+    let offered = sheet.total
+    let accepted = sheet.accepted
+    let rejects = sheet.rejects
+    let staged = sheet.staged
+    let header = bf_pg_tx.create(bf_mutations.Insert {
+        table: imports_table(),
+        cols: ["tenant", "id", "artifact_id", "filename", "mode", "status", "actor", "total", "validated",
+            "chunks"],
+        rows: [[.Text(actor.tenant.clone()), .Text(id.clone()), .Text(claim.file_key.clone()),
+            .Text(name.clone()), .Text(mode.clone()), .Text("staged"), .Text(actor.subject.clone()),
+            .Int(offered.to_i64()), .Int(accepted.to_i64()), .Int(chunks(offered).to_i64())]]
+    },1) ?? fail .Unavailable
+    let actions: Vec<bf_pg_tx.Action> = [move header]
+    if !staged.is_empty() {
+        let rows = bf_pg_tx.create(bf_mutations.Insert {
+            table: rows_table(),
+            cols: ["tenant", "import_id", "line", "chunk", "product_id", "title", "unit_price", "stock"],
+            rows: staged,
+        },accepted) ?? fail .Unavailable
+        actions.push(move rows)
+    }
+    let staged_result = bf_pg_tx.stage_rows(mut db,actions,accepted)?
+    if staged_result != .Applied { fail .Conflict }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"clash",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.product_import_rows r"),
+                    clauses:[
+                        .Set("state = 'skipped', reason = 'exists'"),
+                        .From("market.products p"),
+                        .Filter("""
+                            r.tenant = $1 AND r.import_id = $2 AND r.state = 'staged'
+                            AND p.tenant = r.tenant AND p.id = r.product_id
+                        """),
+                        .Returning("r.product_id")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"waiting",
+                body:bf_pg_tx.Body {
+                    operation:.Select("count(*) - (SELECT count(*) FROM clash) AS validated"),
+                    clauses:[
+                        .From("market.product_import_rows"),
+                        .Filter("tenant = $1 AND import_id = $2 AND state = 'staged'")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"sized",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.product_imports i"),
+                    clauses:[
+                        .Set("validated = w.validated"),
+                        .From("waiting w"),
+                        .Filter("i.tenant = $1 AND i.id = $2"),
+                        .Returning("i.validated, i.total")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('validated', s.validated, 'total', s.total, 'existing',
+                COALESCE((SELECT string_agg(product_id, ',' ORDER BY product_id)
+                    FROM (SELECT product_id FROM clash ORDER BY product_id LIMIT $3) named), ''))
+            """),
+            clauses:[
+                .From("sized s")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text("${REPORT_LIMIT}")]) ?? fail admin.db.Error.Unavailable
+    let tally = admin.db.query_row(mut db, statement)?
+    let counts = std.json.Value.parse_bytes(tally) ?? fail .Unavailable
+    let validated = (counts.get("validated") ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+    let total = (counts.get("total") ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+    let existing = (counts.get("existing") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    std.json.encode(Staged { transaction_id: id.clone(),
+        summary: report(total, validated, rejects, list(existing)) })
+}
+
+priv fn confirm(mut db: pg.Conn, tenant: str, id: str, legacy: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if id.is_empty() { fail .Missing }
+    let query = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('status', i.status, 'mode', i.mode, 'total', i.total)"))))
+        .from_aliased("market.product_imports","i")
+        .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))
+    let row_query = critical.tenant_read(tenant,"i",move query) ?? fail .Unavailable
+    let held = admin.db.locked(mut db, row_query, .Update)?
+    let record = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(record) ?? fail .Unavailable
+    let status = (doc.get("status") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    let mode = (doc.get("mode") ?? fail .Unavailable).as_str() ?? fail .Unavailable
+    let total = (doc.get("total") ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+    if (mode == "whole") != legacy { fail .Missing }
+    if status != "staged" { fail .Conflict }
+    let selection = admin.db.project("product_import_rows",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*)")), [
+            bf_select.compare(bf_select.column<str>("import_id"),.Eq,.Text(id.clone())),
+            bf_select.compare(bf_select.column<str>("state"),.Eq,.Text("staged"))])?
+    let eligible = admin.db.query(mut db, selection)?
+    let waiting = admin.db.number(eligible)?
+    if waiting == 0 { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"waiting",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("product_id, title, unit_price, stock"),
+                    clauses:[
+                        .From("market.product_import_rows"),
+                        .Filter("tenant = $1 AND import_id = $2 AND state = 'staged'")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"taken",
+                body:bf_pg_tx.Body {
+                    operation:.Select("1"),
+                    clauses:[
+                        .From("market.products p JOIN waiting w ON w.product_id = p.id"),
+                        .Filter("p.tenant = $1"),
+                        .Limit("1")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"written",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.products (tenant, id, title, unit_price, stock)"),
+                    clauses:[
+                        .Source("$1, w.product_id, w.title, w.unit_price, w.stock"),
+                        .From("waiting w"),
+                        .Filter("NOT EXISTS (SELECT FROM taken)"),
+                        .Order("w.product_id"),
+                        .Conflict("(tenant, id) DO NOTHING"),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("COALESCE(string_agg(id, ',' ORDER BY id), '')"),
+            clauses:[
+                .From("written")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let applied = admin.db.query_row(mut db, statement)?
+    let products = list(applied)
+    if products.len() != waiting { fail .Conflict }
+    let mark = critical.tenant_update(tenant,bf_mutations.Update {
+        table: rows_table(),
+        sets: [bf_mutations.Assignment.set("state",.Text("inserted"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq,"import_id",.Text(id.clone())),
+                  bf_mutations.Predicate.cmp(.Eq,"state",.Text("staged"))]
+    },waiting) ?? fail .Invalid
+    let moved = admin.db.exec(mut db, mark.stmt)?
+    if moved != mark.expect.to_i64() { fail .Conflict }
+    let change_row = critical.tenant_update(tenant,bf_mutations.Update {
+        table: imports_table(),
+        sets:[bf_mutations.Assignment.set("status",.Text("confirmed")),
+              bf_mutations.Assignment.set("inserted",.Int(products.len().to_i64())),
+              bf_mutations.Assignment.raw("confirmed_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text("staged"))]
+    },1) ?? fail .Unavailable
+    let closed = admin.db.exec(mut db, change_row.stmt)?
+    if closed != 1 { fail .Conflict }
+    std.json.encode(Applied { transaction_id: id.clone(), mode: mode.clone(), status: "confirmed",
+        inserted: products.len(), total, products })
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? ""
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.PRODUCTIMPORT_STAGE => stage(mut db, actor, body, "chunks")?,
+        admin.routes.PRODUCTIMPORT_LEGACY_STAGE => stage(mut db, actor, body, "whole")?,
+        admin.routes.PRODUCTIMPORT_CONFIRM => confirm(mut db, actor.tenant, id, false)?,
+        admin.routes.PRODUCTIMPORT_LEGACY_CONFIRM => confirm(mut db, actor.tenant, id, true)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn claim(file_key: str, name: str, ext: str, size: str, mime: str) -> str {
+    ("{\"file_key\":\"$file_key\",\"originalname\":\"$name\",\"extension\":\"$ext\",\"size\":$size,\"mime_type\":\"$mime\"}")
+}
+
+test "cut reads quoted fields and refuses quoting that closes and then continues" {
+    assert std.text.join(cut("a,\"b,c\",d,e").parts, "|") == "a|b,c|d|e"
+    assert cut("a,b,c,d").parts.len() == 4
+    assert cut("").parts.len() == 1
+    assert std.text.join(cut("\"he said \"\"hi\"\"\",a,b,c").parts, "|") == "he said \"hi\"|a|b|c"
+    assert cut("\"x\"y,a,b,c").malformed
+    assert cut("x\"y,a,b,c").malformed
+    assert cut("\"x,a,b,c").malformed
+    assert cut(" a ,b,c,d").parts[0].clone() == "a"
+    assert cut("\" a \",b,c,d").parts[0].clone() == " a "
+}
+
+test "header takes the four columns in any order and no other set" {
+    assert header("id,title,unit_price,stock").is_some()
+    assert header("stock,unit_price,title,id").is_some()
+    assert header("title,id,stock,unit_price").is_some()
+    assert header("id, title,unit_price,stock").is_some()
+    for line in ["", "id,title,unit_price", "id,title,unit_price,stock,sku", "id,id,title,stock",
+        "Id,title,unit_price,stock", "id,title,price,stock",
+        "unit_price,unit_price,title,stock"] {
+        assert header(line).is_none()
+    }
+}
+
+test "whole reads a count and refuses every other spelling of one" {
+    assert whole("0") == .Some(0)
+    assert whole("007") == .Some(7)
+    assert whole("100000000") == .Some(100_000_000)
+    for text in ["", " 1", "1 ", "-1", "1.5", "abc", "1e2", "٩", std.text.repeat("9", 21)] {
+        assert whole(text).is_none()
+    }
+    assert beyond("100000001", PRICE_MAX).is_none()
+    assert beyond("100000000", PRICE_MAX) == .Some(100_000_000)
+    assert beyond("1000001", STOCK_MAX).is_none()
+    assert beyond("1000000", STOCK_MAX) == .Some(1_000_000)
+}
+
+test "the bounds a claim carries are the bounds the store wrote them under" {
+    assert valid_handle("pi-77") && valid_handle("a") && valid_handle(std.text.repeat("a", HANDLE_LIMIT))
+    for key in ["", "-", "_", "pi 77", "Pi", "../x", std.text.repeat("a", HANDLE_LIMIT + 1)] {
+        assert !valid_handle(key)
+    }
+    assert valid_name("products.csv") && valid_name("Q3 catalogue.csv")
+    for name in ["", "  ", ".", "..", "a/b.csv", "a\\b.csv", "a\tb.csv"] {
+        assert !valid_name(name)
+    }
+    assert valid_extension("csv") && valid_extension("svg+xml") && valid_extension(std.text.repeat("c", EXT_LIMIT))
+    for ext in ["", "csv ", "CSV", "c#sv", "a b", std.text.repeat("c", EXT_LIMIT + 1)] {
+        assert !valid_extension(ext)
+    }
+    assert admin.products.valid_id("pi77-mug", ID_LIMIT) && admin.products.valid_id(std.text.repeat("m", ID_LIMIT), ID_LIMIT)
+    for bad in ["", "pi 77", "PI77", "mug/x", std.text.repeat("m", ID_LIMIT + 1)] {
+        assert !admin.products.valid_id(bad, ID_LIMIT)
+    }
+    assert suffix("products.csv") == "csv"
+    assert suffix("products") == ""
+    assert suffix("a.csv.txt") == "txt"
+    assert suffix("products.") == ""
+}
+
+test "read stages what the catalog could take and names what it could not" {
+    let sheet = parsed("id,title,unit_price,stock\nmug,Mug,10,2\n\nlamp,\"Lamp, oak\",250,1\nbad,Nope,x,1\n", false)?
+    assert sheet.total == 3
+    assert sheet.accepted == 2
+    assert sheet.staged.len() == 2
+    assert sheet.rejects.len() == 1
+    assert sheet.rejects[0].row == 4
+    assert sheet.rejects[0].reason == "unit_price"
+    let wide = parsed("id,title,unit_price,stock\nbad id,X,1,1\nok,,1,1\nok2,X,10,1000001\nok3,X,1,1\n", false)?
+    assert wide.accepted == 1
+    assert wide.rejects.len() == 3
+    assert wide.rejects[0].reason == "id"
+    assert wide.rejects[1].reason == "title"
+    assert wide.rejects[2].reason == "stock"
+    let twice = parsed("id,title,unit_price,stock\nmug,Mug,10,2\nmug,Mug two,20,3\n", false)?
+    assert twice.accepted == 1
+    assert twice.rejects[0].reason == "duplicate"
+    assert parsed("id,title,unit_price,stock\nmug,\"Mug,10,2\n", false)?.rejects[0].reason == "quote"
+    assert parsed("id,title,unit_price,stock\nmug,Mug,10\n", false)?.rejects[0].reason == "columns"
+    let group = parsed("id,title,unit_price,stock\nmug,Mug,10,2\n", false)?
+    assert group.total == 1
+    assert group.accepted == 1
+    assert group.rejects.is_empty()
+}
+
+test "read refuses a file the whole-file rule cannot take" {
+    let mixed = "id,title,unit_price,stock\nmug,Mug,10,2\nbad,Nope,x,1\n"
+    assert parsed(mixed, false)?.accepted == 1
+    assert (try parsed(mixed, true)).is_err()
+    for body in ["", "id,title,unit_price,stock", "id,title,unit_price\nmug,Mug,10", "junk\nmug,Mug,10,2"] {
+        assert (try parsed(body, false)).is_err()
+    }
+    assert (try parsed("id,title,unit_price,stock\nmug,Mug,10,2\n", true)).is_ok()
+}
+
+test "read bounds the file it takes and groups its lines by chunk" {
+    let rows = "id,title,unit_price,stock"
+    for at in 0..ROW_LIMIT { rows.push("\ni$at,Tire,$at,1") }
+    let sheet = parsed(rows.clone(), false)?
+    assert sheet.total == ROW_LIMIT
+    assert sheet.accepted == ROW_LIMIT
+    assert chunks(sheet.total) == ROW_LIMIT / CHUNK
+    rows.push("\nover,Over,1,1")
+    assert (try parsed(rows, false)).is_err()
+    assert chunks(1) == 1
+    assert chunks(CHUNK) == 1
+    assert chunks(CHUNK + 1) == 2
+    assert chunks(ROW_LIMIT) == ROW_LIMIT / CHUNK
+}
+
+test "report counts the file and names only the first refusals" {
+    let rejects: Vec<Reject> = []
+    for at in 0..REPORT_LIMIT + 5 { rejects.push(Reject { row: at + 2, reason: "id" }) }
+    let shown = report(ROW_LIMIT, ROW_LIMIT - rejects.len(), rejects, ["tea"])
+    assert shown.total == ROW_LIMIT
+    assert shown.validated == ROW_LIMIT - REPORT_LIMIT - 5
+    assert shown.rejected == REPORT_LIMIT + 5
+    assert shown.chunks == ROW_LIMIT / CHUNK
+    assert shown.invalid.len() == REPORT_LIMIT
+    assert shown.invalid[REPORT_LIMIT - 1].row == REPORT_LIMIT + 1
+    assert shown.existing.len() == 1
+    let clean = report(1, 1, [], [])
+    assert clean.rejected == 0 && clean.invalid.len() == 0 && clean.existing.len() == 0
+    assert list("").len() == 0
+    assert list("tea,mug").len() == 2
+}
+
+test "parse_claim needs the five members in one shape" {
+    assert parse_claim(claim("pi-77", "products.csv", "csv", "12", "text/csv")).is_some()
+    assert parse_claim(r#"{"mime_type":"text/csv","size":0,"extension":"csv","originalname":"a.csv","file_key":"k"}"#).is_some()
+    for body in ["", "[]", "null", r#""text/csv""#, r#"{}"#, r#"{"file_key":"pi-77"}"#,
+        r#"{"file_key":"pi-77","originalname":"products.csv","extension":"csv","size":12}"#,
+        r#"{"file_key":"pi-77","originalname":"products.csv","extension":"csv","size":12,"mime_type":"text/csv","id":"pi-77"}"#,
+        claim("../x", "products.csv", "csv", "12", "text/csv"),
+        claim("pi-77", "products.csv", "CSV", "12", "text/csv"),
+        claim("pi-77", "products.csv", "csv", "65537", "text/csv"),
+        claim("pi-77", "products.csv", "csv", "\"12\"", "text/csv"),
+        claim("pi 77", "products.csv", "csv", "12", "text/csv"),
+        claim("pi-77", "", "csv", "12", "text/csv"),
+        claim("pi-77", "products.csv", "", "12", "text/csv"),
+        claim("pi-77", "products.csv", "csv", "12", "")] {
+        assert parse_claim(body).is_none()
+    }
+    assert parse_claim(claim("pi-77", "products.csv", "csv", "12", "application/octet-stream")).is_some()
+}

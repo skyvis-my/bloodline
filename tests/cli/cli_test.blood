@@ -7,7 +7,7 @@ priv struct Fixture {
 }
 
 priv const RECORDER: str = r###"#!/bin/sh
-if [ "$1" = run ] && [ "${2-}" = "$BLOODLINE_ROOT/tools/cli.blood" ]; then
+if [ "$1" = run ] && { [ "${2-}" = "$BLOODLINE_ROOT/tools/cli.blood" ] || [ "${2##*/}" = new.blood ]; }; then
     exec "$REAL_BLOOD" "$@"
 fi
 {
@@ -15,7 +15,9 @@ fi
     for arg in "$@"; do printf 'arg=%s\n' "$arg"; done
     printf 'end\n'
 } >> "$TRACE"
-if [ "$1" = run ] && [ "${2##*/}" = policy.blood ]; then
+if [ "$1" = run ] && [ "${2##*/}" = extensions.blood ] && [ "$FAKE_OUT" = bad-byte ]; then
+    printf 'extension source: bad byte \377 near line 42\n' >&2
+elif [ "$1" = run ] && [ "${2##*/}" = policy.blood ]; then
     cat
 elif [ -n "$FAKE_OUT" ]; then
     printf '%s\n' "$FAKE_OUT"
@@ -44,7 +46,7 @@ priv fn fixture(scratch: str, source: str, starter: bool) -> Fixture
     let checkout = "$root/checkout"
     let app = if starter { "api" } else { "sample" }
     let members = if starter { "\"bloodline\", \"api\"" } else { "\"bloodline\", \"examples/sample\", \"examples/plain\"" }
-    let port: u64 = if starter { 18486 } else { 18481 }
+    let listener = if starter { "bloodline.serve_auto(startup_port(18486)?)" } else { "http.serve(18481)" }
     write("$checkout/workspace.blood", "Workspace { toolchain: \"0.0.26\", members: [$members] }\n")?
     write("$checkout/package.lock", "Lock { deps: [\nLockedDep {\nname: \"http\"\n}\n] }\n")?
     let app_dir = if starter { "api" } else { "examples/sample" }
@@ -53,11 +55,13 @@ priv fn fixture(scratch: str, source: str, starter: bool) -> Fixture
         write("$checkout/$member/package.blood", "Package { name: \"$package_name\" }\n")?
     }
     write("$checkout/bloodline/main.blood", "namespace bloodline\n")?
-    write("$checkout/$app_dir/main.blood", "namespace $app\npub fn main() { http.serve($port)? }\n")?
+    write("$checkout/$app_dir/main.blood", "namespace $app\npub fn main() { $listener? }\n")?
     for name in ["inventory", "contract"] {
         write("$checkout/$app_dir/$name.blood", "namespace $app\n")?
     }
-    for name in ["new", "dev", "add", "slice", "inspect_slices", "extensions"] {
+    let generator = "tools/skills/bloodline/scripts/new.blood"
+    write("$checkout/$generator", std.sys.Fs.read_text("$source/$generator")?)?
+    for name in ["dev", "add", "slice", "inspect_slices", "extensions"] {
         write("$checkout/tools/skills/bloodline/scripts/$name.blood", "")?
     }
     for name in ["policy", "explain", "openapi_diff", "contract_cases", "model", "smoke", "size"] {
@@ -86,13 +90,15 @@ priv fn fixture(scratch: str, source: str, starter: bool) -> Fixture
     Fixture { checkout, root, compiler }
 }
 
-priv fn call(fx: Fixture, cwd: str, args: Vec<str>, want: u8, fake_out: str, fake_rc: u8, bare: bool = false) -> std.sys.Output
+priv fn call(fx: Fixture, cwd: str, args: Vec<str>, want: u8, fake_out: str, fake_rc: u8, bare: bool = false, port: str = "") -> std.sys.Output
     needs { std.sys.Process } fails { TestFailure, std.sys.IoError } {
     let path = if bare { "/usr/bin:/bin" } else { "${fx.root}/bin:/usr/bin:/bin" }
     let argv: Vec<str> = [
-        "/usr/bin/env", "PATH=$path", "REAL_BLOOD=${fx.compiler}", "TRACE=${fx.root}/calls",
-        "FAKE_OUT=$fake_out", "FAKE_RC=$fake_rc", "${fx.checkout}/bloodline-cli",
+        "/usr/bin/env", "-u", "HP_PORT", "PATH=$path", "REAL_BLOOD=${fx.compiler}", "TRACE=${fx.root}/calls",
+        "FAKE_OUT=$fake_out", "FAKE_RC=$fake_rc",
     ]
+    if !port.is_empty() { argv.push("HP_PORT=$port") }
+    argv.push("${fx.checkout}/bloodline-cli")
     for arg in args { argv.push(arg.clone()) }
     let process = std.sys.argv_command(argv)
     process.stdout = .Capture
@@ -115,7 +121,7 @@ priv fn compiler_and_entry_points(repo: Fixture, starter: Fixture)
     needs { std.sys.Fs, std.sys.Process } fails { TestFailure, std.sys.IoError } {
     let root = repo.checkout
     let help = call(repo, repo.root, ["--help"], 0, "", 0)?
-    for verb in ["new", "dev", "add", "doctor", "routes", "test", "openapi", "bench", "inspect", "extensions", "policy", "model", "size"] {
+    for verb in ["new", "dev", "add", "doctor", "routes", "test", "openapi", "bench", "inspect", "extensions", "packs", "policy", "model", "size"] {
         require(help.stdout.contains(verb), "missing help for $verb")?
     }
     let _ = call(repo, root, [], 2, "", 0)?
@@ -124,9 +130,14 @@ priv fn compiler_and_entry_points(repo: Fixture, starter: Fixture)
     clear(repo)?
     let outside = call(repo, repo.root, ["routes"], 3, "", 0)?
     require(outside.stderr.contains("No workspace.blood above") && record(repo).is_empty(), "workspace discovery stops outside a workspace")?
-    let new = call(repo, repo.root, ["--dry-run", "new", "../api", "--with", "cache", "--source", root.clone()], 0, "", 0)?
-    require(new.stdout.contains("new.blood -- ../api --with cache --source $root    # in ${repo.root}"), "new uses caller directory and forwards starter options")?
+    let new = call(repo, repo.root, ["--dry-run", "new", "../api", "--starter", "rest", "--pack", "uploads", "--with", "webhooks", "--source", root.clone()], 0, "", 0)?
+    require(new.stdout.contains("new.blood -- ../api --starter rest --pack uploads --with webhooks --source $root    # in ${repo.root}"),
+            "new uses caller directory and forwards starter, pack and extension options")?
     require(record(repo).is_empty() && new.stderr.is_empty(), "dry-run new does not invoke child")?
+
+    let failed = call(repo, repo.root, ["new", "trial", "--with", "jobs"], 2, "bad-byte", 10)?
+    require(failed.stderr.contains("bad byte � near line 42"), "new retains the diagnostic around invalid UTF-8")?
+    clear(repo)?
 
     let nested = "${starter.checkout}/api/deep"
     std.sys.Fs.make_dir_all(nested)?
@@ -217,6 +228,8 @@ priv fn diagnostics_and_bench(repo: Fixture, starter: Fixture)
     require(generated.stderr.contains("generated workspace"), "load harness only runs in checkout")?
     let smoke = call(starter, starter.checkout, ["--dry-run", "bench", "--smoke"], 0, "", 0)?
     require(smoke.stdout.contains("smoke.blood -- --entry api.main --port 18486 --path /health"), "starter smoke target")?
+    let override = call(starter, starter.checkout, ["--dry-run", "bench", "--smoke"], 0, "", 0, false, "19283")?
+    require(override.stdout.contains("--port 19283 --path /health"), "smoke follows HP_PORT")?
     std.sys.Fs.remove("$root/bin/bloodline")?
     let blocked = call(repo, root, ["bench"], 3, "", 0)?
     require(blocked.stderr.contains("bin/bloodline is not built") && record(repo).is_empty(), "benchmark fixture preflight stops before running")?

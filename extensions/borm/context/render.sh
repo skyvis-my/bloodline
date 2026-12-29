@@ -6,19 +6,15 @@ profile=$3
 src=$root/extensions/borm/context
 borm=${BORM_ROOT:-}
 if [ -z "$borm" ]; then
-    if [ -x "$root/bin/borm-source/bin/repository" ]; then
-        borm=$root/bin/borm-source
-    else
-        borm=$(mktemp -d /tmp/bloodline-borm.XXXXXXXX)
-        trap 'rm -rf "$borm"' EXIT
-        git init -q "$borm"
-        git -C "$borm" fetch -q --depth=1 https://github.com/skyvis-my/borm.git refs/tags/v0.3.0
-        test "$(git -C "$borm" rev-parse 'FETCH_HEAD^{commit}')" = "$(cat "$root/extensions/borm/borm.rev")" || {
-            echo "Borm v0.3.0 does not match borm.rev" >&2
-            exit 1
-        }
-        git -C "$borm" checkout -q --detach FETCH_HEAD
+    borm=$root/bin/borm-source
+    if [ ! -x "$borm/bin/repository" ]; then borm=$root/../borm; fi
+    if [ ! -x "$borm/bin/repository" ] && command -v borm >/dev/null 2>&1; then
+        borm=$(dirname "$(command -v borm)")/..
     fi
+fi
+if [ ! -x "$borm/bin/repository" ]; then
+    echo "Set BORM_ROOT to a matching Borm checkout with bin/repository." >&2
+    exit 2
 fi
 borm=$(CDPATH='' cd "$borm" && pwd -P)
 sh "$src/bundle.sh" "$borm" "$dest"
@@ -52,4 +48,7 @@ fi
 cp "$src/server/$variant.in" "$dest/hp/main.blood"
 cp "$src/server/$variant.model" "$dest/hp/model.blood"
 cp "$src/server/$variant.json" "$dest/hp/model.borm.json"
+# Resolve the vendored graph before the native installer supplies Bloodline.
+cp -R "$root/bloodline" "$dest/bloodline"
 (cd "$dest" && tools/repository generate && blood pkg lock)
+rm -rf "$dest/bloodline"

@@ -1,0 +1,202 @@
+namespace admin.warehouse
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 512
+priv const COUNTRY_WIDTH: u64 = 2
+
+priv struct Warehouse {
+    id: str,
+    name: str,
+    country: str,
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+priv fn valid_country(country: str) -> bool {
+    match critical.alpha_key(country, COUNTRY_WIDTH) {
+        .Some(folded) => folded == country,
+        .None => false,
+    }
+}
+
+priv fn parse(body: [u8]) -> Option<Warehouse> {
+    let doc = bloodline.exact_object(body, 3) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || !valid_country(country) {
+        return .None
+    }
+    .Some(Warehouse { id, name, country })
+}
+
+// The warehouse rows as a write sees them, declared from 40_warehouse.sql. Every column a filing or a
+// rename sends is text and NOT NULL, and the two stamps are left to the server, so a name the table does
+// not hold or a missing label is refused before a driver is reached.
+priv fn stored() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"warehouse", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"country", kind:.Text },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true }
+    ] }
+}
+
+priv const DOCUMENT: str = """
+    json_build_object('warehouse', json_build_object(
+        'id', id, 'name', name, 'country', country, 'created_at', created_at, 'updated_at', updated_at))
+    """
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let listing = bf_select.Select.new(bf_select.row5(
+            bf_select.column<str>("id"), bf_select.column<str>("name"),
+            bf_select.column<str>("country"), bf_select.column<str>("created_at"),
+            bf_select.column<str>("updated_at")))
+        .from_table("market.warehouse")
+        .r#where(critical.tenant_filter(tenant,[]) ?? fail .Invalid)
+    let document = bf_select.expr<str>(bf_select.Fragment.sql(
+        "json_build_object('warehouses', COALESCE(json_agg(w ORDER BY w.id), '[]'::json))"))
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(document))
+        .from_query(listing.query,"w")) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("warehouse",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql(DOCUMENT)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+// The filing of one parsed warehouse, as a typed insert. The pair the primary key guards is named as the
+// conflict target, so a warehouse already filed under this tenant moves no rows and the handler answers
+// with a conflict.
+priv fn filed(tenant: str, warehouse: Warehouse) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: stored(),
+        cols: ["tenant", "id", "name", "country"],
+        rows: [[.Text(tenant.clone()), .Text(warehouse.id.clone()), .Text(warehouse.name.clone()),
+                .Text(warehouse.country.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant", "id"])))
+    })
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let warehouse = parse(body) ?? fail .Invalid
+    let handle = warehouse.id.clone()
+    let stmt = filed(tenant.clone(), warehouse) ?? fail .Invalid
+    let inserted = admin.db.exec(mut db, stmt)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, handle)?
+}
+
+priv fn renamed(tenant: str, warehouse: Warehouse) -> Option<bf_pg_tx.Action> {
+    critical.tenant_update(tenant,bf_mutations.Update {
+        table:stored(),
+        sets:[bf_mutations.Assignment.set("name",.Text(warehouse.name.clone())),
+              bf_mutations.Assignment.set("country",.Text(warehouse.country.clone())),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(warehouse.id.clone()))]
+    },1)
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let warehouse = parse(body) ?? fail .Invalid
+    if warehouse.id != id { fail .Invalid }
+    let mutation = renamed(tenant, warehouse) ?? fail .Unavailable
+    admin.db.row(admin.db.returning(mut db, mutation.stmt, DOCUMENT)?)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("warehouse",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('warehouse', json_build_object('id', id, 'deleted', true))")?
+    admin.db.row(result)?
+}
+
+priv fn sent(id: str, name: str, country: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\"}")
+}
+
+priv fn kept(id: str, name: str, country: str) -> bool {
+    match parse(sent(id, name, country)) {
+        .Some(read) => read.id == id && read.name == name && read.country == country,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, country: str) -> bool {
+    parse(sent(id, name, country)).is_none()
+}
+
+test "keeps a warehouse with the three members it was given" {
+    assert kept("north-hub", "North Hub", "my")
+    assert kept("a_1", "Counter", "nz")
+    assert kept("0", "0", "zz")
+    assert kept(std.text.repeat("a", ID_LIMIT), "Hub", "my")
+}
+
+test "refuses an id that is not one path segment" {
+    for id in ["", "north hub", "north/hub", "north.hub", "North", "hub!", "húb", "-", "_", "_hub", "-hub",
+        "a%", std.text.repeat("a", ID_LIMIT + 1)] {
+        assert refused(id, "Hub", "my")
+    }
+    assert kept("hub-_1", "Hub", "my")
+}
+
+test "refuses a country that is not two lowercase letters" {
+    for country in ["", "m", "myi", "MY", "My", "1y", "m ", " m", "é", "日本", "mm ", "--", "my\n"] {
+        assert refused("hub", "Hub", country)
+    }
+    assert kept("hub", "Hub", "zz")
+}
+
+test "refuses a label with nothing to show" {
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert refused("hub", name, "my")
+    }
+    assert kept("hub", "  Flagship  ", "my")
+    assert kept("hub", std.text.repeat("W", NAME_LIMIT), "my")
+    assert refused("hub", std.text.repeat("W", NAME_LIMIT + 1), "my")
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}", "{\"id\":\"hub\",\"name\":\"Hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"active\":true}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"id\":\"alt\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":null}",
+        "{\"id\":1,\"name\":\"Hub\",\"country\":\"my\"}",
+        "[]", "\"hub\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"country\":\"my\",\"name\":\"Hub\",\"id\":\"hub\"}")).is_some()
+}
+
+test "a filing binds the tenant and the warehouse it parsed" {
+    let placed = filed("shop-a", parse(sent("north-hub","North Hub","my")).get()?).get()?
+    assert placed.params.len() == 4
+    assert placed.sql.contains(r#""market"."warehouse""#)
+    assert placed.sql.contains("ON CONFLICT") && placed.sql.contains("DO NOTHING")
+    assert !placed.sql.contains("shop-a") && !placed.sql.contains("north-hub")
+}
+
+test "a rename binds the label, the country, the handle and the tenant" {
+    let moved = renamed("shop-a", parse(sent("north-hub","North Hub","my")).get()?).get()?
+    assert moved.stmt.params.len() == 4
+    assert moved.stmt.sql.contains("UPDATE") && moved.stmt.sql.contains(r#""market"."warehouse""#)
+    assert moved.stmt.sql.contains(r#""tenant" ="#) && !moved.stmt.sql.contains("shop-a")
+    assert moved.stmt.sql.contains("CURRENT_TIMESTAMP")
+}
+
+test "the warehouse table knows the stamps a write leaves to the server" {
+    let table = stored()
+    assert table.lookup("metadata").is_none()
+    assert table.columns[table.lookup("created_at").get()?].has_default
+    assert table.columns[table.lookup("updated_at").get()?].has_default
+}

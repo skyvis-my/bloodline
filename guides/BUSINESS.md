@@ -4,7 +4,7 @@ A protected command takes a verified identity, an operation and a resource. Bloo
 
 ## Try a retry
 
-Run from the checkout with Blood 0.0.25.
+Run from the checkout with Blood 0.0.26.
 
 ```sh
 blood run sample.business.main
@@ -113,42 +113,42 @@ Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON 
 
 Use `bloodline-cli extensions` to manage modules. Installed files use the `extension_` prefix. The `bloodline-size/2` JSON report lists them under `extensions`.
 
-The default starter excludes all extensions. For database applications, use `new DEST --with borm` or `new DEST --with critical`. See the [database starter guide](../extensions/borm/README.md). Select only what the application uses. From the framework checkout, create a workspace with a module or enable them later from an existing workspace.
+The default REST starter uses core APIs. For database applications, use `new DEST --starter borm` or `new DEST --pack critical-service`. See the [database starter guide](../extensions/borm/README.md). Add individual APIs with `--with NAME` and bundles with `--pack NAME`. Both flags can be repeated. See the [generated catalog](../extensions/CATALOG.md) for choices and dependencies.
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../release-api --with weighted-quota
+"$cli" new ../release-api --starter rest --with weighted-quota
 cd ../release-api
 "$cli" extensions list
-"$cli" extensions enable receipts webhooks
+"$cli" extensions enable webhooks
 blood pkg fetch
 blood test
-"$cli" extensions disable webhooks receipts
+"$cli" extensions disable webhooks
 blood check
 ```
 
-| Extension | APIs | Requires |
-|---|---|---|
-| `auth` | `email_routes`, `session_routes`, `Auth.load`, `AuthFault.reply` | Core, and application-supplied account, storage and mail bindings |
-| `trusted-proxy` | `Proxy.trust`, `Transport`, `Proxy.client` | Core and an application-supplied socket peer |
-| `response-cache` | `Cacheable.public`, `Cached` | Core |
-| `compression` | `encode_reply`, `serve_artifact` | Core |
-| `instrumentation` | `Modules.instruments`, `Instrumented`, `Instruments.expose` | Core |
-| `file-storage` | `Storage.open`, `Storage.receive` | Core |
-| `image-validation` | `check_image`, `FileRoute.max_pixels` | Core |
-| `jobs` | `Jobs`, `JobQuota` | Core |
-| `redis-cache` | `RedisCache`, `TieredCache`, `CacheFunction` | Blood cache and Redis packages |
-| `weighted-quota` | `Ledger.charge`, `Throttle.charge` | Core |
-| `receipts` | `Receipts`, `AuditSink`, `audited_once`, `audited_service` | Core |
-| `webhooks` | `DeliveryVerifier`, `receive_once` | Core and explicitly enabled `receipts` |
+| Extension | APIs |
+|---|---|
+| `auth` | `email_routes`, `session_routes`, `Auth.load`, `AuthFault.reply` |
+| `trusted-proxy` | `Proxy.trust`, `Transport`, `Proxy.client` |
+| `response-cache` | `Cacheable.public`, `Cached` |
+| `compression` | `encode_reply`, `serve_artifact` |
+| `instrumentation` | `Modules.instruments`, `Instrumented`, `Instruments.expose` |
+| `file-storage` | `Storage.open`, `Storage.receive` |
+| `image-validation` | `check_image`, `FileRoute.max_pixels` |
+| `jobs` | `Jobs`, `JobQuota` |
+| `redis-cache` | `RedisCache`, `TieredCache`, `CacheFunction` |
+| `weighted-quota` | `Ledger.charge`, `Throttle.charge` |
+| `receipts` | `Receipts`, `AuditSink`, `audited_once`, `audited_service` |
+| `webhooks` | `DeliveryVerifier`, `receive_once` |
 
 For source modules, the CLI copies every `.blood` file a selected module ships from `extensions/` into the workspace’s `bloodline/` directory. Most extensions are one source and test pair; `auth` is a folder of modules, and each file is vendored under the extension name, so the library can tell installed code from core code. Commit those files with the application. Keep the CLI checkout and vendored framework on the same revision. The API stays under `bloodline.*`. No runtime switch, startup registration or automatic middleware is involved. A fresh starter never inherits the checkout’s enabled modules.
 
-An extension that needs tables keeps its reviewed scripts in `extensions/NAME/sql`. `new DEST --with NAME` copies them to the workspace’s `sql/` directory. For auth, `auth init --preset email-code --store postgres` also stages these scripts. Review them before running `auth migrate`. For Redis the CLI also updates the framework manifest and lockfile. Run `blood pkg fetch` after changing dependencies. The [Critical pack](../extensions/critical/README.md) stages its migrations and resolves Borm, receipts and weighted quota.
+An extension that needs tables keeps its reviewed scripts in `extensions/NAME/sql`. `new DEST --with NAME` copies them to the workspace’s `sql/` directory. For auth, `auth init --preset email-code --store postgres` also stages these scripts. Review them before running `auth migrate`. For Redis the CLI also updates the framework manifest and lockfile. Run `blood pkg fetch` after changing dependencies. The [Critical service pack](../extensions/critical/README.md) stages command-service migrations and adds Borm and weighted quota.
 
 Core includes `Sensitive<T>`, `negotiate`, `last_modified`, `validators_match` and `not_modified`. Evaluate conditional reads after authorization. Automatic response hashing requires the response-cache layer. The CLI accepts the old names `cache`, `observability` and `proxy` as aliases. Enabling `sensitive` is a compatibility no-op on refreshed starters.
 
-Remove application references before disabling a module. The CLI refuses to remove edited files or leave webhooks without receipts. For a manual installation, copy each `.blood` file from the selected directory into the vendored library under the name the CLI would give it. Older snapshots with these APIs built in should refresh the core before enabling extensions.
+Remove application references before disabling a module. The CLI refuses to remove edited files and reports any selections that still require an individually requested removal. In the example, disabling webhooks also removes receipts if nothing else selected them. Commit `.bloodline-extensions` with the vendored sources to preserve explicit and pack selections. Older snapshots with these APIs built in should refresh the core before enabling extensions.
 
 Run `blood run tests/cli/extensions_test.blood` in the checkout to compare release binaries, inspect the emitted LLVM IR for unused modules and run a positive check that exercises trusted proxy diagnostics. Basic guards, single-request quotas, process-local replay, revision checks and workflow metrics remain in core.
 

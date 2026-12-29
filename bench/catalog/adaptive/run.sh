@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run from the repository root. Build an isolated, pinned copy of the catalog.
 set -eu
 out=${1:?pass a new output directory}
 layout=${2:-simultaneous}
@@ -73,7 +72,6 @@ pair=1
 while [ "$pair" -le 12 ]; do
     for name in reuse close; do
         offset=0; [ "$name" = reuse ] || offset=2
-        # Wait for macOS client ports to recycle before fresh-connection bursts.
         if [ "$name" = close ] && [ "$(uname)" = Darwin ]; then
             while [ "$(netstat -an -p tcp | awk '/TIME_WAIT/{split($4,a,"."); if(a[5]>=49152)n++}END{print n+0}')" -gt 4000 ]; do
                 sleep 3

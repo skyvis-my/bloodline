@@ -1,0 +1,122 @@
+namespace admin.taxonomy
+
+
+priv const PARENT_DEPTH: u64 = 64
+
+priv fn holds(mut db: pg.Conn, tenant: str, kind: str, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = admin.db.project("taxonomy",tenant,bf_select.column<str>("id"),[
+        bf_select.compare(bf_select.column<str>("kind"), .Eq, .Text(kind.clone())),
+        bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(id.clone()))])?
+    let found = admin.db.query(mut db, stmt)?
+    !found.rows.is_empty()
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, kind: str, id: str, body: [u8], expanded: bool = false) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let draft = parse(body, kind) ?? fail .Invalid
+    if kind == "category" && !draft.parent_id.is_empty() {
+        if !holds(mut db, tenant, "category", draft.parent_id)? { fail .Missing }
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            recursive:true,
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"under",
+                    body:bf_pg_tx.Body {
+                        operation:.Select("t.id, 0 AS depth"),
+                        clauses:[
+                            .From("market.taxonomy t"),
+                            .Filter("t.tenant = $1 AND t.id = $2"),
+                            .Union("ALL"),
+                            .Source("c.id, under.depth + 1"),
+                            .From("""
+                                market.taxonomy c
+                                JOIN under ON c.parent_id = under.id
+                            """),
+                            .Filter("c.tenant = $1 AND c.kind = 'category' AND under.depth < $4::bigint")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("count(*)"),
+                clauses:[
+                    .From("under"),
+                    .Filter("under.id = $3")
+                ]
+            }
+        }, [pg.Param.text(id), pg.Param.text(draft.parent_id),
+                          pg.Param.text("${PARENT_DEPTH}")]) ?? fail admin.db.Error.Unavailable
+        let under = admin.db.query(mut db, statement)?
+        if admin.db.number(under)? > 0 { fail .Conflict }
+    }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let explicit = doc.get_view("is_internal").is_some()
+    let keeps = kind == "type" && doc.get_view("description").is_none()
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.taxonomy AS t"),
+            clauses:[
+                .Set("""
+                    name = $4, description = CASE WHEN $12::boolean THEN t.description ELSE NULLIF($5::text, '') END,
+                    parent_id = NULLIF($6::text, ''),
+                    rank = $7::bigint, is_active = $8::boolean,
+                    external_id = COALESCE(NULLIF($9::text,''),t.external_id),
+                    is_internal = COALESCE(NULLIF($10::text,'')::boolean,t.is_internal),
+                    handle = COALESCE(NULLIF($11::text,''),t.handle)
+                """),
+                .Filter("""
+                    t.tenant = $1 AND t.kind = $2 AND t.id = $3
+                    AND NOT EXISTS (SELECT 1 FROM market.taxonomy o
+                                    WHERE o.tenant = $1 AND o.kind = $2 AND (o.name = $4 OR o.handle=NULLIF($11::text,'')) AND o.id <> $3)
+                """)
+            ]
+        }
+    }, [pg.Param.text(kind), pg.Param.text(id), pg.Param.text(draft.name),
+                  pg.Param.text(draft.description), pg.Param.text(draft.parent_id),
+                  pg.Param.text("${draft.rank}"),
+                  pg.Param.text(if draft.active { "true" } else { "false" }),pg.Param.text(draft.external),
+                  pg.Param.text(if draft.internal { "true" } else if explicit { "false" } else { "" }),
+                  pg.Param.text(draft.handle),
+                  pg.Param.text(if keeps { "true" } else { "false" })]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != 1 {
+        if !holds(mut db, tenant, kind, id)? { fail .Missing }
+        fail .Conflict
+    }
+    if kind == "collection" { return collection(mut db, tenant, id, expanded)? }
+    get(mut db, tenant, kind, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, kind: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !known(kind) { fail .Invalid }
+    if kind == "tag" || kind == "type" {
+        if !holds(mut db, tenant, kind, id)? {
+            return "{\"id\":${std.json.encode(id)},\"object\":\"product_$kind\",\"deleted\":true}"
+        }
+        admin.db.clear_links(mut db,"catalog_links",tenant,"taxonomy_id",id)?
+    }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.taxonomy AS t"),
+            clauses:[
+                .Filter("""
+                    t.tenant = $1 AND t.kind = $2 AND t.id = $3
+                    AND ($2 IN ('tag','type') OR NOT EXISTS (SELECT 1 FROM market.catalog_links l WHERE l.tenant=t.tenant AND l.kind=t.kind AND l.taxonomy_id=t.id))
+                    AND NOT EXISTS (SELECT 1 FROM market.taxonomy c WHERE c.tenant = $1 AND c.parent_id = t.id)
+                """),
+                .Returning("""
+                    CASE WHEN $2='collection' THEN json_build_object('id',t.id,'object',$2::text,'deleted',true)
+                    WHEN $2 IN ('tag','type') THEN json_build_object('id',t.id,'object','product_' || $2,'deleted',true)
+                    ELSE json_build_object($2::text, json_build_object('id', t.id, 'deleted', true)) END
+                """)
+            ]
+        }
+    }, [pg.Param.text(kind), pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let gone = admin.db.query(mut db, statement)?
+    if !gone.rows.is_empty() { return admin.db.row(gone)? }
+    if !holds(mut db, tenant, kind, id)? { fail .Missing }
+    fail .Conflict
+}

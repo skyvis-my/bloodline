@@ -1,0 +1,286 @@
+namespace admin.imagelinks
+
+
+priv const ID_LIMIT: u64 = 64
+
+priv const SIDE_LIMIT: u64 = 32
+
+priv const IMAGES_PER_VARIANT: u64 = 32
+
+priv const VARIANTS_PER_IMAGE: u64 = 32
+
+// Byte budget for the widest batch both count ceilings allow, measured by the ceiling test.
+pub const BODY_BUDGET: u64 = 4_352
+
+priv struct Batch {
+    adding: str,
+    removing: str,
+}
+
+priv fn digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn valid_id(id: str) -> bool {
+    if !admin.products.valid_id(id, ID_LIMIT) { return false }
+    bloodline.lower_ascii(id.byte(0)) || digit(id.byte(0))
+}
+
+priv fn parse(body: [u8]) -> Option<Batch> {
+    let change = bloodline.changes(body, SIDE_LIMIT, valid_id) ?? return .None
+    if change.add.is_empty() && change.remove.is_empty() { return .None }
+    .Some(Batch { adding: std.text.join(change.add, ","), removing: std.text.join(change.remove, ",") })
+}
+
+priv fn stray(mut db: pg.Conn, table: str, tenant: str, product: str, adding: str, removing: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !bf_pg_tx.simple_ident(table) { fail .Unavailable }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[bf_pg_tx.Stage { name:"named", body:bf_pg_tx.Body {
+            operation:.Select("wanted.id"),
+            clauses:[
+                .From("unnest(string_to_array($3::text, ',')) AS wanted (id)"),
+                .Union("SELECT gone.id FROM unnest(string_to_array($4::text, ',')) AS gone (id)")
+            ]
+        } }],
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("named"),
+                .Filter("""
+                    NOT EXISTS (SELECT 1 FROM market.$table carried
+                        WHERE carried.tenant = $1 AND carried.product_id = $2 AND carried.id = named.id)
+                    """)
+            ]
+        }
+    }, [pg.Param.text(product), pg.Param.text(adding), pg.Param.text(removing)]) ?? fail .Unavailable
+    admin.db.number(admin.db.query(mut db, statement)?)?
+}
+
+priv fn link_count_after(mut db: pg.Conn, tenant: str, product: str, child: str, batch: Batch, from_image: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let key = if from_image { "image_id" } else { "variant_id" }
+    let other = if from_image { "variant_id" } else { "image_id" }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage { name:"linked", body:bf_pg_tx.Body {
+                operation:.Select("$other AS id"),
+                clauses:[.From("market.variant_images"), .Filter("tenant = $1 AND product_id = $2 AND $key = $3")]
+            } },
+            bf_pg_tx.Stage { name:"gained", body:bf_pg_tx.Body {
+                operation:.Select("wanted.id"),
+                clauses:[
+                    .From("unnest(string_to_array($4::text, ',')) AS wanted (id)"),
+                    .Filter("NOT (wanted.id = ANY (SELECT id FROM linked))")
+                ]
+            } },
+            bf_pg_tx.Stage { name:"lost", body:bf_pg_tx.Body {
+                operation:.Select("gone.id"),
+                clauses:[
+                    .From("unnest(string_to_array($5::text, ',')) AS gone (id)"),
+                    .Filter("gone.id = ANY (SELECT id FROM linked)")
+                ]
+            } }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                ((SELECT count(*) FROM linked) - (SELECT count(*) FROM lost)
+                    + (SELECT count(*) FROM gained))::text
+                """)
+        }
+    }, [pg.Param.text(product), pg.Param.text(child), pg.Param.text(batch.adding),
+        pg.Param.text(batch.removing)]) ?? fail .Unavailable
+    admin.db.number(admin.db.query(mut db, statement)?)?
+}
+
+priv fn image_to_variants(mut db: pg.Conn, tenant: str, product: str, image: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "products", "id", tenant, "id", product, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    if stray(mut db, "product_images", tenant, product, image, "")? != 0 { fail .Missing }
+    if stray(mut db, "variants", tenant, product, batch.adding, batch.removing)? != 0 { fail .Missing }
+    if link_count_after(mut db, tenant, product, image, batch, true)? > VARIANTS_PER_IMAGE { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"gained",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.variant_images (tenant, product_id, variant_id, image_id)"),
+                    clauses:[
+                        .Source("$1, $2, wanted.id, $3"),
+                        .From("unnest(string_to_array($4::text, ',')) AS wanted (id)"),
+                        .Conflict("(tenant, variant_id, image_id) DO NOTHING"),
+                        .Returning("variant_id AS id")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"lost",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.variant_images"),
+                    clauses:[
+                        .Filter("""
+                            tenant = $1 AND product_id = $2 AND image_id = $3
+                            AND variant_id = ANY (string_to_array($5::text, ','))
+                        """),
+                        .Returning("variant_id AS id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'added', COALESCE((SELECT json_agg(id ORDER BY id) FROM gained), '[]'::json),
+                'removed', COALESCE((SELECT json_agg(id ORDER BY id) FROM lost), '[]'::json))::text
+            """)
+        }
+    }, [pg.Param.text(product), pg.Param.text(image),
+                  pg.Param.text(batch.adding), pg.Param.text(batch.removing)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn variant_to_images(mut db: pg.Conn, tenant: str, product: str, variant: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "products", "id", tenant, "id", product, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    if stray(mut db, "variants", tenant, product, variant, "")? != 0 { fail .Missing }
+    if stray(mut db, "product_images", tenant, product, batch.adding, batch.removing)? != 0 { fail .Missing }
+    if link_count_after(mut db, tenant, product, variant, batch, false)? > IMAGES_PER_VARIANT { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"gained",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.variant_images (tenant, product_id, variant_id, image_id)"),
+                    clauses:[
+                        .Source("$1, $2, $3, wanted.id"),
+                        .From("unnest(string_to_array($4::text, ',')) AS wanted (id)"),
+                        .Conflict("(tenant, variant_id, image_id) DO NOTHING"),
+                        .Returning("image_id AS id")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"lost",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.variant_images"),
+                    clauses:[
+                        .Filter("""
+                            tenant = $1 AND product_id = $2 AND variant_id = $3
+                            AND image_id = ANY (string_to_array($5::text, ','))
+                        """),
+                        .Returning("image_id AS id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'added', COALESCE((SELECT json_agg(id ORDER BY id) FROM gained), '[]'::json),
+                'removed', COALESCE((SELECT json_agg(id ORDER BY id) FROM lost), '[]'::json))::text
+            """)
+        }
+    }, [pg.Param.text(product), pg.Param.text(variant),
+                  pg.Param.text(batch.adding), pg.Param.text(batch.removing)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let product = req.param(0) ?? fail .Invalid
+    let child = req.param(1) ?? fail .Invalid
+    if !valid_id(product) || !valid_id(child) { fail .Invalid }
+    let batch = parse(req.body_bytes()) ?? fail .Invalid
+    match req.route_id {
+        admin.routes.POST_PRODUCTS_ID_IMAGES_VARIANTS_BATCH =>
+            image_to_variants(mut db, actor.tenant, product, child, batch)?,
+        admin.routes.POST_PRODUCTS_ID_VARIANTS_IMAGES_BATCH =>
+            variant_to_images(mut db, actor.tenant, product, child, batch)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn body(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn one(id: str) -> str { "[\"$id\"]" }
+
+priv fn widest_side(prefix: str) -> str {
+    let items: Vec<str> = []
+    for at in 0..SIDE_LIMIT {
+        let head = "$prefix$at"
+        let pad = std.text.repeat("v", ID_LIMIT - head.len())
+        items.push("\"$head$pad\"")
+    }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "parse reads both sides into the text the writer expands" {
+    let .Some(batch) = parse(body(r#"["var_a","var_b"]"#, r#"["var_c"]"#)) else {
+        assert false
+        return
+    }
+    assert batch.adding == "var_a,var_b"
+    assert batch.removing == "var_c"
+    assert parse(body("[]", r#"["var_a"]"#)).get()?.adding == ""
+    assert parse(body(r#"["var_a"]"#, "[]")).get()?.removing == ""
+    let swapped = parse(body(r#"["b","a"]"#, "[]")).get()?
+    assert swapped.adding == "b,a"
+}
+
+test "a batch that names no handle moves no row" {
+    assert parse(body("[]", "[]")).is_none()
+}
+
+test "a handle is named once across both sides" {
+    assert parse(body(r#"["a","b"]"#, r#"["c"]"#)).is_some()
+    assert parse(body(r#"["a","b","a"]"#, "[]")).is_none()
+    assert parse(body("[]", r#"["c","c"]"#)).is_none()
+    assert parse(body(r#"["a"]"#, r#"["a"]"#)).is_none()
+}
+
+test "a handle has to name one path segment" {
+    for bad in ["", "var a", "var/a", "var.a", "VAR_a", "v!", "húb", "v%20", "-", "_", " v", "v ", "v,1"] {
+        assert parse(body(one(bad), "[]")).is_none()
+        assert parse(body("[]", one(bad))).is_none()
+    }
+    assert parse(body(one("var-1_2"), "[]")).is_some()
+    assert !valid_id("-lead") && !valid_id("_lead")
+    assert valid_id("0lead") && valid_id("a-") && valid_id("a_")
+    let widest = std.text.repeat("v", ID_LIMIT)
+    assert parse(body(one(widest), "[]")).get()?.adding == widest
+    assert parse(body(one(std.text.repeat("v", ID_LIMIT + 1)), "[]")).is_none()
+    assert valid_id("img-01") && valid_id(widest)
+    for bad in ["", "IMG", "img 1", "img%", std.text.repeat("i", ID_LIMIT + 1)] {
+        assert !valid_id(bad)
+    }
+}
+
+test "a body carries the two sides and no other spelling of them" {
+    for bad in ["{}", "[]", "null", "", "x", r#"{"add":[]}"#, r#"{"remove":[]}"#,
+        r#"{"add":["a"],"remove":["b"],"order":{}}"#,
+        r#"{"add":["a"],"add":["b"]}"#, r#"{"add":null,"remove":[]}"#,
+        r#"{"add":"a","remove":[]}"#, r#"{"add":{},"remove":[]}"#, r#"{"add":3,"remove":[]}"#,
+        r#"{"add":[1],"remove":[]}"#, r#"{"add":[null],"remove":[]}"#,
+        r#"{"add":[{"id":"a"}],"remove":[]}"#, r#"{"add":[["a"]],"remove":[]}"#,
+        r#"{"adds":["a"],"removes":["b"]}"#] {
+        assert parse((bad)).is_none()
+    }
+    assert parse(r#"{"remove":["a"],"add":["b"]}"#).is_some()
+}
+
+test "both ceilings with the widest handles serialize inside one body budget" {
+    let full_body = body(widest_side("a"), widest_side("r"))
+    assert full_body.len() == SIDE_LIMIT * (ID_LIMIT + 2) * 2 + (SIDE_LIMIT - 1) * 2 + 22
+    assert full_body.len() <= BODY_BUDGET
+    let batch = parse(full_body).get()?
+    assert batch.adding.len() == SIDE_LIMIT * ID_LIMIT + SIDE_LIMIT - 1
+    assert batch.removing.len() == batch.adding.len()
+    assert parse(body(widest_side("a"), widest_side("a"))).is_none()
+}
+
+test "the two ceilings bound one set each and neither is wider than a body" {
+    assert SIDE_LIMIT >= IMAGES_PER_VARIANT && SIDE_LIMIT >= VARIANTS_PER_IMAGE
+    assert IMAGES_PER_VARIANT == VARIANTS_PER_IMAGE
+    assert IMAGES_PER_VARIANT < ID_LIMIT && VARIANTS_PER_IMAGE < ID_LIMIT
+}

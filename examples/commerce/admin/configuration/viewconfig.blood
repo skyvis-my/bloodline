@@ -1,0 +1,255 @@
+namespace admin.viewconfig
+
+
+pub const WINDOW: u64 = 50
+priv const MAX_WINDOW: u64 = 100
+
+priv const MAX_OFFSET: u64 = 10_000
+
+priv const MAX_DIGITS: u64 = 7
+
+priv const MAX_QUERY_BYTES: u64 = 256
+priv const MAX_FIELDS: u64 = 4
+
+priv const ENTITY_LIMIT: u64 = 64
+
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let entity = req.param(0) ?? ""
+    let view = req.param(1) ?? ""
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    let query = bloodline.query_text(req) ?? fail .Invalid
+    match req.route_id {
+        admin.routes.VIEWCONFIG_ENTITIES => entities(mut db, actor.tenant)?,
+        admin.routes.VIEWCONFIG_COLUMNS => columns(mut db, actor, named(entity)?)?,
+        admin.routes.VIEWCONFIG_LIST =>
+            list(mut db, actor, named(entity)?, paging(query) ?? fail .Invalid)?,
+        admin.routes.VIEWCONFIG_CREATE => save(mut db, actor, named(entity)?, "", "create", body)?,
+        admin.routes.VIEWCONFIG_GET => show(mut db, actor, named(entity)?, view)?,
+        admin.routes.VIEWCONFIG_UPDATE => save(mut db, actor, named(entity)?, view, "update", body)?,
+        admin.routes.VIEWCONFIG_DELETE => remove(mut db, actor, named(entity)?, view)?,
+        admin.routes.VIEWCONFIG_ACTIVE_GET => active(mut db, actor, named(entity)?)?,
+        admin.routes.VIEWCONFIG_ACTIVE_SET => choose(mut db, actor, named(entity)?, body)?,
+        _ => fail .Missing,
+    }
+}
+
+priv fn paging(raw: str) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules {
+        default_limit: WINDOW,
+        min_limit: 0,
+        max_limit: MAX_WINDOW,
+        max_offset: MAX_OFFSET,
+        max_digits: MAX_DIGITS,
+        max_bytes: MAX_QUERY_BYTES,
+        max_fields: MAX_FIELDS,
+    }.parse(raw)
+}
+
+priv fn named(raw: str) -> str fails { admin.db.Error } {
+    if !token(raw) { fail .Invalid }
+    raw.clone()
+}
+
+priv fn token(text: str) -> bool {
+    if text.is_empty() || text.len() > ENTITY_LIMIT { return false }
+    let head = text.byte(0)
+    if !((head >= 'a' && head <= 'z') || (head >= 'A' && head <= 'Z')) { return false }
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn fresh() -> str needs { std.sys.Random } fails { admin.db.Error } {
+    critical.prefixed_id("vcfg_") ?? fail .Unavailable
+}
+
+// Market's view writes answer with the holder's refusal, so this is the one read where the word
+// "denied" refuses instead of naming the configuration a caller legitimately stored.
+priv fn markers() -> Vec<critical.Fault> { [critical.Fault.Denied] }
+
+priv fn checked(result: pg.QueryResult) -> str fails { admin.db.Error } {
+    admin.db.refusing(result, markers())?
+}
+
+// Every statement this file builds is issued through here, so the view's one widening is applied by
+// the read itself and a new call site cannot ship the bare query and compare a stored handle.
+priv fn send(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_refusing(mut db, statement, markers())?
+}
+
+priv fn entities(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("json_build_object('entities', listed.items, 'count', jsonb_array_length(listed.items))"),
+            clauses:[
+                .From("(SELECT market.view_entities($1) AS items) listed")
+            ]
+        }
+    }, []) ?? fail admin.db.Error.Unavailable
+    send(mut db, statement)?
+}
+
+priv fn column_plan(tenant: str, raw: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN market.view_entity($2) IS NULL THEN 'invalid'
+                ELSE json_build_object('columns', market.view_columns_for($1, $2))::text END
+            """)
+        }
+    }, [pg.Param.text(raw)])
+}
+
+priv fn columns(mut db: pg.Conn, actor: admin.identity.Actor, raw: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = column_plan(actor.tenant, raw) ?? fail admin.db.Error.Unavailable
+    send(mut db, statement)?
+}
+
+priv fn list(mut db: pg.Conn, actor: admin.identity.Actor, raw: str, page: bloodline.PageWindow) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let answer = critical.call_result(mut db, actor.tenant, "market", "view_list",
+        [pg.Param.text(actor.subject), pg.Param.text(raw),
+             pg.Param.text("${page.limit}"), pg.Param.text("${page.offset}")])? ?? fail admin.db.Error.Unavailable
+    checked(answer)?
+}
+
+priv fn show(mut db: pg.Conn, actor: admin.identity.Actor, raw: str, handle: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let answer = critical.call_result(mut db, actor.tenant, "market", "view_show",
+        [pg.Param.text(raw), pg.Param.text(handle)])? ?? fail admin.db.Error.Unavailable
+    checked(answer)?
+}
+
+priv fn save(mut db: pg.Conn, actor: admin.identity.Actor, raw: str, target: str, mode: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let handle = if mode == "create" { fresh()? } else { target }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"view_configuration_save",arguments:["$1", "$2", "$3", "$4", "$5", "COALESCE(NULLIF($6,''),'{}')::jsonb"],as_text:false
+        } }
+    }, [pg.Param.text(actor.subject), pg.Param.text(raw),
+                  pg.Param.text(handle), pg.Param.text(mode), pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+    match send(mut db, statement)? {
+        "ok" => {},
+        _ => fail .Invalid,
+    }
+    show(mut db, actor, raw, handle)?
+}
+
+priv fn remove(mut db: pg.Conn, actor: admin.identity.Actor, raw: str, handle: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let answer = critical.call_result(mut db, actor.tenant, "market", "view_configuration_drop",
+        [pg.Param.text(actor.subject), pg.Param.text(raw),
+             pg.Param.text(handle)])? ?? fail admin.db.Error.Unavailable
+    match checked(answer)? {
+        "ok" => "{\"id\":${std.json.encode(handle)},\"object\":\"view_configuration\",\"deleted\":true}",
+        _ => fail .Invalid,
+    }
+}
+
+priv fn active(mut db: pg.Conn, actor: admin.identity.Actor, raw: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let answer = critical.call_result(mut db, actor.tenant, "market", "view_active",
+        [pg.Param.text(actor.subject), pg.Param.text(raw)])? ?? fail admin.db.Error.Unavailable
+    checked(answer)?
+}
+
+priv fn choose(mut db: pg.Conn, actor: admin.identity.Actor, raw: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"view_active_apply",arguments:["$1", "$2", "$3", "COALESCE(NULLIF($4,''),'{}')::jsonb"],as_text:false
+        } }
+    }, [pg.Param.text(actor.subject), pg.Param.text(raw),
+                  pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+    match send(mut db, statement)? {
+        "ok" => {},
+        _ => fail .Invalid,
+    }
+    active(mut db, actor, raw)?
+}
+
+test "the view reads refuse on the holder's denial and on the tokens every command carries" {
+    assert admin.db.marker("denied", markers()) == .Some(admin.db.Error.Denied)
+    assert admin.db.marker("invalid", markers()) == .Some(admin.db.Error.Invalid)
+    assert admin.db.marker("conflict", markers()) == .Some(admin.db.Error.Conflict)
+    assert admin.db.marker("missing", markers()) == .Some(admin.db.Error.Missing)
+}
+
+test "an answer the view never refused on is the stored value it was" {
+    for kept in ["ok", "true", "duplicate", "stale", "unavailable", "internal", "outcome_unknown",
+        "rate_limited", "vcfg_denied", "denied ", "Denied", "not_found", "",
+        r#"{"view_configuration":null}"#] {
+        assert admin.db.marker(kept, markers()) == .None
+    }
+}
+
+test "a list read takes the default window when the query names none" {
+    let page = paging("").get()?
+    assert page.limit == WINDOW
+    assert page.offset == 0
+    assert paging("limit=10").get()?.limit == 10
+    assert paging("offset=40").get()?.offset == 40
+    assert paging("offset=40&limit=10").get()?.limit == 10
+    assert paging("limit=0").get()?.limit == 0
+    assert paging("limit=100").get()?.limit == MAX_WINDOW
+    assert paging("offset=10000").get()?.offset == MAX_OFFSET
+    assert paging("offset=40&limit=10").get()?.offset == 40
+}
+
+test "a query the list read does not interpret is refused whole" {
+    for raw in ["limit=5&limit=6", "offset=1&offset=2", "limit=101", "offset=10001", "limit=12345678",
+        "offset=10001&limit=1", "limit=", "offset=", "limit=-1", "limit=+1", "limit=1.0", "limit=0x1",
+        "limit=1e3", "limit= 1", "offset=1_0", "fields=id", "q=tea", "sort=title", "user_id=admin",
+        "limit=5&fields=id", std.text.repeat("a", MAX_QUERY_BYTES + 1),
+        std.text.repeat("limit=1&", MAX_FIELDS + 1)] {
+        assert paging(raw).is_none()
+    }
+    assert paging(std.text.repeat("a", MAX_QUERY_BYTES)).is_none()
+}
+
+test "an entity segment is one bounded run opening on a letter" {
+    for raw in ["products", "stock-levels", "stock_levels", "Product-Variants", "a", "orders2"] {
+        assert token(raw)
+        assert (try named(raw)).is_ok()
+    }
+    assert token(std.text.repeat("z", ENTITY_LIMIT))
+    assert (try named(std.text.repeat("z", ENTITY_LIMIT))).is_ok()
+    for raw in ["", " ", "-", "_", "0products", "-orders", "prod ucts", "products/1", "../products",
+        "products?id=1", "products%20", "products#", std.text.repeat("z", ENTITY_LIMIT + 1)] {
+        assert !token(raw)
+        assert (try named(raw)).is_err()
+    }
+}
+
+test "the column read keeps the entity inside the caller tenant slot" {
+    let offered = column_plan("shop-a","products").get()?
+    assert offered.params.len() == 2
+    assert offered.sql.contains("market.view_columns_for($1, $2)")
+    assert offered.sql.contains("market.view_entity($2)")
+    assert !offered.sql.contains("shop-a") && !offered.sql.contains("products")
+    for tenant in ["", "shop a", std.text.repeat("t", 97)] {
+        assert column_plan(tenant,"products").is_none()
+    }
+}
+
+test "a count is digits, and the empty or padded spelling is not one" {
+    assert paging("limit=0").get()?.limit == 0
+    assert paging("limit=50").get()?.limit == 50
+    assert paging("limit=007").get()?.limit == 7
+    assert paging("limit=10000000").is_none()
+    assert paging("offset=10000000").is_none()
+    for text in ["", " ", "1 ", " 1", "-1", "+1", "1.0", ".1", "1e1", "0,1", "1_0", "١", "٢"] {
+        assert paging("limit=$text").is_none()
+        assert paging("offset=$text").is_none()
+    }
+}

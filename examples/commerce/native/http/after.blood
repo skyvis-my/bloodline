@@ -1,0 +1,116 @@
+namespace storefront.verify
+
+priv fn native_offer(doc: std.json.Value, id: str, status: str) fails { Failure } {
+    let transfer = field(doc, "transfer")?
+    if !bloodline.expect_text(transfer, "order_id", id) ||
+        !bloodline.expect_text(transfer, "from_subject", "alice") ||
+        !bloodline.expect_text(transfer, "to_subject", "bob") ||
+        !bloodline.expect_text(transfer, "status", status) {
+        fail Failure { detail: "expected $status transfer from Alice to Bob for $id" }
+    }
+}
+
+priv fn native_transfer(id: str) needs { http.Client } fails { Failure } {
+    let order = "/store/orders/$id"
+    let transfer = "$order/transfer"
+    let offer = r#"{"to_subject":"bob"}"#
+    let _ = call("bob", .Post, "$transfer/request", 404, r#"{"to_subject":"alice"}"#)?
+    let _ = call("alice", .Post, "$transfer/request", 404, r#"{"to_subject":"other"}"#)?
+    let _ = call("alice", .Post, "$transfer/request", 400, r#"{"to_subject":"alice"}"#)?
+
+    native_offer(call("alice", .Post, "$transfer/request", 200, offer)?, id, "pending")?
+    let _ = call("alice", .Post, "$transfer/request", 409, offer)?
+    let _ = call("bob", .Post, "$transfer/cancel", 404)?
+    native_offer(call("alice", .Post, "$transfer/cancel", 200)?, id, "cancelled")?
+    let _ = call("bob", .Post, "$transfer/accept", 404)?
+
+    native_offer(call("alice", .Post, "$transfer/request", 200, offer)?, id, "pending")?
+    let _ = call("alice", .Post, "$transfer/decline", 404)?
+    native_offer(call("bob", .Post, "$transfer/decline", 200)?, id, "declined")?
+    let _ = call("bob", .Post, "$transfer/accept", 404)?
+
+    native_offer(call("alice", .Post, "$transfer/request", 200, offer)?, id, "pending")?
+    let _ = call("alice", .Get, order, 200)?
+    let _ = call("bob", .Get, order, 404)?
+    let _ = call("alice", .Post, "$transfer/accept", 404)?
+    let _ = call("other", .Post, "$transfer/accept", 404)?
+    native_offer(call("bob", .Post, "$transfer/accept", 200)?, id, "accepted")?
+    let _ = call("alice", .Get, order, 404)?
+    let _ = call("other", .Get, order, 404)?
+    let _ = call("bob", .Post, "$transfer/accept", 404)?
+    let detail = field(call("bob", .Get, order, 200)?, "order")?
+    let history = array_field(call("bob", .Get, "/store/orders", 200)?, "orders")?
+    let row = history.at(0) ?? fail Failure { detail: "accepted order missing from Bob's history" }
+    if !bloodline.expect_text(detail, "id", id) || !bloodline.expect_text(detail, "status", "placed") ||
+        history.len() != 1 || !bloodline.expect_text(row, "id", id) {
+        fail Failure { detail: "accepted order $id did not move to Bob" }
+    }
+}
+
+priv fn native_return(delivered: str, placed: str) needs { http.Client } fails { Failure } {
+    let reasons = "/store/return-reasons"
+    let listed = call("alice", .Get, reasons, 200)?
+    if array_field(listed, "return_reasons")?.len() != 1 {
+        fail Failure { detail: "expected one return reason" }
+    }
+    let reason = field(call("alice", .Get, "$reasons/rr_damage", 200)?, "return_reason")?
+    if !bloodline.expect_text(reason, "value", "damage") { fail Failure { detail: "unexpected return reason" } }
+    let _ = call("other", .Get, "$reasons/rr_damage", 404)?
+    let _ = call("alice", .Get, "$reasons/absent-reason", 404)?
+
+    let returns = "/store/returns"
+    let payload = "{\"order_id\":\"$delivered\",\"reason\":\"Damaged\"}"
+    let _ = call("bob", .Post, returns, 404, payload)?
+    let _ = call("other", .Post, returns, 404, payload)?
+    let _ = call("alice", .Post, returns, 409, "{\"order_id\":\"$placed\",\"reason\":\"Damaged\"}")?
+    let saved = field(call("alice", .Post, returns, 200, payload)?, "return")?
+    let id = field(saved, "id")?.as_str() ?? fail Failure { detail: "requested return missing its ID" }
+    if !bloodline.expect_text(saved, "order_id", delivered) || !bloodline.expect_text(saved, "reason", "Damaged") ||
+        !bloodline.expect_text(saved, "status", "requested") || !field(saved, "approved_at")?.is_null() {
+        fail Failure { detail: "return $id did not record the requested order and reason" }
+    }
+    let _ = call("alice", .Post, returns, 409, payload)?
+    let approval = "/admin/returns/$id/approve"
+    let _ = call("alice", .Post, approval, 403)?
+    let _ = call("second-admin", .Post, approval, 404)?
+    let approved = field(call("admin", .Post, approval, 200)?, "return")?
+    if !bloodline.expect_text(approved, "id", id) || !bloodline.expect_text(approved, "order_id", delivered) ||
+        !bloodline.expect_text(approved, "status", "approved") || field(approved, "approved_at")?.as_str().is_none() {
+        fail Failure { detail: "return $id did not record approval" }
+    }
+    let _ = call("admin", .Post, approval, 409)?
+}
+
+priv fn native_after() needs { http.Client } fails { Failure } {
+    let history = array_field(call("alice", .Get, "/store/orders", 200)?, "orders")?
+    let placed = field(native_history_row(history, "placed")?, "id")?.as_str() ??
+        fail Failure { detail: "missing placed order ID for transfer" }
+    let delivered = field(native_history_row(history, "delivered")?, "id")?.as_str() ??
+        fail Failure { detail: "missing delivered order ID for return" }
+    native_return(delivered, placed)?
+    native_transfer(placed)?
+}
+
+// Exercise explicit {} completion as well as the decision-only empty body.
+// The replay must return the current order after shipment without reserving twice.
+priv fn native_multiline() needs { http.Client } fails { Failure } {
+    let id = open_cart()?
+    let cart = "/store/carts/$id"
+    let _ = call("alice", .Post, "$cart/line-items", 200, TEA)?
+    let _ = call("alice", .Post, "$cart/line-items", 200, MUG)?
+    let quoted = field(call("alice", .Post, "$cart/quote", 200, GUEST)?, "cart")?
+    let version = field(quoted, "version")?.as_u64() ?? fail Failure { detail: "missing quote version" }
+    let key = "multiline-complete"
+    let placed = field(call("alice", .Post, "$cart/complete", 200, "{}", key, version)?, "order")?
+    if array_field(placed, "items")?.len() != 2 || !bloodline.expect_text(placed, "id", id) ||
+        !bloodline.expect_uint(field(placed, "quote")?, "total", 3324) {
+        fail Failure { detail: "expected tea and mug order for 3324 cents" }
+    }
+    let _ = call("admin", .Post, "/admin/orders/$id/fulfillment", 200,
+        r#"{"status":"shipped"}"#, "ship-mixed")?
+    let replay = call("alice", .Post, "$cart/complete", 200, "{}", key, version, false, true)?
+    check_text(field(replay, "order")?, "status", "shipped")?
+    trial_expect_tea_stock("admin", 99)?
+    trial_mug_stock(0)?
+    let _ = call("alice", .Post, "$cart/line-items", 409, TEA)?
+}

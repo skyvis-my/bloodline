@@ -1,0 +1,474 @@
+namespace storefront.verify
+
+priv const BASE: str = storefront.shop_base()
+priv const GUEST: str = r#"{"email":"alice@example.test","country":"us","address":"1 Main St","coupon":"SAVE10"}"#
+priv const TEA: str = r#"{"product_id":"tea","quantity":2}"#
+priv const MUG: str = r#"{"product_id":"mug","quantity":1}"#
+priv struct Failure { detail: str }
+
+priv fn request(actor: str, method: http.Method, path: str, body: str, key: str, version: u64) -> http.ClientRequest fails { Failure } {
+    let req = http.ClientRequest.new(method, "$BASE$path")
+    let _ = req.headers.set("Authorization", "Bearer $actor") ?? fail Failure { detail: "auth" }
+    if !key.is_empty() {
+        let _ = req.headers.set("Idempotency-Key", key) ?? fail Failure { detail: "key" }
+        let _ = req.headers.set("If-Match", "\"$version\"") ?? fail Failure { detail: "version" }
+    }
+    if !body.is_empty() { req.body = .Json { data: body.clone() } }
+    req
+}
+
+priv struct CallOptions {
+    key: str = "",
+    version: u64 = 0,
+    representation: bool = false,
+    replayed: bool = false,
+    label: str = "",
+}
+
+priv fn diagnostic_path(path: str) -> str {
+    let cut = path.find("?") ?? path.len()
+    path[0..cut].clone()
+}
+
+priv fn case_tag(method: http.Method, label: str) -> str {
+    let verb = http.method_name(method)
+    if label.is_empty() { return "$verb" }
+    "$verb $label"
+}
+
+priv const NOTE_BYTES: u64 = 96
+
+priv fn brief_text(text: str) -> str {
+    if text.len() <= NOTE_BYTES { return text.clone() }
+    let head = text[0..text.floor_char_boundary(NOTE_BYTES)].clone()
+    head.push("…")
+    head
+}
+
+// Reports one field instead of a body so a failure stays bounded and never echoes a payload.
+priv fn value_note(value: std.json.Value) -> str {
+    if value.is_array() { return "${value.len()} items" }
+    if value.is_object() { return "(object)" }
+    if value.is_null() { return "null" }
+    if value.as_str() is .Some(text) { return brief_text(text) }
+    brief_text(value.encode())
+}
+
+priv fn field_note(doc: std.json.Value, key: str) -> str {
+    let found = doc.get(key) ?? return "$key is absent"
+    "$key=${value_note(found)}"
+}
+
+priv struct ProtectiveHeader { name: str, value: str }
+
+// A refusal has to stay uncacheable and un-sniffed, so one table states the expectation and every
+// non-2xx case in this suite is judged against it.
+priv const PROTECTIVE_HEADERS: [ProtectiveHeader; 2] = [
+    ProtectiveHeader { name: "Cache-Control", value: "no-store" },
+    ProtectiveHeader { name: "X-Content-Type-Options", value: "nosniff" },
+]
+
+priv fn header_note(res: http.ClientResponse, want: ProtectiveHeader) -> str {
+    if res.headers.get(want.name) is .Some(got) {
+        if got == want.value { return "" }
+        return "${want.name}=${brief_text(got)} expected ${want.value}"
+    }
+    "${want.name} is absent, expected ${want.value}"
+}
+
+// First unmet expectation, or empty text once the reply is guarded. Only refusals are judged, and
+// the gap is measured before the reply is taken, so a wrong status keeps reporting the status
+// rather than a header gap sitting behind it.
+priv fn protective_gap(res: http.ClientResponse) -> str {
+    if res.status < 400 { return "" }
+    for want in PROTECTIVE_HEADERS {
+        let note = header_note(res, want)
+        if !note.is_empty() { return note }
+    }
+    ""
+}
+
+priv fn require_guarded(gap: str, status: u16, path: str, case: str) fails { Failure } {
+    if gap.is_empty() { return }
+    fail Failure { detail: "unguarded $status on $case ${diagnostic_path(path)}: $gap" }
+}
+
+priv fn call_with(actor: str, method: http.Method, path: str, expected: u16, body: str, opts: CallOptions)
+    -> std.json.Value needs { http.Client } fails { Failure } {
+    let case = case_tag(method, opts.label)
+    let req = request(actor, method, path, body, opts.key.clone(), opts.version)?
+    if opts.representation {
+        let _ = req.headers.set("Prefer","return=representation") ?? fail Failure { detail: "prefer $case" }
+    }
+    let res = http.Client.execute(req) ?? fail Failure { detail: "transport $case ${diagnostic_path(path)}" }
+    let gap = protective_gap(res)
+    let reply = bloodline.Reply.from_live(move res)
+    if opts.replayed && !reply.replayed(true) {
+        fail Failure { detail: "missing replay marker on ${diagnostic_path(path)} ($case)" }
+    }
+    let doc = reply.checked_case(expected, path, case) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+    require_guarded(gap, expected, path, case)?
+    doc
+}
+
+priv fn call(actor: str, method: http.Method, path: str, expected: u16, body: str = "", key: str = "", version: u64 = 0, representation: bool = false, replayed: bool = false)
+    -> std.json.Value needs { http.Client } fails { Failure } {
+    call_with(actor, method, path, expected, body, CallOptions { key:key.clone(), version, representation, replayed })?
+}
+
+priv fn field(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    doc.get(key) ?? fail Failure { detail: "absent member $key" }
+}
+
+// Length and index assertions are only meaningful on a real array, so a string or object reports
+// the type gap instead of a misleading count.
+priv fn array_field(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    bloodline.required_array(doc, key) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
+priv fn open_cart() -> str needs { http.Client } fails { Failure } {
+    let doc = call("alice", .Post, "/store/carts", 200)?
+    field(field(doc, "cart")?, "id")?.as_str() ?? fail Failure { detail: "missing cart ID" }
+}
+
+priv fn check() needs { http.Client } fails { Failure } {
+    let _ = call("unknown",.Get,"/unregistered",403)?
+    let _ = call("alice",.Get,"/unregistered",404)?
+    let _ = call("alice",.Delete,"/store/products",404)?
+    let mixed = request("alice",.Get,"/store/products","","",0)?
+    let _ = mixed.headers.set("Cookie","session=ignored") ?? fail Failure { detail: "cookie" }
+    let denied = http.Client.execute(mixed) ?? fail Failure { detail: "mixed credentials" }
+    if denied.status != 403 { fail Failure { detail: "Bloodline must reject mixed credentials" } }
+    require_guarded(protective_gap(denied), denied.status, "/store/products", "mixed credentials")?
+    let signup = http.ClientRequest.new(.Post,"$BASE/store/customers")
+    let anonymous = http.Client.execute(signup) ?? fail Failure { detail: "anonymous registration" }
+    if anonymous.status != 401 { fail Failure { detail: "registration requires authorization" } }
+    require_guarded(protective_gap(anonymous), anonymous.status, "/store/customers", "anonymous registration")?
+    let fresh = call("alice",.Post,"/store/carts",200,"","cart-retry",0,true)?
+    let duplicate = call("alice",.Post,"/store/carts",200,"","cart-retry",0,true,true)?
+    if fresh.encode() != duplicate.encode() || field(field(fresh,"cart")?,"id")?.as_str().is_none() {
+        fail Failure { detail: "keyed cart creation must recover the original cart" }
+    }
+    let summary = call("alice",.Post,"/store/carts",200,"","cart-retry",0,false,true)?
+    if field(summary,"decision")?.as_str() != .Some("replayed") { fail Failure { detail: "unrequested representation" } }
+    let _ = call("alice",.Post,"/store/carts",503,"","retry-exhausted")?
+    let profile = r#"{"email":"alice@example.test","first_name":"Alice","last_name":"Lee","phone":""}"#
+    let _ = call("alice", .Post, "/store/customers", 200, profile)?
+    let _ = call("alice", .Post, "/store/customers", 409, profile)?
+    let _ = call("bob", .Get, "/store/customers/me", 404)?
+    for path in [
+        "/admin/events",
+        "/admin/stock-levels",
+        "/admin/reservations",
+        "/admin/users",
+        "/admin/invites",
+        "/admin/stores",
+        "/admin/tax-rates",
+        "/admin/shipping-option-types",
+        "/admin/refund-reasons",
+        "/admin/notes",
+        "/admin/fulfillment-sets",
+        "/admin/customers",
+        "/admin/payments",
+        "/admin/returns",
+        "/admin/translations",
+        "/admin/price-preferences",
+        "/admin/order-edits",
+        "/admin/regions",
+        "/admin/shipping-options",
+        "/admin/uploads",
+        "/admin/order-changes",
+        "/admin/collections",
+        "/admin/product-categories",
+        "/admin/product-tags",
+        "/admin/product-types",
+        "/admin/products",
+        "/admin/inventory-items",
+        "/admin/return-reasons",
+        "/admin/locales",
+        "/admin/orders",
+        "/admin/stock-locations",
+        "/admin/sales-channels",
+        "/admin/customer-groups",
+        "/admin/price-lists",
+        "/admin/notifications",
+        "/admin/campaigns",
+        "/admin/claims",
+        "/admin/exchanges",
+        "/admin/draft-orders",
+        "/admin/refunds",
+        "/admin/promotions",
+        "/admin/shipping-profiles",
+        "/admin/tax-regions",
+    ] {
+        let _ = call("alice", .Get, path, 403)?
+        let _ = call("admin", .Get, path, 200)?
+    }
+    for path in [
+        "/store/products",
+        "/store/orders",
+        "/store/regions",
+        "/store/shipping-options",
+        "/store/customers/me",
+        "/store/customers/me/addresses",
+        "/store/return-reasons",
+        "/store/locales",
+        "/store/store-credit-accounts",
+        "/store/product-categories",
+        "/store/collections",
+        "/store/product-tags",
+        "/store/product-types",
+        "/store/currencies",
+        "/store/payment-providers",
+        "/store/product-variants",
+        "/store/product-options",
+    ] {
+        let _ = call("alice", .Get, path, 200)?
+    }
+    shipping_scope()?
+    let first_page = call("alice", .Get, "/store/products?q=Tea&limit=1", 200)?
+    let past_end = call("alice", .Get, "/store/products?q=Tea&limit=1&offset=10000", 200)?
+    let matches = field(first_page,"count")?.as_u64() ?? fail Failure { detail:"missing product count" }
+    if matches == 0 || field(past_end,"count")?.as_u64() != .Some(matches) ||
+        array_field(past_end,"products")?.len() != 0 { fail Failure { detail:"search total changed across pages" } }
+    let window = call("alice", .Get, "/store/products?limit=1&offset=10000", 200)?
+    if array_field(window,"products")?.len() != 0 || (field(window,"count")?.as_u64() ?? 0) == 0 {
+        let rows = field_note(window, "products")
+        let seen = field_note(window, "count")
+        fail Failure { detail: "GET product window past end: $rows, $seen" }
+    }
+    let invalid = call("alice", .Get, "/store/products?limit=0", 400)?
+    let _ = field(invalid,"message")?
+    let stage = open_cart()?
+    let base = "/store/carts/$stage"
+    let _ = call("alice", .Post, "$base/customer", 200)?
+    let priced = call("alice", .Post, "$base/line-items", 200, TEA)?
+    let first = array_field(field(priced,"cart")?,"items")?.at(0) ?? fail Failure { detail:"missing cart line" }
+    if field(first,"unit_price")?.as_f64() != .Some(12.0) {
+        let rate = field_note(first, "unit_price")
+        fail Failure { detail: "POST tea line in cart $stage expected unit_price=12: $rate" }
+    }
+    let missing = call("bob", .Post, "$base/line-items/tea", 404, r#"{"quantity":1}"#)?
+    if field(missing,"message")?.as_str() != .Some("Line item with id: tea was not found") {
+        let refusal = field_note(missing, "message")
+        fail Failure { detail: "POST foreign line-item tea expected not-found message: $refusal" }
+    }
+    let _ = call("bob", .Delete, "$base/line-items/tea", 404)?
+    let _ = call("alice", .Post, "$base/line-items/tea", 200, r#"{"quantity":1}"#)?
+    let _ = call("alice", .Delete, "$base/line-items/tea", 200)?
+    let _ = call("admin", .Post, "/admin/promotions", 200,
+        r#"{"id":"TEA25","rate_bps":2500,"minimum":0,"cap":0,"active":true}"#)?
+    let _ = call("alice", .Post, "$base/line-items", 200, TEA)?
+    let _ = call("alice", .Post, base, 200,
+        r#"{"email":"alice@example.test","shipping_address":{"country":"us","address":"1 Main St"}}"#)?
+    let _ = call("alice", .Post, "$base/shipping-methods", 200, r#"{"option_id":"ground"}"#)?
+    let result = call("alice", .Post, "$base/promotions", 200, r#"{"code":"TEA25"}"#)?
+    let current = field(result,"cart")?
+    let saved = field(field(current,"quote")?,"discount")?.as_u64()
+    if saved != .Some(600) { fail Failure { detail: "tenant promotion" } }
+    let revision = field(current,"version")?.as_u64() ?? fail Failure { detail: "revision" }
+    let _ = call("alice", .Post, "$base/complete", 412, "", "no-payment", revision)?
+    let data = "{\"cart_id\":\"$stage\"}"
+    let _ = call("bob", .Post, "/store/payment-collections", 404, data)?
+    let paid = call("alice", .Post, "/store/payment-collections", 200, data)?
+    let ref_id = field(field(paid,"payment_collection")?,"id")?.as_str() ?? fail Failure { detail: "collection" }
+    // The seeded mug has one unit. A rejected edit must leave the cart usable.
+    let _ = call("alice", .Post, "$base/line-items", 400, r#"{"product_id":"mug","quantity":2}"#)?
+    let _ = call("alice", .Post, "$base/line-items", 200, MUG)?
+    let _ = call("alice", .Post, "/store/payment-collections/$ref_id/payment-sessions", 412,
+        r#"{"provider_id":"offline","offline":true}"#)?
+    let _ = call("unknown", .Get, "/store/products", 403)?
+    let _ = call("alice", .Get, "/admin/events", 403)?
+    let _ = call("alice", .Post, "/admin/products", 403)?
+    let _ = call("admin", .Post, "/admin/products", 200, r#"{"id":"mint","title":"Mint","unit_price":250,"stock":2}"#)?
+    let stock_path = "/admin/products/mint/stock"
+    let _ = call("admin", .Post, stock_path, 200, r#"{"quantity":3}"#, "stock-test")?
+    let replay = call("admin", .Post, stock_path, 200, r#"{"quantity":3}"#, "stock-test")?
+    if field(replay,"decision")?.as_str() != .Some("replayed") { fail Failure { detail: "duplicate stock" } }
+    let _ = call("admin", .Post, stock_path, 409, r#"{"quantity":4}"#, "stock-test")?
+    let _ = call("alice", .Post, stock_path, 403, r#"{"quantity":3}"#, "stock-test")?
+    let _ = call("other", .Get, "/store/products/mint", 404)?
+    probe("admin","POST",stock_path,200,"confirmed")?
+    probe("admin","POST",stock_path,200,"confirmed",r#"{ "quantity": 3 }"#)?
+    probe("admin","POST",stock_path,409,"conflict",r#"{"quantity":4}"#)?
+    probe("admin","POST",stock_path,400,"",r#"{"quantity":3,"quantity":3}"#)?
+    probe("alice","POST",stock_path,403,"",r#"{"quantity":3}"#)?
+    probe("second-admin","POST",stock_path,503,"outcome_unknown",r#"{"quantity":3}"#)?
+    probe("admin","DELETE",stock_path,503,"outcome_unknown")?
+    probe("admin","POST","/admin/products/tea/stock",409,"conflict")?
+    probe("second-admin","POST",stock_path,503,"outcome_unknown")?
+    probe("alice","POST",stock_path,403,"")?
+    probe("admin","GET",stock_path,400,"")?
+    let _ = call("admin",.Post,CREDIT_PATH,400,CREDIT_GRANT)?
+    let _ = call("admin",.Post,stock_path,400,r#"{"quantity":1,"quantity":3}"#,"stock-test")?
+    credit_replay()?
+    delete_retry()?
+    method_scope()?
+    read_scope()?
+    reservation_retry()?
+    rollback_retry()?
+    tenant_retry()?
+    stock_race()?
+    semantic_retry()?
+    payment_retry()?
+    let id = open_cart()?
+    let path = "/store/carts/$id"
+    let _ = call("bob", .Get, path, 404)?
+    let _ = call("other", .Post, "$path/line-items", 404, TEA)?
+    let _ = call("alice", .Post, "$path/line-items", 200, TEA)?
+    let _ = call("alice", .Post, "$path/quote", 200, GUEST)?
+    let _ = call("alice", .Post, "$path/line-items", 200, TEA)?
+    let _ = call("alice", .Post, "$path/complete", 412, "", "first", 4)?
+    let quote = call("alice", .Post, "$path/quote", 200, GUEST)?
+    let totals = field(field(quote, "cart")?, "quote")?
+    if field(totals,"total")?.as_u64() != .Some(2568) {
+        let owed = field_note(totals, "total")
+        let before = field_note(totals, "subtotal")
+        let off = field_note(totals, "discount")
+        fail Failure { detail: "POST quote cart $id expected total=2568: $owed, $before, $off" }
+    }
+    let _ = call("alice", .Post, "$path/complete", 412, "", "first", 3)?
+    let _ = call("alice", .Get, "$path/complete/status", 503, "", "first", 5)?
+    let collection = call("alice",.Post,"/store/payment-collections",200,"{\"cart_id\":\"$id\"}")?
+    let cid = field(field(collection,"payment_collection")?,"id")?.as_str() ?? fail Failure { detail: "checkout collection" }
+    let session = call("alice",.Post,"/store/payment-collections/$cid/payment-sessions",200,
+        r#"{"provider_id":"offline","offline":true}"#)?
+    let sid = field(field(session,"payment_session")?,"id")?.as_str() ?? fail Failure { detail: "checkout session" }
+    for decision in ["applied", "replayed"] {
+        let reply = call("alice", .Post, "$path/complete", 200, "", "first", 5)?
+        if field(reply,"decision")?.as_str() != .Some(decision.clone()) {
+            let answered = field_note(reply, "decision")
+            fail Failure { detail: "POST complete expected decision=$decision: $answered" }
+        }
+    }
+    let _ = call("alice", .Get, "$path/complete/status", 200, "", "first", 5)?
+    let _ = call("alice", .Post, "$path/complete", 409, "", "first", 4)?
+    let _ = call("bob", .Get, "/store/orders/$id", 404)?
+    let _ = call("other", .Get, "/store/orders/$id", 404)?
+    let _ = call("second-admin", .Get, "/store/orders/$id", 404)?
+    let _ = call("second-admin", .Post, "/admin/orders/$id/fulfillment", 404, r#"{"status":"cancelled"}"#)?
+    let _ = call("alice", .Get, "/store/orders/$id", 200)?
+    let fulfillment_path = "/admin/orders/$id/fulfillment"
+    let _ = call("alice", .Post, fulfillment_path, 403, r#"{"status":"shipped"}"#)?
+    let _ = call("admin", .Post, fulfillment_path, 409, r#"{"status":"delivered"}"#)?
+    let _ = call("admin", .Post, fulfillment_path, 200, r#"{"status":"shipped"}"#)?
+    let _ = call("admin", .Post, fulfillment_path, 200, r#"{"status":"delivered"}"#)?
+    let ids = [open_cart()?, open_cart()?]
+    let requests: Vec<http.ClientRequest> = []
+    for cart in ids {
+        let base = "/store/carts/$cart"
+        let _ = call("alice", .Post, "$base/line-items", 200, MUG)?
+        let _ = call("alice", .Post, "$base/line-items", 200, TEA)?
+        let _ = call("alice", .Post, "$base/quote", 200, GUEST)?
+        requests.push(request("alice", .Post, "$base/complete", "", cart, 4)?)
+    }
+    let replies = http.Client.execute_all(requests, 2)
+    let wins = 0u64
+    for i in 0..2 {
+        let .Ok(reply) = replies[i] else { fail Failure { detail: "race failed" } }
+        let cart = ids[i]
+        if reply.status == 200 {
+            wins += 1
+            let path = "/admin/orders/$cart/fulfillment"
+            let _ = call("admin", .Post, path, 200, r#"{"status":"cancelled"}"#)?
+            let _ = call("admin", .Post, path, 409, r#"{"status":"cancelled"}"#)?
+        } else {
+            if reply.status != 409 { fail Failure { detail: "unexpected race status ${reply.status}" } }
+            require_guarded(protective_gap(reply), reply.status, "/store/carts/$cart/complete", "race loser")?
+            let _ = call("alice", .Get, "/store/carts/$cart/complete/status", 503, "", cart, 4)?
+        }
+    }
+    if wins != 1 { fail Failure { detail: "last item sold $wins times" } }
+    let uncaptured = "{\"order_id\":\"$id\",\"amount\":1,\"reason\":\"pending\"}"
+    let _ = call("admin",.Post,"/admin/refunds",404,uncaptured,"before-capture")?
+    captured_refund(sid)?
+    let _ = call("admin",.Post,"/admin/refunds",200,uncaptured,"before-capture")?
+    after_sales(id)?
+    admin_returns(id)?
+    variant_draft()?
+    batch_changes()?
+    modules(id)?
+    admin_changes()?
+    let events = call("admin", .Get, "/admin/events", 200)?
+    if array_field(events, "events")?.len() != 5 { fail Failure { detail: "wrong event count" } }
+    admin_drafts()?
+    catalogwrite()?
+    reasonedit()?
+    productgroups()?
+    taxrules()?
+    customerremove()?
+    accept_invite()?
+    upload_grant()?
+}
+
+priv fn extensions() needs { http.Client } fails { Failure } {
+    localecfg()?
+    property_checks()?
+    review_checks()?
+    promorules()?
+    shippingrules()?
+    viewconfig()?
+    pricebatch()?
+    orderops()?
+    keyadmin()?
+    levelbatch()?
+    variantbatch()?
+    optionbatch()?
+    revise_options()?
+    indexjobs()?
+    orderowner()?
+    productimport()?
+    fulfilladmin()?
+    staffroles()?
+    dataexports()?
+    payadmin()?
+    eventadmin()?
+    variantlinks()?
+    featureinfo()?
+    fulfillmentcfg()?
+    order_actions()?
+    imagelinks()?
+    layoutconfig()?
+    check_limits()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_conns_per_host: 2 }) } {
+        let env = bloodline.EnvConfig.new()
+        let phase = env.one_of("MARKET_VERIFY_PHASE", .Some("base"), ["base", "extensions"])
+        let selected = storefront.finish_settings<str>(move env, move phase) ?? return 1
+        if selected == "extensions" {
+            extensions() catch { Failure { detail } => { std.sys.Stdio.eprintln(detail); return 1 } }
+            return 0
+        }
+        let carts = std.tasks.run_workers(2) { _ =>
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                keyed_cart("alice","race-cart") ?? ""
+            }
+        }
+        if carts.len() != 2 || carts[0].is_empty() || carts[0] != carts[1] {
+            std.sys.Stdio.eprintln("concurrent cart creation did not return one identity")
+            return 1
+        }
+        check() catch { Failure { detail } => { std.sys.Stdio.eprintln(detail); return 1 } }
+        0
+    }
+}
+
+priv fn probe(actor: str, method: str, path: str, status: u16, decision: str, payload: str = "") needs { http.Client } fails { Failure } {
+    let verb: http.Method = if payload.is_empty() { .Get } else { .Post }
+    let req = request(actor,verb,"/store/commands/status",payload,"stock-test",0)?
+    let _ = req.headers.set("Command-Method",method) ?? fail Failure { detail: "command method" }
+    let _ = req.headers.set("Command-Path",path) ?? fail Failure { detail: "command path" }
+    let res = http.Client.execute(req) ?? fail Failure { detail: "probe transport" }
+    if res.status != status { fail Failure { detail: "probe $actor $method ${diagnostic_path(path)} received ${res.status}" } }
+    require_guarded(protective_gap(res), res.status, path, "probe $actor $method")?
+    if !decision.is_empty() {
+        let doc = std.json.Value.parse_bytes(res.bytes()) ?? fail Failure { detail: "probe JSON" }
+        if field(doc,"decision")?.as_str() != .Some(decision.clone()) {
+            let got = field_note(doc, "decision")
+            fail Failure { detail: "probe $actor $method ${diagnostic_path(path)} expected decision=$decision: $got" }
+        }
+    }
+}

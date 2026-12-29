@@ -1,0 +1,75 @@
+namespace storefront.verify
+
+priv fn orders_payments() needs { http.Client } fails { Failure } {
+    let fixture = orders_fixture("orders-payments-placed")?
+    let order = fixture.id
+    let total = fixture.total
+
+    let base = "/admin/payment-collections"
+    let claim = "{\"order_id\":\"$order\",\"amount\":$total}"
+    let session_body = r#"{"provider_id":"offline","data":{"reference":"counter-7"}}"#
+    let paid_body = "{\"order_id\":\"$order\"}"
+    let _ = call("alice", .Post, base, 403, claim)?
+    let _ = call("second-admin", .Post, base, 404, claim)?
+    let created = field(call("admin", .Post, base, 200, claim)?, "payment_collection")?
+    let deleted_id = field(created, "id")?.as_str() ?? fail Failure { detail: "withdrawn payment collection ID missing" }
+    let deleted = call("admin", .Delete, "$base/$deleted_id", 200)?
+    check_text(deleted, "id", deleted_id.clone())?
+    if field(deleted, "deleted")?.as_bool() != .Some(true) {
+        fail Failure { detail: "payment collection was not withdrawn" }
+    }
+    let _ = call("admin", .Get, "$base/$deleted_id", 404)?
+
+    let collection = field(call("admin", .Post, base, 200, claim)?, "payment_collection")?
+    let cid = field(collection, "id")?.as_str() ?? fail Failure { detail: "payment collection ID missing" }
+    let path = "$base/$cid"
+    check_text(collection, "order_id", order.clone())?
+    check_text(collection, "status", "pending")?
+    let _ = call("admin", .Post, base, 409, claim)?
+    let _ = call("second-admin", .Get, path, 404)?
+    let opened = field(call("admin", .Post, "$path/payment-sessions", 200, session_body)?, "payment_collection")?
+    let sessions = array_field(opened, "payment_sessions")?
+    let session = sessions.at(0) ?? fail Failure { detail: "payment session missing" }
+    let sid = field(session, "id")?.as_str() ?? fail Failure { detail: "payment session ID missing" }
+    check_text(field(session, "data")?, "reference", "counter-7")?
+
+    let paid_path = "$path/mark-as-paid"
+    let _ = call("second-admin", .Post, paid_path, 404, paid_body)?
+    let _ = call("admin", .Post, paid_path, 200, paid_body)?
+    let authorized_path = "/admin/orders/$order/payment-sessions/authorize"
+    let authorize = "{\"payment_session_id\":\"$sid\"}"
+    let checked = call("admin", .Post, authorized_path, 200, authorize)?
+    if field(checked, "is_authorized")?.as_bool() != .Some(true) {
+        fail Failure { detail: "the paid order did not authorize for the full total" }
+    }
+    let confirmed = field(call("admin", .Get, path, 200)?, "payment_collection")?
+    check_text(confirmed, "status", "completed")?
+    let captures = array_field(confirmed, "payments")?
+    if captures.len() != 1 || !bloodline.expect_uint(confirmed, "captured_amount", total) {
+        fail Failure { detail: "the order payment was not captured exactly once" }
+    }
+    let capture = captures.at(0) ?? fail Failure { detail: "payment capture missing" }
+    check_text(capture, "session_id", sid)?
+    check_text(capture, "created_by", "admin")?
+    let _ = call("admin", .Delete, path, 409)?
+    orders_cancel_paid(order, path, total)?
+}
+
+// A cancellation after a partial refund must return only the outstanding balance.
+priv fn orders_cancel_paid(order: str, collection: str, total: u64) needs { http.Client } fails { Failure } {
+    let payload = "{\"order_id\":\"$order\",\"amount\":1,\"reason\":\"Adjustment before cancellation\"}"
+    let _ = call("admin", .Post, "/admin/refunds", 200, payload, "orders-before-cancel")?
+    let stock = trial_checkout_stock()?
+    let cancel = "/admin/orders/$order/cancel"
+    let _ = call("admin", .Post, cancel, 200, "", "orders-cancel-paid")?
+    let _ = call("admin", .Post, cancel, 400, "", "orders-cancel-again")?
+    let settled = field(call("admin", .Get, collection, 200)?, "payment_collection")?
+    let reversals = array_field(settled, "reversals")?
+    let first = reversals.at(0) ?? fail Failure { detail: settled.encode() }
+    let rest = reversals.at(1) ?? fail Failure { detail: settled.encode() }
+    if reversals.len() != 2 || !bloodline.expect_uint(first, "amount", 1) ||
+        !bloodline.expect_uint(rest, "amount", total - 1) || !bloodline.expect_uint(settled, "captured_amount", 0) ||
+        trial_checkout_stock()? != stock + 2 {
+        fail Failure { detail: "cancel must reverse only the remaining balance and restore stock once" }
+    }
+}

@@ -1,0 +1,277 @@
+namespace admin.inventory
+
+pub const MIN_QUANTITY: u64 = 1
+
+pub const MAX_QUANTITY: u64 = 1_000_000_000
+
+pub fn parse(body: [u8]) -> Option<u64> {
+    bloodline.count_body(body, "quantity", MIN_QUANTITY, MAX_QUANTITY)
+}
+
+priv const ID_LIMIT: u64 = 64
+priv const SEARCH_LIMIT: u64 = 128
+priv const SHELF_LIMIT: u64 = 16
+priv const QUERY_BYTES: u64 = 4096
+priv const QUERY_MEMBERS: u64 = SHELF_LIMIT + 5
+priv const DEFAULT_SIZE: u64 = 50
+
+// The selections the item reads accept. Anything else is refused rather than answered with the whole
+// document, so a caller cannot ask for a member these reads never project.
+priv fn allowed_fields() -> Vec<str> { ["*location_levels", "location_levels"] }
+
+// One inventory item as the console reads it. The product row carries the id, the sku and the unit of
+// measure, `market.inventory_items` the members the stock ledger has no column for, and the levels the
+// shelves under it. Qualified on purpose: every caller binds it over the aliases `p` and `i`.
+pub fn item_doc() -> str {
+    """
+    'id',p.id,'sku',p.id,'object','inventory-item','title',i.title,'description',i.description,
+    'origin_country',i.origin_country,'hs_code',i.hs_code,'mid_code',i.mid_code,'material',i.material,
+    'weight',i.weight,'length',i.length,'height',i.height,'width',i.width,
+    'requires_shipping',i.requires_shipping,'metadata',i.metadata,'unit_of_measure',p.unit_of_measure,
+    'stocked_quantity',(SELECT COALESCE(sum(l.available+l.reserved),0) FROM market.stock_levels l
+        WHERE l.tenant=p.tenant AND l.product=p.id),
+    'reserved_quantity',(SELECT COALESCE(sum(l.reserved),0) FROM market.stock_levels l
+        WHERE l.tenant=p.tenant AND l.product=p.id),
+    'location_levels',(SELECT COALESCE(jsonb_agg(jsonb_build_object(${admin.levelread.LEVEL_FIELDS})
+        ORDER BY l.location),'[]'::jsonb) FROM market.stock_levels l
+        WHERE l.tenant=p.tenant AND l.product=p.id),
+    'created_at',i.created_at,'updated_at',i.updated_at
+    """
+}
+
+// Items are the products the item routes filed, so the join to the attributes is what makes a row an
+// inventory item. `$2` searches, `$3` narrows to one sku and `$4` keeps the items a shelf stocks.
+priv fn listed() -> str {
+    """
+    SELECT p.tenant AS tenant,row_number() OVER (ORDER BY p.id) AS position,
+        jsonb_build_object(${item_doc()}) AS doc
+    FROM market.products p JOIN market.inventory_items i ON i.tenant=p.tenant AND i.id=p.id
+    WHERE p.tenant=$1
+        AND ($2='' OR strpos(lower(p.id),lower($2))>0
+            OR strpos(lower(COALESCE(i.title,'')),lower($2))>0
+            OR strpos(lower(COALESCE(i.description,'')),lower($2))>0)
+        AND ($3='' OR p.id=$3)
+        AND ($4::jsonb='[]'::jsonb OR EXISTS (SELECT 1 FROM market.stock_levels s
+            WHERE s.tenant=p.tenant AND s.product=p.id AND s.location IN
+                (SELECT a.id FROM jsonb_array_elements_text($4::jsonb) AS a (id))))
+    """
+}
+
+priv struct Asking {
+    search: str,
+    sku: str,
+    shelves: Vec<str>,
+    limit: u64,
+    offset: u64,
+}
+
+// An item answers by this value in a path segment on every route that reads it back, so it keeps the
+// console identifier alphabet plus the single inner space a free-text sku can carry.
+pub fn sku_shape(value: str) -> bool {
+    if value.is_empty() || value.len() > ID_LIMIT { return false }
+    for part in value.split(" ") {
+        if !critical.identity_shape_ok(part, ID_LIMIT) { return false }
+    }
+    true
+}
+
+priv fn searchable(value: str) -> bool {
+    if value.is_empty() || value.len() > SEARCH_LIMIT { return false }
+    for at in 0..value.len() {
+        if value.byte(at) < ' ' { return false }
+    }
+    true
+}
+
+priv fn schema() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["q", "sku", "fields", "limit", "offset", "location_levels[location_id]"],
+        repeated: ["location_levels[location_id]"],
+        max_bytes: QUERY_BYTES,
+        index_limit: SHELF_LIMIT,
+        max_fields: QUERY_MEMBERS,
+    }
+}
+
+priv fn asked(raw: str) -> Option<Asking> {
+    let pairs = schema().parse(raw) ?? return .None
+    // The split owns the paging pair and hands back the rest as filters, so the loop below reads
+    // only the names it validates. The caps are the ones the list statement binds, the rest the
+    // ceilings the query schema admits.
+    let split = bloodline.PageRules { default_limit: DEFAULT_SIZE, min_limit: 0, max_limit: 100,
+        max_offset: 10000, max_digits: 7, max_bytes: QUERY_BYTES,
+        max_fields: QUERY_MEMBERS }.split(pairs) ?? return .None
+    let page = split.page
+    let search = ""
+    let sku = ""
+    let shelves: Vec<str> = []
+    for pair in split.filters {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "q" {
+            if !searchable(pair.1) { return .None }
+            search = pair.1.clone()
+        } else if pair.0 == "sku" {
+            if !sku_shape(pair.1) { return .None }
+            sku = pair.1.clone()
+        } else if pair.0 == "fields" {
+            if !critical.field_selection(pair.1, allowed_fields()) { return .None }
+        } else if pair.0 == "location_levels[location_id]" {
+            if shelves.len() >= SHELF_LIMIT || !sku_shape(pair.1) { return .None }
+            shelves.push(pair.1.clone())
+        } else {
+            return .None
+        }
+    }
+    .Some(Asking { search, sku, shelves, limit: page.limit, offset: page.offset })
+}
+
+priv fn window(tenant: str, want: Asking) -> Option<bf_pg_tx.Bound> {
+    let shelves = std.json.encode(want.shelves.clone())
+    critical.page(critical.Listing {
+        tenant: tenant.clone(),
+        key: "inventory_items",
+        order: "position",
+        limit: want.limit,
+        offset: want.offset,
+        binds: [want.search.clone(), want.sku.clone(), shelves],
+        body: listed(),
+    })
+}
+
+// The whole answer is one typed read: the envelope the console expects is built inside the
+// projection, so no raw shell wraps the statement and the tenant predicate stays Critical's.
+priv fn single(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let filed = critical.tenant_join("p","i",
+        bf_select.compare(bf_select.column<str>("i.id"),.Eq,.Text(id.clone()))) ?? return .None
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+        bf_select.Fragment.sql(
+            "jsonb_build_object('inventory_item',jsonb_build_object(${item_doc()}))")).aliased("doc")))
+        .from_aliased("market.products","p")
+        .join(.Inner,bf_select.Source.aliased("market.inventory_items","i"),.Some(move filed))
+        .r#where(bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())))
+    critical.tenant_read(tenant,"p",query)
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    match req.route_id {
+        admin.routes.GET_INVENTORY_ITEMS => listed_through(mut db, actor.tenant, req)?,
+        admin.routes.GET_INVENTORY_ITEMS_ONE => show(mut db, actor.tenant, req.param(0) ?? "")?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn listed_through(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let want = asked(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    let stmt = window(tenant, want) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The item document both writes answer with and both reads return. An unknown handle and one that was
+// never filed under this tenant are the same answer: no row carries it, so the caller reads a miss.
+pub fn show(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !sku_shape(id) { fail admin.db.Error.Invalid }
+    let stmt = single(tenant.clone(), id.clone()) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+test "an item handle keeps the identifier alphabet and one inner space" {
+    assert sku_shape("12345")
+    assert sku_shape("BARCODE-SHIRT")
+    assert sku_shape("test-variant")
+    assert sku_shape("Test Sku")
+    assert sku_shape("strain")
+    assert sku_shape(std.text.repeat("a", ID_LIMIT))
+    assert !sku_shape("")
+    assert !sku_shape(" ")
+    assert !sku_shape(" Test")
+    assert !sku_shape("Test ")
+    assert !sku_shape("Test  Sku")
+    assert !sku_shape(std.text.repeat("a", ID_LIMIT + 1))
+    for bad in ["ab/cd", "ab?cd", "ab#cd", "ab%cd", "ab&cd", "ab+cd", "ab=cd", "ab,cd", "ab;cd",
+        "ab'cd", "ab(cd", "ab*cd", "ab cd ", "ab\tcd"] {
+        assert !sku_shape(bad)
+    }
+}
+
+test "the item document answers with the members the console reads" {
+    let doc = item_doc()
+    for named in ["'id',p.id", "'sku',p.id", "'object','inventory-item'", "'title',i.title",
+        "'description',i.description", "'origin_country',i.origin_country", "'hs_code',i.hs_code",
+        "'mid_code',i.mid_code", "'material',i.material", "'weight',i.weight", "'length',i.length",
+        "'height',i.height", "'width',i.width", "'requires_shipping',i.requires_shipping",
+        "'metadata',i.metadata", "'unit_of_measure',p.unit_of_measure", "'stocked_quantity',",
+        "'reserved_quantity',", "'location_levels',", "'created_at',i.created_at",
+        "'updated_at',i.updated_at"] {
+        assert doc.contains(named)
+    }
+    assert doc.contains("l.available+l.reserved") && doc.contains("sum(l.reserved)")
+    assert doc.contains("ORDER BY l.location") && doc.contains("l.tenant=p.tenant")
+    assert !doc.contains("deleted_at")
+}
+
+test "the list read takes the search, the sku, the shelves and the window" {
+    let plain = asked("").get()?
+    assert plain.limit == DEFAULT_SIZE && plain.offset == 0
+    assert plain.search.is_empty() && plain.sku.is_empty() && plain.shelves.is_empty()
+    assert asked("q=test").get()?.search == "test"
+    assert asked("q=BARCODE-SHIRT").get()?.search == "BARCODE-SHIRT"
+    assert asked("sku=second").get()?.sku == "second"
+    assert asked("limit=5&offset=10").get()?.limit == 5
+    assert asked("limit=0").get()?.limit == 0
+    assert asked("fields=*location_levels").is_some()
+    assert asked("fields=location_levels").is_some()
+    assert asked("fields=*location_levels,location_levels").is_some()
+    let shelf = asked("location_levels[location_id]=loc1").get()?.shelves
+    assert shelf.len() == 1 && shelf[0] == "loc1"
+    let both = asked("location_levels[location_id][]=loc1&location_levels[location_id][1]=loc2")
+        .get()?.shelves
+    assert both.len() == 2 && both[0] == "loc1" && both[1] == "loc2"
+    assert asked("q=test&location_levels[location_id]=loc1&limit=20").is_some()
+    let decoded = asked("q=%E5%95%86%E5%93%81").get()?.search
+    assert decoded == "商品"
+}
+
+test "the list read refuses a query it cannot answer" {
+    for bad in ["unknown=5", "q=", "q=test&q=other", "sku=test%20sku&sku=other", "limit=101",
+        "offset=10001", "fields=*nothing", "fields=,id", "fields=,", "fields=*location_levels,limit",
+        "sku=test/sku", "location_levels[location_id]=", "location_levels[location_id][16]=x",
+        "location_levels[location_id]=a&location_levels[location_id]=a&offset=0&limit=1&q=x&sku=y&fields=id&z=1",
+        "q=%09", "q=%00"] {
+        assert asked(bad).is_none()
+    }
+    let wide = std.text.repeat("a", SEARCH_LIMIT)
+    let past = std.text.repeat("a", SEARCH_LIMIT + 1)
+    assert asked(("q=$wide")).is_some()
+    assert asked(("q=$past")).is_none()
+    let full = asked(shelves(SHELF_LIMIT)).get()?.shelves
+    assert full.len() == SHELF_LIMIT
+    assert asked(shelves(SHELF_LIMIT + 1)).is_none()
+}
+
+priv fn shelves(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push(("location_levels[location_id][$at]=s$at")) }
+    std.text.join(parts, "&")
+}
+
+test "the item reads bind every value and keep the tenant off the statement" {
+    let want = Asking { search: "Test Item", sku: "12345", shelves: ["loc1","loc2"],
+        limit: 20, offset: 40 }
+    let list = window("shop-a", want).get()?
+    assert list.params.len() == 6
+    assert !list.sql.contains("shop-a") && !list.sql.contains("Test Item")
+    assert !list.sql.contains("12345") && !list.sql.contains("loc1")
+    assert list.sql.contains("LIMIT $5::bigint OFFSET $6::bigint")
+    assert list.sql.contains("'inventory_items'") && list.sql.contains("WHERE p.tenant=$1")
+    assert list.sql.contains("$4::jsonb='[]'::jsonb") && list.sql.contains("row_number() OVER")
+    let one = single("shop-a","Test Sku").get()?
+    assert one.params.len() == 3
+    assert !one.sql.contains("shop-a") && !one.sql.contains("Test Sku")
+    assert one.sql.contains(r#""market"."inventory_items""#) && one.sql.contains("JOIN")
+    assert one.sql.contains(r#""p"."tenant""#) && one.sql.contains("$1")
+    assert one.sql.contains("jsonb_build_object('inventory_item'")
+}

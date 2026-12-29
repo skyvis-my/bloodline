@@ -1,0 +1,172 @@
+namespace admin.cataloglinks
+
+
+priv const SET_LIMIT: u64 = 128
+
+priv const TYPE_LIMIT: u64 = 1
+
+priv const KINDS: Vec<str> = ["category", "collection", "tag", "type"]
+
+priv const MEMBERS: Vec<str> = ["categories", "collections", "tags", "types"]
+
+@derive(std.Json)
+priv struct Link {
+    kind: str,
+    taxonomy_id: str,
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id == "-" || id == "_" { return false }
+    admin.catalog.valid_id(id)
+}
+
+priv fn parse(body: [u8]) -> Option<Vec<Link>> {
+    let doc = bloodline.exact_object(body, KINDS.len()) ?? return .None
+    let links: Vec<Link> = []
+    let named: Vec<str> = []
+    for at in 0..KINDS.len() {
+        let kind = KINDS[at]
+        let listed = doc.get(MEMBERS[at]) ?? return .None
+        if !listed.is_array() || listed.len() > SET_LIMIT { return .None }
+        if kind == "type" && listed.len() > TYPE_LIMIT { return .None }
+        for entry in 0..listed.len() {
+            let id = (listed.at(entry) ?? return .None).as_str() ?? return .None
+            if !valid_id(id) { return .None }
+            named.push("${kind} ${id}")
+            links.push(Link { kind: kind.clone(), taxonomy_id: id })
+        }
+    }
+    named.sort()
+    for at in 1..named.len() {
+        if named[at - 1] == named[at] { return .None }
+    }
+    .Some(links)
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('catalog_links', json_build_object(
+                'product_id', p.id,
+                'categories', COALESCE(json_agg(t ORDER BY t.rank, t.id) FILTER (WHERE l.kind = 'category'), '[]'::json),
+                'collections', COALESCE(json_agg(t ORDER BY t.rank, t.id) FILTER (WHERE l.kind = 'collection'), '[]'::json),
+                'tags', COALESCE(json_agg(t ORDER BY t.rank, t.id) FILTER (WHERE l.kind = 'tag'), '[]'::json),
+                'types', COALESCE(json_agg(t ORDER BY t.rank, t.id) FILTER (WHERE l.kind = 'type'), '[]'::json)))
+            """),
+            clauses:[
+                .From("""
+                    market.products p
+                    LEFT JOIN market.catalog_links l ON l.tenant = p.tenant AND l.product_id = p.id
+                    LEFT JOIN market.taxonomy t ON t.tenant = l.tenant AND t.id = l.taxonomy_id
+                """),
+                .Filter("p.tenant = $1 AND p.id = $2"),
+                .Group("p.tenant, p.id")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let links = parse(body) ?? fail .Invalid
+    let held = admin.db.lookup(mut db, "products", "id", tenant, "id", id, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    // One row per pair asks for the ceiling the key holds, so the tenant guard
+    // counts what the body named rather than what the product already carried.
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_columns(q)
+    let pairs: Vec<bf_select.Fragment> = []
+    for at in 0..links.len() {
+        pairs.push(q.all_of([
+            q.compare(t.kind, .Eq, .Text(links[at].kind.clone())),
+            q.compare(t.id, .Eq, .Text(links[at].taxonomy_id.clone()))]))
+    }
+    let wanted = critical.tenant_read(tenant, "taxonomy", q.select1(q.count(t.id))
+        .from_table("market.taxonomy")
+        .r#where(q.any_of(pairs))) ?? fail admin.db.Error.Unavailable
+    let matched = admin.db.query(mut db, wanted)?
+    if admin.db.number(matched)? != links.len() { fail .Missing }
+    admin.db.clear_links(mut db,"catalog_links",tenant,"product_id",id)?
+    if !links.is_empty() {
+        let rows: Vec<Vec<bf_mutations.Value>> = []
+        for at in 0..links.len() {
+            let tied: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(id.clone()),
+                .Text(links[at].kind.clone()), .Text(links[at].taxonomy_id.clone())]
+            rows.push(tied)
+        }
+        let statement = bf_pg_tx.insert(bf_mutations.Insert {
+            table: admin.catalog.links_table(),
+            cols: ["tenant","product_id","kind","taxonomy_id"],
+            rows: move rows
+        }) ?? fail admin.db.Error.Unavailable
+        let _ = admin.db.exec(mut db, statement)?
+    }
+    list(mut db, tenant, id)?
+}
+
+priv fn sent(categories: str, collections: str, tags: str, types: str) -> str {
+    ("{\"categories\":$categories,\"collections\":$collections,\"tags\":$tags,\"types\":$types}")
+}
+
+priv fn entries(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("\"e${at}\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+test "parse reads the four sets into the pairs the key holds" {
+    let .Some(links) = parse(sent("[\"pcat_1\",\"pcat_2\"]", "[]", "[\"tag_x\"]", "[\"ptype_9\"]")) else {
+        assert false
+        return
+    }
+    assert links.len() == 4
+    assert links[0].kind == "category" && links[0].taxonomy_id == "pcat_1"
+    assert links[2].kind == "tag" && links[2].taxonomy_id == "tag_x"
+    assert links[3].kind == "type" && links[3].taxonomy_id == "ptype_9"
+    assert parse(sent("[]", "[]", "[]", "[]")).get()?.is_empty()
+}
+
+test "a body carries the four members and no other spelling of them" {
+    for bad in ["{}", "[]", "null", "", "x", r#"{"categories":[]}"#,
+        r#"{"categories":[],"collections":[],"tags":[]}"#,
+        r#"{"categories":[],"collections":[],"tags":[],"types":[],"brands":[]}"#,
+        r#"{"categories":[],"collections":[],"tags":[],"types":{},"categories":[]}"#,
+        r#"{"categories":null,"collections":[],"tags":[],"types":[]}"#,
+        r#"{"categories":"pcat_1","collections":[],"tags":[],"types":[]}"#,
+        r#"{"categories":[{"id":"pcat_1"}],"collections":[],"tags":[],"types":[]}"#,
+        r#"{"categories":[1],"collections":[],"tags":[],"types":[]}"#,
+        r#"{"categories":[null],"collections":[],"tags":[],"types":[]}"#] {
+        assert parse((bad)).is_none()
+    }
+    assert parse(("{\"types\":[],\"tags\":[],\"collections\":[],\"categories\":[]}")).is_some()
+}
+
+test "an entry id has to name a row the catalog or the taxonomy could have written" {
+    for bad in ["", "pcat 1", "pcat/1", "pcat.1", "PCAT_1", "p!", "húb", "p%20", "-", "_", " p", "p "] {
+        assert parse(sent("[\"${bad}\"]", "[]", "[]", "[]")).is_none()
+    }
+    let edge = std.text.repeat("p", admin.catalog.ID_LIMIT)
+    let wide = std.text.repeat("p", admin.catalog.ID_LIMIT + 1)
+    assert parse(sent("[\"${edge}\"]", "[]", "[]", "[]")).is_some()
+    assert parse(sent("[\"${wide}\"]", "[]", "[]", "[]")).is_none()
+    assert parse(sent("[]", "[]", "[]", "[\"${edge}\"]")).is_some()
+}
+
+test "one product carries one type and never the same pair twice" {
+    assert parse(sent("[]", "[]", "[]", "[\"ptype_1\"]")).is_some()
+    assert parse(sent("[]", "[]", "[]", "[\"ptype_1\",\"ptype_2\"]")).is_none()
+    assert parse(sent("[]", "[]", "[]", "[\"ptype_1\",\"ptype_1\"]")).is_none()
+    assert parse(sent("[\"x\",\"x\"]", "[]", "[]", "[]")).is_none()
+    assert parse(sent("[]", "[\"x\",\"x\"]", "[]", "[]")).is_none()
+    assert parse(sent("[\"x\"]", "[\"x\"]", "[]", "[]")).is_some()
+}
+
+test "each set stays inside the document that returns it" {
+    assert parse(sent(entries(SET_LIMIT), "[]", "[]", "[]")).is_some()
+    assert parse(sent(entries(SET_LIMIT + 1), "[]", "[]", "[]")).is_none()
+    let full = parse(sent(entries(SET_LIMIT), entries(SET_LIMIT), entries(SET_LIMIT), "[\"t\"]")).get()?
+    assert full.len() == SET_LIMIT * 3 + 1
+}

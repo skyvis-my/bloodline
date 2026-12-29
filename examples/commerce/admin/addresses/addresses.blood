@@ -1,0 +1,273 @@
+namespace admin.addresses
+
+priv const NAME_MAX: u64 = 256
+priv const LINE_MAX: u64 = 256
+priv const CITY_MAX: u64 = 128
+priv const STATE_MAX: u64 = 128
+priv const POSTAL_MAX: u64 = 32
+priv const PHONE_MAX: u64 = 32
+
+priv const ID_PREFIX: str = "address_"
+
+@derive(std.Json)
+pub struct Address {
+    pub name: str,
+    pub line1: str,
+    pub line2: str,
+    pub city: str,
+    pub state: str,
+    pub postal: str,
+    pub country: str,
+    pub phone: str,
+}
+
+pub fn parse(body: [u8]) -> Option<Address> {
+    let shape = bloodline.Shape.new()
+        .text_bytes("name", 1, NAME_MAX).text_bytes("line1", 1, LINE_MAX).text_bytes("line2", 0, LINE_MAX)
+        .text_bytes("city", 1, CITY_MAX).text_bytes("state", 0, STATE_MAX).text_bytes("postal", 1, POSTAL_MAX)
+        .text_bytes("country", admin.region.COUNTRY_WIDTH, admin.region.COUNTRY_WIDTH).text_bytes("phone", 0, PHONE_MAX)
+    let .Ok(a) = bloodline.decode<Address>(body, shape) else { return .None }
+    if !filled(a.name) || !filled(a.line1) || !filled(a.city) || !filled(a.postal) ||
+        !kept(a.line2) || !kept(a.state) || !kept(a.phone) || !admin.region.valid_country(a.country) { return .None }
+    .Some(move a)
+}
+
+priv fn filled(field: str) -> bool {
+    !field.trim().is_empty()
+}
+
+priv fn kept(field: str) -> bool {
+    field.is_empty() || !field.trim().is_empty()
+}
+
+// The whole table as 04_addresses.sql declares it. Naming the columns is what puts a write on
+// bf_mutations' checked path: an empty list renders names, kinds and nullability as written.
+priv fn directory() -> bf_mutations.Table {
+    bf_mutations.Table {
+        schema:.Some("market"), name:"addresses", columns:[
+            bf_mutations.Column { name:"tenant", kind:.Text },
+            bf_mutations.Column { name:"id", kind:.Text },
+            bf_mutations.Column { name:"subject", kind:.Text },
+            bf_mutations.Column { name:"name", kind:.Text },
+            bf_mutations.Column { name:"address_name", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"company", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"metadata", kind:.Json, has_default:true },
+            bf_mutations.Column { name:"first_name", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"last_name", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"is_default_billing", kind:.Bool, has_default:true },
+            bf_mutations.Column { name:"is_default_shipping", kind:.Bool, has_default:true },
+            bf_mutations.Column { name:"line1", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"line2", kind:.Text },
+            bf_mutations.Column { name:"city", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"state", kind:.Text },
+            bf_mutations.Column { name:"postal", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"country", kind:.Text, nullable:true },
+            bf_mutations.Column { name:"phone", kind:.Text },
+            bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+            bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true }
+        ]
+    }
+}
+
+// The directory answers with one statement: the scoped rows stay a typed subquery and the envelope is
+// the projection over them, so the renderer numbers both halves and no bind is counted by hand.
+priv fn listed(actor: admin.identity.Actor) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    let alias = "a"
+    let scope = critical.tenant_filter(actor.tenant,[bf_select.compare(bf_select.column<str>("subject"),
+        .Eq,.Text(actor.subject.clone()))]) ?? fail .Invalid
+    let rows = bf_select.Select.new(bf_select.row11(
+            bf_select.column<str>("id"), bf_select.column<str>("name"),
+            bf_select.column<str>("line1"), bf_select.column<str>("line2"),
+            bf_select.column<str>("city"), bf_select.column<str>("state"),
+            bf_select.column<str>("postal"), bf_select.column<str>("country"),
+            bf_select.column<str>("phone"), bf_select.column<str>("created_at"),
+            bf_select.column<str>("updated_at")))
+        .from_table("market.addresses")
+        .r#where(scope)
+        .into_query()
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql(
+        "json_build_object('addresses', COALESCE(json_agg($alias ORDER BY $alias.id), '[]'::json))"))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .from_query(rows,alias)) ?? fail .Unavailable
+}
+
+pub fn list(mut db: pg.Conn, actor: admin.identity.Actor) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, listed(actor)?)?
+}
+
+pub fn get(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let scope = bf_select.all_of([
+        bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(actor.subject.clone())),
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])
+    let addressed = critical.tenant_read(actor.tenant,"a",bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('address',market.address_document(a))"))))
+        .from_aliased("market.addresses","a").r#where(scope)) ?? fail .Invalid
+    admin.db.query_row(mut db, addressed)?
+}
+
+pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let address = parse(body) ?? fail .Invalid
+    let id = critical.prefixed_id(ID_PREFIX) ?? fail .Unavailable
+    let creation = bf_pg_tx.insert(bf_mutations.Insert {
+        table:directory(),
+        cols:["tenant", "subject", "id", "name", "line1", "line2", "city", "state", "postal", "country", "phone"],
+        rows:[[.Text(actor.tenant.clone()), .Text(actor.subject.clone()),
+               .Text(id.clone()), .Text(address.name.clone()),
+               .Text(address.line1.clone()), .Text(address.line2.clone()),
+               .Text(address.city.clone()), .Text(address.state.clone()),
+               .Text(address.postal.clone()), .Text(address.country.clone()),
+               .Text(address.phone.clone())]]
+    }) ?? fail .Unavailable
+    address_result(mut db, creation)?
+}
+
+pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let address = parse(body) ?? fail .Invalid
+    let mutation = critical.tenant_update(actor.tenant,bf_mutations.Update {
+        table:directory(),
+        sets:[bf_mutations.Assignment.set("name",.Text(address.name.clone())),
+              bf_mutations.Assignment.raw("first_name","NULL"),
+              bf_mutations.Assignment.raw("last_name","NULL"),
+              bf_mutations.Assignment.set("line1",.Text(address.line1.clone())),
+              bf_mutations.Assignment.set("line2",.Text(address.line2.clone())),
+              bf_mutations.Assignment.set("city",.Text(address.city.clone())),
+              bf_mutations.Assignment.set("state",.Text(address.state.clone())),
+              bf_mutations.Assignment.set("postal",.Text(address.postal.clone())),
+              bf_mutations.Assignment.set("country",.Text(address.country.clone())),
+              bf_mutations.Assignment.set("phone",.Text(address.phone.clone())),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"subject",.Text(actor.subject.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    address_result(mut db, mutation.stmt)?
+}
+
+priv fn address_result(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let result = admin.db.returning(mut db, statement, """
+        json_build_object('address', json_build_object(
+            'id', id, 'name', name, 'line1', line1, 'line2', line2, 'city', city, 'state', state,
+            'postal', postal, 'country', country, 'phone', phone,
+            'created_at', created_at, 'updated_at', updated_at))
+        """)?
+    admin.db.row(result)?
+}
+
+pub fn remove(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let action = critical.tenant_delete(actor.tenant,bf_mutations.Delete {
+        table:directory(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"subject",.Text(actor.subject.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    if admin.db.exec(mut db, action.stmt)? != action.expect.to_i64() { fail .Missing }
+    let parent = if actor.admin {
+        admin.customeradmin.documents(mut db,actor.tenant,actor.subject,"","",false,true)?
+    } else { admin.customers.get(mut db,actor)? }
+    let receipt = bf_select.Fragment.from_sql("""
+        json_build_object('id',?::text,'object','address','deleted',true,
+        'parent',?::jsonb->'customer','address',json_build_object('id',?::text,'deleted',true))
+        """,[.Text(id.clone()),.Text(parent.clone()),.Text(id.clone())]) ?? fail .Invalid
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(receipt)))) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn payload(name: str, country: str) -> str {
+    "{\"name\":\"${name}\",\"line1\":\"1 Main Street\",\"line2\":\"\",\"city\":\"George Town\",\"state\":\"\",\"postal\":\"10100\",\"country\":\"${country}\",\"phone\":\"\"}"
+}
+
+priv fn lined(line2: str) -> str {
+    "{\"name\":\"Alice\",\"line1\":\"1 Main Street\",\"line2\":\"${line2}\",\"city\":\"George Town\",\"state\":\"\",\"postal\":\"10100\",\"country\":\"my\",\"phone\":\"\"}"
+}
+
+test "parse reads each line into the field it names" {
+    let saved = parse(payload("Alice", "my")).get()?
+    assert saved.name == "Alice"
+    assert saved.line1 == "1 Main Street"
+    assert saved.line2 == ""
+    assert saved.city == "George Town"
+    assert saved.state == ""
+    assert saved.postal == "10100"
+    assert saved.country == "my"
+    assert saved.phone == ""
+}
+
+test "parse holds every line to the width the table restates" {
+    assert parse(payload(std.text.repeat("a", NAME_MAX), "my")).is_some()
+    assert parse(payload(std.text.repeat("a", NAME_MAX + 1), "my")).is_none()
+    assert parse(lined(std.text.repeat("a", LINE_MAX))).is_some()
+    assert parse(lined(std.text.repeat("a", LINE_MAX + 1))).is_none()
+    assert parse(lined(" ")).is_none()
+    let wide = std.text.repeat("é", NAME_MAX / 2)
+    assert parse(payload(wide, "my")).is_some()
+    assert parse(payload("${wide}a", "my")).is_none()
+    assert parse(lined(wide)).is_some()
+    assert parse(lined("${wide}a")).is_none()
+}
+
+test "parse refuses a blank recipient and a body that is not one address" {
+    assert parse(payload("", "my")).is_none()
+    assert parse(payload(" ", "my")).is_none()
+    assert parse(r#"{"name":"Alice","line1":"1 Main Street","city":"George Town","state":"","postal":"10100","country":"my","phone":""}"#).is_none()
+    assert parse(r#"{"name":"Alice","line1":"1 Main Street","line2":"","city":"George Town","state":"","postal":"10100","country":"my","phone":"","notes":"home"}"#).is_none()
+    assert parse(r#"{"name":"Alice","line1":"1 Main Street","line2":"","city":"George Town","state":"","postal":10100,"country":"my","phone":""}"#).is_none()
+    for body in ["[]", "{}", "null", "", "\"Alice\""] {
+        assert parse(body).is_none()
+    }
+}
+
+test "parse takes the destination the checkout prices against" {
+    assert parse(payload("Alice", "us")).is_some()
+    for country in ["", "m", "MY", "Us", "usa", "us ", " u", "1y", "m ", "ía", "日本", "--"] {
+        assert parse(payload("Alice", country)).is_none()
+    }
+}
+
+test "an empty line is absent and a blank one is neither" {
+    assert filled("10100")
+    for name in ["", " ", "\t"] {
+        assert !filled(name)
+    }
+    assert kept("")
+    assert kept("Apt 2")
+    for state in [" ", "  ", "\n"] {
+        assert !kept(state)
+    }
+    // An address keeps the country as typed, so capitals are refused here where a tax rate folds them.
+    for country in ["my", "us", "zz"] { assert admin.region.valid_country(country) }
+    for country in ["", "m", "MY", "My", "usa", "1y", "m ", " í", "ía", "日本"] {
+        assert !admin.region.valid_country(country)
+    }
+}
+
+test "the declared table checks a write against the schema and keeps the values bound" {
+    let kept = critical.tenant_update("shop-a",bf_mutations.Update {
+        table:directory(),
+        sets:[bf_mutations.Assignment.set("name",.Text("Alice"))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text("address_1"))]
+    },1).get()?
+    assert kept.stmt.sql.contains(r#""name""#) && kept.stmt.params.len() == 3
+    assert !kept.stmt.sql.contains("Alice") && !kept.stmt.sql.contains("address_1")
+        && !kept.stmt.sql.contains("shop-a")
+    let stray = critical.tenant_update("shop-a",bf_mutations.Update {
+        table:directory(),
+        sets:[bf_mutations.Assignment.set("nickname",.Text("Ali"))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text("address_1"))]
+    },1)
+    assert stray.is_none()
+}
+
+test "the directory reads its own rows inside one envelope statement" {
+    let owner = admin.identity.Actor { tenant:"shop-a", subject:"alice", admin:false }
+    let stmt = listed(owner)?
+    assert stmt.params.len() == 2
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("alice")
+    assert stmt.sql.contains(r#""market"."addresses""#)
+    assert stmt.sql.contains(r#""tenant" = $1"#) && stmt.sql.contains(r#""subject" = $2"#)
+    assert stmt.sql.contains("json_agg(a ORDER BY a.id)") && stmt.sql.contains("FROM (SELECT")
+}

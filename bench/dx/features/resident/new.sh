@@ -1,5 +1,4 @@
 #!/bin/sh
-# Create an isolated, local-only demo. Never replace an existing application.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd -- "$here/../../../.." && pwd -P)

@@ -34,7 +34,7 @@ OpenAPI routes too, since manual edits can make a manifest stale.
 
 ## Operations and recovery
 
-Run `bloodline-cli extensions list` first. These APIs are optional. Enable only the required modules with `bloodline-cli extensions enable NAME` or `new DEST --with NAME`. The [Critical pack](../../../../extensions/critical/README.md) resolves `borm`, `receipts` and `weighted-quota`. Select `borm` alone for the database integration. The source modules are `auth`, `cache`, `compression`, `proxy`, `observability`, `sensitive`, `weighted-quota`, `receipts` and `webhooks`. Webhooks require explicit selection of receipts. Commit the vendored source. No runtime flags are needed.
+Run `bloodline-cli extensions list` first. Install a capability with `bloodline-cli extensions enable NAME` or `new DEST --with NAME`. See the [extension catalog](../../../../extensions/CATALOG.md) for dependencies and packs. Use `extensions enable critical` for the standalone runtime, `packs enable critical-service` for the command-service package without migrations, or `sh examples/critical/setup.sh DEST` for the reference application. Webhooks install the HTTP receipts dependency automatically. Commit the vendored source and `.bloodline-extensions`.
 
 - Sign-in is opt-in source, never a middleware. `email_routes(prefix, origin)` and `session_routes(prefix, verify)` mount the four endpoints; bind the account, challenge, session and mail ports the module declares and keep its test sink out of production. Only the two email POSTs are public. Read [extensions/auth/OPERATIONS.md](../../../../extensions/auth/OPERATIONS.md) for the secrets, the numbered migrations and the rollback rules.
 

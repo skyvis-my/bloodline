@@ -191,12 +191,56 @@ pub fn Draft.build(move draft: Draft) -> http.TestReq {
 
 pub fn Draft.send(move draft: Draft, config: http.Config = http.Config {}) -> Reply needs { http.App } {
     let res = http.call_req(draft.build(), config)
-    Reply { res: move res, held: gathered(res.headers.view_of()) }
+    let held = gathered(res.headers.view_of())
+    Reply { res: move res, held, fault: .None }
+}
+
+pub fn Draft.live(move draft: Draft, base: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let made = http.ClientRequest.new(draft.method, "${base}${draft.path}")
+    for pair in draft.headers {
+        made = made.with_added_header(pair.0, pair.1)?
+    }
+    if draft.fields.len() > 0 {
+        made = made.with_text_body(encoded(draft.fields.view_of()))
+    } else if draft.body.len() > 0 {
+        made = made.with_bytes_body(move draft.body)
+    }
+    if !draft.anonymous && draft.jar.len() > 0 {
+        made = made.with_added_header(COOKIE_LINE, joined(draft.jar.view_of()))?
+    }
+    made
+}
+
+pub fn Draft.send_live(move draft: Draft, base: str) -> Reply needs { http.Call } fails { http.InvalidHeader } {
+    let made = draft.live(base)?
+    let outcome: Result<http.ClientResponse, http.ClientError> = try {
+        .Ok(http.Call.execute(made)?)
+    } catch { err => .Err(err) }
+    match outcome {
+        .Ok(res) => Reply.from_live(move res),
+        .Err(err) => Reply.from_refused(move err),
+    }
 }
 
 pub struct Reply {
     priv res: http.TestRes,
     priv held: Vec<Cookie>,
+    priv fault: Option<str> = .None,
+}
+
+pub fn Reply.from_live(move res: http.ClientResponse) -> Reply {
+    let status = res.status
+    let pairs = live_pairs(res.headers)
+    let held = gathered(pairs.view_of())
+    let gone = live_closed(res.headers)
+    let body = move res.body
+    Reply { res: http.TestRes { status, headers: move pairs, body, saw_continue: false,
+        closed: gone, error: .None }, held, fault: .None }
+}
+
+pub fn Reply.from_refused(move err: http.ClientError) -> Reply {
+    Reply { res: http.TestRes { status: 0, headers: [], body: [], saw_continue: false,
+        closed: true, error: .None }, held: [], fault: .Some(std.text.show(err)) }
 }
 
 pub fn Reply.status(reply: Reply) -> u16 { reply.res.status }
@@ -208,8 +252,7 @@ pub fn Reply.text(reply: Reply) -> str fails { std.Malformed } { reply.res.body_
 pub fn Reply.bytes(reply: Reply) -> [u8] from { reply } { reply.res.body.view_of() }
 
 pub fn Reply.header(reply: Reply, name: str) -> Option<str> {
-    let .Some(value) = reply.res.header(name) else { return .None }
-    .Some(value.to_owned())
+    reply.res.header(name).cloned()
 }
 
 pub fn Reply.headers(reply: Reply, name: str) -> Vec<str> { reply.res.headers_all(name) }
@@ -223,7 +266,7 @@ pub fn Reply.allowed(reply: Reply) -> Vec<str> {
     let names: Vec<str> = []
     for name in list.split(",") {
         let trimmed = name.trim()
-        if trimmed.len() > 0 { names.push(trimmed.clone()) }
+        if trimmed.len() > 0 { names.push(move trimmed) }
     }
     names
 }
@@ -240,7 +283,7 @@ pub fn Reply.continued(reply: Reply) -> bool { reply.res.saw_continue }
 pub fn Reply.closed(reply: Reply) -> bool { reply.res.closed }
 
 pub fn Reply.call_error(reply: Reply) -> Option<str> {
-    let .Some(err) = reply.res.error else { return .None }
+    let .Some(err) = reply.res.error else { return reply.fault.clone() }
     .Some(std.text.show(err))
 }
 
@@ -297,8 +340,10 @@ pub fn Reply.expect_no_header(reply: Reply, name: str) needs { std.test.Asserts 
 }
 
 pub fn Reply.expect_allowed(reply: Reply, want: str) needs { std.test.Asserts } {
-    let listed = joined_names(reply.allowed())
-    std.test.assert_msg(reply.allowed().contains(want), "allow got $listed want $want")
+    let allowed = reply.allowed()
+    if allowed.contains(want) { return }
+    let listed = std.text.join(allowed, ",")
+    std.test.assert_msg(false, "allow got $listed want $want")
 }
 
 pub fn Reply.expect_content_type(reply: Reply, want: str) needs { std.test.Asserts } {
@@ -378,15 +423,6 @@ pub fn Reply.expect_refused(reply: Reply, want: str) needs { std.test.Asserts } 
 
 priv fn shown(reply: Reply) -> str { reply.res.body_text() ?? "(not utf-8)" }
 
-priv fn joined_names(names: [str]) -> str {
-    let out = ""
-    for name in names {
-        if out.len() > 0 { out.push(",") }
-        out.push(name)
-    }
-    out
-}
-
 priv fn held_named(held: [Cookie], name: str) -> Option<Cookie> {
     for entry in held {
         if entry.name == name { return .Some(entry.clone()) }
@@ -426,6 +462,23 @@ priv fn joined(cookies: [Cookie]) -> str {
         out.push(held.value)
     }
     out
+}
+
+priv fn live_pairs(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let all: [http.ClientHeader] = headers.entries()
+    for at in 0..all.len() {
+        pairs.push((all[at].name.clone(), std.text.from_utf8_lossy(all[at].value.view_of())))
+    }
+    pairs
+}
+
+priv fn live_closed(headers: http.ClientHeaders) -> bool {
+    let .Some(value) = headers.get("Connection") else { return false }
+    for token in value.split(",") {
+        if token.trim().eq_ignore_ascii_case("close") { return true }
+    }
+    false
 }
 
 priv fn gathered(headers: [(str, str)]) -> Vec<Cookie> {
@@ -536,16 +589,16 @@ priv fn seen(reply: Reply, path: str) -> Option<std.json.Value> {
 }
 
 priv fn walked(root: std.json.Value, path: str) -> Option<std.json.Value> {
-    let node = root.clone()
+    let node: view std.json.Value = root
     for token in path.split(".") {
         if token.len() == 0 { continue }
-        let next: std.json.Value = match counted(token) {
-            .Some(at) if node.is_array() => node.at(at) ?? return .None,
-            _ => node.get(token) ?? return .None,
+        let next = match counted(token) {
+            .Some(at) if node.is_array() => node.at_view(at) ?? return .None,
+            _ => node.get_view(token) ?? return .None,
         }
-        node = move next
+        node = next
     }
-    .Some(node)
+    .Some(node.to_owned())
 }
 
 priv fn scalar(node: std.json.Value) -> Option<str> {

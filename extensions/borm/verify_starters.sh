@@ -11,21 +11,16 @@ stop() {
 }
 trap stop EXIT
 trap 'exit 1' INT TERM
-"$cli" --dry-run new "$work/dry" --with critical
+example=$root/examples/critical/setup.sh
+"$cli" --dry-run new "$work/dry" --pack critical-service
 [ ! -e "$work/dry" ]
 if "$cli" new "$work/dry" --with borm --db sqlite; then exit 1; fi
 [ ! -e "$work/dry" ]
 if [ "$mode" = --borm ]; then
-    if "$cli" new "$work/state" --with borm --state-only; then
-        echo "State-only accepted without --with critical"
-        exit 1
-    fi
-    [ ! -e "$work/state" ]
-    if "$cli" new "$work/invalid" --with critical --crud --state-only; then exit 1; fi
-    for other in --state-only --crud; do
-        if "$cli" new "$work/invalid" --with critical --with-archive "$other"; then exit 1; fi
+    for removed in "--starter critical" --state-only --with-archive --crud; do
+        if "$cli" new "$work/invalid" $removed; then exit 1; fi
+        test ! -e "$work/invalid"
     done
-    [ ! -e "$work/invalid" ]
     (
         cd "$root/extensions/critical/contract_check"
         blood pkg fetch
@@ -35,21 +30,34 @@ if [ "$mode" = --borm ]; then
     )
 fi
 for kind in borm-cache critical borm; do
-    case "$kind" in
-        borm) set -- --with borm ;;
-        borm-cache) set -- --with borm --with-cache ;;
-        critical)
-            set -- --with critical
-            if [ "$mode" = --borm ]; then set -- "$@" --with-archive; fi ;;
-    esac
     dest="$work/$kind"
-    "$cli" new "$dest" "$@" --db postgres
-    if "$cli" new "$dest" "$@"; then exit 1; fi
+    if [ "$kind" = critical ]; then
+        profile=state
+        if [ "$mode" = --borm ]; then profile=archive; fi
+        sh "$example" "$dest" "$profile"
+        if sh "$example" "$dest"; then exit 1; fi
+    else
+        set -- --with borm
+        if [ "$kind" = borm-cache ]; then set -- "$@" --with-cache; fi
+        "$cli" new "$dest" "$@" --db postgres
+        if "$cli" new "$dest" "$@"; then exit 1; fi
+    fi
     cd "$dest"
     blood pkg fetch
     blood check
     blood lint
+    if [ "$kind" = borm-cache ]; then
+        cp .bloodline-extensions "$work/cache-owners"
+        if "$cli" extensions disable redis-cache > "$work/refusal" 2>&1; then exit 1; fi
+        grep -q 'borm-cache starter requires redis-cache' "$work/refusal"
+        cmp .bloodline-extensions "$work/cache-owners"
+    fi
     if [ "$kind" = critical ]; then
+        "$cli" packs list > "$work/packs"
+        grep -q '^critical-service: enabled' "$work/packs"
+        "$cli" extensions list > "$work/list"
+        grep -Fxq 'receipts: disabled' "$work/list"
+        grep -Fxq 'weighted-quota: enabled (pack critical-service)' "$work/list"
         test ! -e critical/postgres.blood
         test ! -e critical/resource.blood
         test ! -e critical/resource_tests.blood
@@ -70,6 +78,15 @@ for kind in borm-cache critical borm; do
     fi
     blood test hp
     blood build hp.main --release -o server
+    if [ "$kind" = borm-cache ]; then
+        # Cache validation must run even when the pool cannot open.
+        if HP_DATABASE_URL=invalid-canary HP_PORT=0 HP_REDIS_URL=redis://127.0.0.1 \
+            HP_CACHE_MODE=invalid-canary ./server >invalid.log 2>&1; then exit 1; fi
+        for field in HP_DATABASE_URL HP_PORT HP_CACHE_MODE; do
+            grep -q "^$field " invalid.log
+        done
+        if grep -q invalid-canary invalid.log; then exit 1; fi
+    fi
     if [ "$mode" = --borm ]; then
         "$cli" openapi >openapi.json
         "$cli" routes >routes.txt
@@ -78,9 +95,9 @@ for kind in borm-cache critical borm; do
             "$cli" critical check >enforcement.json
             cmp enforcement.json "$root/extensions/critical/contract_check/critical.json"
         fi
-        "$work/verify-contract" "$kind" "$root/extensions/critical/migrations"
+        "$work/verify-contract" "$kind" "$root/examples/critical/sql"
         if [ "$kind" = critical ]; then
-            "$work/verify-contract-tests" "$work/verify-contract-dev" "$work/verify-contract" "$root/extensions/critical/migrations"
+            "$work/verify-contract-tests" "$work/verify-contract-dev" "$work/verify-contract" "$root/examples/critical/sql"
         fi
         continue
     fi
@@ -117,18 +134,25 @@ for kind in borm-cache critical borm; do
     echo "$kind startup, migration replay, health and default denial verified"
 done
 if [ "$mode" = --borm ]; then
+    "$cli" new "$work/runtime-only" --with critical
+    test -f "$work/runtime-only/critical/postgres.blood"
+    test ! -e "$work/runtime-only/sql"
     "$cli" new "$work/api"
     (
         cd "$work/api"
         cp api/main.blood "$work/original-main"
-        "$cli" extensions enable borm
         "$cli" extensions enable critical
         "$cli" extensions list > "$work/list"
+        grep -Fxq 'critical: enabled (explicit)' "$work/list"
         for dependency in borm receipts weighted-quota; do
-            grep -q "^$dependency: enabled" "$work/list"
-            if "$cli" extensions disable "$dependency" > "$work/refusal" 2>&1; then exit 1; fi
-            grep -q "critical requires $dependency" "$work/refusal"
+            grep -Fxq "$dependency: disabled" "$work/list"
         done
+        test -f critical/package.blood
+        test ! -e runtime
+        test ! -e sql
+        if "$cli" packs enable critical-service > "$work/refusal" 2>&1; then exit 1; fi
+        grep -q 'different APIs' "$work/refusal"
+        test -f critical/postgres.blood
         blood pkg fetch
         blood check
         cp critical/core.blood "$work/core"
@@ -136,22 +160,54 @@ if [ "$mode" = --borm ]; then
         if "$cli" extensions disable critical > "$work/refusal" 2>&1; then exit 1; fi
         grep -q 'modified critical/core.blood' "$work/refusal"
         mv "$work/core" critical/core.blood
-        "$cli" extensions disable critical borm receipts weighted-quota
+        "$cli" extensions disable critical
+        test ! -e critical
+
+        "$cli" extensions enable borm
+        "$cli" packs enable critical-service
+        "$cli" packs list > "$work/packs"
+        grep -q '^critical-service: enabled' "$work/packs"
+        "$cli" extensions list > "$work/list"
+        grep -Fxq 'borm: enabled (explicit, pack critical-service)' "$work/list"
+        grep -Fxq 'receipts: disabled' "$work/list"
+        for dependency in critical weighted-quota; do
+            grep -Fxq "$dependency: enabled (pack critical-service)" "$work/list"
+            if "$cli" extensions disable "$dependency" > "$work/refusal" 2>&1; then exit 1; fi
+            grep -q "critical-service requires $dependency" "$work/refusal"
+        done
+        test ! -e sql
+        blood pkg fetch
+        blood check
+        "$cli" packs disable critical-service
+        "$cli" packs list > "$work/packs"
+        grep -q '^critical-service: disabled' "$work/packs"
+        "$cli" extensions list > "$work/list"
+        grep -Fxq 'borm: enabled (explicit)' "$work/list"
+        test ! -e critical
+        test ! -e sql
+        "$cli" extensions disable borm
         cmp api/main.blood "$work/original-main"
         cmp workspace.blood "$root/tools/skills/bloodline/assets/starter/workspace.blood"
         cmp api/package.blood "$root/tools/skills/bloodline/assets/starter/api/package.blood"
         cmp package.lock "$root/package.lock"
         test ! -e sql
     )
-    "$cli" new "$work/explicit-state" --with critical --state-only
+    "$cli" new "$work/shared-sql" --starter rest --with auth --pack critical-service
+    (
+        cd "$work/shared-sql"
+        diff -r "$root/extensions/auth/sql" sql
+        echo "application migration" >sql/01_commands.sql
+        "$cli" packs disable critical-service
+        grep -Fxq "application migration" sql/01_commands.sql
+        "$cli" packs enable critical-service
+        grep -Fxq "application migration" sql/01_commands.sql
+        cmp sql/001.sql "$root/extensions/auth/sql/001.sql"
+    )
     for profile in critical-state critical-crud; do
-        case "$profile" in
-            critical-state) set -- ;;
-            critical-crud) set -- --crud ;;
-        esac
-        "$cli" new "$work/$profile" --with critical "$@" --db postgres
         if [ "$profile" = critical-state ]; then
-            cmp "$work/explicit-state/hp/main.blood" "$work/$profile/hp/main.blood"
+            sh "$example" "$work/$profile"
+        else
+            sh "$example" "$work/$profile" crud
         fi
         cd "$work/$profile"
         if grep -nE 'project\.(archive|restore)|archiveProject|restoreProject|ProjectCommand\.Archive|^//%' critical/*.blood hp/*.blood; then exit 1; fi
@@ -167,7 +223,7 @@ if [ "$mode" = --borm ]; then
         "$cli" policy check >policy.json
         "$cli" critical check >enforcement.json
         cmp enforcement.json "$root/extensions/critical/contract_check/$profile.json"
-        "$work/verify-contract" "$profile" "$root/extensions/critical/migrations"
+        "$work/verify-contract" "$profile" "$root/examples/critical/sql"
     done
     blood build hp.main --release -o server
     if HP_QUOTA_MODE=private-sentinel "$cli" critical check >invalid.json; then exit 1; fi

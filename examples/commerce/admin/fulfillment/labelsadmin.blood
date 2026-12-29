@@ -1,0 +1,762 @@
+namespace admin.labelsadmin
+
+
+pub const WINDOW: u64 = 100
+priv const OFFSET_MAX: u64 = 10_000
+
+priv const PREFIX: str = "plabel_"
+
+priv const NAME_LIMIT: u64 = 64
+priv const LABEL_LIMIT: u64 = 512
+priv const TEXT_LIMIT: u64 = 1024
+
+pub const BATCH_LIMIT: u64 = 32
+priv const QUERY_LIMIT: u64 = 512
+priv const FIELD_LIMIT: u64 = 5
+priv const TERM_LIMIT: u64 = 64
+
+@derive(std.Json)
+priv struct Filing {
+    id: str,
+    entity: str,
+    property: str,
+    label: str,
+    description: Option<str>
+}
+
+@derive(std.Json)
+priv struct Patch {
+    id: str,
+    label: Option<str>,
+    description: Option<str>,
+    noted: bool
+}
+
+priv struct Page {
+    entity: str,
+    property: str,
+    term: str,
+    pattern: str,
+    limit: u64,
+    offset: u64
+}
+
+priv struct Batch {
+    files: Vec<Filing>,
+    patches: Vec<Patch>,
+    erases: Vec<str>,
+    made: Vec<str>,
+    moved: Vec<str>
+}
+
+priv const SHELL: str = """
+    json_build_object('id', pl.id, 'entity', pl.entity, 'property', pl.property,
+    'label', pl.label, 'description', pl.description, 'created_at', pl.created_at,
+    'updated_at', pl.updated_at)
+    """
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let label = req.param(0) ?? ""
+    match req.route_id {
+        admin.routes.LABELSADMIN_GET_PROPERTY_LABELS => listed(mut db, actor.tenant, req)?,
+        admin.routes.LABELSADMIN_GET_PROPERTY_LABELS_ID => shown(mut db, actor.tenant, label)?,
+        admin.routes.LABELSADMIN_POST_PROPERTY_LABELS => created(mut db, actor.tenant, req.body_bytes())?,
+        admin.routes.LABELSADMIN_POST_PROPERTY_LABELS_ID =>
+            revised(mut db, actor.tenant, label, req.body_bytes())?,
+        admin.routes.LABELSADMIN_POST_PROPERTY_LABELS_BATCH =>
+            batched(mut db, actor.tenant, req.body_bytes())?,
+        admin.routes.LABELSADMIN_DELETE_PROPERTY_LABELS_ID => deleted(mut db, actor.tenant, label)?,
+        _ => fail .Missing,
+    }
+}
+
+// The labels of one tenant as a page: the row number the window orders by stands in for the pair the
+// listing used to sort on, and every filter, term and escape arrives as a bind.
+priv fn label_page(tenant: str, asked: Page) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing {
+        tenant:tenant.clone(), key:"property_labels", order:"position",
+        limit:asked.limit, offset:asked.offset,
+        binds:[asked.entity.clone(), asked.property.clone(), asked.term.clone(),
+            asked.pattern.clone()],
+        body:"""
+            SELECT pl.tenant, row_number() OVER (ORDER BY pl.created_at, pl.id) AS position,
+            ${SHELL} AS doc
+            FROM market.property_labels pl
+            WHERE pl.tenant = $1 AND ($2 = '' OR pl.entity = $2) AND ($3 = '' OR pl.property = $3)
+                AND ($4 = '' OR pl.label ILIKE $5 ESCAPE '!' OR COALESCE(pl.description, '') ILIKE $5 ESCAPE '!')
+            """
+    })
+}
+
+priv fn listed(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let page = window(raw) ?? fail .Invalid
+    admin.db.query_row(mut db, label_page(tenant, page) ?? fail admin.db.Error.Unavailable)?
+}
+
+priv fn shown(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, PREFIX) { fail .Invalid }
+    let read_scope = critical.tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))]) ?? fail .Invalid
+    let row_query = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('property_label', ${SHELL})"))))
+        .from_aliased("market.property_labels","pl").r#where(read_scope)) ?? fail .Unavailable
+    admin.db.query_row(mut db, row_query)?
+}
+
+priv fn created(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let key = issue() ?? fail .Unavailable
+    let kept = filing(doc, key.clone()) ?? fail .Invalid
+    let files: Vec<Filing> = [kept]
+    let filed = inserted(mut db, tenant.clone(), files)?
+    if filed != 1 { fail .Conflict }
+    shown(mut db, tenant, key)?
+}
+
+priv fn revised(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, PREFIX) { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let kept = patch(doc, true) ?? fail .Invalid
+    let action = critical.tenant_update(tenant.clone(), bf_mutations.Update {
+        table: registry(),
+        sets: writes(kept),
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))]
+    }, 1) ?? fail .Unavailable
+    let moved = admin.db.exec(mut db, action.stmt)?
+    if moved != action.expect.to_i64() { fail .Missing }
+    shown(mut db, tenant, id)?
+}
+
+priv fn deleted(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, PREFIX) { fail .Invalid }
+    let removal = admin.db.delete_id("property_labels",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('id', id, 'object', 'property_label', 'deleted', true)")?
+    admin.db.row(result)?
+}
+
+priv fn batched(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let kept = decoding(body) ?? fail .Invalid
+    if !kept.erases.is_empty() {
+        let gone = erased(mut db, tenant.clone(), kept.erases)?
+        if gone != kept.erases.len().to_i64() { fail .Missing }
+    }
+    if !kept.patches.is_empty() {
+        let moved = corrected(mut db, tenant.clone(), kept.patches)?
+        if moved != kept.patches.len().to_i64() { fail .Missing }
+    }
+    if !kept.files.is_empty() {
+        let filed = inserted(mut db, tenant.clone(), kept.files)?
+        if filed != kept.files.len().to_i64() { fail .Conflict }
+    }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'created', COALESCE((SELECT jsonb_agg(${SHELL} ORDER BY pl.created_at, pl.id)
+                    FROM market.property_labels pl
+                    WHERE pl.tenant = $1 AND $2::jsonb <> '[]'::jsonb
+                        AND pl.id IN (SELECT k FROM jsonb_array_elements_text($2::jsonb) AS k)), '[]'::jsonb),
+                'updated', COALESCE((SELECT jsonb_agg(${SHELL} ORDER BY pl.updated_at, pl.id)
+                    FROM market.property_labels pl
+                    WHERE pl.tenant = $1 AND $3::jsonb <> '[]'::jsonb
+                        AND pl.id IN (SELECT k FROM jsonb_array_elements_text($3::jsonb) AS k)), '[]'::jsonb),
+                'deleted', COALESCE((SELECT jsonb_agg(json_build_object('id', k, 'object', 'property_label',
+                    'deleted', true) ORDER BY k) FROM jsonb_array_elements_text($4::jsonb) AS k), '[]'::jsonb))
+            """)
+        }
+    }, [pg.Param.text(std.json.encode(kept.made)),
+                  pg.Param.text(std.json.encode(kept.moved)), pg.Param.text(std.json.encode(kept.erases))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The filings of one batch as typed inserts. Every row states the tenant it is filed under and the
+// pair the unique index guards is named as the conflict target, so a row already filed is skipped and
+// not counted. A note the body left out is stored NULL, and a null is not a bind this layer carries,
+// so the filings that state a note and the ones that do not are filed apart: the second statement
+// names no description column and the server leaves it null. Both run in the request transaction.
+priv fn filled(tenant: str, files: Vec<Filing>) -> Vec<bf_pg_tx.Bound> fails { admin.db.Error } {
+    let noted: Vec<Vec<bf_mutations.Value>> = []
+    let bare: Vec<Vec<bf_mutations.Value>> = []
+    for at in 0..files.len() {
+        let row: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(files[at].id.clone()),
+            .Text(files[at].entity.clone()), .Text(files[at].property.clone()),
+            .Text(files[at].label.clone())]
+        if files[at].description.is_none() { bare.push(row) }
+        else {
+            row.push(.Text(files[at].description.clone() ?? ""))
+            noted.push(row)
+        }
+    }
+    let out: Vec<bf_pg_tx.Bound> = []
+    if !noted.is_empty() {
+        out.push(bf_pg_tx.insert(bf_mutations.Insert {
+            table:registry(),
+            cols:["tenant","id","entity","property","label","description"],
+            rows:move noted,
+            conflict:.Some(.DoNothing(.Columns(["tenant","entity","property"])))
+        }) ?? fail .Unavailable)
+    }
+    if !bare.is_empty() {
+        out.push(bf_pg_tx.insert(bf_mutations.Insert {
+            table:registry(),
+            cols:["tenant","id","entity","property","label"],
+            rows:move bare,
+            conflict:.Some(.DoNothing(.Columns(["tenant","entity","property"])))
+        }) ?? fail .Unavailable)
+    }
+    out
+}
+
+priv fn inserted(mut db: pg.Conn, tenant: str, files: Vec<Filing>) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let moved: i64 = 0
+    for statement in filled(tenant, files)? {
+        moved += admin.db.exec(mut db, statement)?
+    }
+    moved
+}
+
+// One patch per statement, each naming the row it rewrites: the label is only set when the body
+// carried one and the note is cleared only when it said so, exactly as the single
+// update-from-a-json-array did, and the counts add up to the same number of rows moved.
+priv fn corrected(mut db: pg.Conn, tenant: str, edits: Vec<Patch>) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let moved: i64 = 0
+    for at in 0..edits.len() {
+        let change = critical.tenant_update(tenant.clone(), bf_mutations.Update {
+            table:registry(),
+            sets:amended(edits[at].label.clone(), edits[at].description.clone(), edits[at].noted),
+            filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(edits[at].id.clone()))]
+        },1) ?? fail .Unavailable
+        moved += admin.db.exec(mut db, change.stmt)?
+    }
+    moved
+}
+
+// The handles one batch retires, as a typed delete over the ids it named. An `IN` list has to hold
+// at least one name, so a batch with nothing to retire does not ask for a statement at all.
+priv fn erased_ids(tenant: str, ids: Vec<str>) -> Option<bf_pg_tx.Bound> {
+    let members: Vec<bf_mutations.Value> = []
+    for at in 0..ids.len() { members.push(bf_mutations.Value.Text(ids[at].clone())) }
+    bf_pg_tx.delete(bf_mutations.Delete {
+        table:registry(),
+        filters:[
+            bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(tenant.clone())),
+            bf_mutations.Predicate.list(.In,"id",move members)
+        ]
+    })
+}
+
+priv fn erased(mut db: pg.Conn, tenant: str, ids: Vec<str>) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if ids.is_empty() { return 0 }
+    let statement = erased_ids(tenant, ids) ?? fail admin.db.Error.Unavailable
+    admin.db.exec(mut db, statement)?
+}
+
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { name: "property_labels", schema: .Some("market"), columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "entity", kind: .Text },
+        bf_mutations.Column { name: "property", kind: .Text },
+        bf_mutations.Column { name: "label", kind: .Text },
+        bf_mutations.Column { name: "description", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true }
+    ] }
+}
+
+// The columns one patch moves: a label is set only when the body carried one, a note is cleared only
+// when the body stated it as null, and the moment it moved is stamped every time.
+priv fn amended(label: Option<str>, note: Option<str>, stated: bool) -> Vec<bf_mutations.Assignment> {
+    let sets: Vec<bf_mutations.Assignment> = []
+    if !label.is_none() {
+        sets.push(bf_mutations.Assignment.set("label", .Text(label.clone() ?? "")))
+    }
+    if stated {
+        if note.is_none() {
+            sets.push(bf_mutations.Assignment.raw("description", "NULL"))
+        } else {
+            sets.push(bf_mutations.Assignment.set("description", .Text(note.clone() ?? "")))
+        }
+    }
+    sets.push(bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP"))
+    sets
+}
+
+priv fn writes(kept: Patch) -> Vec<bf_mutations.Assignment> {
+    amended(kept.label.clone(), kept.description.clone(), kept.noted)
+}
+
+priv fn filing(doc: std.json.Value, id: str) -> Option<Filing> {
+    if !doc.is_object() { return .None }
+    let named = doc.get_view("entity") ?? return .None
+    let dotted = doc.get_view("property") ?? return .None
+    let worded = doc.get_view("label") ?? return .None
+    let stated = doc.get_view("description").is_some()
+    let seen: u64 = 3
+    if stated { seen += 1 }
+    if seen != doc.len() { return .None }
+    let entity = named.as_str() ?? return .None
+    let property = dotted.as_str() ?? return .None
+    let label = worded.as_str() ?? return .None
+    if !spelled(entity, false) || !spelled(property, true) { return .None }
+    if !labeled(label) { return .None }
+    let note: Option<str> = .None
+    if stated {
+        let given = doc.get("description") ?? return .None
+        if !given.is_null() {
+            let text = given.as_str() ?? return .None
+            if !noted(text) { return .None }
+            note = .Some(text.clone())
+        }
+    }
+    .Some(Filing { id: id.clone(), entity: entity.clone(), property: property.clone(), label: label.clone(),
+        description: note })
+}
+
+priv fn patch(doc: std.json.Value, keyed: bool) -> Option<Patch> {
+    if !doc.is_object() { return .None }
+    let carried = doc.get_view("id").is_some()
+    let named = doc.get_view("label").is_some()
+    let stated = doc.get_view("description").is_some()
+    let seen: u64 = 0
+    if carried { seen += 1 }
+    if named { seen += 1 }
+    if stated { seen += 1 }
+    if seen != doc.len() { return .None }
+    if !named && !stated { return .None }
+    if keyed && carried { return .None }
+    if !keyed && !carried { return .None }
+    let id: str = ""
+    if !keyed {
+        let handle = bloodline.json_member_text(doc, "id") ?? return .None
+        if !critical.minted(handle, PREFIX) { return .None }
+        id = handle.clone()
+    }
+    let label: Option<str> = .None
+    if named {
+        let text = bloodline.json_member_text(doc, "label") ?? return .None
+        if !labeled(text) { return .None }
+        label = .Some(text.clone())
+    }
+    let note: Option<str> = .None
+    if stated {
+        let given = doc.get("description") ?? return .None
+        if !given.is_null() {
+            let text = given.as_str() ?? return .None
+            if !noted(text) { return .None }
+            note = .Some(text.clone())
+        }
+    }
+    .Some(Patch { id, label, description: note, noted: stated })
+}
+
+priv fn decoding(body: [u8]) -> Option<Batch> needs { std.sys.Random } {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() < 1 || doc.len() > 3 { return .None }
+    let files: Vec<Filing> = []
+    let patches: Vec<Patch> = []
+    let erases: Vec<str> = []
+    let made: Vec<str> = []
+    let moved: Vec<str> = []
+    let pairs: Vec<str> = []
+    let handles: Vec<str> = []
+    let seen: u64 = 0
+    if doc.get_view("create").is_some() {
+        seen += 1
+        let listed = doc.get("create") ?? return .None
+        if !listed.is_array() || listed.len() < 1 || listed.len() > BATCH_LIMIT { return .None }
+        for at in 0..listed.len() {
+            let key = issue() ?? return .None
+            let kept = filing(listed.at(at) ?? return .None, key.clone()) ?? return .None
+            let pair = "${kept.entity}-${kept.property}"
+            if pairs.contains(pair) { return .None }
+            pairs.push(pair)
+            files.push(kept)
+            made.push(key)
+        }
+    }
+    if doc.get_view("update").is_some() {
+        seen += 1
+        let listed = doc.get("update") ?? return .None
+        if !listed.is_array() || listed.len() < 1 || listed.len() > BATCH_LIMIT { return .None }
+        for at in 0..listed.len() {
+            let kept = patch(listed.at(at) ?? return .None, false) ?? return .None
+            let key = kept.id.clone()
+            if handles.contains(key) { return .None }
+            handles.push(key.clone())
+            patches.push(kept)
+            moved.push(key)
+        }
+    }
+    if doc.get_view("delete").is_some() {
+        seen += 1
+        let listed = doc.get("delete") ?? return .None
+        if !listed.is_array() || listed.len() < 1 || listed.len() > BATCH_LIMIT { return .None }
+        for at in 0..listed.len() {
+            let key = (listed.at(at) ?? return .None).as_str() ?? return .None
+            if !critical.minted(key, PREFIX) { return .None }
+            if handles.contains(key) { return .None }
+            handles.push(key.clone())
+            erases.push(key)
+        }
+    }
+    if seen != doc.len() { return .None }
+    .Some(Batch { files, patches, erases, made, moved })
+}
+
+priv fn window(raw: str) -> Option<Page> {
+    if raw.is_empty() {
+        return .Some(Page { entity: "", property: "", term: "", pattern: "", limit: WINDOW, offset: 0 })
+    }
+    let schema = bloodline.QuerySchema {
+        allowed: ["entity", "property", "q", "limit", "offset"],
+        repeated: [],
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    let entity: str = ""
+    let property: str = ""
+    let term: str = ""
+    let pattern: str = ""
+    let page = bloodline.PageRules { default_limit: WINDOW, min_limit: 1,
+        max_limit: WINDOW, max_offset: OFFSET_MAX }.window(pairs) ?? return .None
+    let limit = page.limit
+    let offset = page.offset
+    for pair in pairs {
+        let name = pair.0
+        let value = pair.1
+        if value.is_empty() { return .None }
+        if name == "entity" {
+            if !spelled(value, false) { return .None }
+            entity = value.clone()
+        } else if name == "property" {
+            if !spelled(value, true) { return .None }
+            property = value.clone()
+        } else if name == "q" {
+            if value.len() > TERM_LIMIT || value.trim() != value || !clean(value) { return .None }
+            term = value.clone()
+        } else if name != "limit" && name != "offset" {
+            return .None
+        }
+    }
+    if !term.is_empty() { pattern = critical.literal_pattern(term) ?? return .None }
+    .Some(Page { entity, property, term, pattern, limit, offset })
+}
+
+priv fn issue() -> Option<str> needs { std.sys.Random } {
+    critical.prefixed_id(PREFIX)
+}
+
+priv fn spelled(name: str, dotted: bool) -> bool {
+    if name.is_empty() || name.len() > NAME_LIMIT { return false }
+    if !bloodline.lower_ascii(name.byte(0)) { return false }
+    let prior = true
+    for at in 1..name.len() {
+        let b = name.byte(at)
+        let body = bloodline.lower_ascii(b) || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if b == '.' {
+            if !dotted || !prior { return false }
+            prior = false
+        } else if !body {
+            return false
+        } else {
+            prior = true
+        }
+    }
+    prior
+}
+
+priv fn labeled(text: str) -> bool { !text.trim().is_empty() && text.len() <= LABEL_LIMIT && clean(text) }
+
+priv fn noted(text: str) -> bool { text.len() <= TEXT_LIMIT && clean(text) }
+
+priv fn clean(text: str) -> bool {
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if b < ' ' || b == 127 { return false }
+    }
+    true
+}
+
+priv fn fill(width: u64) -> str { std.text.repeat("a", width) }
+
+priv const HELD: str = "plabel_0123456789abcdef0123456789abcdef"
+priv const OTHER: str = "plabel_0123456789abcdef0123456789abcdee"
+
+priv fn sent(entity: str, property: str, label: str) -> str {
+    ("{\"entity\":\"$entity\",\"property\":\"$property\",\"label\":\"$label\"}")
+}
+
+priv fn held(entity: str, property: str, label: str, note: str) -> str {
+    ("{\"entity\":\"$entity\",\"property\":\"$property\",\"label\":\"$label\",\"description\":\"$note\"}")
+}
+
+priv fn nul(entity: str, property: str, label: str) -> str {
+    ("{\"entity\":\"$entity\",\"property\":\"$property\",\"label\":\"$label\",\"description\":null}")
+}
+
+priv fn relabeled(id: str, label: str) -> str { ("{\"id\":\"$id\",\"label\":\"$label\"}") }
+
+priv fn nulled(id: str, note: str) -> str { ("{\"id\":\"$id\",\"description\":$note}") }
+
+priv fn extra(id: str, note: str) -> str {
+    ("{\"id\":\"$id\",\"description\":$note,\"entity\":\"product\"}")
+}
+
+priv fn filings(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count {
+        parts.push(sent("product", "p$at", "L$at"))
+    }
+    ("[${std.text.join(parts, ",")}]")
+}
+
+priv fn copies(count: u64, entry: str) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count {
+        parts.push(entry.clone())
+    }
+    ("[${std.text.join(parts, ",")}]")
+}
+
+priv fn read(body: str) -> Option<Batch> needs { std.sys.Random } { decoding(body) }
+
+priv fn page(raw: str) -> Option<Page> { window(raw) }
+
+priv fn read_filing(body: str) -> Option<Filing> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    filing(doc, HELD)
+}
+
+priv fn read_patch(body: str, keyed: bool) -> Option<Patch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    patch(doc, keyed)
+}
+
+test "filing reads the pair, the wording and the handle it is filed under" {
+    let alone = read_filing(sent("product", "title", "Tea")).get()?
+    assert alone.id == HELD
+    assert alone.entity == "product" && alone.property == "title" && alone.label == "Tea"
+    assert alone.description.is_none()
+    assert read_filing(nul("product", "title", "Tea")).get()?.description.is_none()
+    let said = read_filing(held("product", "title", "Tea", "on the menu")).get()?
+    assert said.description == .Some("on the menu")
+    assert read_filing(held("product", "title", "Tea", "")).get()?.description == .Some("")
+    assert read_filing(sent("product", "variants.title", "Tea")).is_some()
+    assert read_filing(sent("product_variant", "sku", "SKU")).is_some()
+}
+
+test "filing refuses anything but the members a row holds" {
+    for body in ["", " ", "{}", "[]", "null", "\"Tea\"", "{\"entity\":\"product\"}",
+        sent("product", "title", ""), sent("product", "title", " "), sent("", "title", "Tea"),
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":\"Tea\",\"id\":\"$HELD\"}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":\"Tea\",\"note\":\"x\"}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":\"Tea\",\"label\":\"Mug\"}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":null}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":2}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":\"Tea\",\"description\":2}",
+        "{\"entity\":\"product\",\"property\":\"title\",\"label\":\"Tea\",\"description\":[]}"] {
+        assert read_filing(body).is_none()
+    }
+}
+
+test "spelled keeps a pair something a read can name back" {
+    assert spelled("product", false)
+    assert spelled("product_variant_2", true)
+    assert spelled("order.line.total", true)
+    for name in ["", " ", "Product", "9product", "_product", "-product", "pro duct", "pro/duct", "pro%uct",
+        "product\\u0001", "日本", "a.", ".a", "a..b", "${fill(NAME_LIMIT)}x"] {
+        assert spelled(name, false) == false
+        assert spelled(name, true) == false
+    }
+    assert spelled("p", true)
+    assert spelled(fill(NAME_LIMIT), true)
+    assert spelled("a.b", false) == false
+}
+
+test "a label says something and a note may say nothing" {
+    assert labeled("Tea") && labeled(" 100% ")
+    assert labeled("") == false && labeled(" ") == false
+    assert clean("Tea") && clean("100%") && clean("\t") == false && clean("\n") == false
+    assert labeled(fill(LABEL_LIMIT))
+    assert labeled("${fill(LABEL_LIMIT)}x") == false
+    assert noted("") && noted(fill(TEXT_LIMIT))
+    assert noted("${fill(TEXT_LIMIT)}x") == false
+    for text in ["a\\u0000b", "a\\u0001b", "a\\tb", "a\\nb", "a\\u007fb", "\\u0000"] {
+        assert read_filing(held("product", "title", text, "note")).is_none()
+        assert read_filing(held("product", "title", "Tea", text)).is_none()
+        assert read_filing(sent("product", "title", text)).is_none()
+    }
+}
+
+test "patch keeps a stated note apart from an absent one" {
+    let alone = read_patch(r#"{"label":"Mug"}"#, true).get()?
+    assert alone.id == "" && alone.label == .Some("Mug")
+    assert alone.noted == false && alone.description.is_none()
+    let cleared = read_patch(nulled(HELD, "null"), false).get()?
+    assert cleared.noted && cleared.description.is_none() && cleared.id == HELD
+    let blank = read_patch(nulled(HELD, "\"\""), false).get()?
+    assert blank.noted && blank.description == .Some("")
+    let said = read_patch(nulled(HELD, "\"renamed\""), false).get()?
+    assert said.noted && said.description == .Some("renamed")
+    for body in ["{}", "[]", "null", relabeled("", "Mug"), nulled(HELD, "2"), nulled("plabel_1", "\"x\""),
+        extra(HELD, "\"x\""), "{\"label\":\"Mug\",\"label\":\"Tea\"}",
+        "{\"description\":null,\"description\":\"x\"}", "{\"label\":null}", relabeled(HELD, " ")] {
+        assert read_patch(body, false).is_none()
+    }
+    assert read_patch(r#"{"label":"Mug"}"#, true).is_some()
+    assert read_patch("{\"id\":\"$HELD\"}", false).is_none()
+    assert read_patch("{\"label\":\"Mug\"}", false).is_none()
+}
+
+test "writes holds the members a body carried and the moment it carried them" {
+    let alone = read_patch(r#"{"label":"Mug"}"#, true).get()?
+    assert writes(alone).len() == 2
+    let cleared = read_patch(nulled(HELD, "null"), false).get()?
+    assert writes(cleared).len() == 2
+    let both = read_patch("{\"id\":\"$HELD\",\"label\":\"Mug\",\"description\":\"renamed\"}",
+        false).get()?
+    assert writes(both).len() == 3
+    let kept = read_patch(r#"{"label":"Tea"}"#, true).get()?
+    assert writes(kept).len() == 2
+}
+
+test "amended holds the same fields whether a row or a patch carried them" {
+    assert amended(.None, .None, false).len() == 1
+    assert amended(.Some("Mug"), .None, false).len() == 2
+    assert amended(.None, .None, true).len() == 2
+    assert amended(.None, .Some(""), true).len() == 2
+    assert amended(.Some("Mug"), .Some("note"), true).len() == 3
+}
+
+test "a filing with a note and one without are filed as two statements, each bound" {
+    provide { std.sys.Host } {
+    let body = "{\"create\":[${held("product","title","Tea","on the menu")},${sent("product","name","Tea")}]}"
+    let kept = read(body).get()?
+    let filed = filled("shop-a", kept.files)?
+    assert filed.len() == 2
+    assert filed[0].params.len() == 6 && filed[1].params.len() == 5
+    assert filed[0].sql.contains("ON CONFLICT") && filed[0].sql.contains("DO NOTHING")
+    assert filed[0].sql.contains(r#""description""#) && !filed[1].sql.contains("description")
+    for statement in filed {
+        assert !statement.sql.contains("shop-a") && !statement.sql.contains("plabel_")
+    }
+    }
+}
+
+test "the retired handles bind the tenant and every name" {
+    let handles: Vec<str> = [HELD, OTHER]
+    let gone = erased_ids("shop-a", handles).get()?
+    assert gone.params.len() == 3
+    assert gone.sql.contains("DELETE FROM") && gone.sql.contains(r#""id" IN"#)
+    assert gone.sql.contains(r#""tenant" ="#) && !gone.sql.contains("shop-a")
+    assert !gone.sql.contains("plabel_")
+}
+
+test "a handle reads as minted only under this module's prefix" {
+    assert critical.minted(HELD, PREFIX) && critical.minted(OTHER, PREFIX)
+    for id in ["", "${HELD}x", "plabel_0123456789ABCDEF0123456789abcdef", "plabel_", "label_1",
+        "plabel_0123456789abcdef0123456789abcde", "plabel_g123456789abcdef0123456789abcdef",
+        "plabel_0123456789abcdef0123456789abcdef0", "PLABEL_0123456789abcdef0123456789abcdef",
+        "fulfil_0123456789abcdef0123456789abcdef"] {
+        assert !critical.minted(id, PREFIX)
+    }
+}
+
+test "decoding counts the rows of each section" {
+    provide { std.sys.Host } {
+    let edits = "[${relabeled(HELD, "Mug")},${relabeled(OTHER, "Tea")}]"
+    let body = "{\"create\":${filings(3)},\"update\":$edits,\"delete\":[\"plabel_11111111111111111111111111111111\"]}"
+    let kept = read(body).get()?
+    assert kept.files.len() == 3 && kept.made.len() == 3
+    assert kept.patches.len() == 2 && kept.moved.len() == 2
+    assert kept.erases.len() == 1
+    assert kept.files[0].id == kept.made[0] && kept.files[0].label == "L0"
+    assert kept.made[0] != kept.made[1] && kept.made[1] != kept.made[2]
+    assert read("{\"create\":${filings(1)}}").get()?.files.len() == 1
+    assert read("{\"delete\":[\"$HELD\",\"$OTHER\"]}").get()?.erases.len() == 2
+    }
+}
+
+test "decoding refuses a batch it could not answer with one row each" {
+    provide { std.sys.Host } {
+    let one = sent("product", "title", "Tea")
+    let other = sent("product", "name", "Tea")
+    let object = "{\"create\":$one}"
+    let named = "{\"create\":[$one],\"update\":[$one],\"delete\":[\"$HELD\"],\"made\":[]}"
+    for body in ["{}", "[]", "null", "\"Tea\"", "{\"create\":[]}", "{\"update\":[]}", "{\"delete\":[]}",
+        "{\"retire\":[\"$HELD\"]}", "{\"delete\":\"$HELD\"}", object, named,
+        "{\"create\":[$one],\"create\":[$other]}"] {
+        assert read(body).is_none()
+    }
+    let twice = copies(2, one)
+    assert read("{\"create\":$twice}").is_none()
+    let apart = "[${sent("product", "title", "A")},${sent("product", "title", "B")}]"
+    assert read("{\"create\":$apart}").is_none()
+    let held = copies(2, relabeled(HELD, "Mug"))
+    assert read("{\"update\":$held}").is_none()
+    let mixed = "{\"update\":[${nulled(HELD, "\"x\"")}],\"delete\":[\"$HELD\"]}"
+    assert read(mixed).is_none()
+    let whole = "{\"create\":${filings(BATCH_LIMIT)}}"
+    assert read(whole).get()?.files.len() == BATCH_LIMIT
+    let past = "{\"create\":${filings(BATCH_LIMIT + 1)}}"
+    assert read(past).is_none()
+    assert read("{\"delete\":[\"plabel_1\"]}").is_none()
+    }
+}
+
+test "window reads the filters, the term and the window" {
+    let open = page("").get()?
+    assert open.limit == WINDOW && open.offset == 0 && open.entity == "" && open.pattern == ""
+    let named = page("entity=product&property=variants.title&q=Tea%25&limit=5&offset=10").get()?
+    assert named.entity == "product" && named.property == "variants.title"
+    assert named.term == "Tea%" && named.pattern == "%Tea!%%"
+    assert named.limit == 5 && named.offset == 10
+    assert page("q=a_b").get()?.pattern == "%a!_b%"
+    assert page("q=a!b").get()?.pattern == "%a!!b%"
+    assert page("q=100%25").get()?.pattern == "%100!%%"
+    assert page("q=%25_%21").get()?.pattern == "%!%!_!!%"
+    assert page("q=hot+tea").get()?.term == "hot tea"
+    assert page("q=${fill(TERM_LIMIT)}").is_some()
+    assert page("limit=${WINDOW}").get()?.limit == WINDOW
+    assert page("offset=${OFFSET_MAX}").get()?.offset == OFFSET_MAX
+    let fit = "q=${fill(TERM_LIMIT)}"
+    let wide = fill(QUERY_LIMIT + 1)
+    for raw in ["entity=Product", "entity=product&entity=product", "property=a.b&property=a.b",
+        "q=tea&q=mint", "q=tea&order=id", "q=tea&fields=id", "q=tea&x=1", "q=tea&limit=5&limit=6",
+        "limit=0", "limit=${WINDOW + 1}", "limit=+5", "limit=5.0", "offset=-1", "offset=${OFFSET_MAX + 1}",
+        "q=", "entity=", "q=%20", "q=%20tea", "q=tea%20", "q=tea%00", "q=tea%09", "q=tea%7f",
+        "q=${fill(TERM_LIMIT)}x", "limit=${fill(8)}", "unknown=1", wide] {
+        assert page(raw).is_none()
+    }
+    assert page(fit).get()?.term.len() == TERM_LIMIT
+}
+
+test "the label page numbers the pair it ordered by and binds every filter" {
+    let asked = Page { entity: "product", property: "variants.title", term: "Tea%",
+        pattern: "%Tea!%%", limit: 5, offset: 10 }
+    let stmt = label_page("shop-a", asked).get()?
+    assert stmt.params.len() == 7
+    assert stmt.sql.contains("row_number() OVER (ORDER BY pl.created_at, pl.id) AS position")
+    assert stmt.sql.contains(r#"ORDER BY "position" LIMIT $6::bigint OFFSET $7::bigint"#)
+    assert stmt.sql.contains("'property_labels', COALESCE")
+    assert stmt.sql.contains("ILIKE $5 ESCAPE '!'")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("product")
+    assert !stmt.sql.contains("variants") && !stmt.sql.contains("Tea")
+    assert stmt.sql.contains("'count', (SELECT count(*) FROM filtered WHERE tenant = $1)")
+    assert !stmt.sql.contains("count(*) OVER") && stmt.sql.contains("pl.tenant = $1")
+}

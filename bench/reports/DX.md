@@ -32,7 +32,7 @@ The cohort includes middleware, schema-oriented and full-stack frameworks across
 
 8,494,948 measured requests.
 
-The [full feature](../../sample/dx.blood) put the guard in its registration and inherited both response headers. The ten peer fixtures each set the two headers explicitly. They also colocate the role check with the handler to keep this small task simple. The counts describe these implementations. They do not establish which libraries offer equivalent plugins or how much code applications with many routes would need. The timed Bloodline file was 838 bytes before adding Copy to a one-field model for lint.
+The [full feature](../../examples/sample/benchmarks/dx.blood) put the guard in its registration and inherited both response headers. The ten peer fixtures each set the two headers explicitly. They also colocate the role check with the handler to keep this small task simple. The counts describe these implementations. They do not establish which libraries offer equivalent plugins or how much code applications with many routes would need. The timed Bloodline file was 838 bytes before adding Copy to a one-field model for lint.
 
 ## Shorter guarded GET
 
@@ -42,7 +42,7 @@ The [full feature](../../sample/dx.blood) put the guard in its registration and 
 
 2,059,667 measured requests.
 
-The [shortcut](../../sample/quick.blood) removes the separate site factory. A guard is a required argument. The handler receives no identity data. For a verified principal, keep the typed feature approach in [orders](../../sample/orders.blood). The standalone shortcut run had a wide range. Its result cannot demonstrate a performance advantage over the full feature.
+The [shortcut](../../examples/sample/benchmarks/quick.blood) removes the separate site factory. A guard is a required argument. The handler receives no identity data. For a verified principal, keep the typed feature approach in [orders](../../examples/sample/features/orders.blood). The standalone shortcut run had a wide range. Its result cannot demonstrate a performance advantage over the full feature.
 
 ## Microbenchmark and observability
 

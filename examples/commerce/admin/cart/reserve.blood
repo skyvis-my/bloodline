@@ -1,0 +1,437 @@
+namespace admin.reserve
+
+pub fn stock(mut db: pg.Conn, tenant: str, id: str, restore: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let key = pg.Param.text(id)
+    if restore {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"lines",materialized:true,
+                    body:bf_pg_tx.Body {
+                        operation:.Select("""
+                            coalesce(item->>'product_id',item->>'id') AS product,
+                            sum(CASE WHEN EXISTS (
+                                SELECT FROM market.checkout_holds h WHERE h.tenant=$1 AND h.cart_id=$2
+                                    AND h.line_id=item->>'id'
+                            ) THEN 0 ELSE (item->>'quantity')::bigint END)::bigint AS qty
+                        """),
+                        clauses:[
+                            .From("market.orders o CROSS JOIN LATERAL jsonb_array_elements(o.items) item"),
+                            .Filter("o.tenant=$1 AND o.id=$2"),
+                            .Group("1")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"locked",materialized:true,
+                    body:bf_pg_tx.Body {
+                        operation:.Select("p.id,l.qty"),
+                        clauses:[
+                            .From("market.products p JOIN lines l ON p.id=l.product"),
+                            .Filter("p.tenant=$1"),
+                            .Order("p.id"),
+                            .Lock("UPDATE OF p")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"restored",
+                    body:bf_pg_tx.Body {
+                        operation:.Update("market.products p"),
+                        clauses:[
+                            .Set("stock=p.stock+CASE WHEN p.manage_inventory THEN l.qty ELSE 0 END"),
+                            .From("locked l"),
+                            .Filter("p.tenant=$1 AND p.id=l.id"),
+                            .Returning("p.id")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    CASE WHEN (SELECT count(*) FROM lines)=(SELECT count(*) FROM restored)
+                    AND EXISTS(SELECT FROM restored) THEN 'ok' ELSE 'missing' END
+                """)
+            }
+        }, [move key]) ?? fail admin.db.Error.Unavailable
+        if admin.db.query_row(mut db, statement)? != "ok" { fail .Conflict }
+        return
+    }
+    if !critical.identity_shape_ok(tenant,96) { fail admin.db.Error.Unavailable }
+    let stockable = bf_select.column<str>("p.id")
+    let wanted = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+        .from_aliased("market.lines","l")
+        .r#where(critical.tenant_filter(tenant.clone(),[
+            bf_select.compare(bf_select.column<str>("l.cart_id"),.Eq,.Text(id.clone())),
+            bf_select.equal(bf_select.column<str>("l.product_id"),stockable)]) ?? fail admin.db.Error.Unavailable)
+    let unmet = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+        .from_aliased("market.lines","x")
+        .r#where(critical.tenant_filter(tenant.clone(),[
+            bf_select.compare(bf_select.column<str>("x.cart_id"),.Eq,.Text(id.clone())),
+            bf_select.Fragment.sql("NOT market.cart_eligible(x.tenant,x.cart_id,x.product_id)")]) ?? fail admin.db.Error.Unavailable)
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(stockable))
+        .from_aliased("market.products","p")
+        .r#where(critical.tenant_filter(tenant.clone(),[
+            bf_select.Fragment.exists(wanted.into_query()),
+            bf_select.Fragment.not_exists(unmet.into_query())]) ?? fail admin.db.Error.Unavailable)
+        .order(bf_select.Order.asc(stockable))) ?? fail admin.db.Error.Unavailable
+    let locked = admin.db.locked(mut db, statement, .UpdateAliasP)?
+    let lines: u64 = locked.rows.len()
+    if lines == 0 { fail .Conflict }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Call { schema:"market", name:"allocate_components",
+                arguments:["$1", "$2"], as_text:true }
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    if admin.db.query_row(mut db, statement)? != "true" { fail .Conflict }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.products p"),
+            clauses:[
+                .Set("stock = p.stock - CASE WHEN p.manage_inventory THEN l.quantity ELSE 0 END"),
+                .From("""
+                    (SELECT product_id,sum(CASE WHEN EXISTS (
+                        SELECT FROM market.checkout_holds h WHERE h.tenant=$1 AND h.cart_id=$2 AND h.line_id=x.id
+                    ) THEN 0 ELSE quantity END) quantity FROM market.lines x
+                    WHERE tenant=$1 AND cart_id=$2 GROUP BY product_id) l
+                """),
+                .Filter("""
+                    p.tenant=$1 AND p.id=l.product_id
+                    AND (NOT p.manage_inventory OR p.stock >= l.quantity)
+                """)
+            ]
+        }
+    }, [move key]) ?? fail admin.db.Error.Unavailable
+    let moved = admin.db.exec(mut db, statement)?
+    if moved != lines.to_i64() { fail .Conflict }
+}
+
+pub fn shippable(mut db: pg.Conn, tenant: str, order: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"levels",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("s.available"),
+                    clauses:[
+                        .From("""
+                            market.checkout_holds h
+                            JOIN market.stock_levels s ON s.tenant=h.tenant AND s.product=h.product_id AND s.location=h.location_id
+                        """),
+                        .Filter("h.tenant=$1 AND h.cart_id=$2"),
+                        .Order("s.product,s.location"),
+                        .Lock("UPDATE OF s")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("1"),
+            clauses:[
+                .From("levels"),
+                .Filter("available<0"),
+                .Limit("1")
+            ]
+        }
+    }, [pg.Param.text(order)]) ?? fail admin.db.Error.Unavailable
+    let shortage = admin.db.query(mut db, statement)?
+    if !shortage.rows.is_empty() { fail .Conflict }
+}
+
+priv const ID_LIMIT: u64 = 64
+
+priv const NOTE_LIMIT: u64 = 512
+
+priv const QUANTITY_LIMIT: u64 = admin.inventory.MAX_QUANTITY
+
+/// One operator hold at one shelf. `record`, `line` and `note` stay empty when the filing
+/// leaves them out, so the server mints the id and no line or note is recorded.
+pub struct Shelving {
+    record: str,
+    item: str,
+    location: str,
+    line: str,
+    note: str,
+    quantity: str,
+}
+
+/// A revision leaves a member out to keep what is stored. At least one member is required.
+pub struct Revision {
+    quantity: str,
+    note: str,
+}
+
+/// Which recorder holds the reservation. `Checkout` rows belong to a cart: the allocation
+/// functions in this namespace and the order trigger move their levels, so the reservation
+/// surface reads them but never rewrites them.
+@derive(Copy, Eq, Show)
+pub enum Record { Shelf, Counter, Checkout, Absent }
+
+/// The amount a filing asks to hold, as the shelf ledger stores it: plain decimal text, at most
+/// nine fraction digits, and never zero. A body may send it as a number or as quoted text.
+priv fn counted(found: std.json.Value) -> Option<str> {
+    if found.is_str() {
+        return critical.decimal_count(found.as_str() ?? return .None, QUANTITY_LIMIT, 9, false)
+    }
+    critical.decimal_count(found.encode(), QUANTITY_LIMIT, 9, false)
+}
+
+/// A handle the filing has to write: an unwritten member, a null and text outside the alphabet all
+/// refuse the body, since nothing else names where the units move.
+priv fn segment(doc: std.json.Value, member: str) -> Option<str> {
+    let kept = bloodline.json_identifier(doc, member, ID_LIMIT) ?? return .None
+    .Some(kept.clone())
+}
+
+/// A handle the filing may leave out. An unwritten member keeps what the shelf holds and reads back
+/// as the empty text the writer looks for, while a null or one outside the alphabet refuses the body.
+priv fn optional_segment(doc: std.json.Value, member: str) -> Option<str> {
+    let .Some(written) = bloodline.optional_identifier(doc, member, ID_LIMIT) else { return .None }
+    let kept = written ?? ""
+    .Some(kept.clone())
+}
+
+/// A written note has to fill the column, so an empty one and a null refuse the body. An unwritten
+/// member keeps what is stored, and the bound counts bytes the way the column does.
+priv fn noted(doc: std.json.Value) -> Option<str> {
+    let .Some(written) = bloodline.optional_text(doc, "description", NOTE_LIMIT) else { return .None }
+    let kept = written ?? return .Some((""))
+    if kept.is_empty() { return .None }
+    .Some(kept.clone())
+}
+
+/// The amount the revision writes, sent as a number or as quoted text. An unwritten member reads
+/// back as empty text so the level stays put, while a null or a count the ledger cannot carry
+/// refuses the body.
+priv fn recounted(doc: std.json.Value) -> Option<str> {
+    match bloodline.json_member(doc, "quantity") {
+        .Absent => .Some(("")),
+        .Null => .None,
+        .Value(given) => {
+            let .Some(kept) = counted(given) else { return .None }
+            .Some(kept.clone())
+        },
+    }
+}
+
+/// A filing that names a shelf. The counter filing is rejected here, so the two shapes stay
+/// distinguishable at the boundary and one request can never move units through both.
+pub fn shelved(body: [u8]) -> Option<Shelving> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let asked = ["id", "line_item_id", "inventory_item_id", "location_id", "description", "quantity"]
+    if !bloodline.json_keys_only(doc, asked) { return .None }
+    let item = segment(doc, "inventory_item_id") ?? return .None
+    let location = segment(doc, "location_id") ?? return .None
+    let line = optional_segment(doc, "line_item_id") ?? return .None
+    let record = optional_segment(doc, "id") ?? return .None
+    let note = noted(doc) ?? return .None
+    let quantity = counted(doc.get("quantity") ?? return .None) ?? return .None
+    .Some(Shelving { record, item, location, line, note, quantity })
+}
+
+pub fn revised(body: [u8]) -> Option<Revision> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() == 0 { return .None }
+    if !bloodline.json_keys_only(doc, ["quantity", "description"]) { return .None }
+    let quantity = recounted(doc) ?? return .None
+    let note = noted(doc) ?? return .None
+    if quantity.is_empty() && note.is_empty() { return .None }
+    .Some(Revision { quantity, note })
+}
+
+priv fn held(view: str, tenant: str, id: str) -> bf_select.Fragment fails { admin.db.Error } {
+    let scope = critical.tenant_filter(tenant.clone(),[
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))]) ?? fail admin.db.Error.Unavailable
+    let scoped = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+        .from_table(view).r#where(scope)
+    bf_select.Fragment.exists(scoped.into_query())
+}
+
+/// Where a reservation id lives. One read settles the recorder so a write never has to guess
+/// which ledger to roll back.
+pub fn locate(mut db: pg.Conn, tenant: str, id: str) -> Record
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant,96) { fail admin.db.Error.Unavailable }
+    let probe = bf_select.Fragment.sql("CASE WHEN ").append(held("market.location_holds",tenant,id)?)
+        .append(bf_select.Fragment.sql(" THEN 'shelf' WHEN ")).append(held("market.reservations",tenant,id)?)
+        .append(bf_select.Fragment.sql(" THEN 'counter' WHEN ")).append(held("market.checkout_holds",tenant,id)?)
+        .append(bf_select.Fragment.sql(" THEN 'checkout' ELSE 'absent' END"))
+    let found = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.expr<str>(probe))))
+        ?? fail admin.db.Error.Unavailable
+    let place = admin.db.query_row(mut db, found)?
+    if place == "shelf" { return Record.Shelf }
+    if place == "counter" { return Record.Counter }
+    if place == "checkout" { return Record.Checkout }
+    Record.Absent
+}
+
+/// Hold units at a shelf: take them from `available` and add them to `reserved` in the same
+/// statement that records the hold, so a filing that the shelf cannot cover leaves no row and
+/// a filing that the level cannot cover leaves the shelf untouched. Checkout allocates from
+/// `available`, so the held units are out of its reach as soon as this statement commits.
+pub fn hold(mut db: pg.Conn, tenant: str, filing: Shelving) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"asked",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        market.stock_count($4::jsonb) AS qty,
+                        EXISTS(SELECT 1 FROM market.stock_levels
+                            WHERE tenant = $1 AND product = $2 AND location = $3) AS shelf
+                    """)
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"taken",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.stock_levels s"),
+                    clauses:[
+                        .Set("available = s.available - a.qty, reserved = s.reserved + a.qty"),
+                        .From("asked a"),
+                        .Filter("""
+                            s.tenant = $1 AND s.product = $2 AND s.location = $3 AND a.qty IS NOT NULL
+                            AND a.qty <= s.available AND s.reserved + a.qty <= 1000000000
+                        """),
+                        .Returning("id")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"placed",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.location_holds (tenant, id, inventory_item_id, location_id, line_item_id, description, quantity)"),
+                    clauses:[
+                        .Source("""
+                            $1, COALESCE(NULLIF($7,''),'res_'||replace(gen_random_uuid()::text,'-','')),
+                            $2, $3, NULLIF($5,''), NULLIF($6,''), (SELECT qty FROM asked)
+                        """),
+                        .From("taken t"),
+                        .Conflict("DO NOTHING"),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN qty IS NULL THEN 'invalid' WHEN NOT shelf THEN 'missing'
+                WHEN EXISTS(SELECT FROM placed) THEN 'ok'
+                WHEN EXISTS(SELECT FROM taken) THEN 'conflict' ELSE 'short' END,
+                COALESCE((SELECT id FROM placed),'')
+            """),
+            clauses:[
+                .From("asked")
+            ]
+        }
+    }, [pg.Param.text(filing.item), pg.Param.text(filing.location), pg.Param.text(filing.quantity),
+        pg.Param.text(filing.line), pg.Param.text(filing.note), pg.Param.text(filing.record)])
+        ?? fail admin.db.Error.Unavailable
+    let filed = admin.db.query(mut db, statement)?
+    let status = admin.db.command(filed)?
+    if status == "short" { fail admin.db.Error.InsufficientStock }
+    if status != "ok" { fail admin.db.Error.Unavailable }
+    bf_pg_tx.cell(filed, 0, 1) ?? fail admin.db.Error.Unavailable
+}
+
+/// Move a hold to a new amount and return the difference to, or take it from, the same shelf.
+/// The hold row is locked first so the difference is computed against the amount this
+/// transaction is replacing rather than against a value another writer has already changed.
+pub fn revise(mut db: pg.Conn, tenant: str, id: str, change: Revision)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let standing = admin.db.lookup(mut db, "location_holds", "id", tenant, "id", id, .Update)?
+    let _ = admin.db.row(standing)?
+    if !change.quantity.is_empty() {
+        let moving = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Update("market.stock_levels s"),
+                clauses:[
+                    .Set("available = s.available - a.delta, reserved = s.reserved + a.delta"),
+                    .From("""
+                        (SELECT h.inventory_item_id AS item, h.location_id AS shelf,
+                                market.stock_count($3::jsonb) - h.quantity AS delta
+                         FROM market.location_holds h WHERE h.tenant = $1 AND h.id = $2) a
+                    """),
+                    .Filter("""
+                        s.tenant = $1 AND s.product = a.item AND s.location = a.shelf
+                        AND (a.delta = 0
+                            OR (a.delta > 0 AND a.delta <= s.available AND s.reserved + a.delta <= 1000000000)
+                            OR (a.delta < 0 AND s.reserved >= -a.delta AND s.available - a.delta <= 1000000000))
+                    """)
+                ]
+            }
+        }, [pg.Param.text(id), pg.Param.text(change.quantity)]) ?? fail admin.db.Error.Unavailable
+        if admin.db.exec(mut db, moving)? != 1 { fail .InsufficientStock }
+    }
+    let sets: Vec<bf_mutations.Assignment> = [bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP")]
+    if !change.quantity.is_empty() {
+        sets.push(bf_mutations.Assignment.set("quantity", .Text(change.quantity.clone())))
+    }
+    if !change.note.is_empty() {
+        sets.push(bf_mutations.Assignment.set("description", .Text(change.note.clone())))
+    }
+    let action = critical.tenant_update(tenant, bf_mutations.Update {
+        table: bf_mutations.Table { schema: .Some("market"), name: "location_holds" },
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))],
+        sets: sets
+    }, 1) ?? fail admin.db.Error.Unavailable
+    if admin.db.exec(mut db, action.stmt)? != 1 { fail .Conflict }
+}
+
+/// Release a hold and hand its units back to the shelf they came from. Both half-rows come
+/// from the deleted record, so the amount returned is the amount that was held even when a
+/// competing writer changed the level in the meantime.
+pub fn release(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"dropped", materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.location_holds"),
+                    clauses:[
+                        .Filter("tenant = $1 AND id = $2"),
+                        .Returning("id, inventory_item_id, location_id, line_item_id, description, quantity, created_at")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"given", materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.stock_levels s"),
+                    clauses:[
+                        .Set("available = s.available + d.quantity, reserved = s.reserved - d.quantity"),
+                        .From("dropped d"),
+                        .Filter("""
+                            s.tenant = $1 AND s.product = d.inventory_item_id AND s.location = d.location_id
+                            AND s.reserved >= d.quantity AND s.available + d.quantity <= 1000000000
+                        """),
+                        .Returning("s.id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'id', d.id, 'object', 'reservation', 'deleted', true,
+                'inventory_item_id', d.inventory_item_id, 'location_id', d.location_id,
+                'line_item_id', d.line_item_id, 'description', d.description,
+                'quantity', d.quantity, 'created_at', d.created_at,
+                'reservation', json_build_object(
+                'id', d.id, 'inventory_item_id', d.inventory_item_id, 'location_id', d.location_id,
+                'line_item_id', d.line_item_id, 'description', d.description,
+                'quantity', d.quantity, 'created_at', d.created_at, 'restored', true))
+            """),
+            clauses:[
+                .From("dropped d JOIN given g ON g.id = d.inventory_item_id")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}

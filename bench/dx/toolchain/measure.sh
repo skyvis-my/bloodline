@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run both backends with the same release compiler, serially on port 18487.
 set -eu
 tool=$(CDPATH='' cd -- "${1:?expected toolchain directory}" && pwd -P)
 mkdir "${2:?expected new output directory}"
@@ -16,7 +15,7 @@ for backend in llvm arm64; do
         blood run bench/dx/features/edits.blood -- "$out/$backend-$lane" "--$lane"
     done
 done
-sh tests/hot_reload.sh "$out/arm64-numeric"
+sh tests/reload/hot_reload.sh "$out/arm64-numeric"
 unset BLOOD_DEV_BACKEND BLOOD_DEV_STRICT
 BLOODLINE_LIVE_TIMING=1 blood run bench/dx/features/edits.blood -- "$out/resident" --resident
 grep -E '^(Resident worker|Published handler|Loaded handler)' "$out/resident/watcher.log" > "$out/resident/timing.txt"

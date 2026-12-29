@@ -1,6 +1,6 @@
 # Bloodline documentation
 
-Build an HTTP service in Blood, prove who can use it, and decide what happens when a request fails. These guides cover the experimental 0.3 development tree on Blood 0.0.25. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
+Build an HTTP service in Blood, prove who can use it, and decide what happens when a request fails. These guides cover the experimental 0.3 development tree on Blood 0.0.26. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
 
 ## Learn by building
 
@@ -13,12 +13,14 @@ Build an HTTP service in Blood, prove who can use it, and decide what happens wh
 
 | I need to… | Start here | Check the result |
 |---|---|---|
+| Set a port or validate environment variables | [Startup configuration](configuration.md) | [Try an invalid value](configuration.md#load-a-typed-struct) |
 | Add a route or a feature | [CLI workflow](https://skyvis-my.github.io/bloodline/workflow.html) | [Route inventory](contracts.md) |
 | Wire a verifier and backend | [Routes and services](https://skyvis-my.github.io/bloodline/routing.html) | [Request lifecycle](lifecycle.md) |
 | Apply checks to nested routes | [Middleware](https://skyvis-my.github.io/bloodline/middleware.html) | Test a protected child and a public sibling |
 | Accept a form or session cookie | [Uploads and sessions](https://skyvis-my.github.io/bloodline/files.html) | Check limits, origin, expiry and CSRF |
 | Dispatch named actions | [Business APIs](https://skyvis-my.github.io/bloodline/business.html) | Check replay after a revision change |
 | Add a persistent store | [Database profiles](https://skyvis-my.github.io/bloodline/profiles.html) | [Runbook](https://skyvis-my.github.io/bloodline/starter.html) |
+| Select optional modules | [Extension catalog](../../../extensions/CATALOG.md) | `bloodline-cli extensions list` and `bloodline-cli packs list` |
 | Cache project titles | [Cache](https://skyvis-my.github.io/bloodline/cache.html) | [Two-tenant exercise](tenancy.md) |
 | Operate a service | [Reference app](https://skyvis-my.github.io/bloodline/operations.html) and [Kubernetes](https://skyvis-my.github.io/bloodline/kubernetes.html) | [Release checklist](release.md) |
 | Diagnose an unexpected response | [Troubleshooting](diagnose.md) | [Security and telemetry](https://skyvis-my.github.io/bloodline/security.html) |

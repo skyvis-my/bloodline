@@ -1,0 +1,148 @@
+import {countries} from "./currency/country-source.mjs"
+import {currencies} from "./currency/currency-source.mjs"
+import { execFileSync } from "node:child_process"
+import { readFileSync, readdirSync, existsSync } from "node:fs"
+import assert from "node:assert/strict"
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8")
+const manifest = JSON.parse(read("sources.json"))
+const git = path => execFileSync("git", ["-C",process.argv[2],"show",manifest.commit+":"+path], {encoding:"utf8"})
+const sources = new Map()
+const used = new Set()
+function verify(file, cases) {
+  const original = cases.map(([path,start,end]) => {
+    const key = path+"#"+start
+    assert(!used.has(key), "Duplicate case "+key)
+    used.add(key)
+    if (!sources.has(path)) sources.set(path, git(path).split("\n"))
+    const block = sources.get(path).slice(start-1,end)
+    assert.equal(block.length, end-start+1)
+    assert.match(block[0], /^ +it(?:\("|\.each\()/)
+    assert.equal(block.at(-1), block[0].match(/^ +/)[0]+"})")
+    return block.join("\n")+"\n"
+  }).join("")
+  const local = read(file)
+  assert.equal(local.slice(local.search(/^ +it\("/m)),original+"}\n")
+}
+verify("cases.mjs",manifest.cases)
+verify("catalog/collection-writes.mjs",manifest.collectionWrites)
+for (const [file,cases] of Object.entries(manifest.visibility)) verify("visibility/"+file,cases)
+verify("regions/region.mjs",manifest.regions)
+assert.equal(read("cart/middlewares.ts"),git(manifest.middleware))
+verify("cart/cart-fields.mjs",manifest.cartFields)
+verify("cart/line-ownership.mjs",manifest.lineOwnership)
+verify("cart/cart-metadata.mjs",manifest.cartMetadata)
+verify("locations/shared-inventory.mjs",manifest.sharedInventory)
+verify("cart/availability.mjs",manifest.fractions.slice(0,1))
+verify("cart/fractional-checkout.mjs",manifest.fractions.slice(1))
+verify("cart/backorders.mjs",manifest.backorders)
+verify("catalog/variant-discovery.mjs",manifest.variantDiscovery)
+verify("catalog/product-scope.mjs",manifest.productScope)
+verify("cart/cart-scope.mjs",manifest.cartScope)
+verify("visibility/channel-errors.mjs",manifest.channelErrors)
+verify("store/store-locales.mjs",manifest.locales)
+verify("pricing/sale-prices.mjs",manifest.quantityPrices.slice(0,2))
+verify("pricing/tax-prices.mjs",manifest.quantityPrices.slice(2))
+verify("pricing/group-prices.mjs",manifest.groupPrices)
+verify("customers/customer-groups.mjs",manifest.customerGroups)
+verify("customers/customers.mjs",manifest.customers)
+verify("store/store-customers.mjs",manifest.storeCustomers)
+verify("payments/payment-session-region.mjs",manifest.sessionRegions)
+verify("payments/update-payment-session.mjs",manifest.sessionUpdates)
+verify("payments/pending-orders.mjs",manifest.pendingOrders)
+verify("payments/replace-sessions.mjs",manifest.replaceSessions)
+verify("currency/admin-currencies.mjs",manifest.adminCurrencies)
+const catalog=read("../admin/migrations/97-98/97_currency_catalog.sql").split("$catalog$")[1]
+assert.deepEqual(JSON.parse(catalog),currencies(git("packages/core/utils/src/defaults/currencies.ts")))
+verify("regions/admin-regions.mjs",manifest.adminRegions)
+verify("locations/location-create.mjs",manifest.stockLocationCreate)
+verify("locations/location-update.mjs",manifest.stockLocationUpdate)
+verify("locations/location-address.mts",manifest.stockLocationAddress)
+console.log(manifest.stockLocationCreate.length+manifest.stockLocationUpdate.length+manifest.stockLocationAddress.length,"original stock location module bodies verified")
+verify("currency/currency-module.mjs",manifest.currencyModule)
+console.log(manifest.currencyModule.length,"original currency module bodies verified")
+verify("regions/region-module.mjs",manifest.regionModule)
+const countryCatalog=read("../admin/migrations/99/99_country_catalog.sql").split("$catalog$")[1]
+assert.deepEqual(JSON.parse(countryCatalog),countries(git("packages/core/utils/src/defaults/countries.ts")))
+console.log(manifest.regionModule.length,"original region module bodies and",JSON.parse(countryCatalog).length,"country records verified")
+verify("locations/admin-locations.mjs",manifest.adminLocations)
+verify("fulfillment/admin-fulfillment-providers.mjs",manifest.adminFulfillmentProviders)
+verify("fulfillment/admin-stock-location-providers.mjs",manifest.adminStockLocationProviders)
+console.log(manifest.adminFulfillmentProviders.length+manifest.adminStockLocationProviders.length,"original admin fulfillment provider bodies verified")
+verify("locations/inventory-levels.mjs",manifest.inventoryLevels)
+const allCases = [...manifest.inventoryLevels,...manifest.adminLocations,...manifest.adminFulfillmentProviders,...manifest.adminStockLocationProviders,...manifest.adminRegions,...manifest.adminCurrencies,...manifest.replaceSessions,...manifest.pendingOrders,...manifest.sessionRegions,...manifest.sessionUpdates,...manifest.storeCustomers,...manifest.customers,...manifest.customerGroups,...manifest.groupPrices,...manifest.quantityPrices,...manifest.locales,...manifest.channelErrors,...manifest.productScope,...manifest.cartScope,...manifest.variantDiscovery,...manifest.backorders,...manifest.fractions,...manifest.sharedInventory,...manifest.cartMetadata,...manifest.lineOwnership,...manifest.cartFields,...manifest.regions,...manifest.cases,...manifest.collectionWrites,...Object.values(manifest.visibility).flat()]
+// Candidate suites stay separate from confirmed coverage until both servers pass.
+const names = read("confirmed.txt").trimEnd().split("\n")
+const confirmed = new Set(names)
+assert.equal(confirmed.size, names.length, "Repeated confirmed suite")
+for (const suite of readdirSync(new URL("./parity/", import.meta.url)).sort()) {
+  if (!/^[a-z0-9-]+$/.test(suite)) continue
+  const dir = "parity/"+suite+"/"
+  const missing = ["ranges.json","cases.mjs","run.test.mjs"].filter(file =>
+    !existsSync(new URL(dir+file, import.meta.url)))
+  if (missing.length) {
+    console.error(suite, "missing", missing.join(", "))
+    process.exitCode = 1
+    continue
+  }
+  const ranges = JSON.parse(read(dir+"ranges.json"))
+  assert(ranges.length > 0, suite)
+  verify(dir+"cases.mjs",ranges)
+  assert(read(dir+"run.test.mjs").includes("directories("),suite)
+  for (const file of ["cases.mjs","run.test.mjs"]) {
+    execFileSync(process.execPath, ["--check", new URL(dir+file, import.meta.url).pathname])
+  }
+  if (confirmed.delete(suite)) allCases.push(...ranges)
+  else console.log(suite, ranges.length, "candidate bodies verified")
+}
+
+assert.equal(confirmed.size, 0, "Missing confirmed suites: "+[...confirmed].join(", "))
+assert.equal(read("LICENSE"),git("LICENSE"))
+console.log(allCases.length,"original test bodies and license verified",manifest.commit)
+
+const files = execFileSync("git",["-C",process.argv[2],"ls-tree","-r","--name-only",
+  manifest.commit,"integration-tests/http/__tests__"],{encoding:"utf8"}).split("\n")
+const represented = new Set(allCases.map(([path]) => path))
+for (const scope of ["store","admin"]) {
+  const specs = files.filter(path => path.split("/")[4] === scope && path.endsWith(".spec.ts"))
+  const included = specs.filter(path => represented.has(path))
+  console.log(scope, included.length, "of", specs.length, "spec files have selected cases")
+  const matches = execFileSync("git",["-C",process.argv[2],"grep","-nE",
+    "^[[:space:]]*(it|test)([(]|[.]each[(])",manifest.commit,"--",...specs],
+    {encoding:"utf8",maxBuffer:8*1024*1024})
+  const declarations = new Set(matches.trimEnd().split("\n").map(line => {
+    const [,path,n] = line.split(":",3)
+    return path+"#"+n
+  }))
+  const selected = allCases.filter(([path]) => specs.includes(path))
+  for (const [path,n] of selected) assert(declarations.has(path+"#"+n),path+"#"+n)
+  console.log(scope,selected.length,"of",declarations.size,"literal test declarations selected")
+
+}
+
+for (const spec of ["payment-collection/store/payment-session-region","fulfillment/admin/fulfillment-provider","stock-location/admin/fulfillment-provider","customer-group/admin/customer-group","store/store/locale","product-variant/store/product-variant","cart/store/delete-line-item-ownership","cart/store/cart-allowed-fields","region/store/region","collection/admin/collection", "collection/store/collection",
+  "product-tag/store/product-tag", "product-type/store/product-type",
+  "product-category/store/product-category"]) {
+  const file = "integration-tests/http/__tests__/"+spec+".spec.ts"
+  const expected = sources.get(file).flatMap((line,i) =>
+    /^\s*it[.(]/.test(line) ? [i+1] : [])
+  const covered = allCases.filter(([path]) => path === file)
+    .map(([,line]) => line).sort((a,b) => a-b)
+  assert.deepEqual(covered,expected,spec)
+  console.log(spec,"verified",covered.length,"test bodies")
+}
+
+for (const file of ["index.ts","provider.ts"]) {
+  assert.equal(read("pending-auth/"+file),git("integration-tests/http/src/utils/providers/payment-pending-authorization/"+file))
+}
+for (const file of ["index.ts", "services/manual-fulfillment.ts"]) {
+  const path = "fulfillment-manual-calculated/" + file
+  assert.equal(read("fulfillment/" + path), git("integration-tests/http/src/utils/providers/" + path))
+}
+
+const defaults = git("packages/modules/translation/src/loaders/defaults.ts")
+const tags = Array.from(defaults.matchAll(/\{ code: "([^"]+)", name: "([^"]+)" \}/g),
+  ([,code,name]) => ({code,name}))
+const localeCatalog = read("../admin/migrations/97-98/97_locale_catalog.sql").split("$catalog$")[1]
+assert.equal(tags.length,52)
+assert.deepEqual(JSON.parse(localeCatalog),tags)
+console.log(tags.length,"default locales verified")

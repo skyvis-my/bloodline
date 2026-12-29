@@ -1,0 +1,87 @@
+namespace storefront.verify
+
+priv fn trial_checkout_stock() -> u64 needs { http.Client } fails { Failure } {
+    let doc = call("alice", .Get, "/store/products/tea", 200)?
+    field(field(doc, "product")?, "stock")?.as_u64() ?? fail Failure { detail: "missing tea stock" }
+}
+
+priv fn trial_checkout() needs { http.Client } fails { Failure } {
+    let before = trial_checkout_stock()?
+    let id = open_cart()?
+    let cart = "/store/carts/$id"
+    let complete = "$cart/complete"
+    let status = "$complete/status"
+    let order_path = "/store/orders/$id"
+    let key = "place-tea"
+    let approved_version = 3u64
+    let stale_version = 2u64
+
+    let _ = call("alice", .Post, "$cart/line-items", 200, TEA)?
+    let quote = field(call("alice", .Post, "$cart/quote", 200, GUEST)?, "cart")?
+    if field(quote, "version")?.as_u64() != .Some(approved_version) {
+        fail Failure { detail: "checkout expected quote version $approved_version" }
+    }
+    if field(field(quote, "quote")?, "total")?.as_u64() != .Some(2568) {
+        fail Failure { detail: "checkout expected a total of 2568" }
+    }
+    for actor in ["bob", "other"] {
+        let _ = call(actor, .Post, complete, 404, "", key, approved_version)?
+    }
+
+    // Supply the quote version so this isolates the required idempotency key.
+    let missing_key = request("alice", .Post, complete, "", "", 0)?
+    let _ = missing_key.headers.set("If-Match", "\"$approved_version\"") ??
+        fail Failure { detail: "missing-key request version" }
+    let denied = http.Client.execute(missing_key) ?? fail Failure { detail: "missing-key request transport" }
+    if denied.status != 400 { fail Failure { detail: "checkout without key returned ${denied.status}" } }
+    require_guarded(protective_gap(denied), denied.status, complete, "POST without key")?
+    let _ = call("alice", .Post, complete, 412, "", "stale-tea", stale_version)?
+    let _ = call("alice", .Get, order_path, 404)?
+    if trial_checkout_stock()? != before { fail Failure { detail: "refused checkout moved tea stock" } }
+
+    let session = trial_session(id)?
+    let requests: Vec<http.ClientRequest> = []
+    for _ in 0..2 { requests.push(request("alice", .Post, complete, "", key, approved_version)?) }
+    let replies = http.Client.execute_all(requests, 2)
+    let applied = 0u64
+    let replayed = 0u64
+    for i in 0..2 {
+        let .Ok(response) = replies[i] else { fail Failure { detail: "checkout race lost a request" } }
+        let doc = trial_race_reply(response)?
+        match field(doc, "decision")?.as_str() {
+            .Some("applied") => {
+                if response.headers.get("Idempotent-Replayed").is_some() { fail Failure { detail: "applied checkout marked as replay" } }
+                applied += 1
+            },
+            .Some("replayed") => {
+                expect_replayed_only(doc, "checkout race")?
+                if response.headers.get("Idempotent-Replayed") != .Some("true") { fail Failure { detail: "checkout replay marker missing" } }
+                replayed += 1
+            },
+            _ => fail Failure { detail: "unexpected checkout race decision" },
+        }
+    }
+    if applied != 1 || replayed != 1 {
+        fail Failure { detail: "checkout race applied $applied times and replayed $replayed times" }
+    }
+
+    let receipt = call("alice", .Get, status, 200, "", key, approved_version)?
+    if field(receipt, "decision")?.as_str() != .Some("confirmed") {
+        fail Failure { detail: "checkout status did not confirm the order" }
+    }
+    let _ = call("alice", .Post, complete, 409, "", key, stale_version)?
+    for actor in ["bob", "other"] {
+        let _ = call(actor, .Post, complete, 404, "", key, approved_version)?
+        let _ = call(actor, .Get, status, 503, "", key, approved_version)?
+        let _ = call(actor, .Get, order_path, 404)?
+    }
+    let order = field(call("alice", .Get, order_path, 200)?, "order")?
+    if field(order, "id")?.as_str() != .Some(id.clone()) || field(order, "status")?.as_str() != .Some("placed") {
+        fail Failure { detail: "checkout did not place the expected order" }
+    }
+    if trial_checkout_stock()? + 2 != before { fail Failure { detail: "checkout did not deduct exactly two tea units" } }
+    trial_capture(session)?
+    trial_refund(session)?
+    trial_ship(id)?
+    if trial_checkout_stock()? + 2 != before { fail Failure { detail: "payment or dispatch changed tea stock" } }
+}

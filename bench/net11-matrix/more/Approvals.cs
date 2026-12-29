@@ -1,6 +1,5 @@
 using System.Text.Json;
 
-// One simulated actor and resource. Only the benchmark contract is implemented.
 sealed class Approvals
 {
     readonly Dictionary<string, (string match, string body, long revision, long expires)> saved = new();

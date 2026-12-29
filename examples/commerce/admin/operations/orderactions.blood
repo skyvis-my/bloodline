@@ -1,0 +1,180 @@
+namespace admin.orderactions
+
+
+priv const HANDLE_LIMIT: u64 = 64
+
+priv struct Operation {
+    op: str,
+    named: bool,
+    staged: bool,
+    previous: str,
+    next: str,
+    written: bool,
+}
+
+priv fn segment(id: str) -> bool {
+    if id.is_empty() || id.len() > HANDLE_LIMIT { return false }
+    let head = id.byte(0)
+    if !bloodline.lower_ascii(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !bloodline.lower_ascii(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn operation(route: u32) -> Operation {
+    match route {
+        admin.routes.ORDER_ACTIONS_ITEMS_ADD =>
+            Operation { op: "add_item", named: false, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_ITEMS_ONE =>
+            Operation { op: "edit_item", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_ITEMS_DROP =>
+            Operation { op: "remove_item", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_ITEMS_ITEM =>
+            Operation { op: "set_item", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_SHIP_ADD =>
+            Operation { op: "add_ship", named: false, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_SHIP_ONE =>
+            Operation { op: "edit_ship", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_SHIP_DROP =>
+            Operation { op: "remove_ship", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_SHIP_METHOD =>
+            Operation { op: "set_ship", named: true, staged: true, previous: "", next: "", written: false },
+        admin.routes.ORDER_ACTIONS_REQUEST =>
+            Operation { op: "request", named: false, staged: false,
+                        previous: "proposed", next: "requested", written: false },
+        admin.routes.ORDER_ACTIONS_APPLY =>
+            Operation { op: "apply", named: false, staged: false,
+                        previous: "requested", next: "applied", written: true },
+        admin.routes.ORDER_CHANGES_CANCEL =>
+            Operation { op: "cancel", named: false, staged: false,
+                        previous: "requested", next: "cancelled", written: true },
+        _ => Operation { op: "", named: false, staged: false, previous: "", next: "", written: false },
+    }
+}
+
+priv fn preview(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("edits",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('edit', json_build_object('id', id, 'order_id', order_id, 'status', status,
+                'requested', requested, 'note', note, 'version', version, 'actions', actions,
+                'created_at', created_at, 'applied_at', applied_at))
+            """)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+priv fn stage(mut db: pg.Conn, rate: u64, tenant: str, id: str, op: str, target: str,
+              body: str, cmd: critical.Intent) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let data = if body.is_empty() { "{}" } else { body }
+    let answer = critical.call_result(mut db, tenant, "market", "order_edit", [
+        pg.Param.text(id), pg.Param.text(op), pg.Param.text(target),
+        pg.Param.text(data),
+        pg.Param.text("${cmd.expected}"), pg.Param.text("$rate"),
+        pg.Param.text("")])? ?? fail admin.db.Error.Unavailable
+    match admin.db.row(answer)? {
+        "ok" => preview(mut db, tenant, id)?,
+        "missing" => fail admin.db.Error.Missing,
+        "conflict" => fail admin.db.Error.Conflict,
+        "stale" => fail admin.db.Error.Stale,
+        _ => fail admin.db.Error.Invalid,
+    }
+}
+
+priv fn turn(mut db: pg.Conn, rate: u64, actor: admin.identity.Actor, spec: Operation, id: str,
+             cmd: critical.Intent) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let state = if spec.op == "apply" { "applying" } else { spec.next }
+    let change = critical.StatusChange {
+        schema: "market", name: "edits", tenant: actor.tenant.clone(), id: id.clone(),
+        previous: spec.previous.clone(), next: state.clone()
+    }
+    match critical.transition(mut db, change, cmd.expected)? {
+        .Applied => {},
+        .Missing => fail admin.db.Error.Missing,
+        .Stale => fail admin.db.Error.Stale,
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    if spec.written {
+        let answer = critical.call_result(mut db, actor.tenant, "market", "order_edit", [
+            pg.Param.text(id), pg.Param.text(spec.op), pg.Param.text(""), pg.Param.text("{}"),
+            pg.Param.text("${cmd.expected + 1}"), pg.Param.text("$rate"),
+            pg.Param.text(state.clone())])? ?? fail admin.db.Error.Unavailable
+        match admin.db.row(answer)? {
+            "ok" => {},
+            "missing" => fail admin.db.Error.Missing,
+            "invalid" => fail admin.db.Error.Invalid,
+            "stale" => fail admin.db.Error.Stale,
+            _ => fail admin.db.Error.Conflict,
+        }
+        if spec.op == "apply" {
+            let source = admin.db.lookup(mut db, "edits", "order_id", actor.tenant, "id", id, .Read)?
+            let order = admin.db.row(source)?
+            admin.audit.record(mut db, actor, order, "order.edit.applied")?
+            admin.events.emit(mut db, actor.tenant, order, "order.edit.applied")?
+        }
+    }
+    preview(mut db, actor.tenant, id)?
+}
+
+pub fn handles(route: u32) -> bool {
+    !operation(route).op.is_empty()
+}
+
+pub fn run(mut db: pg.Conn, store: admin.Store, actor: admin.identity.Actor, cmd: critical.Intent,
+           req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? fail admin.db.Error.Invalid
+    if !segment(id) { fail admin.db.Error.Missing }
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    let spec = operation(req.route_id)
+    if spec.op == "" { fail admin.db.Error.Missing }
+    if cmd.expected < 1 { fail admin.db.Error.Invalid }
+    if !spec.staged {
+        if !body.is_empty() { fail admin.db.Error.Invalid }
+        return turn(mut db, store.tax_bps, actor, spec, id, cmd)?
+    }
+    let target = req.param(1) ?? ""
+    if spec.named && !segment(target) { fail admin.db.Error.Missing }
+    stage(mut db, store.tax_bps, actor.tenant, id, spec.op, target, body, cmd)?
+}
+
+test "answers every route with the operation the document is written by" {
+    assert operation(admin.routes.ORDER_ACTIONS_ITEMS_ADD).op == "add_item"
+    assert !operation(admin.routes.ORDER_ACTIONS_ITEMS_ADD).named
+    assert operation(admin.routes.ORDER_ACTIONS_ITEMS_ONE).op == "edit_item"
+    assert operation(admin.routes.ORDER_ACTIONS_ITEMS_ONE).named
+    assert operation(admin.routes.ORDER_ACTIONS_ITEMS_DROP).op == "remove_item"
+    assert operation(admin.routes.ORDER_ACTIONS_ITEMS_ITEM).op == "set_item"
+    assert operation(admin.routes.ORDER_ACTIONS_SHIP_ADD).op == "add_ship"
+    assert !operation(admin.routes.ORDER_ACTIONS_SHIP_ADD).named
+    assert operation(admin.routes.ORDER_ACTIONS_SHIP_ONE).op == "edit_ship"
+    assert operation(admin.routes.ORDER_ACTIONS_SHIP_DROP).op == "remove_ship"
+    assert operation(admin.routes.ORDER_ACTIONS_SHIP_METHOD).op == "set_ship"
+    let handed = operation(admin.routes.ORDER_ACTIONS_REQUEST)
+    assert handed.op == "request" && handed.previous == "proposed" && handed.next == "requested"
+    assert !handed.written
+    for applied in [admin.routes.ORDER_ACTIONS_APPLY] {
+        let turn = operation(applied)
+        assert turn.op == "apply" && turn.previous == "requested" && turn.next == "applied" && turn.written
+    }
+    let gone = operation(admin.routes.ORDER_CHANGES_CANCEL)
+    assert gone.op == "cancel" && gone.previous == "requested" && gone.next == "cancelled" && gone.written
+    let foreign = operation(admin.routes.GET_ORDER_EDITS)
+    assert foreign.op == "" && foreign.previous == "" && !foreign.written
+}
+
+test "names the handle bound a path segment can carry" {
+    assert segment("act_0123456789abcdef0123456789abcdef")
+    assert segment("0")
+    assert segment("ship-1")
+    assert segment(std.text.repeat("a", HANDLE_LIMIT))
+    for handle in ["", "-", "_x", "edit 1", "edit/1", "Edit", "edít",
+                   std.text.repeat("a", HANDLE_LIMIT + 1)] {
+        assert !segment(handle)
+    }
+}

@@ -1,0 +1,581 @@
+namespace admin.levelbatch
+
+priv const ID_LIMIT: u64 = 64
+
+priv const QUANTITY_LIMIT: u64 = admin.inventory.MAX_QUANTITY
+
+priv const SCALE: u64 = 9
+
+priv const BATCH_LIMIT: u64 = 8
+
+priv const FILED_KEYS: [str; 3] = ["location_id", "stocked_quantity", "incoming_quantity"]
+
+priv const NAMED_KEYS: [str; 4] = ["inventory_item_id", "location_id", "stocked_quantity", "incoming_quantity"]
+
+priv const ID_KEYS: [str; 4] = ["id", "location_id", "stocked_quantity", "incoming_quantity"]
+
+priv const LANES: [str; 4] = ["create", "update", "delete", "force"]
+
+@derive(std.Json)
+priv struct Level {
+    id: str,
+    product: str,
+    location: str,
+    available: str,
+    reserved: str,
+    incoming: str,
+}
+
+@derive(std.Json)
+priv struct Restate {
+    product: str,
+    location: str,
+    available: str,
+    reserved: str,
+    incoming: str,
+    stocked: bool,
+}
+
+priv struct Batch {
+    create: Vec<Level>,
+    amend: Vec<Restate>,
+    drop: Vec<str>,
+    goods: Vec<str>,
+    shelves: Vec<str>,
+    forced: bool,
+}
+
+priv fn counted(quantity: std.json.Value) -> Option<str> {
+    critical.decimal_count(quantity.encode(), QUANTITY_LIMIT, SCALE, true)
+}
+
+priv fn asked(node: std.json.Value, name: str, missing: str) -> Option<str> {
+    if node.get_view(name).is_none() { return .Some(missing.clone()) }
+    counted(node.get(name) ?? return .None)
+}
+
+// The shelf a batch files, named the way the admin body names it: the item comes from the route on the
+// item path and from the entry on the path that spans items.
+priv fn filed(node: std.json.Value, item: str, names: bool) -> Option<Level> {
+    let keyed = if names { bloodline.json_keys_only(node, NAMED_KEYS) }
+        else { bloodline.json_keys_only(node, FILED_KEYS) }
+    if !node.is_object() || node.len() < 1 || !keyed { return .None }
+    let location = bloodline.json_member_text(node, "location_id") ?? return .None
+    let stocked = asked(node, "stocked_quantity","0") ?? return .None
+    let incoming = asked(node, "incoming_quantity","0") ?? return .None
+    let product = if names {
+        bloodline.json_member_text(node, "inventory_item_id") ?? return .None
+    } else { item.clone() }
+    if !bloodline.identifier_part(location, ID_LIMIT) || !bloodline.identifier_part(product, ID_LIMIT) { return .None }
+    .Some(Level { id:"", product, location, available:stocked, reserved:"0", incoming })
+}
+
+priv fn level(node: std.json.Value, item: str, names: bool) -> Option<Level> {
+    let stocked = filed(node, item, names)
+    if stocked is .Some(shelf) { return .Some(shelf) }
+    let wide = if names { 5u64 } else { 4u64 }
+    if !node.is_object() || node.len() != wide { return .None }
+    let id = bloodline.json_member_text(node, "id") ?? return .None
+    let location = bloodline.json_member_text(node, "location") ?? return .None
+    let available = counted(node.get("available") ?? return .None) ?? return .None
+    let reserved = counted(node.get("reserved") ?? return .None) ?? return .None
+    let product = if names {
+        bloodline.json_member_text(node, "product") ?? return .None
+    } else { item.clone() }
+    if !bloodline.identifier_part(id, ID_LIMIT) || !bloodline.identifier_part(product, ID_LIMIT) || !bloodline.identifier_part(location, ID_LIMIT) { return .None }
+    .Some(Level { id, product, location, available, reserved, incoming:"0" })
+}
+
+// The shelf a batch re-counts. A stocked ask restates the whole shelf, so the ledger keeps the reserved
+// units and moves the rest; a local ask names the two counters directly.
+priv fn recounted(node: std.json.Value, item: str, names: bool) -> Option<Restate> {
+    let keyed = if names { bloodline.json_keys_only(node, NAMED_KEYS) }
+        else { bloodline.json_keys_only(node, ID_KEYS) }
+    if !node.is_object() || node.len() < 1 || !keyed { return .None }
+    let location = bloodline.json_member_text(node, "location_id") ?? return .None
+    let stocked = asked(node, "stocked_quantity","null") ?? return .None
+    let incoming = asked(node, "incoming_quantity","null") ?? return .None
+    let product = if names {
+        bloodline.json_member_text(node, "inventory_item_id") ?? return .None
+    } else { item.clone() }
+    if !bloodline.identifier_part(location, ID_LIMIT) || !bloodline.identifier_part(product, ID_LIMIT) { return .None }
+    .Some(Restate { product, location, available:stocked, reserved:"null", incoming, stocked:true })
+}
+
+priv fn restate(node: std.json.Value, item: str, names: bool) -> Option<Restate> {
+    let restated = recounted(node, item, names)
+    if restated is .Some(ask) { return .Some(ask) }
+    let wide = if names { 4u64 } else { 3u64 }
+    if !node.is_object() || node.len() != wide { return .None }
+    let location = bloodline.json_member_text(node, "location") ?? return .None
+    let available = counted(node.get("available") ?? return .None) ?? return .None
+    let reserved = counted(node.get("reserved") ?? return .None) ?? return .None
+    let product = if names {
+        bloodline.json_member_text(node, "product") ?? return .None
+    } else { item.clone() }
+    if !bloodline.identifier_part(product, ID_LIMIT) || !bloodline.identifier_part(location, ID_LIMIT) { return .None }
+    .Some(Restate { product, location, available, reserved, incoming:"null", stocked:false })
+}
+
+// A lane a body leaves out stands for an empty one. `bloodline.partial_batch` cannot be used here: the
+// admin batch bodies also carry the `force` flag, which that helper would refuse as an unknown key.
+priv fn named(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+    if doc.get_view(key).is_none() { return .Some(std.json.Value.parse_bytes("[]") ?? return .None) }
+    let held = doc.get(key) ?? return .None
+    if !held.is_array() || held.len() > BATCH_LIMIT { return .None }
+    .Some(held)
+}
+
+priv fn batched(body: [u8], item: str, names: bool) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() > LANES.len() { return .None }
+    if !bloodline.json_keys_only(doc, LANES) { return .None }
+    let forced: bool = false
+    if doc.get_view("force").is_some() {
+        forced = (doc.get("force") ?? return .None).as_bool() ?? return .None
+    }
+    let adding = named(doc, "create") ?? return .None
+    let moving = named(doc, "update") ?? return .None
+    let leaving = named(doc, "delete") ?? return .None
+    if adding.len() + moving.len() + leaving.len() > BATCH_LIMIT { return .None }
+    // Legacy rows with explicit IDs require all three lanes. Force applies only to a deletion.
+    let legacy = doc.get_view("update").is_some() && doc.get_view("delete").is_some() && (doc.get_view("force").is_none() || leaving.len() > 0)
+    let create: Vec<Level> = []
+    let amend: Vec<Restate> = []
+    let drop: Vec<str> = []
+    let goods: Vec<str> = []
+    let shelves: Vec<str> = []
+    let pairs: Vec<str> = []
+    for at in 0..adding.len() {
+        let node = adding.at(at) ?? return .None
+        let record = level(node, item, names) ?? return .None
+        if !legacy && !record.id.is_empty() { return .None }
+        let pair = ("${record.product}.${record.location}")
+        if pairs.contains(pair) { return .None }
+        pairs.push(move pair)
+        if !goods.contains(record.product) { goods.push(record.product.clone()) }
+        if !shelves.contains(record.location) { shelves.push(record.location.clone()) }
+        create.push(record)
+    }
+    for at in 0..moving.len() {
+        let node = moving.at(at) ?? return .None
+        let record = restate(node, item, names) ?? return .None
+        let pair = ("${record.product}.${record.location}")
+        if pairs.contains(pair) { return .None }
+        pairs.push(move pair)
+        amend.push(record)
+    }
+    for at in 0..leaving.len() {
+        let handle = (leaving.at(at) ?? return .None).as_str() ?? return .None
+        if !bloodline.identifier_part(handle, ID_LIMIT) || drop.contains(handle) { return .None }
+        drop.push(move handle)
+    }
+    .Some(Batch { create, amend, drop, goods, shelves, forced })
+}
+
+priv fn parse(body: [u8], item: str, names: bool) -> Option<Batch> {
+    batched(body, item, names)
+}
+
+priv fn lane(answer: str, key: str, asked: u64, refusal: admin.db.Error) -> str fails { admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(answer) ?? fail .Invalid
+    let listed = doc.get(key) ?? fail .Invalid
+    if listed.len() != asked { fail refusal }
+    listed.encode()
+}
+
+// How many of the handles a batch names belong to this tenant. The handles arrive as one bound jsonb
+// array inside the read, so the count cannot cross tenants and no request text becomes SQL.
+priv fn counting(table: str, tenant: str, ids: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    let members = bf_select.Fragment.from_sql(
+        "id IN (SELECT g.id FROM jsonb_array_elements_text(?::jsonb) AS g (id))",
+        [.Text(ids.clone())]) ?? fail .Invalid
+    admin.db.project(table,tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*)::text")),[members])?
+}
+
+priv fn anchored(mut db: pg.Conn, tenant: str, goods: str, shelves: str, wanted: u64, placed: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stocked = counting("products",tenant.clone(),goods)?
+    if admin.db.number(admin.db.query(mut db, stocked)?)? != wanted { fail .Missing }
+    let held = counting("locations",tenant.clone(),shelves)?
+    if admin.db.number(admin.db.query(mut db, held)?)? != placed { fail .Missing }
+}
+
+priv fn write(mut db: pg.Conn, tenant: str, item: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let adding = std.json.encode(batch.create)
+    let moving = std.json.encode(batch.amend)
+    let leaving = std.json.encode(batch.drop)
+    let goods = std.json.encode(batch.goods)
+    let shelves = std.json.encode(batch.shelves)
+    if !batch.create.is_empty() {
+        anchored(mut db, tenant, goods, shelves, batch.goods.len(), batch.shelves.len())?
+    }
+    let dropped = ("[]")
+    if !batch.drop.is_empty() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"chosen",materialized:true,
+                    body:bf_pg_tx.Body {
+                        operation:.Select("s.id, s.available, s.reserved, s.incoming"),
+                        clauses:[
+                            .From("market.stock_levels s"),
+                            .Filter("""
+                                s.tenant = $1 AND ($2 = '' OR s.product = $2)
+                                AND s.id IN (SELECT g.id FROM jsonb_array_elements_text($3::jsonb) AS g (id))
+                            """),
+                            .Lock("UPDATE OF s")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"gone",
+                    body:bf_pg_tx.Body {
+                        operation:.Delete("market.stock_levels"),
+                        clauses:[
+                            .Filter("""
+                                tenant = $1 AND id IN (SELECT id FROM chosen)
+                                AND (SELECT count(*) FROM chosen) = $5::int
+                                AND NOT EXISTS(SELECT FROM chosen c WHERE c.reserved>0 OR c.incoming>0)
+                                AND ($4::boolean OR NOT EXISTS(SELECT FROM chosen c
+                                    WHERE c.available + c.reserved > 0))
+                            """),
+                            .Returning("id")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    CASE WHEN (SELECT count(*) FROM chosen) <> $5::int THEN 'missing'
+                    WHEN EXISTS(SELECT FROM chosen c WHERE c.reserved>0 OR c.incoming>0) THEN 'conflict'
+                    WHEN NOT $4::boolean AND EXISTS(SELECT FROM chosen c WHERE c.available + c.reserved > 0)
+                    THEN 'conflict'
+                    ELSE (json_build_object('gone',
+                        COALESCE((SELECT json_agg(id ORDER BY id) FROM gone),'[]'::json)))::text END
+                """),
+                clauses:[]
+            }
+        }, [pg.Param.text(item), pg.Param.text(leaving), pg.Param.text(if batch.forced { "true" } else { "false" }),
+                     pg.Param.text("${batch.drop.len()}")]) ?? fail admin.db.Error.Unavailable
+        let removed = admin.db.query(mut db, statement)?
+        let answer = admin.db.command(removed)?
+        dropped = lane(answer, "gone", batch.drop.len(), admin.db.Error.Missing)?
+    }
+    let updated = ("[]")
+    if !batch.amend.is_empty() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"asked",
+                    body:bf_pg_tx.Body {
+                        operation:.Select("""
+                            e.item AS item, (e.item->>'stocked')::boolean AS stocked,
+                            market.stock_count(e.item->>'available') AS available,
+                            market.stock_count(e.item->>'reserved') AS reserved,
+                            market.stock_count(e.item->>'incoming') AS incoming
+                        """),
+                        clauses:[
+                            .From("jsonb_array_elements($2::jsonb) AS e(item)")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"settled",
+                    body:bf_pg_tx.Body {
+                        operation:.Update("market.stock_levels s"),
+                        clauses:[
+                            .Set("""
+                                available = CASE WHEN a.stocked THEN
+                                        CASE WHEN a.available IS NULL THEN s.available
+                                        ELSE a.available - s.reserved END
+                                    ELSE COALESCE(a.available, s.available) END,
+                                reserved = CASE WHEN a.stocked THEN s.reserved
+                                    ELSE COALESCE(a.reserved, s.reserved) END,
+                                incoming = COALESCE(a.incoming, s.incoming)
+                            """),
+                            .From("asked a"),
+                            .Filter("""
+                                s.tenant = $1 AND s.checkout_reserved=0 AND (CASE WHEN a.stocked THEN a.available IS NULL OR a.available >= s.reserved
+                                ELSE (a.available IS NULL OR a.available >= -s.checkout_reserved)
+                                AND (a.reserved IS NULL OR a.reserved >= s.checkout_reserved) END)
+                                AND s.product = a.item->>'product' AND s.location = a.item->>'location'
+                            """),
+                            .Returning("s.id, s.product, s.location, s.available, s.reserved, s.incoming, s.created_at")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    json_build_object('settled', COALESCE(json_agg(json_build_object(
+                    ${admin.levelread.LEVEL_FIELDS}) ORDER BY id), '[]'::json))
+                """),
+                clauses:[
+                    .From("settled")
+                ]
+            }
+        }, [pg.Param.text(moving)]) ?? fail admin.db.Error.Unavailable
+        let settled = admin.db.query(mut db, statement)?
+        let answer = admin.db.row(settled)?
+        updated = lane(answer, "settled", batch.amend.len(), admin.db.Error.Missing)?
+    }
+    let created = ("[]")
+    if !batch.create.is_empty() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"asked",
+                    body:bf_pg_tx.Body {
+                        operation:.Select("""
+                            e.item AS item, market.stock_count(e.item->>'available') AS available,
+                            market.stock_count(e.item->>'reserved') AS reserved,
+                            market.stock_count(e.item->>'incoming') AS incoming
+                        """),
+                        clauses:[
+                            .From("jsonb_array_elements($2::jsonb) AS e(item)")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"added",
+                    body:bf_pg_tx.Body {
+                        operation:.Insert("market.stock_levels (tenant, id, product, location, available, reserved, incoming)"),
+                        clauses:[
+                            .Source("""
+                                $1, COALESCE(NULLIF(a.item->>'id',''),'level_'||replace(gen_random_uuid()::text,'-','')), a.item->>'product', a.item->>'location',
+                                a.available, a.reserved, COALESCE(a.incoming,0)
+                            """),
+                            .From("asked a"),
+                            .Filter("a.available IS NOT NULL AND a.reserved IS NOT NULL"),
+                            .Conflict("DO NOTHING"),
+                            .Returning("id, product, location, available, reserved, incoming, created_at")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    json_build_object('added', COALESCE(json_agg(json_build_object(
+                    ${admin.levelread.LEVEL_FIELDS}) ORDER BY id), '[]'::json))
+                """),
+                clauses:[
+                    .From("added")
+                ]
+            }
+        }, [pg.Param.text(adding)]) ?? fail admin.db.Error.Unavailable
+        let added = admin.db.query(mut db, statement)?
+        let answer = admin.db.row(added)?
+        created = lane(answer, "added", batch.create.len(), admin.db.Error.Conflict)?
+    }
+    ("{\"created\":$created,\"updated\":$updated,\"deleted\":$dropped}")
+}
+
+priv fn counts(mut db: pg.Conn, tenant: str, item: str, body: [u8], names: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !item.is_empty() && !bloodline.identifier_part(item, ID_LIMIT) { fail admin.db.Error.Missing }
+    let batch = parse(body, item, names) ?? fail .Invalid
+    write(mut db, tenant, item, batch)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? ""
+    match req.route_id {
+        admin.routes.LEVELBATCH_POST_INVENTORY_ITEMS_ID_LOCATION_LEVELS_BATCH => counts(mut db, actor.tenant, id, req.body_bytes(), false)?,
+        admin.routes.LEVELBATCH_POST_INVENTORY_ITEMS_LOCATION_LEVELS_BATCH => counts(mut db, actor.tenant, "", req.body_bytes(), true)?,
+        admin.routes.LEVELBATCH_POST_RESERVATIONS_ID => admin.reservations.amend(mut db, actor.tenant, id, req.body_bytes())?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn filing(id: str, location: str, available: u64, reserved: u64) -> str {
+    ("{\"id\":\"$id\",\"location\":\"$location\",\"available\":$available,\"reserved\":$reserved}")
+}
+
+priv fn correction(location: str, available: u64, reserved: u64) -> str {
+    ("{\"location\":\"$location\",\"available\":$available,\"reserved\":$reserved}")
+}
+
+priv fn naming(product: str, location: str) -> str {
+    ("{\"id\":\"lvl-$product-$location\",\"product\":\"$product\",\"location\":\"$location\",\"available\":1,\"reserved\":0}")
+}
+
+priv fn rows(first: str, second: str) -> str { "[$first,$second]" }
+
+priv fn alone(entry: str) -> str { "[$entry]" }
+
+priv fn shelf(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push(filing("l$at", "s$at", 1, 0)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn set(create: str, update: str, delete: str) -> str {
+    ("{\"create\":$create,\"update\":$update,\"delete\":$delete}")
+}
+
+priv fn stocking(location: str, stocked: str) -> str {
+    ("{\"location_id\":\"$location\",\"stocked_quantity\":$stocked}")
+}
+
+test "a batch keeps the three lanes it arrived in" {
+    let .Some(batch) = parse(set(alone(filing("lvl-1", "west", 4, 1)), alone(correction("east", 2, 0)),
+        r#"["lvl-9"]"#), "tea", false) else {
+        assert false
+        return
+    }
+    assert batch.create.len() == 1 && batch.amend.len() == 1 && batch.drop.len() == 1
+    assert batch.drop[0] == "lvl-9"
+    assert batch.create[0].product == "tea" && batch.create[0].id == "lvl-1"
+    assert batch.amend[0].product == "tea" && batch.amend[0].location == "east"
+    assert !batch.amend[0].stocked
+    let counted = parse(set(rows(filing("a", "west", 1, 0), filing("b", "east", 2, 0)), "[]", "[]"),
+        "tea", false).get()?
+    assert counted.goods.len() == 1 && counted.shelves.len() == 2
+    let moved = parse(set(alone(r#"{"reserved":0,"available":1,"location":"west","id":"a"}"#), "[]", "[]"),
+        "tea", false).get()?
+    assert moved.create[0].id == "a" && moved.create[0].available == "1"
+}
+
+test "a batch names the shelf the way an admin body does" {
+    let filed = parse(set(alone(stocking("west","10")), "[]", "[]"), "tea", false).get()?
+    assert filed.create[0].location == "west" && filed.create[0].available == "10"
+    assert filed.create[0].reserved == "0" && filed.create[0].incoming == "0"
+    let created = alone(stocking("west","0"))
+    let bare = parse("{\"create\":$created}", "tea", false).get()?
+    assert bare.create[0].id.is_empty() && bare.create[0].incoming == "0"
+    let named = parse(set(alone("{\"location_id\":\"west\",\"inventory_item_id\":\"mug\",\"stocked_quantity\":3}"),
+        "[]", "[]"), "", true).get()?
+    assert named.create[0].product == "mug" && named.create[0].available == "3"
+    let resting = parse(set("[]", alone("{\"location_id\":\"west\",\"inventory_item_id\":\"mug\"}"), "[]"),
+        "", true).get()?
+    assert resting.amend[0].available == "null" && resting.amend[0].incoming == "null"
+    assert resting.amend[0].stocked
+    let held = parse(set("[]", alone("{\"id\":\"lvl-1\",\"location_id\":\"west\",\"incoming_quantity\":4}"),
+        "[]"), "tea", false).get()?
+    assert held.amend[0].location == "west" && held.amend[0].incoming == "4"
+    assert parse(set(alone("{\"location_id\":\"west\",\"inventory_item_id\":\"mug\"}"), "[]", "[]"),
+        "tea", false).is_none()
+    assert parse(set(alone("{\"location_id\":\"west\",\"id\":\"lvl-1\"}"), "[]", "[]"), "", true).is_none()
+    assert parse(set(alone(stocking("west", "1e2")), "[]", "[]"), "tea", false).is_none()
+    assert parse(set(alone("{\"location_id\":\"west\",\"stocked_quantity\":1,\"reserved_quantity\":0}"),
+        "[]", "[]"), "tea", false).is_none()
+}
+
+test "a batch deletes on a force flag it was given" {
+    assert parse(r#"{"delete":["lvl-1"],"force":true}"#, "tea", false).get()?.forced
+    assert parse(r#"{"delete":["lvl-1"],"force":false}"#, "tea", false).get()?.forced == false
+    assert parse(r#"{"delete":["lvl-1"]}"#, "tea", false).get()?.forced == false
+    for body in [r#"{"delete":["lvl-1"],"force":"true"}"#, r#"{"delete":["lvl-1"],"force":1}"#,
+        r#"{"delete":["lvl-1"],"force":null}"#, r#"{"delete":["lvl-1"],"forced":true}"#] {
+        assert parse(body, "tea", false).is_none()
+    }
+}
+
+test "a batch that asks for nothing changes nothing" {
+    let empty = parse(set("[]", "[]", "[]"), "tea", false).get()?
+    assert empty.create.is_empty() && empty.amend.is_empty() && empty.drop.is_empty()
+    assert parse("{}", "tea", false).get()?.create.is_empty()
+    assert parse(r#"{"force":true}"#, "tea", false).get()?.forced
+    assert parse(r#"{"create":[]}"#, "tea", false).is_some()
+    assert parse(r#"{"force":true,"keep":false}"#, "tea", false).is_none()
+}
+
+test "the route decides whether the body names the item" {
+    let mine = set(alone(naming("mug", "west")), "[]", "[]")
+    assert parse(mine, "", true).get()?.create[0].product == "mug"
+    assert parse(mine, "tea", false).is_none()
+    assert parse(set(alone(filing("lvl-1", "west", 1, 0)), "[]", "[]"), "", true).is_none()
+    assert parse(set("[]", alone(correction("west", 1, 0)), "[]"), "", true).is_none()
+    assert parse(set(alone(naming("tea", "west")), r#"[{"product":"tea","location":"east","available":1,"reserved":0}]"#, "[]"), "", true).is_some()
+}
+
+test "one batch counts a shelf once" {
+    assert parse(set(alone(stocking("west", "4")), "[]", "[]"), "tea", false).is_some()
+    assert parse(set(rows(filing("a", "west", 1, 0), filing("b", "west", 2, 0)), "[]", "[]"), "tea", false).is_none()
+    assert parse(set("[]", rows(correction("west", 1, 0), correction("west", 2, 0)), "[]"), "tea", false).is_none()
+    assert parse(set(alone(filing("a", "west", 1, 0)), alone(correction("west", 2, 0)), "[]"), "tea", false).is_none()
+    assert parse(set(rows(naming("tea", "west"), naming("mug", "west")), "[]", "[]"), "", true).is_some()
+    assert parse(set(rows(filing("a", "west", 1, 0), filing("b", "east", 1, 0)), "[]", "[]"), "tea", false).is_some()
+    assert parse(set("[]", "[]", r#"["lvl-1","lvl-1"]"#), "tea", false).is_none()
+    assert parse(set(alone(filing("lvl-1", "west", 1, 0)), "[]", r#"["lvl-1"]"#), "tea", false).is_some()
+    assert parse(set(rows(stocking("west", "1"), "{\"location_id\":\"west\"}"), "[]", "[]"), "tea", false).is_none()
+    assert parse(set(alone(stocking("west", "1")), alone("{\"location_id\":\"west\"}"), "[]"), "tea", false).is_none()
+}
+
+test "a batch stays inside the set one call changes" {
+    assert parse(set(shelf(BATCH_LIMIT), "[]", "[]"), "tea", false).is_some()
+    assert parse(set(shelf(BATCH_LIMIT + 1), "[]", "[]"), "tea", false).is_none()
+    assert parse(set(alone(filing("a", "west", 1, 0)), "[]", r#"["b","c","d","e","f","g","h","i"]"#),
+        "tea", false).is_none()
+    assert parse(set(rows(stocking("west", "1"), stocking("east", "1")),
+        rows(stocking("north", "1"), stocking("south", "1")), r#"["a","b","c","d","e"]"#), "tea", false).is_none()
+    assert parse(set(rows(stocking("west", "1"), stocking("east", "1")),
+        rows(stocking("north", "1"), stocking("south", "1")), r#"["a","b","c","d"]"#), "tea", false).is_some()
+}
+
+test "a level carries two counts and handles that name one path segment" {
+    for body in ["[]", "null", "", r#"{"create":{}}"#, r#"{"create":[],"update":[],"delete":{},"force":true}"#,
+        r#"{"create":null,"update":[],"delete":[]}"#, r#"{"create":[[]],"update":[],"delete":[]}"#,
+        r#"{"create":[null],"update":[],"delete":[]}"#, r#"{"create":[{}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":1}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":1,"reserved":true}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":1,"reserved":-1}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":"1.5","reserved":1}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":1,"reserved":1,"stocked_quantity":4}],"update":[],"delete":[]}"#,
+        r#"{"create":[{"id":"a","location":"west","available":1,"reserved":1,"available":2}],"update":[],"delete":[]}"#,
+        r#"{"create":[],"update":[{"id":"a","location":"west","available":1,"reserved":0}],"delete":[]}"#,
+        r#"{"create":[],"update":[],"delete":[1]}"#, r#"{"create":[],"update":[],"delete":null}"#,
+        r#"{"create":[{"location_id":1}]}"#, r#"{"create":[{"stocked_quantity":1}]}"#,
+        r#"{"update":[{"stocked_quantity":1}]}"#, r#"{"create":[{"location_id":"west","incoming_quantity":-1}]}"#] {
+        assert parse(body, "tea", false).is_none()
+    }
+    assert parse(set(alone(filing("a", "west", 0, 0)), "[]", "[]"), "tea", false).is_some()
+    assert parse(set(alone(filing("a", "west", QUANTITY_LIMIT, 0)), "[]", "[]"), "tea", false).is_some()
+    assert parse(set(alone(filing("a", "west", QUANTITY_LIMIT + 1, 0)), "[]", "[]"), "tea", false).is_none()
+    for handle in ["", "lvl 1", "lvl/1", "Lvl", "-", "_", "lvl%", "lúb", std.text.repeat("a", ID_LIMIT + 1)] {
+        assert parse(set(alone(filing(handle, "west", 1, 0)), "[]", "[]"), "tea", false).is_none()
+        assert parse(set(alone("{\"location_id\":\"$handle\"}"), "[]", "[]"), "tea", false).is_none()
+        assert parse(set("[]", "[]", ("[\"$handle\"]")), "tea", false).is_none()
+    }
+    assert parse(set(alone(filing(std.text.repeat("a", ID_LIMIT), "west", 1, 0)), "[]", "[]"), "tea", false).is_some()
+}
+
+test "a shelf count may be fractional to nine places" {
+    let half = r#"{"create":[{"id":"a","location":"west","available":1.5,"reserved":0.25}],"update":[],"delete":[]}"#
+    let weighed = parse(half, "tea", false).get()?
+    assert weighed.create[0].available == "1.5" && weighed.create[0].reserved == "0.25"
+    let amended = parse(set("[]", alone(r#"{"location":"west","available":0.000000001,"reserved":2}"#), "[]"),
+        "tea", false).get()?
+    assert amended.amend[0].available == "0.000000001" && amended.amend[0].reserved == "2"
+    let filed = parse(set(alone(r#"{"location_id":"west","stocked_quantity":2.75}"#), "[]", "[]"), "tea", false).get()?
+    assert filed.create[0].available == "2.75" && filed.create[0].reserved == "0"
+    assert parse(set(alone(r#"{"location_id":"west"}"#), "[]", "[]"), "tea", false).get()?.create[0].available == "0"
+    let inbound = parse(set(alone(r#"{"location_id":"west","incoming_quantity":6.5}"#), "[]", "[]"),
+        "tea", false).get()?
+    assert inbound.create[0].available == "0" && inbound.create[0].incoming == "6.5"
+    for count in ["1.0000000001", "-0.5", "-1.5", "1000000000.5", "1000000001", ".5", "1.",
+        "100000000000000000000000", "null", r#""1.5""#, "true"] {
+        let wide = "{\"id\":\"a\",\"location\":\"west\",\"available\":$count,\"reserved\":0}"
+        let narrow = "{\"location\":\"west\",\"available\":$count,\"reserved\":0}"
+        let stocked = "{\"location_id\":\"west\",\"stocked_quantity\":$count}"
+        assert parse(set(alone(wide), "[]", "[]"), "tea", false).is_none()
+        assert parse(set("[]", alone(narrow), "[]"), "tea", false).is_none()
+        assert parse(set(alone(stocked), "[]", "[]"), "tea", false).is_none()
+        assert parse(set("[]", alone(stocked), "[]"), "tea", false).is_none()
+    }
+    assert parse(set(alone(r#"{"id":"a","location":"west","available":1000000000.000000000,"reserved":0}"#),
+        "[]", "[]"), "tea", false).is_some()
+}
+
+test "a batch anchor counts the handles it binds, under its tenant" {
+    let scoped = counting("products","shop-a",r#"["tea","mug"]"#)?
+    assert scoped.params.len() == 2
+    assert !scoped.sql.contains("shop-a") && !scoped.sql.contains("tea")
+    assert scoped.sql.contains(r#""market"."products""#) && scoped.sql.contains(r#""tenant" = $1"#)
+    assert scoped.sql.contains("count(*)::text") && scoped.sql.contains("jsonb_array_elements_text($2::jsonb)")
+}

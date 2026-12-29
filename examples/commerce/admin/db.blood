@@ -1,0 +1,327 @@
+namespace admin.db
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid,
+    InsufficientStock,
+    ChannelScope,
+    MissingGroup,
+    MissingCurrency,
+    CartScope,
+    Authorizing,
+    CountryAssigned(u64),
+    CountryUnknown(u64),
+    Missing,
+    Conflict,
+    Stale,
+    Denied,
+    Unknown,
+    Unavailable,
+}
+
+// Keep the SQL and values from the same Borm statement on the request connection.
+pub fn query(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.query(statement.sql, statement.params, 0, .None)?
+}
+
+pub fn exec(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.exec(statement.sql, statement.params, 0, .None)?
+}
+
+// A joined read may lock only a subset of its tables. Keep the alias list fixed.
+@derive(Copy, Eq)
+pub enum RowLock { Share, KeyShare, Update, UpdateAliasP, UpdateOrder, UpdatePaymentCart }
+
+pub fn locked(mut db: pg.Conn, statement: bf_pg_tx.Bound, mode: RowLock) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let clause = match mode {
+        .Share => "FOR SHARE", .KeyShare => "FOR KEY SHARE", .Update => "FOR UPDATE",
+        .UpdateAliasP => "FOR UPDATE OF p", .UpdateOrder => "FOR UPDATE OF o",
+        .UpdatePaymentCart => "FOR UPDATE OF s, p, c",
+    }
+    db.query("${statement.sql} $clause", statement.params, 0, .None)?
+}
+
+// Borm's column-only RETURNING cannot express the JSON document for these writes.
+// Only pass a trusted projection from the module defining the mutation.
+pub fn returning(mut db: pg.Conn, statement: bf_pg_tx.Bound, projection: str) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    db.query("${statement.sql} RETURNING $projection", statement.params, 0, .None)?
+}
+
+pub fn row(result: pg.QueryResult) -> str fails { Error } {
+    if result.rows.is_empty() { fail .Missing }
+    bf_pg_tx.cell(result,0,0) ?? fail .Unavailable
+}
+
+pub fn query_row(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let result = query(mut db, statement)?
+    row(result)?
+}
+
+pub fn number(result: pg.QueryResult) -> u64 fails { Error } {
+    let text = row(result)?
+    bf_pg_tx.whole(text) ?? fail .Invalid
+}
+
+pub fn command_row(mut db: pg.Conn, statement: bf_pg_tx.Bound) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    query_refusing(mut db, statement, [])?
+}
+
+pub fn command(result: pg.QueryResult) -> str fails { Error } {
+    refusing(result, [])?
+}
+
+// A command answer is one of the refusal tokens or the value the command wrote. The caller's
+// `extra` classes widen the tokens that refuse, so a record whose own handle is "denied"
+// survives every read that did not ask for that marker.
+pub fn refusing(result: pg.QueryResult, extra: Vec<critical.Fault>) -> str fails { Error } {
+    let value = row(result)?
+    let .Some(fault) = marker(value, extra) else { return value }
+    fail fault
+}
+
+// Issuing a bound statement and reading its answer as a refusal or a value is one step, so a caller
+// that widens the tokens cannot forget the read it asked for and be left comparing a raw row.
+pub fn query_refusing(mut db: pg.Conn, statement: bf_pg_tx.Bound, extra: Vec<critical.Fault>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    refusing(query(mut db, statement)?, extra)?
+}
+
+pub fn marker(value: str, extra: Vec<critical.Fault>) -> Option<Error> {
+    let .Some(class) = critical.Fault.from_marker(value, extra) else { return .None }
+    .Some(Error.from_class(class))
+}
+
+// A step that did not apply answers with the class the store named, so every versioned move reads
+// the same way here. What the caller does with a move that never reached the store, such as an
+// edge its machine does not carry, stays with the caller.
+pub fn stepped(step: critical.Transition) -> Option<Error> {
+    let .Some(class) = critical.Fault.from_transition(step) else { return .None }
+    .Some(Error.from_class(class))
+}
+
+pub fn applied(step: critical.Transition) fails { Error } {
+    let .Some(refusal) = stepped(step) else { return }
+    fail refusal
+}
+
+// The admin layer reports no budget or deployment fault of its own, so both reach the caller
+// as the store being busy, which is how every other unmapped fault already reads here.
+priv fn Error.from_class(class: critical.Fault) -> Error {
+    match class {
+        .Invalid => Error.Invalid, .Denied => Error.Denied, .Missing => Error.Missing,
+        .Conflict => Error.Conflict, .Stale => Error.Stale, .Unknown => Error.Unknown,
+        .Unavailable => Error.Unavailable, .Limited | .Internal => Error.Unavailable,
+    }
+}
+
+pub fn owned(mut db: pg.Conn, actor: admin.identity.Actor, table: str, column: str,
+             id: str, mode: critical.OwnerLock) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    if db.tx_status() != .InTx { fail .Unavailable }
+    let stmt = critical.owned_state("market",table,column,actor.tenant,actor.subject,id,mode) ?? fail .Invalid
+    row(query(mut db, stmt)?)?
+}
+
+@derive(Copy, Eq)
+pub enum Lookup { Read, Share, Update }
+
+pub fn lookup(mut db: pg.Conn, table: str, column: str, tenant: str, key: str, value: str, mode: Lookup) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    if db.tx_status() != .InTx { fail .Unavailable }
+    if !bf_pg_tx.simple_ident(table) || !bf_pg_tx.simple_ident(column) ||
+        !bf_pg_tx.simple_ident(key) || key == "tenant" { fail .Invalid }
+    if mode == .Read {
+        let scope = critical.tenant_filter(tenant,[
+            bf_select.compare(bf_select.column<str>(key),.Eq,.Text(value.clone()))]) ?? fail .Invalid
+        let stmt = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<str>(column)))
+            .from_table("market.$table").r#where(scope)) ?? fail .Unavailable
+        return query(mut db, stmt)?
+    }
+    let lock: critical.OwnerLock = if mode == .Update { .Update } else { .Share }
+    let stmt = critical.child_state("market",table,column,tenant,key,value,lock) ?? fail .Invalid
+    query(mut db, stmt)?
+}
+
+pub fn clear_links(mut db: pg.Conn, table: str, tenant: str, key: str, value: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    if db.tx_status() != .InTx { fail .Unavailable }
+    let stmt = critical.tenant_clear_links(tenant,
+        bf_mutations.Table { schema:.Some("market"), name:table.clone() },key,value) ?? fail .Invalid
+    let _ = exec(mut db, stmt)?
+}
+
+// How many rows the store must have removed for the step to have applied travels with the statement,
+// so a caller clearing a whole child set guards its own count instead of being told one row is enough.
+pub fn delete_action(table: str, tenant: str, id: str, expected: u64) -> bf_pg_tx.Action fails { Error } {
+    critical.tenant_delete(tenant,bf_mutations.Delete {
+        table:bf_mutations.Table { schema:.Some("market"),name:table.clone() },
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },expected) ?? fail .Unavailable
+}
+
+pub fn delete_id(table: str, tenant: str, id: str) -> bf_pg_tx.Bound fails { Error } {
+    let action = delete_action(table,tenant,id,1)?
+    move action.stmt
+}
+
+pub fn project(table: str, tenant: str, field: bf_select.Projection<str>,
+               filters: Vec<bf_select.Fragment>) -> bf_pg_tx.Bound fails { Error } {
+    if !bf_pg_tx.simple_ident(table) { fail .Invalid }
+    let scope = critical.tenant_filter(tenant,filters) ?? fail .Invalid
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(field))
+        .from_table("market.$table").r#where(scope)) ?? fail .Unavailable
+}
+
+pub fn by_id(table: str, tenant: str, id: str, field: bf_select.Projection<str>) -> bf_pg_tx.Bound fails { Error } {
+    project(table,tenant,field,[bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+}
+
+pub fn lock_ids(mut db: pg.Conn, table: str, tenant: str, ids: str, csv: bool = false) -> pg.QueryResult
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    if db.tx_status() != .InTx { fail .Unavailable }
+    if !bf_pg_tx.simple_ident(table) { fail .Invalid }
+    let condition = if csv { "id = ANY(string_to_array(?::text, ','))" }
+        else { "id IN (SELECT value FROM jsonb_array_elements_text(?::jsonb))" }
+    let members = bf_select.Fragment.from_sql(condition,[.Text(ids.clone())]) ?? fail .Invalid
+    let scope = critical.tenant_filter(tenant,[move members]) ?? fail .Invalid
+    let key = bf_select.column<str>("id")
+    let stmt = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(key))
+        .from_table("market.$table").r#where(scope).order(bf_select.Order.asc(key))) ?? fail .Unavailable
+    locked(mut db, stmt, .Update)?
+}
+
+// The batch is a set, so a repeated id is a caller bug, not a wider lock.
+priv fn ids_json(ids: Vec<str>) -> Option<str> {
+    let seen = Set.new<str>()
+    for id in ids {
+        if !seen.insert(id.clone()) { return .None }
+    }
+    .Some(std.json.encode(ids))
+}
+
+// Each id owns one locked row: a short batch missed a record and a
+// same-length batch holding a different id took the wrong locks.
+priv fn all_locked(ids: Vec<str>, held: Vec<str>) -> bool {
+    if held.len() != ids.len() { return false }
+    let rows = Set.new<str>()
+    for id in held { if !rows.insert(id.clone()) { return false } }
+    for id in ids { if !rows.contains(id) { return false } }
+    true
+}
+
+pub fn lock_required_ids(mut db: pg.Conn, table: str, tenant: str, ids: Vec<str>) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, Error } {
+    let payload = ids_json(ids) ?? fail .Invalid
+    let held = lock_ids(mut db,table,tenant,payload)?
+    let locked: Vec<str> = []
+    for at in 0..held.rows.len() {
+        locked.push(bf_pg_tx.cell(held,at,0) ?? fail .Unavailable)
+    }
+    if !all_locked(ids,locked) { fail .Missing }
+}
+
+pub fn optional_name(column: str, value: str) -> bf_mutations.Assignment {
+    if value.is_empty() { return bf_mutations.Assignment.raw(column,"NULL") }
+    bf_mutations.Assignment.set(column,.Text(value.clone()))
+}
+
+test "the three tokens every command may refuse with are never read as a value" {
+    assert marker("invalid", []) == .Some(Error.Invalid)
+    assert marker("conflict", []) == .Some(Error.Conflict)
+    assert marker("missing", []) == .Some(Error.Missing)
+}
+
+test "a refusal the caller did not ask for is the record's own handle" {
+    for handle in ["denied", "stale", "unavailable", "internal", "outcome_unknown", "rate_limited",
+        "ok", "true", "0", "", "Invalid", "invalid ", " invalid", "not_found", "vcfg_denied"] {
+        assert marker(handle, []) == .None
+    }
+}
+
+test "opting in widens the refusal set without moving the tokens already in it" {
+    assert marker("denied", [critical.Fault.Denied]) == .Some(Error.Denied)
+    assert marker("stale", [critical.Fault.Stale]) == .Some(Error.Stale)
+    assert marker("denied", [critical.Fault.Stale]) == .None
+    assert marker("stale", [critical.Fault.Denied]) == .None
+    for token in ["invalid", "conflict", "missing"] {
+        assert marker(token, [critical.Fault.Denied]).is_some()
+    }
+}
+
+test "an opted-in class brings its own token and no other spelling" {
+    for class in [critical.Fault.Invalid, critical.Fault.Denied, critical.Fault.Missing,
+        critical.Fault.Conflict, critical.Fault.Stale, critical.Fault.Limited,
+        critical.Fault.Internal, critical.Fault.Unknown, critical.Fault.Unavailable] {
+        assert marker(class.code(), [class]).is_some()
+    }
+    for stray in ["forbidden", "not found", "Denied", "denied ", "denied\n", "outcome unknown",
+        "rate-limit", "503", "429"] {
+        assert marker(stray, [critical.Fault.Denied, critical.Fault.Internal,
+            critical.Fault.Unavailable]) == .None
+    }
+}
+
+test "a fault the admin layer cannot name answers as the store being busy" {
+    assert marker("rate_limited", [critical.Fault.Limited]) == .Some(Error.Unavailable)
+    assert marker("internal", [critical.Fault.Internal]) == .Some(Error.Unavailable)
+}
+
+test "a step that did not apply refuses with the class the store named and one that did passes" {
+    assert stepped(critical.Transition.Missing) == .Some(Error.Missing)
+    assert stepped(critical.Transition.Conflict) == .Some(Error.Conflict)
+    assert stepped(critical.Transition.Stale) == .Some(Error.Stale)
+    assert stepped(critical.Transition.Internal) == .Some(Error.Unavailable)
+    assert stepped(critical.Transition.Applied).is_none()
+    applied(critical.Transition.Applied)?
+}
+
+test "keyed document reads and deletes bind both tenant and record" {
+    let read = by_id("products","shop-a","prod-one",bf_select.column<str>("title"))?
+    let removal = delete_id("products","shop-a","prod-one")?
+    for stmt in [move read,move removal] {
+        assert stmt.params.len() == 2
+        assert stmt.sql.contains(r#""tenant""#) && stmt.sql.contains(r#""id""#)
+        assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("prod-one")
+    }
+}
+
+test "deleting by id is the counted delete stating one row" {
+    let kept = delete_id("products","shop-a","prod-one")?
+    let stated = delete_action("products","shop-a","prod-one",1)?
+    assert kept.sql == stated.stmt.sql
+    assert stated.stmt.params.len() == 2
+    let wider = delete_action("regions","shop-a","region-one",3)?
+    assert stated.expect == 1 && wider.expect == 3
+    assert wider.stmt.params.len() == 2
+    assert wider.stmt.sql.contains(r#""tenant""#) && wider.stmt.sql.contains(r#""id""#)
+    assert !wider.stmt.sql.contains("shop-a") && !wider.stmt.sql.contains("region-one")
+}
+
+test "a required batch names each id once and binds them as one JSON array" {
+    let pair: Vec<str> = ["prod-one","prod-two"]
+    let twin: Vec<str> = ["prod-one","prod-two","prod-one"]
+    let bare: Vec<str> = []
+    assert ids_json(pair) == .Some(r#"["prod-one","prod-two"]"#)
+    assert ids_json(twin).is_none()
+    assert ids_json(bare) == .Some("[]")
+}
+
+test "a required batch holds one row per id and no substitute" {
+    let want: Vec<str> = ["prod-one","prod-two"]
+    let flipped: Vec<str> = ["prod-two","prod-one"]
+    let short: Vec<str> = ["prod-one"]
+    let wide: Vec<str> = ["prod-one","prod-two","prod-three"]
+    let twin: Vec<str> = ["prod-one","prod-one"]
+    let cut: Vec<str> = ["prod-one","prod-three"]
+    assert all_locked(want,flipped)
+    assert !all_locked(want,short)
+    assert !all_locked(want,wide)
+    assert !all_locked(want,twin)
+    assert !all_locked(want,cut)
+}

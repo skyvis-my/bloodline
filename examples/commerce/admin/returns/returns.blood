@@ -1,0 +1,160 @@
+namespace admin.returns
+
+pub const REASON_MAX: u64 = 512
+
+pub struct Request {
+    pub order_id: str
+    pub reason: str
+}
+
+pub fn parse(body: [u8]) -> Option<Request> {
+    let value = bloodline.exact_object(body, 2) ?? return .None
+    let order_id = bloodline.json_member_text(value, "order_id") ?? return .None
+    let raw = bloodline.json_member_text(value, "reason") ?? return .None
+    if order_id.is_empty() { return .None }
+    let reason = bloodline.bounded_text(raw, REASON_MAX) ?? return .None
+    .Some(Request { order_id, reason })
+}
+
+pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let wanted = parse(body) ?? fail admin.db.Error.Invalid
+    let order_id = wanted.order_id
+    let reason = wanted.reason
+    let id = critical.prefixed_id("return_") ?? fail admin.db.Error.Unavailable
+    if admin.db.owned(mut db,actor,"orders","status",order_id,.Update)? != "delivered" { fail admin.db.Error.Conflict }
+    let planned = filing(actor.tenant,actor.subject,id,order_id,reason) ?? fail admin.db.Error.Unavailable
+    let filed = bf_pg_tx.batch(mut db,[planned]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match filed {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    let applied = admin.db.query_row(mut db, requested(actor.tenant,id)?)?
+    admin.audit.record(mut db, actor, order_id, "return.requested")?
+    admin.events.emit(mut db, actor.tenant, order_id, "return.requested")?
+    applied
+}
+
+priv const DOCUMENT: str = "json_build_object('return', json_build_object('id', id, 'order_id', order_id, 'status', status, 'reason', reason, 'created_at', created_at, 'approved_at', approved_at))"
+
+// One requested row per live return on the order: `returns_live_order` is the
+// partial unique index the write has to collide on, so its predicate is bound
+// with the target instead of falling back to the full (tenant, order_id) key.
+priv fn filing(tenant: str, subject: str, id: str, order: str, reason: str) -> Option<bf_pg_tx.Action> {
+    if !critical.identity_shape_ok(tenant,96) { return .None }
+    bf_pg_tx.create(bf_mutations.Insert {
+        table: registry(),
+        cols: ["tenant","id","subject","order_id","reason"],
+        rows: [[.Text(tenant.clone()), .Text(id.clone()), .Text(subject.clone()),
+                .Text(order.clone()), .Text(reason.clone())]],
+        conflict: .Some(.DoNothing(.Expressions {
+            exprs: ["tenant","order_id"], predicate: .Some("status <> 'withdrawn'") }))
+    }, 1)
+}
+
+priv fn requested(tenant: str, id: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    admin.db.by_id("returns",tenant,id,bf_select.expr<str>(bf_select.Fragment.sql(DOCUMENT)))?
+}
+
+pub fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "returns", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "subject", kind: .Text },
+        bf_mutations.Column { name: "order_id", kind: .Text },
+        bf_mutations.Column { name: "reason", kind: .Text },
+        bf_mutations.Column { name: "status", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "approved_at", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "admin_draft", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "version", kind: .Int, has_default: true },
+        bf_mutations.Column { name: "actions", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "details", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "received_at", kind: .Text, nullable: true }
+    ] }
+}
+
+priv fn approval(tenant: str, id: str) -> Option<bf_pg_tx.Action> {
+    critical.tenant_update(tenant, bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("status", .Text("approved")),
+               bf_mutations.Assignment.raw("approved_at", "CURRENT_TIMESTAMP")],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone())),
+                  bf_mutations.Predicate.cmp(.Eq, "status", .Text("requested")),
+                  bf_mutations.Predicate.cmp(.Eq, "admin_draft", .Bool(false))]
+    }, 1)
+}
+
+pub fn approve(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let order = admin.db.lookup(mut db, "returns", "order_id", actor.tenant, "id", id, .Update)?
+    let order_id = admin.db.row(order)?
+    let mutation = approval(actor.tenant, id) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt, DOCUMENT)?
+    if result.rows.is_empty() { fail admin.db.Error.Conflict }
+    let applied = admin.db.row(result)?
+    admin.audit.record(mut db, actor, order_id, "return.approved")?
+    admin.events.emit(mut db, actor.tenant, order_id, "return.approved")?
+    applied
+}
+
+priv const HELD: str = "return_00000000000000000000000000000ab"
+
+test "the request inserts through the columns the returns table declares" {
+    let order = "cart_00000000000000000000000000000ab"
+    let filed = filing("scope-value","subject-value",HELD,order,"damaged").get()?
+    assert filed.verb == .Create && filed.expect == 1
+    let statement = filed.stmt
+    assert statement.params.len() == 5
+    assert statement.sql.contains("returns") && statement.sql.contains("tenant")
+    assert statement.sql.contains("order_id") && statement.sql.contains("DO NOTHING")
+    assert statement.sql.contains("status <> 'withdrawn'")
+    for value in ["scope-value", "subject-value", HELD, order.clone(), "damaged"] {
+        assert !statement.sql.contains(value)
+    }
+    assert filing("", "subject-value", HELD, order, "damaged").is_none()
+}
+
+test "a requested return reads back through tenant and id" {
+    let statement = requested("scope-value",HELD)?
+    assert statement.params.len() == 2
+    assert statement.sql.contains("tenant") && statement.sql.contains("returns")
+    assert !statement.sql.contains("scope-value") && !statement.sql.contains(HELD)
+}
+
+test "the approval is guarded on the columns the returns table declares" {
+    let mutation = approval("scope-value", HELD).get()?
+    assert mutation.stmt.params.len() == 5
+    assert mutation.stmt.sql.contains("returns") && mutation.stmt.sql.contains("admin_draft")
+    assert mutation.stmt.sql.contains("approved_at") && mutation.stmt.sql.contains("tenant")
+    for value in ["scope-value", HELD, "requested"] { assert !mutation.stmt.sql.contains(value) }
+}
+
+test "an approval the returns schema cannot name or type is not built" {
+    assert critical.tenant_update("scope-value", bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("returned_at", .Text("now"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(HELD))]
+    }, 1).is_none()
+    assert critical.tenant_update("scope-value", bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("admin_draft", .Text("false"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(HELD))]
+    }, 1).is_none()
+    assert critical.tenant_update("scope-value", bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("status", .Text("approved"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "order_id", .Bool(false))]
+    }, 1).is_none()
+}
+
+test "the approval reads back every field its document shows" {
+    for name in ["id", "order_id", "status", "reason", "created_at", "approved_at"] {
+        assert registry().lookup(name).is_some()
+    }
+}

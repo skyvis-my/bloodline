@@ -1,0 +1,419 @@
+namespace admin.notifications
+
+
+pub const TITLE_LIMIT: u64 = 256
+
+pub const MESSAGE_LIMIT: u64 = 1_024
+
+priv struct Draft { title: str, message: str }
+
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let title = bloodline.json_member_text(doc, "title") ?? return .None
+    let message = bloodline.json_member_text(doc, "message") ?? return .None
+    if !printable(title, TITLE_LIMIT) || !printable(message, MESSAGE_LIMIT) { return .None }
+    .Some(Draft { title: title.trim(), message: message.trim() })
+}
+
+priv fn printable(text: str, limit: u64) -> bool {
+    if text.trim().is_empty() || text.len() > limit { return false }
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte < ' ' || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn kept(body: str, title: str, message: str) -> bool {
+    match parse(body) {
+        .Some(draft) => draft.title == title && draft.message == message,
+        .None => false,
+    }
+}
+
+priv fn refused(body: str) -> bool { parse(body).is_none() }
+
+test "a complete notification is taken whole, in any key order" {
+    assert kept("{\"title\":\"Restock\",\"message\":\"Mint is out of stock\"}", "Restock",
+        "Mint is out of stock")
+    assert kept("{\"message\":\"Stock est à zéro\",\"title\":\"Mint épuisé\"}", "Mint épuisé",
+        "Stock est à zéro")
+    assert kept("{\"title\":\"  Restock  \",\"message\":\"  Mint is out  \"}", "Restock", "Mint is out")
+}
+
+test "a member that is missing, extra or the wrong type is refused" {
+    assert refused("{\"title\":\"Restock\"}")
+    assert refused("{\"message\":\"Mint is out of stock\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"Now\",\"id\":\"notif_1\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"Now\",\"title\":\"Price\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":null}")
+    assert refused("{\"title\":7,\"message\":\"Now\"}")
+    assert refused("{\"title\":[\"Restock\"],\"message\":\"Now\"}")
+    assert refused("{}")
+    assert refused("[]")
+    assert refused("\"Restock\"")
+    assert refused("")
+}
+
+test "both fields need text that reads as something, with no control byte in it" {
+    assert refused("{\"title\":\"\",\"message\":\"Mint is out of stock\"}")
+    assert refused("{\"title\":\"   \",\"message\":\"Mint is out of stock\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"   \"}")
+    assert refused("{\"title\":\"line\\nbreak\",\"message\":\"x\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"tab\\there\"}")
+    assert refused("{\"title\":\"Restock\",\"message\":\"del\\u007f\"}")
+}
+
+test "each field stops at its own bound, inclusively, and the two bounds differ" {
+    let title = std.text.repeat("T", TITLE_LIMIT)
+    let prose = std.text.repeat("z", MESSAGE_LIMIT)
+    assert kept("{\"title\":\"${title}\",\"message\":\"${prose}\"}", title, prose)
+    assert refused("{\"title\":\"${title}T\",\"message\":\"${prose}\"}")
+    assert refused("{\"title\":\"${title}\",\"message\":\"${prose}z\"}")
+    assert refused("{\"title\":\"${prose}\",\"message\":\"x\"}")
+    assert kept("{\"title\":\"x\",\"message\":\"${title}\"}", "x", title)
+}
+
+// The admin feed reads notifications by addressee. A row on the feed channel answers the admin it
+// names, or every admin in the tenant when it names nobody, and a row written on another channel
+// stays readable by any admin, so a system notice needs no per-recipient copy to be inspectable.
+// `to` is the name the UI reads, so the stored addressee is boxed under it and sorts under it.
+
+priv const FEED_TAKE: u64 = 50
+
+priv const FEED_TAKE_CAP: u64 = 200
+
+priv const FEED_SKIP_CAP: u64 = 1_000_000
+
+priv const FEED_QUERY_MAX: u64 = 2_048
+
+priv const FEED_MATCH_MAX: u64 = 20
+
+priv const FEED_NAMES_MAX: u64 = 5
+
+priv const FEED_TERM_MAX: u64 = 64
+
+priv const FEED_TO_MAX: u64 = 190
+
+priv const FEED_CHANNEL_MAX: u64 = 64
+
+priv const FEED_ID_MAX: u64 = 190
+
+priv const SORTS: Vec<str> = ["created_at", "id", "recipient", "channel", "template", "title",
+    "message"]
+
+priv struct Asking { subject: str, keys: str, channels: str, recipients: str, ids: str,
+    pattern: str, term: str, sort: str, limit: u64, offset: u64 }
+
+priv fn names() -> Vec<str> {
+    ["id", "to", "channel", "template", "data", "title", "message", "created_at", "updated_at"]
+}
+
+priv fn window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["fields", "q", "order", "limit", "offset", "id", "channel", "to"],
+        repeated: ["id", "channel", "to"],
+        index_limit: FEED_MATCH_MAX,
+        max_bytes: FEED_QUERY_MAX,
+        max_fields: 3 * FEED_MATCH_MAX + FEED_NAMES_MAX,
+    }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    match req.route_id {
+        admin.routes.NOTIFICATIONS_LIST => feed(mut db, actor, req)?,
+        admin.routes.NOTIFICATIONS_GET => single(mut db, actor, req)?,
+        admin.routes.NOTIFICATIONS_CREATE => posted(mut db, actor, req.body_bytes())?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn feed(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let ask = asking(raw, actor.subject) ?? fail .Invalid
+    let held = shelf(ask.sort)
+    let statement = critical.page(critical.Listing {
+        tenant: actor.tenant.clone(), key: "notifications", order: "position",
+        binds: [ask.keys, ask.subject, ask.channels, ask.recipients, ask.ids, ask.pattern],
+        limit: ask.limit, offset: ask.offset, body: held
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn single(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let id = req.param(0) ?? fail .Missing
+    if id.is_empty() || id.len() > FEED_ID_MAX { fail .Missing }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let keys = picked(raw) ?? fail .Invalid
+    notice(mut db, actor.tenant.clone(), actor.subject.clone(), id, keys)?
+}
+
+priv fn posted(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let id = critical.prefixed_id("notif_") ?? fail .Unavailable
+    let filing = bf_pg_tx.create(bf_mutations.Insert {
+        table: admin.schema.notifications(),
+        cols: ["tenant", "id", "title", "message", "recipient", "channel", "template", "payload"],
+        rows: [[.Text(actor.tenant.clone()), .Text(id.clone()), .Text(draft.title.clone()),
+            .Text(draft.message.clone()), .Text(actor.subject.clone()), .Text("feed"),
+            .Text("admin-ui"), .Text("{}")]]
+    },1) ?? fail .Unavailable
+    let landed = bf_pg_tx.batch(mut db,[filing]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        _ => fail .Unavailable,
+    }
+    notice(mut db, actor.tenant.clone(), actor.subject.clone(), id, names())?
+}
+
+// One row, boxed under the names the feed answers with: the stored addressee reads back as `to`,
+// and the writer's payload rides over the queued title and message inside `data`.
+priv fn boxed() -> str {
+    """
+        json_build_object('id', n.id, 'to', n.recipient, 'channel', n.channel,
+        'template', n.template, 'data', (jsonb_build_object('title', n.title,
+        'message', n.message) || n.payload), 'title', n.title, 'message', n.message,
+        'created_at', n.created_at, 'updated_at', n.updated_at)
+        """
+}
+
+// A sort reads the row it sorts on, so only these names are reachable from `order`.
+priv fn sortable() -> str {
+    """
+        n.id AS id, n.recipient AS recipient, n.channel AS channel, n.template AS template,
+        n.title AS title, n.message AS message, n.created_at AS created_at
+        """
+}
+
+// $2 selects the names a row answers with, $3 is the requester, $4 to $6 are the filter lists and
+// $7 is the search pattern. A list reads every row the requester may see; a caller's filter narrows
+// that set, and an addressee filter naming another admin can only ever answer empty.
+priv fn shelf(sort: str) -> str {
+    let box = boxed()
+    let held = sortable()
+    """
+        SELECT $1::text AS tenant, row_number() OVER (ORDER BY $sort) AS position,
+            (SELECT jsonb_object_agg(k.key, k.value) FROM jsonb_each(lined.box::jsonb) k
+                WHERE $2::jsonb ? k.key)::json AS doc
+        FROM (SELECT $box AS box, $held
+            FROM market.notifications n
+            WHERE n.tenant = $1
+                AND (n.channel <> 'feed' OR n.recipient = $3 OR n.recipient = '')
+                AND ($4::jsonb = '[]'::jsonb OR n.channel IN
+                    (SELECT m FROM jsonb_array_elements_text($4::jsonb) m))
+                AND ($5::jsonb = '[]'::jsonb OR n.recipient IN
+                    (SELECT m FROM jsonb_array_elements_text($5::jsonb) m))
+                AND ($6::jsonb = '[]'::jsonb OR n.id IN
+                    (SELECT m FROM jsonb_array_elements_text($6::jsonb) m))
+                AND ($7 = '' OR concat_ws(' ', n.id, n.recipient, n.channel, n.template,
+                    n.title, n.message) ILIKE $7 ESCAPE '!')) lined
+        """
+}
+
+priv fn notice(mut db: pg.Conn, tenant: str, subject: str, id: str, keys: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let box = boxed()
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('notification', (SELECT jsonb_object_agg(k.key, k.value)
+                    FROM jsonb_each(lined.box::jsonb) k WHERE $4::jsonb ? k.key)::json)
+                """),
+            clauses: [
+                .From("""
+        (SELECT $box AS box FROM market.notifications n
+                    WHERE n.tenant = $1 AND n.id = $3
+                        AND (n.channel <> 'feed' OR n.recipient = $2 OR n.recipient = '')) lined
+        """)
+            ]
+        }
+    }, [pg.Param.text(subject), pg.Param.text(id), pg.Param.text(std.json.encode(keys))])
+        ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn asking(raw: str, subject: str) -> Option<Asking> {
+    if !token(subject, FEED_TO_MAX, false) { return .None }
+    let pairs = window().parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: FEED_TAKE, min_limit: 0, max_limit: FEED_TAKE_CAP, max_offset: FEED_SKIP_CAP,
+        max_digits: 7, max_bytes: FEED_QUERY_MAX, max_fields: 3 * FEED_MATCH_MAX + FEED_NAMES_MAX,
+    }.window(pairs) ?? return .None
+    let order = ""
+    let fields = ""
+    let term = ""
+    let channels: Vec<str> = []
+    let recipients: Vec<str> = []
+    let ids: Vec<str> = []
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.0 == "order" { order = pair.1.clone(); continue }
+        if pair.0 == "fields" { fields = pair.1.clone(); continue }
+        if pair.0 == "q" {
+            if !token(pair.1, FEED_TERM_MAX, false) { return .None }
+            term = pair.1.clone()
+            continue
+        }
+        if pair.0 == "channel" {
+            if !token(pair.1, FEED_CHANNEL_MAX, false) { return .None }
+            channels = record(channels, pair.1.clone()) ?? return .None
+            continue
+        }
+        if pair.0 == "to" {
+            if !token(pair.1, FEED_TO_MAX, true) { return .None }
+            recipients = record(recipients, pair.1.clone()) ?? return .None
+            continue
+        }
+        if pair.0 == "id" {
+            if !token(pair.1, FEED_ID_MAX, false) { return .None }
+            ids = record(ids, pair.1.clone()) ?? return .None
+            continue
+        }
+        return .None
+    }
+    let chosen = critical.projection(fields, names(), names()) ?? return .None
+    let sort = sorting(order) ?? return .None
+    let pattern = ""
+    if !term.is_empty() { pattern = critical.literal_pattern(term) ?? return .None }
+    .Some(Asking { subject: subject.clone(), keys: std.json.encode(chosen),
+        channels: std.json.encode(channels), recipients: std.json.encode(recipients),
+        ids: std.json.encode(ids), pattern: pattern, term: term, sort: sort,
+        limit: page.limit, offset: page.offset })
+}
+
+priv fn picked(raw: str) -> Option<Vec<str>> {
+    let pairs = bloodline.QuerySchema {
+        allowed: ["fields"], repeated: [], max_bytes: FEED_QUERY_MAX, max_fields: 1,
+    }.parse(raw) ?? return .None
+    let fields = ""
+    for pair in pairs { fields = pair.1.clone() }
+    critical.projection(fields, names(), names())
+}
+
+priv fn sorting(raw: str) -> Option<str> {
+    let wanted = raw.clone()
+    if wanted == "to" { return critical.stable_order("recipient", SORTS, "id") }
+    if wanted == "-to" { return critical.stable_order("-recipient", SORTS, "id") }
+    if wanted.is_empty() { return critical.stable_order("-created_at", SORTS, "id") }
+    critical.stable_order(wanted, SORTS, "id")
+}
+
+priv fn record(list: Vec<str>, value: str) -> Option<Vec<str>> {
+    if list.contains(value) { return .Some(list.clone()) }
+    if list.len() >= FEED_MATCH_MAX { return .None }
+    let out = list.clone()
+    out.push(value.clone())
+    .Some(out)
+}
+
+priv fn token(value: str, bound: u64, blank: bool) -> bool {
+    if value.len() > bound { return false }
+    if !blank && value.is_empty() { return false }
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        if byte < ' ' || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn windowed(raw: str) -> Option<Asking> { asking(raw, "admin-a") }
+
+priv fn spells(times: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..times { parts.push("to[]=usr${at}") }
+    std.text.join(parts, "&")
+}
+
+priv fn holds(want: Vec<str>) -> str { std.json.encode(want) }
+
+test "a feed read keeps its own scope and the caller's filters apart" {
+    let plain = windowed("").get()?
+    assert plain.subject == "admin-a"
+    assert plain.keys == std.json.encode(names())
+    assert plain.limit == FEED_TAKE && plain.offset == 0
+    assert plain.channels == "[]" && plain.recipients == "[]" && plain.ids == "[]"
+    assert plain.pattern == "" && plain.term == ""
+    let held = shelf(plain.sort)
+    assert held.contains("(n.channel <> 'feed' OR n.recipient = $3 OR n.recipient = '')")
+    assert held.contains("n.tenant = $1") && held.contains("ILIKE $7 ESCAPE '!'")
+}
+
+test "a caller's filter narrows the rows a feed read may answer with" {
+    let ask = windowed("channel=feed&channel=email&to[]=usr_a&to[1]=usr_b&to[]=usr_a").get()?
+    assert ask.channels == holds(["feed", "email"])
+    assert ask.recipients == holds(["usr_a", "usr_b"])
+    let aimed = windowed("id=notif_1&fields=id,data&q=export").get()?
+    assert aimed.ids == holds(["notif_1"])
+    assert aimed.keys == holds(["id", "data"])
+    assert aimed.term == "export" && aimed.pattern == "%export%"
+    assert aimed.limit == FEED_TAKE
+}
+
+test "an empty addressee asks for a broadcast and every other blank filter is a fault" {
+    assert windowed("to[]=").get()?.recipients == holds([""])
+    assert windowed("to[]=usr_a&to[]=").get()?.recipients == holds(["usr_a", ""])
+    for bad in ["channel=", "id=", "q=", "fields=,", "to[]=usr%00", "channel=%7f", "id=a%09b",
+        "channel=feeds-and-then-some-more-than-the-column-holds-at-all-times-really"] {
+        assert windowed(bad).is_none()
+    }
+}
+
+test "a filter list stops at its own bound and a filter value stays out of the statement" {
+    assert windowed(spells(FEED_MATCH_MAX)).is_some()
+    assert windowed(spells(FEED_MATCH_MAX + 1)).is_none()
+    let long = std.text.repeat("t", FEED_TERM_MAX + 1)
+    assert windowed("q=$long").is_none()
+    let aimed = windowed("channel=mail_probe&to[]=usr_secret&q=needle").get()?
+    assert aimed.pattern == "%needle%"
+    let held = shelf(aimed.sort)
+    for leaked in ["usr_secret", "needle", "mail_probe", "admin-a"] {
+        assert !held.contains(leaked)
+    }
+    assert !boxed().contains("$")
+}
+
+test "only a named column sorts, and the newest row leads unless another is asked for" {
+    assert windowed("").get()?.sort.contains("created_at")
+    assert windowed("").get()?.sort.contains("DESC")
+    assert windowed("order=-to").get()?.sort.contains("recipient")
+    assert windowed("order=id").get()?.sort.contains("\"id\" ASC")
+    for bad in ["order=name desc", "order=-secret", "order=id;DROP", "order=-", "order=9",
+        "order=created_at DESC, id ASC"] {
+        assert windowed(bad).is_none()
+    }
+}
+
+test "an unknown name, a doubled single name or an outside window closes the query" {
+    for bad in ["bogus=1", "q=tea&q=mint", "fields=id&fields=to", "expand=data", "limit=2000",
+        "limit=-1", "limit=x", "offset=99999999", "fields=payload", "fields=id,id", "q=&order=to"] {
+        assert windowed(bad).is_none()
+    }
+    assert windowed("order=to").is_some()
+    assert windowed("to[]=usr_a&to[]=usr_b").is_some()
+}
+
+test "a single read admits the field name alone" {
+    assert picked("fields=id,data").get()?.len() == 2
+    assert picked("").get()?.len() == names().len()
+    assert picked("fields=id").get()?.len() == 1
+    for bad in ["fields=id&fields=to", "fields=secret", "limit=1", "q=tea", "fields=id,id"] {
+        assert picked(bad).is_none()
+    }
+}
+
+test "a boxed row answers with the feed names and the queue's own two" {
+    let held = boxed()
+    assert held.contains("'id', n.id") && held.contains("'to', n.recipient")
+    assert held.contains("'data',") && held.contains("|| n.payload")
+    assert held.contains("'title', n.title") && held.contains("'updated_at', n.updated_at")
+    assert sortable().contains("AS recipient") && !sortable().contains("payload")
+}

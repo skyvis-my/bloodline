@@ -6,7 +6,7 @@ The [feature and edit-loop benchmark](FEATURES.md) compares Bloodline with ten A
 
 The [eleven-server comparison](DX.md) covers a guarded endpoint, code size, startup, throughput and observability overhead. The [reproduction guide](../dx/README.md) includes the raw logs and commands.
 
-See the [Blood 0.0.25 rerun](../next/core.md) for the current core results, including plain Blood and Elysia.
+See the [Blood 0.0.25 rerun](../next/workloads/core.md) for the current core results, including plain Blood and Elysia.
 
 ## Earlier four-route loopback benchmarks
 

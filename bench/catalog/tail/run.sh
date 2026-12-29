@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run one concurrent wrk group per endpoint. No combined percentile averaging.
 set -eu
 base=${1:?usage: run.sh http://127.0.0.1:PORT [output-directory]}
 base=${base%/}

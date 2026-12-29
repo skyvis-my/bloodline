@@ -1,0 +1,203 @@
+namespace admin.priceread
+
+// One route answers both records that share a price list id. A list the catalog writer filed keeps
+// the shape the storefront reads beside it, and a list the price list route filed answers with the
+// tiers it holds, one object per tier, inside a page. The stored type tells them apart because a sale
+// list is allowed to hold no prices at all, and an empty answer is not the same as a catalog list.
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const PAGE_DEFAULT: u64 = 50
+
+priv const TAKE_CAP: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+// A tier row is addressed by the handle the batch route spells for it, and every tie lands on the
+// parts of the key that make the row unique, so a page cannot repeat or drop a price.
+priv fn sortable() -> Vec<str> { ["id","amount","min_quantity","max_quantity","variant_id"] }
+
+priv fn tail() -> str { ", p.variant_id ASC, p.minimum ASC, p.region_id NULLS FIRST" }
+
+// The order a client spells never reaches the statement: each name stands for one fixed reading of
+// the row, and an unknown name is refused.
+pub fn ladder(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .Some("p.variant_id ASC, p.minimum ASC, p.region_id NULLS FIRST, p.amount ASC")
+    }
+    let head = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+    if !sortable().contains(head) { return .None }
+    let sign = if raw.starts_with("-") { " DESC" } else { " ASC" }
+    if head == "id" { return .Some("market.sale_price_key(p)${sign}") }
+    if head == "amount" { return .Some("p.amount${sign}${tail()}") }
+    if head == "min_quantity" { return .Some("p.minimum${sign}${tail()}") }
+    if head == "max_quantity" { return .Some("p.maximum${sign}${tail()}") }
+    .Some("p.variant_id${sign}, p.minimum ASC, p.region_id NULLS FIRST")
+}
+
+// A price outside its list keeps the set and the rules it is resolved from, which is the reading a
+// price beside its list flattens into a variant and a map.
+pub fn tiered() -> Vec<str> {
+    let out: Vec<str> = ["id","amount","currency_code","min_quantity","max_quantity","created_at",
+        "updated_at","deleted_at","variant_id","rules","price_set","price_rules"]
+    out
+}
+
+pub fn offered() -> Vec<str> {
+    let out = tiered()
+    for path in ["price_set.*","price_set.id","price_set.variant","price_set.variant.*",
+        "price_set.variant.id","price_rules.*","price_rules.attribute","price_rules.value"] {
+        out.push(path.clone())
+    }
+    out
+}
+
+pub fn defaults() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in tiered() {
+        if name != "variant_id" && name != "rules" { out.push(name.clone()) }
+    }
+    out
+}
+
+// One path widens to the name it answers with: a member of the set is the set, and a scalar is itself.
+pub fn widen(path: str) -> Option<str> {
+    if path == "price_set" || path == "price_set.*" || path.starts_with("price_set.") {
+        return .Some("price_set")
+    }
+    if path == "price_rules" || path == "price_rules.*" || path.starts_with("price_rules.") {
+        return .Some("price_rules")
+    }
+    if tiered().contains(path) { return .Some(path.clone()) }
+    .None
+}
+
+pub fn asked(raw: str) -> Option<(str, str, u64, u64)> {
+    let pairs = bloodline.QuerySchema {
+        allowed: ["fields","order","limit","offset"],
+        repeated: [],
+        max_bytes: QUERY_MAX,
+        max_fields: 4,
+    }.parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: PAGE_DEFAULT,
+        min_limit: 1,
+        max_limit: TAKE_CAP,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: 4,
+    }.window(pairs) ?? return .None
+    let chosen = defaults()
+    let order = ("")
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "order" { order = pair.1.clone(); continue }
+        if pair.0 != "fields" { return .None }
+        let picked = critical.projection(pair.1, defaults(), offered()) ?? return .None
+        let names: Vec<str> = []
+        for path in picked {
+            let held = widen(path) ?? return .None
+            if !names.contains(held) { names.push(held) }
+        }
+        if names.is_empty() { return .None }
+        chosen = names
+    }
+    let sort = ladder(order) ?? return .None
+    .Some((std.json.encode(chosen), sort, page.limit, page.offset))
+}
+
+priv fn tiers(sort: str) -> str {
+    """
+        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,
+            market.sale_price_record(p,$2::jsonb) AS doc
+        FROM market.quantity_prices p
+        WHERE p.tenant = $1 AND p.list_id = $3
+        """
+}
+
+priv fn paged(mut db: pg.Conn, tenant: str, id: str, view: (str, str, u64, u64)) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "prices", order: "position", body: tiers(view.1),
+        binds: [view.0.clone(), id.clone()], limit: view.2, offset: view.3 }) ?? fail admin.db.Error.Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The stored type of the list, or nothing when the tenant has no list under that id.
+priv fn filed(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+        bf_select.Fragment.sql("coalesce(l.price_type,'')"))))
+        .from_aliased("market.pricelists", "l")
+        .r#where(bf_select.compare(bf_select.column<str>("l.id"), .Eq, .Text(id.clone())))
+    let statement = critical.tenant_read(tenant, "l", move query)
+        ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let id = req.param(0) ?? fail .Missing
+    if !admin.pricelists.valid_id(id) { fail .Invalid }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let kind = filed(mut db, actor.tenant, id)?
+    if !kind.is_empty() {
+        return paged(mut db, actor.tenant, id, asked(raw) ?? fail .Invalid)?
+    }
+    let envelope = bf_select.Fragment.sql("json_build_object('pricelist',l.id,'name',l.name,'currency',l.currency,'prices',")
+        .append(admin.pricelists.catalog_prices()).append(bf_select.Fragment.sql(")"))
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_aliased("market.pricelists", "l")
+        .r#where(bf_select.compare(bf_select.column<str>("l.id"), .Eq, .Text(id.clone())))
+    let stmt = critical.tenant_read(actor.tenant, "l", move query) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn shown(names: Vec<str>) -> str { std.json.encode(names) }
+
+test "keeps a page of tiers on the columns the row holds" {
+    assert ladder("").get()? == "p.variant_id ASC, p.minimum ASC, p.region_id NULLS FIRST, p.amount ASC"
+    assert ladder("amount").get()? == "p.amount ASC, p.variant_id ASC, p.minimum ASC, p.region_id NULLS FIRST"
+    assert ladder("-max_quantity").get()? == "p.maximum DESC, p.variant_id ASC, p.minimum ASC, p.region_id NULLS FIRST"
+    assert ladder("min_quantity").get()?.starts_with("p.minimum ASC")
+    assert ladder("-id").get()? == "market.sale_price_key(p) DESC"
+    assert ladder("-variant_id").get()? == "p.variant_id DESC, p.minimum ASC, p.region_id NULLS FIRST"
+    for bad in ["note", "created_at", "currency_code", "rules", "price_set", "id;drop", "id DESC",
+        "-id-", "id,", "p.amount", "market.sale_price_key(p)", "deleted_at", "amount,amount"] {
+        assert ladder(bad).is_none()
+    }
+    assert !sortable().contains("currency_code") && !sortable().contains("created_at")
+}
+
+test "reads the selection a tier page admits" {
+    let view = asked("").get()?
+    assert view.0 == shown(defaults()) && view.1 == ladder("").get()? && view.2 == PAGE_DEFAULT
+    assert view.3 == 0
+    assert asked("fields=price_set.variant.*").get()?.0 == "[\"price_set\"]"
+    assert asked("fields=price_rules.attribute,price_set").get()?.0 == "[\"price_rules\",\"price_set\"]"
+    assert asked("fields=id,amount").get()?.0 == "[\"id\",\"amount\"]"
+    assert asked("fields=+price_set").get()?.0 == shown(defaults())
+    assert asked("fields=price_set,price_set.variant.id").get()?.0 == "[\"price_set\"]"
+    assert asked("limit=10&offset=20&order=-amount").get()?.2 == 10
+    assert asked("limit=10&offset=20&order=-amount").get()?.3 == 20
+    assert asked("order=-amount").get()?.1.starts_with("p.amount DESC")
+    for bad in ["fields=note", "fields=price_set.variant.note", "fields=deleted_at.x",
+        "fields=id&fields=amount", "fields=", "fields=id,", "order=created_at", "order=id%20DESC",
+        "expand=price_set", "with_deleted=true", "id[]=tp_1", "limit=0", "limit=101",
+        "offset=-1", "offset=1000001", "q=new", "order="] {
+        assert asked(bad).is_none()
+    }
+    assert !defaults().contains("variant_id") && !defaults().contains("rules")
+    assert defaults().contains("price_set") && defaults().contains("deleted_at")
+    for name in tiered() {
+        assert offered().contains(name) && widen(name).get()? == name
+    }
+    assert widen("price_set.variant.id").get()? == "price_set"
+    assert widen("price_rules.value").get()? == "price_rules"
+    assert widen("note").is_none() && widen("").is_none()
+}

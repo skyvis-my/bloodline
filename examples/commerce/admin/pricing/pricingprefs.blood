@@ -1,0 +1,515 @@
+namespace admin.pricingprefs
+
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 256
+priv const CURRENCY_WIDTH: u64 = 3
+priv const LIST_LIMIT: u64 = 64
+
+priv const WINDOW: u64 = 300
+priv const OFFSET_MAX: u64 = 1_000_000
+priv const PAGE_DIGITS: u64 = 7
+priv const QUERY_BYTES: u64 = 512
+priv const QUERY_FIELDS: u64 = 5
+
+priv const PREFERENCE: str = "price_preference"
+priv const CHOSEN: [str; 3] = ["attribute", "value", "is_tax_inclusive"]
+priv const ATTRIBUTES: [str; 2] = ["currency_code", "region_id"]
+
+priv const SHELL: str = """
+    SELECT tenant,id,document doc FROM market.preference_docs WHERE tenant=$1 AND ($2='' OR id=$2)
+        AND ($3='' OR document->>'attribute'=$3) AND ($4='' OR document->>'value'=$4)
+    """
+
+priv struct Preference {
+    id: str,
+    name: str,
+    currency: str,
+    pricelist_id: str,
+    tax_included: bool,
+}
+
+priv struct Choice {
+    attribute: str,
+    value: str,
+    inclusive: bool,
+}
+
+priv struct Revision {
+    attribute: str,
+    value: str,
+    named: bool,
+    held: bool,
+    inclusive: bool,
+    noted: bool,
+}
+
+priv struct Search {
+    keyed: str,
+    attribute: str,
+    value: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn erased(id: str) -> str {
+    ("{\"id\":${std.json.encode(id)},\"object\":\"${PREFERENCE}\",\"deleted\":true}")
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+priv fn valid_currency(currency: str) -> bool {
+    match critical.alpha_key(currency, CURRENCY_WIDTH) {
+        .Some(folded) => folded == currency,
+        .None => false,
+    }
+}
+
+priv fn offered(attribute: str) -> bool {
+    for known in ATTRIBUTES {
+        if known == attribute { return true }
+    }
+    false
+}
+
+// A currency code is stored as written, so only its shape is checked, not its spelling.
+priv fn valued(attribute: str, value: str) -> bool {
+    if attribute == "currency_code" { return critical.alpha_key(value, CURRENCY_WIDTH).is_some() }
+    valid_id(value)
+}
+
+priv fn flagged(doc: std.json.Value, name: str) -> Option<bool> {
+    let value = match bloodline.json_member(doc, name) {
+        .Absent => return .Some(false),
+        .Null => return .None,
+        .Value(member) => member,
+    }
+    value.as_bool()
+}
+
+priv fn parse(body: [u8]) -> Option<Preference> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let pricelist_id = bloodline.json_member_text(doc, "pricelist_id") ?? return .None
+    let tax_included = (doc.get("tax_included") ?? return .None).as_bool() ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || !valid_currency(currency) ||
+        !bloodline.identifier(pricelist_id, LIST_LIMIT) { return .None }
+    .Some(Preference { id, name, currency, pricelist_id, tax_included })
+}
+
+priv fn chosen(body: [u8]) -> Option<Choice> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || !bloodline.json_keys_only(doc, CHOSEN) { return .None }
+    let attribute = bloodline.json_choice(doc, "attribute", ATTRIBUTES) ?? return .None
+    let value = bloodline.json_member_text(doc, "value") ?? return .None
+    if value.is_empty() || !valued(attribute, value) { return .None }
+    let inclusive = flagged(doc, "is_tax_inclusive") ?? return .None
+    .Some(Choice { attribute, value, inclusive })
+}
+
+// A patch carries only the members it names; the pair is validated against the stored row later.
+priv fn revised(body: [u8]) -> Option<Revision> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() < 1 || !bloodline.json_keys_only(doc, CHOSEN) { return .None }
+    let attribute: str = ""
+    if doc.get_view("attribute").is_some() {
+        attribute = bloodline.json_choice(doc, "attribute", ATTRIBUTES) ?? return .None
+    }
+    let value: str = ""
+    if doc.get_view("value").is_some() {
+        let held = bloodline.json_member_text(doc, "value") ?? return .None
+        if held.is_empty() { return .None }
+        value = held.clone()
+    }
+    if !attribute.is_empty() && !value.is_empty() && !valued(attribute, value) { return .None }
+    let inclusive = flagged(doc, "is_tax_inclusive") ?? return .None
+    .Some(Revision { attribute, value, named: doc.get_view("attribute").is_some(), held: doc.get_view("value").is_some(),
+        inclusive, noted: doc.get_view("is_tax_inclusive").is_some() })
+}
+
+priv fn blank() -> Search {
+    Search { keyed: "", attribute: "", value: "", limit: WINDOW, offset: 0 }
+}
+
+priv fn window(raw: str) -> Option<Search> {
+    if raw.is_empty() { return .Some(blank()) }
+    let schema = bloodline.QuerySchema {
+        allowed: ["id", "attribute", "value", "limit", "offset"],
+        repeated: [],
+        max_bytes: QUERY_BYTES,
+        max_fields: QUERY_FIELDS,
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    // The page rules own the paging pair, so a repeated limit or offset stays a fault.
+    let page = bloodline.PageRules {
+        default_limit: WINDOW,
+        min_limit: 1,
+        max_limit: WINDOW,
+        max_offset: OFFSET_MAX,
+        max_digits: PAGE_DIGITS,
+        max_bytes: QUERY_BYTES,
+        max_fields: QUERY_FIELDS,
+    }.window(pairs) ?? return .None
+    let keyed: str = ""
+    let attribute: str = ""
+    let value: str = ""
+    for pair in pairs {
+        let name = pair.0
+        let given = pair.1
+        if name == "limit" || name == "offset" { continue }
+        if given.is_empty() { return .None }
+        if name == "id" {
+            if !valid_id(given) { return .None }
+            keyed = given.clone()
+        } else if name == "attribute" {
+            if !offered(given) { return .None }
+            attribute = given.clone()
+        } else if name == "value" {
+            value = given.clone()
+        } else {
+            return .None
+        }
+    }
+    .Some(Search { keyed, attribute, value, limit: page.limit, offset: page.offset })
+}
+
+priv fn browsing(tenant: str, page: Search) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "price_preferences", order: "id", body: SHELL,
+        binds: [page.keyed.clone(), page.attribute.clone(), page.value.clone()],
+        limit: page.limit, offset: page.offset
+    })
+}
+
+priv fn listed(mut db: pg.Conn, tenant: str, page: Search) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = browsing(tenant, page) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    listed(mut db, tenant, blank())?
+}
+
+pub fn browse(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    listed(mut db, tenant, window(raw) ?? fail .Invalid)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = admin.db.project("preference_docs",tenant,bf_select.expr<str>(
+        bf_select.Fragment.sql("jsonb_build_object('price_preference',document)")),[
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn carried(mut db: pg.Conn, tenant: str, id: str) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = bf_select.Select.new(bf_select.row2(
+        bf_select.column<str>("attribute"),bf_select.column<str>("value")))
+        .from_table("market.tax_preferences")
+        .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))
+    let statement = critical.tenant_read(tenant,"tax_preferences",move query)
+        ?? fail admin.db.Error.Unavailable
+    let found = admin.db.query(mut db, statement)?
+    if found.rows.is_empty() { fail .Missing }
+    (bf_pg_tx.cell(found,0,0) ?? fail .Unavailable,bf_pg_tx.cell(found,0,1) ?? fail .Unavailable)
+}
+
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { name: "tax_preferences", schema: .Some("market"), columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "attribute", kind: .Text },
+        bf_mutations.Column { name: "value", kind: .Text },
+        bf_mutations.Column { name: "is_tax_inclusive", kind: .Bool }
+    ] }
+}
+
+priv fn written(patch: Revision) -> Vec<bf_mutations.Assignment> {
+    let sets: Vec<bf_mutations.Assignment> = []
+    if patch.named { sets.push(bf_mutations.Assignment.set("attribute", .Text(patch.attribute.clone()))) }
+    if patch.held { sets.push(bf_mutations.Assignment.set("value", .Text(patch.value.clone()))) }
+    if patch.noted { sets.push(bf_mutations.Assignment.set("is_tax_inclusive", .Bool(patch.inclusive))) }
+    sets
+}
+
+priv fn claimed(mut db: pg.Conn, tenant: str, attribute: str, value: str, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.count_star()))
+        .from_table("market.tax_preferences")
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("attribute"),.Eq,.Text(attribute.clone())),
+            bf_select.compare(bf_select.column<str>("value"),.Eq,.Text(value.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Ne,.Text(id.clone()))]))
+    let statement = critical.tenant_read(tenant,"tax_preferences",move query)
+        ?? fail admin.db.Error.Unavailable
+    let found = admin.db.query(mut db, statement)?
+    admin.db.number(found)? != 0
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.is_object() && bloodline.json_keys_only(doc, CHOSEN) {
+        let offer = chosen(body) ?? fail .Invalid
+        let statement = bf_pg_tx.insert(bf_mutations.Insert {
+            table: registry(),
+            cols:["tenant","attribute","value","is_tax_inclusive"],
+            rows:[[.Text(tenant.clone()), .Text(offer.attribute.clone()),
+                   .Text(offer.value.clone()), .Bool(offer.inclusive)]],
+            conflict:.Some(bf_mutations.Conflict.DoNothing(
+                bf_mutations.ConflictTarget.Columns(["tenant","attribute","value"]))),
+            returning: bf_mutations.Returning.Only(["id"])
+        }) ?? fail admin.db.Error.Unavailable
+        let inserted = admin.db.query(mut db, statement)?
+        if inserted.rows.is_empty() { fail .Conflict }
+        return get(mut db,tenant,admin.db.row(inserted)?)?
+    }
+    let preference = parse(body) ?? fail .Invalid
+    let creation = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"price_preferences" },
+        cols:["tenant", "id", "name", "currency", "pricelist_id", "tax_included"],
+        rows:[[.Text(tenant.clone()), .Text(preference.id.clone()),
+               .Text(preference.name.clone()), .Text(preference.currency.clone()),
+               .Text(preference.pricelist_id.clone()), .Bool(preference.tax_included)]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, creation)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, preference.id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.is_object() && bloodline.json_keys_only(doc, CHOSEN) {
+        let patch = revised(body) ?? fail .Invalid
+        let kept = carried(mut db, tenant, id)?
+        let attribute = if patch.named { patch.attribute.clone() }
+            else { kept.0 }
+        let value = if patch.held { patch.value.clone() }
+            else { kept.1 }
+        if !valued(attribute, value) { fail .Invalid }
+        if (patch.named || patch.held) && claimed(mut db, tenant, attribute, value, id)? { fail .Conflict }
+        let action = critical.tenant_update(tenant,bf_mutations.Update {
+            table: registry(),
+            sets: written(patch),
+            filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+        },1) ?? fail .Unavailable
+        if admin.db.exec(mut db, action.stmt)? != 1 { fail .Missing }
+        return get(mut db,tenant,id)?
+    }
+    let preference = parse(body) ?? fail .Invalid
+    if preference.id != id { fail .Invalid }
+    let mutation = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"), name:"price_preferences" },
+        sets:[bf_mutations.Assignment.set("name",.Text(preference.name.clone())),
+              bf_mutations.Assignment.set("currency",.Text(preference.currency.clone())),
+              bf_mutations.Assignment.set("pricelist_id",.Text(preference.pricelist_id.clone())),
+              bf_mutations.Assignment.set("tax_included",.Bool(preference.tax_included)),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    if admin.db.exec(mut db, mutation.stmt)? != 1 { fail .Missing }
+    let selection = admin.db.by_id("price_preferences",tenant,id,bf_select.expr<str>(
+        bf_select.Fragment.sql("""
+            json_build_object('price_preference', json_build_object( 'id', id, 'name', name,
+            'currency', currency, 'pricelist_id', pricelist_id, 'tax_included', tax_included,
+            'created_at', created_at, 'updated_at', updated_at))
+        """))) ?? fail .Unavailable
+    admin.db.query_row(mut db,selection)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let tax = admin.db.delete_id("tax_preferences",tenant,id)?
+    if admin.db.exec(mut db, tax)? == 1 { return erased(id) }
+    let legacy = admin.db.delete_id("price_preferences",tenant,id)?
+    if admin.db.exec(mut db, legacy)? != 1 { fail .Missing }
+    erased(id)
+}
+
+priv fn sent(id: str, name: str, currency: str, pricelist_id: str, tax_included: bool) -> str {
+    let flag = if tax_included { "true" } else { "false" }
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"currency\":\"$currency\",\"pricelist_id\":\"$pricelist_id\",\"tax_included\":$flag}")
+}
+
+priv fn priced(pricelist_id: str) -> str {
+    ("{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"$pricelist_id\",\"tax_included\":true}")
+}
+
+priv fn taxed(flag: str) -> str {
+    ("{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"pl\",\"tax_included\":$flag}")
+}
+
+priv fn filed(body: str) -> Option<Choice> { chosen(std.bytes.of_str(body)) }
+
+priv fn edited(body: str) -> Option<Revision> { revised(std.bytes.of_str(body)) }
+
+priv fn asked(raw: str) -> Option<Search> { window(raw) }
+
+test "parse reads a preference at the widths the registry stores" {
+    let preference = parse(sent("retail-myr", "Retail MYR", "myr", "wholesale", true)).get()?
+    assert preference.id == "retail-myr"
+    assert preference.name == "Retail MYR"
+    assert preference.currency == "myr"
+    assert preference.pricelist_id == "wholesale"
+    assert preference.tax_included
+    assert parse(sent("a_1", "Gross", "usd", "list-9", false)).is_some()
+    let net = parse(sent("retail", "Net", "myr", "default", false)).get()?
+    assert !net.tax_included
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "retail myr", "retail/myr", "Retail", "ret!", "rú", "-", "_", "-retail", "_retail",
+        "a%", "retail\n"] {
+        assert parse(sent(id, "Retail", "myr", "default", true)).is_none()
+    }
+    assert parse(sent(std.text.repeat("a", ID_LIMIT), "Retail", "myr", "default", true)).is_some()
+    assert parse(sent(std.text.repeat("a", ID_LIMIT + 1), "Retail", "myr", "default", true)).is_none()
+}
+
+test "parse needs a currency in the spelling the price lists use" {
+    for currency in ["", "my", "myra", "MYR", "1yr", "m r", "myr ", "mú", "日本"] {
+        assert parse(sent("retail", "Retail", currency, "default", true)).is_none()
+    }
+    assert parse(sent("retail", "Retail", "usd", "default", true)).is_some()
+}
+
+test "parse bounds a list handle the way the list registry does" {
+    for pricelist_id in ["", " ", "default list", "Default", "def/ault", "def.ault", "-", "déf"] {
+        assert parse(priced(pricelist_id)).is_none()
+    }
+    assert parse(priced(std.text.repeat("a", LIST_LIMIT))).is_some()
+    assert parse(priced(std.text.repeat("a", LIST_LIMIT + 1))).is_none()
+}
+
+test "parse needs a label that reads as something" {
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(sent("retail", name, "myr", "default", true)).is_none()
+    }
+    assert parse(sent("retail", "  Retail  ", "myr", "default", true)).is_some()
+    assert parse(sent("retail", std.text.repeat("W", NAME_LIMIT), "myr", "default", true)).is_some()
+    assert parse(sent("retail", std.text.repeat("W", NAME_LIMIT + 1), "myr", "default", true)).is_none()
+}
+
+test "parse takes a tax flag and nothing that only reads like one" {
+    assert parse(taxed("true")).is_some()
+    assert parse(taxed("false")).is_some()
+    for flag in ["\"true\"", "1", "0", "null", "yes", "TRUE", "True", "\"\""] {
+        assert parse(taxed(flag)).is_none()
+    }
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    let short = "{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\"}"
+    for body in ["{}", "{\"id\":\"p\"}", "{\"id\":\"p\",\"name\":\"N\"}", short,
+        "{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"pl\"}",
+        "{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"pl\",\"tax_included\":true,\"active\":true}",
+        "{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"pl\",\"tax_included\":true,\"id\":\"alt\"}",
+        "[]", "\"p\"", "null", "",
+        "{\"id\":1,\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":\"pl\",\"tax_included\":true}",
+        "{\"id\":\"p\",\"name\":\"N\",\"currency\":1,\"pricelist_id\":\"pl\",\"tax_included\":true}",
+        "{\"id\":\"p\",\"name\":\"N\",\"currency\":\"myr\",\"pricelist_id\":1,\"tax_included\":true}"] {
+        assert parse((body)).is_none()
+    }
+    assert parse("{\"tax_included\":true,\"pricelist_id\":\"pl\",\"currency\":\"myr\",\"name\":\"N\",\"id\":\"p\"}").is_some()
+}
+
+test "a creation names both members and may leave the flag out" {
+    let regional = filed(r#"{"attribute":"region_id","value":"region-2","is_tax_inclusive":true}"#).get()?
+    assert regional.attribute == "region_id"
+    assert regional.value == "region-2"
+    assert regional.inclusive
+    let quiet = filed(r#"{"attribute":"currency_code","value":"EUR"}"#).get()?
+    assert !quiet.inclusive
+    assert quiet.value == "EUR"
+    assert filed(r#"{"is_tax_inclusive":false,"value":"usd","attribute":"currency_code"}"#).is_some()
+    for body in ["", "{}", "[]", "null", "not json",
+        r#"{"attribute":"region_id"}"#, r#"{"value":"region-1"}"#,
+        r#"{"attribute":"region","value":"region-1"}"#,
+        r#"{"attribute":"region_id","value":"region 1"}"#,
+        r#"{"attribute":"region_id","value":"REGION-1"}"#,
+        r#"{"attribute":"region_id","value":"region/1"}"#,
+        r#"{"attribute":"region_id","value":""}"#,
+        r#"{"attribute":"currency_code","value":"euro"}"#,
+        r#"{"attribute":"currency_code","value":"eu"}"#,
+        r#"{"attribute":"currency_code","value":"e1r"}"#,
+        r#"{"attribute":"currency_code","value":"eur","id":"prpref_1"}"#,
+        r#"{"attribute":"currency_code","attribute":"region_id","value":"eur"}"#,
+        r#"{"attribute":null,"value":"eur"}"#,
+        r#"{"attribute":"currency_code","value":null}"#,
+        r#"{"attribute":"currency_code","value":"eur","is_tax_inclusive":"true"}"#,
+        r#"{"attribute":"currency_code","value":"eur","is_tax_inclusive":null}"#,
+        "{\"attribute\":\"region_id\",\"value\":\"${std.text.repeat("r", ID_LIMIT + 1)}\"}"] {
+        assert filed(body).is_none()
+    }
+    assert filed("{\"attribute\":\"region_id\",\"value\":\"${std.text.repeat("r", ID_LIMIT)}\"}").is_some()
+}
+
+test "a revision carries only the members it names" {
+    let flipped = edited(r#"{"is_tax_inclusive":false}"#).get()?
+    assert flipped.noted && !flipped.inclusive
+    assert !flipped.named && !flipped.held
+    let renamed = edited(r#"{"attribute":"currency_code","is_tax_inclusive":true}"#).get()?
+    assert renamed.named && !renamed.held && renamed.noted && renamed.inclusive
+    let paired = edited(r#"{"value":"region-9","attribute":"region_id"}"#).get()?
+    assert paired.named && paired.held && !paired.noted
+    let marked = edited(r#"{"is_tax_inclusive":true,"value":"EUR"}"#).get()?
+    assert marked.held && !marked.named
+    for body in ["", "{}", "[]", "null", "not json", r#"{"id":"prpref_1"}"#,
+        r#"{"attribute":"tax"}"#, r#"{"attribute":"region_id","value":"region 9"}"#,
+        r#"{"attribute":"currency_code","value":"dollar"}"#,
+        r#"{"value":null}"#, r#"{"is_tax_inclusive":1}"#, r#"{"is_tax_inclusive":"false"}"#,
+        r#"{"is_tax_inclusive":null}"#, r#"{"value":""}"#,
+        r#"{"attribute":"currency_code","value":"usd","note":"late"}"#] {
+        assert edited(body).is_none()
+    }
+}
+
+test "the window defaults to the Medusa page and refuses anything else" {
+    let plain = asked("").get()?
+    assert plain.limit == WINDOW && plain.offset == 0
+    assert plain.keyed.is_empty() && plain.attribute.is_empty() && plain.value.is_empty()
+    let narrow = asked("attribute=region_id").get()?
+    assert narrow.attribute == "region_id" && narrow.limit == WINDOW
+    let cut = asked("id=prpref_1&value=EUR&limit=2&offset=7").get()?
+    assert cut.keyed == "prpref_1" && cut.value == "EUR"
+    assert cut.limit == 2 && cut.offset == 7
+    for raw in ["attribute=currency", "attribute=region_id%27%20OR%201%3D1--", "id=%25", "id=",
+        "value=", "limit=0", "limit=301", "limit=x", "offset=1000001", "offset=-1",
+        "limit=1&limit=2", "attribute=region_id&attribute=currency_code", "fields=id", "q=region",
+        "order=id", "expand=price_preferences", "=region_id", "attribute[]=region_id"] {
+        assert asked(raw).is_none()
+    }
+    let edge = asked("offset=0").get()?
+    assert edge.offset == 0 && edge.limit == WINDOW
+    let full = asked("limit=300").get()?
+    assert full.limit == 300
+}
+
+test "the list window binds every filter and keeps the count whole" {
+    let stmt = browsing("shop-a", Search { keyed: "prpref_1", attribute: "region_id",
+        value: "region-1", limit: 5, offset: 10 }).get()?
+    assert stmt.params.len() == 6
+    assert stmt.sql.contains("market.preference_docs")
+    assert stmt.sql.contains("'price_preferences'") && stmt.sql.contains("'count'")
+    assert stmt.sql.contains("LIMIT $5::bigint OFFSET $6::bigint")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("prpref_1")
+    assert !stmt.sql.contains("region-1") && !stmt.sql.contains("10")
+    let whole = browsing("shop-a", blank()).get()?
+    assert whole.params.len() == 6 && whole.sql.contains("LIMIT $5::bigint OFFSET $6::bigint")
+    assert whole.sql.contains("($3='' OR document->>'attribute'=$3)")
+}
+
+test "the erase response is the object Medusa hands back" {
+    assert erased("prpref_9") == r#"{"id":"prpref_9","object":"price_preference","deleted":true}"#
+    let quoted = erased("a\"b")
+    assert quoted.contains("\\\"") && quoted != erased("ab")
+}

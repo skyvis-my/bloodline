@@ -1,6 +1,6 @@
 # Multipart, cookies and nested routing
 
-See the [latest rerun](../../next/uploads.md) and the [concurrent streaming test](../../next/concurrent.md). The following measurements describe the earlier implementation.
+See the [latest rerun](../../next/workloads/uploads.md) and the [concurrent streaming test](../../next/workloads/concurrent.md). The following measurements describe the earlier implementation.
 
 [All measurements](RESULTS.md) · [Upload samples](results/uploads.jsonl) · [Cookie output](results/cookies.jsonl) · [Route output](nesting-results/wrk.jsonl) · [Environment](results/env.jsonl)
 

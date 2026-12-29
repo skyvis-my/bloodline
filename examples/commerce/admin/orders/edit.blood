@@ -1,0 +1,80 @@
+namespace admin.edit
+
+// Declared so bf_mutations checks column names and bind kinds instead of rendering what the handler asked for.
+priv fn cart() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "carts", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "subject", kind: .Text },
+        bf_mutations.Column { name: "version", kind: .Int, has_default: true },
+        bf_mutations.Column { name: "completed", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "quote", kind: .Json, nullable: true },
+        bf_mutations.Column { name: "details", kind: .Json, nullable: true }
+    ] }
+}
+
+priv fn cart_lines() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "lines", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "cart_id", kind: .Text },
+        bf_mutations.Column { name: "product_id", kind: .Text },
+        bf_mutations.Column { name: "quantity", kind: .Int },
+        bf_mutations.Column { name: "id", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "metadata", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "variant_id", kind: .Text, nullable: true }
+    ] }
+}
+
+pub fn invalidate_quote(mut db: pg.Conn, tenant: str, id: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let touched = critical.tenant_update(tenant,bf_mutations.Update {
+        table: cart(),
+        sets:[bf_mutations.Assignment.raw("version","version + 1"),
+            bf_mutations.Assignment.raw("quote","NULL")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))] },1) ?? fail .Invalid
+    if admin.db.exec(mut db, touched.stmt)? != 1 { fail .Missing }
+}
+
+pub fn set_line(mut db: pg.Conn, actor: admin.identity.Actor, id: str, line: admin.lines.Line) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if line.quantity > admin.lines.MAX_QUANTITY { fail .Invalid }
+    admin.carts.lock_open(mut db,actor,id)?
+    let written = if line.quantity == 0 {
+        let gone = critical.tenant_delete(actor.tenant,bf_mutations.Delete { table:cart_lines(),
+            filters:[bf_mutations.Predicate.cmp(.Eq,"cart_id",.Text(id.clone())),
+                bf_mutations.Predicate.cmp(.Eq,"product_id",.Text(line.product_id.clone())),
+                bf_mutations.Predicate.is_null("variant_id")] },1) ?? fail .Invalid
+        admin.db.exec(mut db, gone.stmt)?
+    } else {
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    (NOT p.manage_inventory OR p.stock >= $4::bigint + (
+                        SELECT coalesce(sum(quantity),0) FROM market.lines
+                        WHERE tenant=$1 AND cart_id=$2 AND product_id=$3 AND variant_id IS NOT NULL
+                    ))::text
+                """),
+                clauses:[
+                    .From("market.products p"),
+                    .Filter("p.tenant=$1 AND p.id=$3 AND market.cart_eligible($1,$2,$3)")
+                ]
+            }
+        }, [pg.Param.text(id),pg.Param.text(line.product_id),pg.Param.text("${line.quantity}")]) ?? fail admin.db.Error.Unavailable
+        let eligible = admin.db.query(mut db, statement)?
+        if eligible.rows.is_empty() { fail .Missing }
+        if admin.db.command(eligible)? != "true" { fail .InsufficientStock }
+        let placed = bf_pg_tx.insert(bf_mutations.Insert {
+            table: cart_lines(),
+            cols: ["tenant","cart_id","product_id","quantity"],
+            rows: [[.Text(actor.tenant.clone()),.Text(id.clone()),.Text(line.product_id.clone()),
+                .Int(line.quantity.to_i64())]],
+            conflict: .Some(.DoUpdate {
+                target: .Columns(["tenant","cart_id","product_id","variant_id","metadata"]),
+                check: .None, sets: [bf_mutations.Assignment.excluded("quantity")] })
+        }) ?? fail .Unavailable
+        admin.db.exec(mut db, placed)?
+    }
+    if written != 1 { fail .Missing }
+    invalidate_quote(mut db,actor.tenant,id)?
+    admin.carts.get(mut db, actor, id)?
+}

@@ -1,4 +1,3 @@
-# Usage: awk -f summary.awk results.csv
 BEGIN { FS="," }
 NR==1 { cpu=($9=="cpu_us_per_request"); next }
 {

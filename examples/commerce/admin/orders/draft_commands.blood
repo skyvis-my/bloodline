@@ -1,0 +1,149 @@
+namespace admin
+
+// An edit acts on the draft as it stands: the routes that carry an action need the open
+// edit that /begin filed, and the routes that settle the draft need one without it. A
+// draft in the wrong state is a bad request, the way the admin API reads it, and only a
+// draft another writer moved under this one is a conflict.
+priv fn leaves(op: str, held: admin.drafts.Held) -> Option<str> {
+    match op {
+        "cancel" | "request" | "confirm" | "add_item" | "edit_item" | "remove_item" |
+        "set_item" | "add_promo" | "remove_promo" | "add_ship" | "edit_ship" |
+        "remove_ship" | "set_ship" | "drop_ship" => {
+            if !held.editing { return .None }
+        },
+        _ => {
+            if held.editing || held.status != "open" { return .None }
+        },
+    }
+    .Some(held.status.clone())
+}
+
+priv fn arrives(op: str, held: admin.drafts.Held) -> str {
+    match op {
+        "begin" => "editing",
+        "request" => "requested",
+        "cancel" | "confirm" | "update" => "open",
+        "delete" => "cancelled",
+        "convert" => "completed",
+        _ => held.status.clone(),
+    }
+}
+
+priv fn edit_draft(mut db: pg.Conn, store: Store, actor: admin.identity.Actor, req: http.Request, cmd: critical.Intent) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let id = req.param(0) ?? fail admin.db.Error.Missing
+    let op = admin.drafts.operation(req.route_id)?
+    let target = req.param(1) ?? ""
+    if !admin.drafts.applies(req.route_id, req.body_bytes(), target) { fail admin.db.Error.Invalid }
+    let held = admin.drafts.hold(mut db, actor.tenant, id)? ?? fail admin.db.Error.Missing
+    if op == "convert" && (held.editing || held.status == "completed") { fail admin.db.Error.Conflict }
+    let previous = leaves(op, held) ?? fail admin.db.Error.Invalid
+    let next = arrives(op, held)
+    let change = critical.StatusChange {
+        schema: "market", name: "drafts", tenant: actor.tenant.clone(), id: id.clone(), previous, next
+    }
+    // Compare against the version that supplied the state when the caller omitted a precondition.
+    let expected = if req.header("If-Match").is_some() { cmd.expected } else { held.version }
+    admin.db.applied(critical.transition(mut db,change,expected)?)?
+    if op == "delete" { return "{\"id\":${std.json.encode(id)},\"object\":\"draft_order\",\"deleted\":true}" }
+    if op == "convert" { return convert_draft(mut db,store,actor,id)? }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"draft_edit",arguments:["$1", "$2", "$3", "$4", "COALESCE(NULLIF($5,''),'{}')::jsonb", "$6"],as_text:false
+        } }
+    }, [pg.Param.text(id),pg.Param.text(op),pg.Param.text(target),
+                  pg.Param.text(cmd.semantic),pg.Param.text(store.currency)]) ?? fail admin.db.Error.Unavailable
+    match admin.db.query_row(mut db, statement)? {
+        "missing" => fail admin.db.Error.Missing,
+        "invalid" => fail admin.db.Error.Invalid,
+        "conflict" => fail admin.db.Error.Conflict,
+        "ok" => admin.drafts.get(mut db,actor.tenant,id)?,
+        _ => fail admin.db.Error.Unavailable,
+    }
+}
+
+// Declared so bf_mutations checks column names and bind kinds instead of rendering what the handler asked for.
+priv fn draft_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "drafts", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "subject", kind: .Text },
+        bf_mutations.Column { name: "status", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "items", kind: .Json },
+        bf_mutations.Column { name: "subtotal", kind: .Int },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "version", kind: .Int, has_default: true },
+        bf_mutations.Column { name: "pending", kind: .Json, nullable: true },
+        bf_mutations.Column { name: "details", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "shipping_methods", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "promo_codes", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "order_id", kind: .Text, nullable: true }
+    ] }
+}
+
+priv fn convert_draft(mut db: pg.Conn, store: Store, actor: admin.identity.Actor, draft: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let q = bf_select.builder()
+    let selection = admin.db.project("drafts",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('subject',subject,'subtotal',subtotal,'code',coalesce(promo_codes->>0,''),
+                'shipping',coalesce((shipping_methods->0->>'amount')::bigint,0),
+                'loose',coalesce((SELECT count(*) FROM jsonb_array_elements(items) a
+                    WHERE a->>'product_id' IS NULL),0))
+            """)), [
+            q.compare(q.column<str>("id"),.Eq,.Text(draft.clone())),
+            q.compare(q.column<str>("status"),.Eq,.Text("completed")),
+            q.is_null(q.column<str>("order_id"))])?
+    let raw = admin.db.query_row(mut db, selection)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail admin.db.Error.Unavailable
+    let subject = (doc.get("subject") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    let code = (doc.get("code") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    let amount = (doc.get("subtotal") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+    let fee = (doc.get("shipping") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+    // A custom item prices itself but names no product, and an order line is keyed by
+    // product, so there is nothing to carry it into the order with.
+    let loose = (doc.get("loose") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+    if loose > 0 { fail admin.db.Error.Invalid }
+    let saving = savings(mut db,store,actor.tenant,code,amount)?
+    let quote = admin.pricing.quote(amount,saving,fee,store.tax_bps) ?? fail admin.db.Error.Invalid
+    let id = critical.prefixed_id("cart_") ?? fail admin.db.Error.Unavailable
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"cart",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.carts(tenant,id,subject,quote,details)"),
+                    clauses:[
+                        .Source("""
+                            tenant,$3,subject,$4::jsonb||jsonb_build_object('currency',$5::text,'delivery',shipping_methods->0->>'shipping_option_id'),
+                            details||jsonb_build_object('draft_id',id,'coupon',promo_codes->>0)
+                        """),
+                        .From("market.drafts"),
+                        .Filter("tenant=$1 AND id=$2"),
+                        .Returning("tenant,id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.lines(tenant,cart_id,product_id,quantity)"),
+            clauses:[
+                .Source("c.tenant,c.id,a->>'product_id',(a->>'quantity')::int"),
+                .From("cart c JOIN market.drafts d ON d.tenant=c.tenant AND d.id=$2,jsonb_array_elements(d.items) a")
+            ]
+        }
+    }, [pg.Param.text(draft),pg.Param.text(id),pg.Param.text(std.json.encode(quote)),
+                  pg.Param.text(store.currency)]) ?? fail admin.db.Error.Unavailable
+    let added = admin.db.exec(mut db, statement)?
+    if added < 1 { fail admin.db.Error.Conflict }
+    let buyer = admin.identity.Actor { tenant: actor.tenant.clone(), subject, admin: false }
+    let _ = complete(mut db,store,buyer,id,1,draft)?
+    let link = critical.tenant_update(actor.tenant.clone(),bf_mutations.Update {
+        table: draft_table(),
+        filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(draft.clone())),
+                  bf_mutations.Predicate.is_null("order_id")],
+        sets: [bf_mutations.Assignment.set("order_id",.Text(id.clone()))] },1) ?? fail admin.db.Error.Invalid
+    let linked = admin.db.exec(mut db, link.stmt)?
+    if linked != 1 { fail admin.db.Error.Conflict }
+    admin.orders.get(mut db,buyer,id)?
+}

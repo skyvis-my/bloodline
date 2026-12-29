@@ -1,0 +1,528 @@
+namespace admin.categories
+
+
+// The admin category form, and the only keys a category body may carry.
+priv const FORMS: Vec<str> = ["name", "description", "handle", "parent_category_id",
+    "rank", "is_active", "is_internal", "external_id", "metadata"]
+
+priv const LINK_LIMIT: u64 = 128
+
+priv struct Draft {
+    name: str,
+    named: bool,
+    description: str,
+    described: bool,
+    handle: str,
+    handled: bool,
+    parent: str,
+    located: bool,
+    rank: u64,
+    ranked: bool,
+    active: bool,
+    actived: bool,
+    internal: bool,
+    interned: bool,
+    external: str,
+    externalled: bool,
+    noted: bool,
+}
+
+// Siblings of a node, plus how many of them currently rank ahead of it.
+priv struct Ring {
+    crowd: Vec<str>,
+    before: u64,
+}
+
+priv struct Pair {
+    added: Vec<str>,
+    gone: Vec<str>,
+    // Both sides in one order, so concurrent batches take product locks alike.
+    named: Vec<str>,
+}
+
+priv fn shape(body: [u8], fresh: bool) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() == 0 || doc.len() > FORMS.len() { return .None }
+    let name = ""
+    let named = false
+    let description = ""
+    let described = false
+    let handle = ""
+    let handled = false
+    let parent = ""
+    let located = false
+    let rank: u64 = 0
+    let ranked = false
+    let active = false
+    let actived = false
+    let internal = false
+    let interned = false
+    let external = ""
+    let externalled = false
+    let noted = false
+    let seen: u64 = 0
+    if doc.get_view("name").is_some() {
+        name = bloodline.json_member_text(doc, "name") ?? return .None
+        if name.trim().is_empty() || name.len() > NAME_LIMIT { return .None }
+        named = true
+        seen += 1
+    }
+    if fresh && !named { return .None }
+    if doc.get_view("description").is_some() {
+        description = bloodline.json_member_text(doc, "description") ?? return .None
+        if description.len() > admin.taxonomy.DESCRIPTION_LIMIT { return .None }
+        described = true
+        seen += 1
+    }
+    if doc.get_view("handle").is_some() {
+        handle = bloodline.json_member_text(doc, "handle") ?? return .None
+        if !bloodline.identifier_part(handle, NAME_LIMIT) { return .None }
+        handled = true
+        seen += 1
+    }
+    if doc.get_view("parent_category_id").is_some() {
+        parent = bloodline.json_member_text(doc, "parent_category_id") ?? return .None
+        if !bloodline.identifier_token(parent, admin.catalog.ID_LIMIT) { return .None }
+        located = true
+        seen += 1
+    }
+    if doc.get_view("rank").is_some() {
+        rank = bloodline.json_uint(doc, "rank") ?? return .None
+        if rank > admin.taxonomy.RANK_LIMIT { return .None }
+        ranked = true
+        seen += 1
+    }
+    if doc.get_view("is_active").is_some() {
+        active = (doc.get_view("is_active") ?? return .None).as_bool() ?? return .None
+        actived = true
+        seen += 1
+    }
+    if doc.get_view("is_internal").is_some() {
+        internal = (doc.get_view("is_internal") ?? return .None).as_bool() ?? return .None
+        interned = true
+        seen += 1
+    }
+    if doc.get_view("external_id").is_some() {
+        external = bloodline.json_member_text(doc, "external_id") ?? return .None
+        if !bloodline.identifier_part(external, NAME_LIMIT) { return .None }
+        externalled = true
+        seen += 1
+    }
+    if doc.get_view("metadata").is_some() {
+        if !(doc.get_view("metadata") ?? return .None).is_object() { return .None }
+        noted = true
+        seen += 1
+    }
+    if doc.len() != seen { return .None }
+    .Some(Draft { name, named, description, described, handle, handled, parent, located,
+        rank, ranked, active, actived, internal, interned, external, externalled, noted })
+}
+
+// The children of one parent in display order, with the node itself removed.
+priv fn siblings(mut db: pg.Conn, tenant: str, parent: str, apart: str) -> Ring
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_as(q, "t")
+    // An empty parent is the top of the tree, so it asks for the NULL parent
+    // rather than a row that stores the empty string.
+    let under = if parent.is_empty() { q.is_null(t.parent) }
+        else { q.compare(t.parent, .Eq, .Text(parent.clone())) }
+    let scope = q.all_of([
+        q.compare(t.kind, .Eq, .Text("category")),
+        under])
+    let statement = critical.tenant_read(tenant, "t", q.select1(t.id)
+        .from_aliased("market.taxonomy", "t")
+        .r#where(scope)
+        .order(bf_select.Order.asc(t.rank))
+        .order(bf_select.Order.asc(t.id))) ?? fail admin.db.Error.Unavailable
+    let rows = admin.db.query(mut db, statement)?
+    let crowd: Vec<str> = []
+    let before: u64 = 0
+    let passed = false
+    for at in 0..rows.rows.len() {
+        let id = bf_pg_tx.cell(rows, at, 0) ?? fail .Unavailable
+        if id == apart {
+            passed = true
+        } else {
+            if !passed { before += 1 }
+            crowd.push(move id)
+        }
+        if crowd.len() > NODE_LIMIT { fail .Invalid }
+    }
+    Ring { crowd, before }
+}
+
+// Ranks are renumbered from the order the caller settled on, so a move stays dense.
+priv fn reindex(mut db: pg.Conn, tenant: str, ids: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if ids.is_empty() { return }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation:.Update("market.taxonomy AS t"),
+            clauses:[
+                .Set("""
+                    rank = (SELECT e.pos - 1 FROM jsonb_array_elements_text($2::jsonb)
+                            WITH ORDINALITY AS e(value, pos) WHERE e.value = t.id)
+                """),
+                .Filter("""
+                    t.tenant = $1 AND t.kind = 'category'
+                    AND t.id IN (SELECT e.value FROM jsonb_array_elements_text($2::jsonb) AS e(value))
+                """)
+            ]
+        }
+    }, [pg.Param.text(std.json.encode(ids))]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+}
+
+priv fn spliced(crowd: Vec<str>, node: str, at: u64) -> Vec<str> {
+    let cut = if at > crowd.len() { crowd.len() } else { at }
+    let out: Vec<str> = []
+    for held in 0..crowd.len() {
+        if held == cut { out.push(node.clone()) }
+        out.push(crowd[held].clone())
+    }
+    if cut >= crowd.len() { out.push(node.clone()) }
+    out
+}
+
+priv fn present(mut db: pg.Conn, tenant: str, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    picked(mut db, tenant, id)?.is_some()
+}
+
+// A rename, or a handle the form filled in, is read against the siblings the unique
+// index holds before the write runs: the row that collides has to come back as the
+// conflict the caller already reads, not as the statement the index aborts.
+priv fn claimed(mut db: pg.Conn, tenant: str, apart: str, name: str, handle: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if name.is_empty() && handle.is_empty() { return false }
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_as(q, "t")
+    let claims: Vec<bf_select.Fragment> = []
+    if !name.is_empty() { claims.push(q.compare(t.name, .Eq, .Text(name.clone()))) }
+    if !handle.is_empty() { claims.push(q.compare(t.handle, .Eq, .Text(handle.clone()))) }
+    let scope = q.all_of([
+        q.compare(t.kind, .Eq, .Text("category")),
+        q.compare(t.id, .Ne, .Text(apart.clone())),
+        q.any_of(claims)])
+    let statement = critical.tenant_read(tenant, "t", q.select1(q.count(t.id))
+        .from_aliased("market.taxonomy", "t")
+        .r#where(scope)) ?? fail admin.db.Error.Unavailable
+    admin.db.number(admin.db.query(mut db, statement)?)? != 0
+}
+
+// True when the wanted parent is the node itself or one of its own descendants.
+priv fn rooted(mut db: pg.Conn, tenant: str, node: str, want: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        recursive:true,
+        stages:[
+            bf_pg_tx.Stage {
+                name:"under",
+                body:bf_pg_tx.Body {
+                    operation:.Select("t.id, 0 AS depth"),
+                    clauses:[
+                        .From("market.taxonomy t"),
+                        .Filter("t.tenant = $1 AND t.id = $2"),
+                        .Union("ALL"),
+                        .Source("c.id, under.depth + 1"),
+                        .From("market.taxonomy c JOIN under ON c.parent_id = under.id"),
+                        .Filter("c.tenant = $1 AND c.kind = 'category' AND under.depth < $4::bigint")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)"),
+            clauses:[
+                .From("under"),
+                .Filter("under.id = $3")
+            ]
+        }
+    }, [pg.Param.text(node), pg.Param.text(want), pg.Param.text("${DEPTH_LIMIT}")]) ?? fail admin.db.Error.Unavailable
+    admin.db.number(admin.db.query(mut db, statement)?)? > 0
+}
+
+// The document the admin screen reads back after a write.
+priv fn loaded(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let found = picked(mut db, tenant, id)?
+    let .Some(root) = found else { fail .Missing }
+    let view = Query { term: "", handle: "", external: "", pmode: "any", parent: "", internal: "",
+        active: "", order: "rank", limit: PAGE_LIMIT, offset: 0, descendants: false, ancestors: false }
+    let body = framed(mut db, tenant, [move root], view)?.get_cloned(0) ?? fail .Unavailable
+    ("{\"product_category\":$body,\"category\":$body}")
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let draft = shape(body, true) ?? fail .Invalid
+    let raw = std.text.from_utf8_slice(body) ?? fail .Invalid
+    if draft.located && !present(mut db, tenant, draft.parent)? { fail .Missing }
+    let ring = siblings(mut db, tenant, draft.parent.clone(), "")?
+    let at = if draft.ranked { std.num.min(draft.rank, ring.crowd.len()) } else { ring.crowd.len() }
+    let id = critical.prefixed_id("pcat_") ?? fail .Unavailable
+    // The form writes the key and the name; every column an empty field would
+    // NULL stays out of the statement and takes its default.
+    let drafted: Vec<str> = ["tenant", "id", "kind", "name"]
+    let fields: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(id.clone()),
+        .Text("category"), .Text(draft.name.clone())]
+    if !draft.description.is_empty() {
+        drafted.push("description")
+        fields.push(.Text(draft.description.clone()))
+    }
+    if !draft.parent.is_empty() {
+        drafted.push("parent_id")
+        fields.push(.Text(draft.parent.clone()))
+    }
+    drafted.push("rank")
+    fields.push(.Int(at.to_i64()))
+    drafted.push("is_active")
+    fields.push(.Bool(draft.actived && draft.active))
+    if !draft.external.is_empty() {
+        drafted.push("external_id")
+        fields.push(.Text(draft.external.clone()))
+    }
+    drafted.push("is_internal")
+    fields.push(.Bool(draft.interned && draft.internal))
+    if !draft.handle.is_empty() {
+        drafted.push("handle")
+        fields.push(.Text(draft.handle.clone()))
+    }
+    if draft.noted {
+        let doc = std.json.Value.parse(raw) ?? fail .Invalid
+        let marked = doc.get("metadata") ?? fail .Invalid
+        drafted.push("metadata")
+        fields.push(.Text(marked.encode()))
+    }
+    let statement = bf_pg_tx.insert(bf_mutations.Insert {
+        table: admin.catalog.taxonomy_table(),
+        cols: move drafted,
+        rows: [move fields],
+        conflict: .Some(.DoNothing(.Any))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, statement)?
+    if inserted != 1 { fail .Conflict }
+    if draft.ranked && at < ring.crowd.len() {
+        reindex(mut db, tenant, spliced(ring.crowd, id.clone(), at))?
+    }
+    loaded(mut db, tenant, id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let draft = shape(body, false) ?? fail .Invalid
+    if !bloodline.identifier_token(id, admin.catalog.ID_LIMIT) { fail .Invalid }
+    let raw = std.text.from_utf8_slice(body) ?? fail .Invalid
+    let found = picked(mut db, tenant, id)?
+    let .Some(root) = found else { fail .Missing }
+    let prior = root.parent.clone()
+    let parent = if draft.located { draft.parent.clone() } else { move prior }
+    let moved = parent != root.parent
+    if draft.located && moved {
+        if !present(mut db, tenant, parent)? { fail .Missing }
+        if rooted(mut db, tenant, id, parent)? { fail .Conflict }
+    }
+    let ring = siblings(mut db, tenant, parent.clone(), id)?
+    let at = if draft.ranked { std.num.min(draft.rank, ring.crowd.len()) } else { ring.before }
+    let shifting = draft.ranked || moved
+    // A column the form left out stays out of the statement, so it keeps its stored
+    // value without the write naming it, and an empty note or parent is the NULL
+    // the form asked for.
+    let drafted: Vec<bf_mutations.Assignment> = []
+    if draft.named {
+        drafted.push(bf_mutations.Assignment.set("name", .Text(draft.name.clone())))
+    }
+    if draft.described {
+        drafted.push(admin.db.optional_name("description", draft.description.clone()))
+    }
+    if !draft.handle.is_empty() {
+        drafted.push(bf_mutations.Assignment.set("handle", .Text(draft.handle.clone())))
+    }
+    if draft.located {
+        drafted.push(admin.db.optional_name("parent_id", parent.clone()))
+    }
+    if shifting {
+        drafted.push(bf_mutations.Assignment.set("rank", .Int(at.to_i64())))
+    }
+    if draft.actived {
+        drafted.push(bf_mutations.Assignment.set("is_active", .Bool(draft.active)))
+    }
+    if !draft.external.is_empty() {
+        drafted.push(bf_mutations.Assignment.set("external_id", .Text(draft.external.clone())))
+    }
+    if draft.interned {
+        drafted.push(bf_mutations.Assignment.set("is_internal", .Bool(draft.internal)))
+    }
+    if draft.noted {
+        let doc = std.json.Value.parse(raw) ?? fail .Invalid
+        let marked = doc.get("metadata") ?? fail .Invalid
+        drafted.push(bf_mutations.Assignment.set("metadata", .Text(marked.encode())))
+    }
+    if claimed(mut db, tenant, id, draft.name.clone(), draft.handle.clone())? { fail .Conflict }
+    let action = critical.tenant_update(tenant, bf_mutations.Update {
+        table: admin.catalog.taxonomy_table(),
+        sets: move drafted,
+        filters: [bf_mutations.Predicate.cmp(.Eq, "kind", .Text("category")),
+            bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))]
+    }, 1) ?? fail .Unavailable
+    let written = admin.db.exec(mut db, action.stmt)?
+    if written != action.expect.to_i64() {
+        if !present(mut db, tenant, id)? { fail .Missing }
+        fail .Conflict
+    }
+    if shifting { reindex(mut db, tenant, spliced(ring.crowd, id.clone(), at))? }
+    if moved {
+        let previous = siblings(mut db, tenant, root.parent.clone(), id)?
+        reindex(mut db, tenant, previous.crowd)?
+    }
+    loaded(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !bloodline.identifier_token(id, admin.catalog.ID_LIMIT) { fail .Invalid }
+    let found = picked(mut db, tenant, id)?
+    let .Some(root) = found else { fail .Missing }
+    if !below(mut db, tenant, [id.clone()], 1)?.is_empty() { fail .Conflict }
+    admin.db.clear_links(mut db,"catalog_links",tenant,"taxonomy_id",id.clone())?
+    let crowd = siblings(mut db, tenant, root.parent.clone(), id.clone())?.crowd
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.taxonomy AS t"),
+            clauses:[
+                .Filter("""
+                    t.tenant = $1 AND t.kind = 'category' AND t.id = $2
+                    AND NOT EXISTS (SELECT 1 FROM market.taxonomy c
+                                    WHERE c.tenant = t.tenant AND c.parent_id = t.id)
+                """),
+                .Returning("""
+                    json_build_object('id', t.id, 'deleted', true, 'object', 'product_category')
+                """)
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let gone = admin.db.query(mut db, statement)?
+    if gone.rows.is_empty() { fail .Conflict }
+    reindex(mut db, tenant, crowd)?
+    admin.db.row(gone)?
+}
+
+priv fn valid_id(id: str) -> bool { admin.catalog.valid_id(id) }
+
+// Either side alone or both together, with every id named once across the batch.
+priv fn joined(body: [u8]) -> Option<Pair> {
+    let batch = bloodline.changes(body, LINK_LIMIT, valid_id, true) ?? return .None
+    let named = batch.sorted_ids()
+    .Some(Pair { added: batch.add, gone: batch.remove, named })
+}
+
+pub fn attach(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let batch = joined(body) ?? fail .Invalid
+    if !bloodline.identifier_token(id, admin.catalog.ID_LIMIT) { fail .Invalid }
+    if !present(mut db, tenant, id)? { fail .Missing }
+    admin.db.lock_required_ids(mut db,"products",tenant,batch.named)?
+    if !batch.gone.is_empty() {
+        let leaving: Vec<bf_mutations.Value> = []
+        for at in 0..batch.gone.len() { leaving.push(.Text(batch.gone[at].clone())) }
+        let cut = bf_pg_tx.delete(bf_mutations.Delete {
+            table: admin.catalog.links_table(),
+            filters: [
+                bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(tenant.clone())),
+                bf_mutations.Predicate.cmp(.Eq,"kind",.Text("category")),
+                bf_mutations.Predicate.cmp(.Eq,"taxonomy_id",.Text(id.clone())),
+                bf_mutations.Predicate.list(.In,"product_id",move leaving)]
+        }) ?? fail admin.db.Error.Unavailable
+        let _ = admin.db.exec(mut db, cut)?
+    }
+    if !batch.added.is_empty() {
+        let rows: Vec<Vec<bf_mutations.Value>> = []
+        for at in 0..batch.added.len() {
+            let tied_row: Vec<bf_mutations.Value> = [.Text(tenant.clone()),
+                .Text(batch.added[at].clone()), .Text("category"), .Text(id.clone())]
+            rows.push(tied_row)
+        }
+        let tied = bf_pg_tx.insert(bf_mutations.Insert {
+            table: admin.catalog.links_table(),
+            cols: ["tenant","product_id","kind","taxonomy_id"],
+            rows: move rows,
+            conflict: .Some(.DoNothing(.Any))
+        }) ?? fail admin.db.Error.Unavailable
+        let _ = admin.db.exec(mut db, tied)?
+    }
+    loaded(mut db, tenant, id)?
+}
+
+test "a category body keeps only the fields the form writes" {
+    let .Some(fresh) = shape(r#"{"name":"Sweater"}"#, false) else { assert false; return }
+    assert fresh.named && !fresh.located && !fresh.ranked && !fresh.noted
+    let wide_body = r#"{"name":"Sweater","description":"Warm","handle":"sweater","parent_category_id":"pcat_1","rank":3,"is_active":true,"is_internal":false,"external_id":"ext-1","metadata":{"a":"b"}}"#
+    let .Some(full) = shape(wide_body, true) else { assert false; return }
+    assert full.rank == 3 && full.active && !full.internal && full.noted && full.handle == "sweater"
+    assert full.parent == "pcat_1" && full.external == "ext-1" && full.description == "Warm"
+}
+
+test "a creation needs a name that the update form may leave alone" {
+    assert shape("{}", true).is_none()
+    assert shape("{}", false).is_none()
+    assert shape(r#"{"name":""}"#, true).is_none()
+    assert shape(r#"{"name":"   "}"#, true).is_none()
+    assert shape(r#"{"metadata":{"a":"b"}}"#, false).is_some()
+    let wide = std.text.repeat("n", NAME_LIMIT + 1)
+    assert shape("{\"name\":\"$wide\"}", true).is_none()
+}
+
+test "a body cannot invent a field or a rank the table would refuse" {
+    assert shape(r#"{"name":"A","brand":"x"}"#, true).is_none()
+    assert shape(r#"{"name":"A","rank":-1}"#, true).is_none()
+    assert shape(r#"{"name":"A","rank":"1"}"#, true).is_none()
+    assert shape(r#"{"name":"A","rank":1000000001}"#, true).is_none()
+    assert shape(r#"{"name":"A","is_active":"true"}"#, true).is_none()
+    assert shape(r#"{"name":"A","metadata":[]}"#, true).is_none()
+    assert shape(r#"{"name":"A","parent_category_id":"p c"}"#, true).is_none()
+    assert shape(r#"{"name":"A","handle":" "}"#, true).is_none()
+    assert shape("[{\"name\":\"A\"}]", true).is_none()
+    assert shape("null", true).is_none()
+}
+
+test "a move lands where the caller asked and keeps the rest in order" {
+    let crowd: Vec<str> = ["a", "b", "c"]
+    assert spliced(crowd, "z", 0) == ["z", "a", "b", "c"]
+    assert spliced(crowd, "z", 2) == ["a", "b", "z", "c"]
+    assert spliced(crowd, "z", 3) == ["a", "b", "c", "z"]
+    assert spliced(crowd, "z", 99) == ["a", "b", "c", "z"]
+    assert spliced([], "z", 0) == ["z"]
+}
+
+test "a product batch names each side once and stays inside two keys" {
+    let .Some(batch) = joined(r#"{"add":["prod_1","prod_2"],"remove":["prod_3"]}"#) else {
+        assert false
+        return
+    }
+    assert batch.added.len() == 2 && batch.gone.len() == 1
+    assert batch.named.len() == 3 && batch.named[0] == "prod_1"
+    let apart = joined(r#"{"remove":["prod_9"],"add":["prod_2"]}"#).get()?
+    assert apart.gone == ["prod_9"] && apart.named == ["prod_2", "prod_9"]
+    assert joined(r#"{"add":["prod_1"],"remove":["prod_1"]}"#).is_none()
+    assert joined(r#"{"add":["prod_1","prod_1"]}"#).is_none()
+    assert joined("{}").is_none()
+    assert joined(r#"{"add":[]}"#).is_none()
+    assert joined(r#"{"remove":[]}"#).is_none()
+    assert joined(r#"{"add":["prod_1"],"keep":["prod_2"]}"#).is_none()
+    assert joined(r#"{"add":"prod_1"}"#).is_none()
+    assert joined(r#"{"add":["prod 1"]}"#).is_none()
+    assert joined(r#"{"add":[{"id":"prod_1"}]}"#).is_none()
+    assert joined(r#"{"add":["prod_1"]}"#).is_some()
+    assert joined(r#"{"remove":["prod_1"]}"#).is_some()
+}
+
+test "a batch takes the ceiling of ids and no further" {
+    let ids: Vec<str> = []
+    for at in 0..LINK_LIMIT { ids.push("\"prod_${at}\"") }
+    let filled = "[${std.text.join(ids, ",")}]"
+    assert joined("{\"add\":$filled}").is_some()
+    ids.push("\"prod_over\"")
+    let past = "[${std.text.join(ids, ",")}]"
+    assert joined("{\"add\":$past}").is_none()
+}

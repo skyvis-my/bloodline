@@ -1,0 +1,231 @@
+namespace admin.search
+
+priv const MAX_QUERY_BYTES: u64 = 512
+
+priv const MAX_FIELDS: u64 = 8
+
+priv const MAX_TERM_BYTES: u64 = 64
+
+priv const DEFAULT_LIMIT: u64 = 20
+priv const MAX_LIMIT: u64 = 50
+
+priv const MAX_OFFSET: u64 = 10_000
+
+priv const MAX_DIGITS: u64 = 7
+
+priv const CHANNEL_INDEXES: u64 = 64
+
+priv struct Page { term: str, limit: u64, offset: u64 }
+
+priv fn products(tenant: str, page: Page) -> Option<bf_select.Select<(str,str,i64,i64)>> {
+    let fields = bf_select.Allowlist.new([
+        bf_select.Field { name: "q", column: "title", kind: .Text, ops: [.Contains] },
+        bf_select.Field { name: "id", column: "id", kind: .Text, sortable: true }
+    ]) ?? return .None
+    let term = bf_select.Filter.term(bf_select.Condition.of("q",.Contains,[page.term.clone()]))
+    let scoped = bf_select.Select.new(bf_select.row4(bf_select.column<str>("id"),bf_select.column<str>("title"),
+        bf_select.column<i64>("unit_price"),bf_select.column<i64>("stock")))
+        .from_table("market.store_products")
+        .r#where(critical.tenant_filter(tenant,[]) ?? return .None)
+    let filtered = scoped.filtered_by(fields,term) ?? return .None
+    let ordered = filtered.ordered_by(fields,[bf_select.SortKey.asc("id")]) ?? return .None
+    .Some(ordered)
+}
+
+priv fn window(page: Page, move body: bf_pg_tx.Bound) -> Option<bf_pg_tx.Bound> {
+    let width = body.params.len()
+    let echo = bf_mutations.Dialect.Postgres.placeholder(width + 1)
+    let wide = bf_mutations.Dialect.Postgres.placeholder(width + 2)
+    let back = bf_mutations.Dialect.Postgres.placeholder(width + 3)
+    body.params.push(pg.Param.text(page.term))
+    body.params.push(pg.Param.text("${page.limit}"))
+    body.params.push(pg.Param.text("${page.offset}"))
+    bf_pg_tx.compose(bf_pg_tx.Plan {
+        stages: [bf_pg_tx.Stage {
+            name: "matches",
+            body: bf_pg_tx.Body {
+                operation: .Select("*"),
+                clauses: [.From("(${body.sql}) matched")]
+            }
+        }],
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('products', COALESCE(json_agg(p ORDER BY p.id), '[]'::json),
+                    'count', (SELECT count(*) FROM matches),
+                    'q', ${echo}::text, 'limit', ${wide}::bigint, 'offset', ${back}::bigint)
+                """),
+            clauses: [.From("(SELECT * FROM matches ORDER BY id LIMIT ${wide}::bigint OFFSET ${back}::bigint) p")]
+        }
+    }, move body.params)
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail admin.db.Error.Invalid
+    let page = read(raw) ?? fail admin.db.Error.Invalid
+    if page.term.is_empty() { return admin.products.list(mut db,tenant,true,page.limit,page.offset)? }
+    let body = bf_pg_tx.read(products(tenant,page) ?? fail .Invalid) ?? fail .Unavailable
+    let stmt = window(page, move body) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The schema takes exact names, so the indexed channel spellings are listed out to the limit channel_field reads.
+priv fn schema() -> bloodline.QuerySchema {
+    bloodline.QuerySchema { allowed: ["q", "limit", "offset"], repeated: ["sales_channel_id"],
+        index_limit: CHANNEL_INDEXES, max_bytes: MAX_QUERY_BYTES, max_fields: MAX_FIELDS }
+}
+
+// A term is the caller's text whole: blank or padded it is a caller mistake, and one control
+// byte could carry a second meaning into the pattern. The dashboard search reads it the same way.
+pub fn term(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > MAX_TERM_BYTES || value.trim() != value { return .None }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b < ' ' || b == 127 { return .None }
+    }
+    .Some(value.clone())
+}
+
+// The paging pair is read by the shared rules, so a digit past the cap, a zero width or a
+// repeated name refuses the query whole like any other unreadable part.
+priv fn paging(pairs: Vec<(str, str)>) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules {
+        default_limit: DEFAULT_LIMIT,
+        min_limit: 1,
+        max_limit: MAX_LIMIT,
+        max_offset: MAX_OFFSET,
+        max_digits: MAX_DIGITS,
+        max_bytes: MAX_QUERY_BYTES,
+        max_fields: MAX_FIELDS,
+    }.window(pairs)
+}
+
+priv fn read(raw: str) -> Option<Page> {
+    let pairs = schema().parse(raw) ?? return .None
+    let page = paging(pairs) ?? return .None
+    let wanted: str = ""
+    let named_term: bool = false
+    let named_limit: bool = false
+    // The window owns limit and offset, so the scan keeps the term and whether a width was
+    // asked for. Any other name is one the schema should not have admitted.
+    for pair in pairs {
+        let name = pair.0
+        if admin.scope.channel_field(name) { continue }
+        if name == "q" {
+            wanted = term(pair.1) ?? return .None
+            named_term = true
+        } else if name == "limit" {
+            named_limit = true
+        } else if name != "offset" {
+            return .None
+        }
+    }
+    // A browse that names neither a term nor a width takes the widest window the route keeps.
+    let limit = if !named_term && !named_limit { MAX_LIMIT } else { page.limit }
+    .Some(Page { term: move wanted, limit, offset: page.offset })
+}
+
+priv const AT_LIMIT: str = "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const AT_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const PAST_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcde"
+
+priv fn kept(raw: str, term: str, limit: u64, offset: u64) -> bool {
+    match read(raw) {
+        .Some(page) => page.term == term && page.limit == limit && page.offset == offset,
+        .None => false,
+    }
+}
+
+priv fn wrapped_as(raw: str, pattern: str) -> bool {
+    let query = products("demo",read(raw) ?? return false) ?? return false
+    let stmt = query.render(.Postgres) ?? return false
+    stmt.binds == [bf_select.Bind.Text("demo"),bf_select.Bind.Text(pattern.clone())] &&
+        stmt.sql.contains("LIKE LOWER(") && stmt.sql.contains("ORDER BY")
+}
+
+priv fn refused(raw: str) -> bool { read(raw).is_none() }
+
+priv fn paged(raw: str) -> Option<bf_pg_tx.Bound> {
+    let page = read(raw) ?? return .None
+    let built = products("demo",page) ?? return .None
+    let body = bf_pg_tx.read(built) ?? return .None
+    window(page, move body)
+}
+
+test "a term arrives with the window that was asked for" {
+    assert kept("", "", MAX_LIMIT, 0)
+    assert kept("limit=5", "", 5, 0)
+    assert kept("q=tea", "tea", DEFAULT_LIMIT, 0)
+    assert kept("q=hot+tea&limit=5&offset=10", "hot tea", 5, 10)
+    assert kept("q=tea&limit=1&offset=0", "tea", 1, 0)
+    assert kept("q=tea&limit=50&offset=10000", "tea", MAX_LIMIT, MAX_OFFSET)
+    assert kept("q=tea&limit=1&offset=10000", "tea", 1, MAX_OFFSET)
+    assert kept("offset=10000", "", MAX_LIMIT, MAX_OFFSET)
+    assert kept("offset=0&q=tea&limit=3", "tea", 3, 0)
+}
+
+test "the total is counted before the window cuts it" {
+    let stmt = paged("q=tea&limit=2&offset=60").get()?
+    assert stmt.sql.contains("WITH matches AS (")
+    assert stmt.sql.contains("'count', (SELECT count(*) FROM matches)")
+    assert stmt.sql.contains("FROM (SELECT * FROM matches ORDER BY id")
+    assert !stmt.sql.contains("count(*) OVER") && !stmt.sql.contains("max(")
+    assert stmt.params.len() == 5
+}
+
+test "the window follows the binds the body produced" {
+    let stmt = paged("q=tea&limit=2&offset=60").get()?
+    let held = stmt.params.len()
+    let echo = bf_mutations.Dialect.Postgres.placeholder(held - 2)
+    let wide = bf_mutations.Dialect.Postgres.placeholder(held - 1)
+    let back = bf_mutations.Dialect.Postgres.placeholder(held)
+    assert stmt.sql.contains("'q', ${echo}::text, 'limit', ${wide}::bigint, 'offset', ${back}::bigint")
+    assert stmt.sql.contains("LIMIT ${wide}::bigint OFFSET ${back}::bigint")
+    assert !stmt.sql.contains("$6") && !stmt.sql.contains("$7")
+}
+
+test "the window is asked for, never written in" {
+    let stmt = paged("q=60&limit=3&offset=6000").get()?
+    assert stmt.params.len() == 5
+    assert stmt.sql.contains("$3") && stmt.sql.contains("$5")
+    assert !stmt.sql.contains("60") && !stmt.sql.contains("LIMIT 3")
+}
+
+test "the pattern matches the term's text and never its wildcards" {
+    assert wrapped_as("q=100%25", "%100!%%")
+    assert wrapped_as("q=a_b", "%a!_b%")
+    assert wrapped_as("q=a!b", "%a!!b%")
+    assert wrapped_as("q=%E5%95%86%E5%93%81", "%商品%")
+    assert kept("q=%25", "%", DEFAULT_LIMIT, 0)
+    assert wrapped_as("q=%25_%21", "%!%!_!!%")
+}
+
+test "counts are digits inside their own bounds" {
+    for raw in ["q=tea&limit=0", "q=tea&limit=51", "q=tea&limit=-5", "q=tea&limit=%2B5",
+        "q=tea&limit=%205", "q=tea&limit=5.0", "q=tea&limit=1e3", "q=tea&limit=99999999",
+        "q=tea&limit=", "q=tea&offset=-1", "q=tea&offset=10001", "q=tea&offset=%20"] {
+        assert refused(raw)
+    }
+}
+
+test "a query that cannot be read whole is refused whole" {
+    for raw in ["q=", "q=%20", "q=%20tea", "q=tea%20", "q=tea%00", "q=tea&%00=1",
+        "q=tea&q=mint", "q=tea&limit=5&limit=6", "q=tea&offset=1&offset=2", "q=tea&sort=price",
+        "q=tea&%20q=mint", "q=%E5%5C%BF", PAST_QUERY] {
+        assert refused(raw)
+    }
+    assert kept(AT_QUERY, AT_LIMIT, DEFAULT_LIMIT, 0)
+}
+
+test "the channel spellings carried are the ones the scope reads" {
+    for at in 0..CHANNEL_INDEXES {
+        let key = "sales_channel_id[$at]"
+        assert admin.scope.channel_field(key)
+        assert kept("$key=west&q=tea", "tea", DEFAULT_LIMIT, 0)
+    }
+    assert kept("sales_channel_id=retail&q=tea", "tea", DEFAULT_LIMIT, 0)
+    assert kept("sales_channel_id[]=retail&sales_channel_id[0]=west&q=tea", "tea", DEFAULT_LIMIT, 0)
+    assert kept("q=tea&sales_channel_id=a&sales_channel_id[]=b", "tea", DEFAULT_LIMIT, 0)
+    assert refused("sales_channel_id[64]=west&q=tea")
+    assert refused("q=tea&sales_channel_id=a&sales_channel_id=b&sales_channel_id[]=c&sales_channel_id[0]=d&sales_channel_id[1]=e&sales_channel_id[2]=f&sales_channel_id[3]=g&sales_channel_id[4]=h")
+}

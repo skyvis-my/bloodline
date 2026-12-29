@@ -1,0 +1,226 @@
+namespace admin.taxwrite
+
+priv const ID_LIMIT: u64 = admin.region.ID_LIMIT
+
+priv const NAME_LIMIT: u64 = 512
+
+priv struct Zone {
+    id: str
+    name: str
+    country: str
+    currency: str
+    rate: u64
+}
+
+priv fn parse(body: [u8]) -> Option<Zone> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let given = bloodline.json_member_text(doc, "country") ?? return .None
+    // A zone is filed under the lowercase code, so capitals name a destination rather than reject it.
+    let country = std.text.ascii_lower_str(given)
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let rate = bloodline.json_uint(doc, "rate") ?? return .None
+    // An update restates the row create filed, so it takes the id a zone segment carries.
+    if !admin.region.valid_segment(id) || name.trim().is_empty() || name.len() > NAME_LIMIT ||
+        !admin.region.valid(country, currency) || rate > admin.zones.RATE_CEILING { return .None }
+    .Some(Zone { id, name, country, currency, rate })
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    if !admin.zones.priced(req.body_bytes()) {
+        return amend(mut db, actor.tenant, req.param(0) ?? fail .Missing, req.body_bytes())?
+    }
+    let zone = parse(req.body_bytes()) ?? fail .Invalid
+    let id = req.param(0) ?? ""
+    if zone.id != id { fail .Invalid }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.zones AS z"),
+            clauses:[
+                .Set("name = $3, country = $4, currency = $5, rate = $6::bigint,
+                    updated_at = CURRENT_TIMESTAMP"),
+                .Filter("""
+                    z.tenant = $1 AND z.id = $2
+                    AND NOT EXISTS (SELECT 1 FROM market.zones o
+                                    WHERE o.tenant = $1 AND o.country = $4 AND o.currency = $5 AND o.id <> $2)
+                """)
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(zone.name),
+                  pg.Param.text(zone.country), pg.Param.text(zone.currency),
+                  pg.Param.text("${zone.rate}")]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != 1 {
+        let kept = admin.db.lookup(mut db, "zones", "id", actor.tenant, "id", id, .Read)?
+        if kept.rows.is_empty() { fail .Missing }
+        fail .Conflict
+    }
+    admin.zones.get(mut db, actor.tenant, id)?
+}
+
+// Restate a tax region: absent members keep their value, an empty province or metadata clears it,
+// and a child keeps the country row it hangs under.
+priv fn amended(tenant: str, id: str, body: [u8]) -> Option<bf_pg_tx.Bound> {
+    let raw = std.text.from_utf8_slice(body) ?? return .None
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"asked",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        j,
+                        j?'province_code' province_given,
+                        j?'provider_id' provider_given,
+                        j?'metadata' metadata_given,
+                        lower(btrim(NULLIF(j->>'province_code',''))) province,
+                        btrim(NULLIF(j->>'provider_id','')) provider,
+                        CASE WHEN jsonb_typeof(j->'metadata')='null' THEN NULL ELSE j->'metadata' END data
+                    """),
+                    clauses:[
+                        .From("(SELECT $3::jsonb j) seed")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Update("market.zones AS z"),
+            clauses:[
+                .Set("""
+                    province_code=CASE WHEN province_given THEN province ELSE z.province_code END,
+                    provider_id=CASE WHEN provider_given THEN provider ELSE z.provider_id END,
+                    metadata=CASE WHEN metadata_given THEN data ELSE z.metadata END,
+                    updated_at=CURRENT_TIMESTAMP
+                """),
+                .From("asked"),
+                .Filter("""
+                    z.tenant=$1 AND z.id=$2 AND z.currency IS NULL
+                    AND jsonb_typeof(j)='object' AND (province_given OR provider_given OR metadata_given)
+                    AND j-ARRAY['province_code','provider_id','metadata']='{}'::jsonb
+                    AND (NOT province_given OR province IS NULL
+                        OR province ~ '^[a-z][a-z0-9_-]{0,13}$')
+                    AND (NOT provider_given OR (jsonb_typeof(j->'provider_id')='string'
+                        AND provider ~ '^[a-z][a-z0-9_-]{0,63}$' AND EXISTS (SELECT 1
+                            FROM market.capabilities c WHERE c.kind='provider' AND c.key=provider
+                                AND market.capability_backed(c.requires))))
+                    AND (NOT metadata_given OR jsonb_typeof(j->'metadata') IN ('object','null'))
+                    AND (data IS NULL OR octet_length(data::text)<=${admin.zones.META_LIMIT})
+                    AND (NOT provider_given OR z.parent_id IS NULL)
+                    AND (NOT province_given OR province IS NOT NULL OR z.parent_id IS NULL)
+                    AND (NOT province_given OR province IS NULL OR NOT EXISTS (SELECT 1
+                        FROM market.zones o WHERE o.tenant=z.tenant AND o.currency IS NULL
+                            AND o.country=z.country
+                            AND coalesce(o.province_code,'')=coalesce(province,'') AND o.id<>z.id))
+                """),
+                .Returning("z.id")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(raw)])
+}
+
+priv fn amend(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = amended(tenant, id, body) ?? fail .Invalid
+    let restated = admin.db.query(mut db, statement)?
+    if restated.rows.is_empty() {
+        let _ = admin.zones.get(mut db,tenant,id)?
+        fail .Invalid
+    }
+    admin.zones.get(mut db,tenant,id)?
+}
+
+priv fn fill(width: u64) -> str { std.text.repeat("a", width) }
+
+priv fn sent(id: str, name: str, country: str, currency: str, rate: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"rate\":$rate}")
+}
+
+test "parse reads a zone at the widths the registry stores" {
+    let zone = parse(sent("eu", "Europe", "de", "eur", "190")).get()?
+    assert zone.id == "eu"
+    assert zone.name == "Europe"
+    assert zone.country == "de"
+    assert zone.currency == "eur"
+    assert zone.rate == 190
+    assert parse(sent("a_1", "Nordics", "no", "nok", "0")).is_some()
+    assert parse(sent("hub", "Hub", "my", "usd", "10000")).is_some()
+    assert parse(sent("hub", "Hub", "my", "usd", "10001")).is_none()
+}
+
+test "parse keeps an id to the characters a zone segment carries" {
+    for id in ["", "eu west", "eu/west", "eu.west", "EU", "eu!", "日本", "eu%", "eu\x00"] {
+        assert parse(sent(id, "Europe", "de", "eur", "190")).is_none()
+    }
+    for id in ["eu", "eu_1-x", "eu-", "1eu", "-", "_", "-eu", "_eu", fill(ID_LIMIT)] {
+        assert admin.region.valid_segment(id) && parse(sent(id, "Europe", "de", "eur", "190")).is_some()
+    }
+    assert parse(sent(fill(ID_LIMIT + 1), "Europe", "de", "eur", "190")).is_none()
+}
+
+test "parse refuses a destination, money or label that cannot be quoted" {
+    for country in ["", "d", "deu", "1e", "d ", "日本", "É"] {
+        assert parse(sent("eu", "Europe", country, "eur", "190")).is_none()
+    }
+    for currency in ["", "eu", "euro", "EUR", "e1r", "éur"] {
+        assert parse(sent("eu", "Europe", "de", currency, "190")).is_none()
+    }
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(sent("eu", name, "de", "eur", "190")).is_none()
+    }
+    assert parse(sent("eu", "  European Union  ", "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(NAME_LIMIT), "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(NAME_LIMIT + 1), "de", "eur", "190")).is_none()
+}
+
+test "parse folds a destination written with capitals into the code it stores" {
+    let caps = parse(sent("eu", "Europe", "DE", "eur", "190")).get()?
+    assert caps.country == "de"
+    let mixed = parse(sent("eu", "Europe", "dE", "eur", "190")).get()?
+    assert mixed.country == "de"
+    let kept = parse(sent("eu", "Europe", "us", "usd", "190")).get()?
+    assert kept.country == "us"
+    assert caps.currency == "eur"
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for text in ["{}", "{\"id\":\"eu\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":190,\"tax_bps\":190}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":190,\"id\":\"uk\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"rate\":190}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":\"190\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":-1}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":1.5}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"rate\":null}",
+        "[]", "\"eu\"", "null", ""] {
+        assert parse(text).is_none()
+    }
+    assert parse(r#"{"rate":190,"currency":"eur","country":"de","name":"Europe","id":"eu"}"#).is_some()
+}
+
+test "amended restates only the members a body names" {
+    let statement = amended("shop-a", "txreg_1",
+        "{\"province_code\":\"NY\",\"metadata\":{\"test\":\"updated 2\"}}").get()?
+    assert statement.params.len() == 3
+    assert statement.sql.contains("province_given THEN province ELSE z.province_code")
+    assert statement.sql.contains("provider_given THEN provider ELSE z.provider_id")
+    assert statement.sql.contains("metadata_given THEN data ELSE z.metadata")
+    assert statement.sql.contains("updated_at=CURRENT_TIMESTAMP")
+    assert statement.sql.contains("lower(btrim(NULLIF(j->>'province_code','')))")
+    assert !statement.sql.contains("NY") && !statement.sql.contains("shop-a") &&
+        !statement.sql.contains("txreg_1")
+}
+
+test "amended keeps the rules a tax region is stored under" {
+    let statement = amended("shop-a", "txreg_1", "{\"provider_id\":\"tp_system\"}").get()?
+    assert statement.sql.contains("z.tenant=$1 AND z.id=$2 AND z.currency IS NULL")
+    assert statement.sql.contains("j-ARRAY['province_code','provider_id','metadata']='{}'::jsonb")
+    assert statement.sql.contains("NOT provider_given OR z.parent_id IS NULL")
+    assert statement.sql.contains("market.capability_backed(c.requires)")
+    assert statement.sql.contains("province IS NOT NULL OR z.parent_id IS NULL")
+    assert statement.sql.contains("coalesce(o.province_code,'')=coalesce(province,'') AND o.id<>z.id")
+    assert statement.sql.contains("octet_length(data::text)<=1024")
+    assert amended("shop-a", "txreg_1", "[]").is_some()
+}

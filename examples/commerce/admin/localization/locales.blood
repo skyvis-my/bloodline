@@ -1,0 +1,146 @@
+namespace admin.locales
+
+priv const MAX_WIDTH: u64 = 12
+
+priv const MAX_SUBTAGS: u64 = 3
+
+// A registered tag may carry a script as well as a region, so it spans wider than
+// the two subtags the translation registry stores.
+pub fn canonical(locale: str) -> bool {
+    if locale.is_empty() || locale.len() > MAX_WIDTH { return false }
+    let parts = locale.split("-")
+    let width = parts.len()
+    if width > MAX_SUBTAGS { return false }
+    if !admin.localegrammar.language(parts[0]) { return false }
+    match width {
+        1 => true,
+        2 => admin.localegrammar.region_tag(parts[1]) || admin.localegrammar.script(parts[1]),
+        _ => admin.localegrammar.script(parts[1]) && admin.localegrammar.region_tag(parts[2]),
+    }
+}
+
+priv fn parse(body: [u8]) -> Option<str> {
+    let value = bloodline.exact_object(body, 1) ?? return .None
+    let tag = bloodline.json_member_text(value, "locale") ?? return .None
+    if !canonical(tag) { return .None }
+    .Some(tag.clone())
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let data = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let name = ""
+    let locale = if data.is_object() && data.len()==2 {
+        name = bloodline.json_member_text(data, "name") ?? fail .Invalid
+        let code = bloodline.json_member_text(data, "locale") ?? fail .Invalid
+        if !canonical(code) || name.trim().is_empty() || name.len()>128 { fail .Invalid }
+        code
+    } else { parse(body) ?? fail admin.db.Error.Invalid }
+    let columns: Vec<str> = ["tenant", "locale"]
+    let fields: Vec<bf_mutations.Value> = [
+        .Text(tenant.clone()), .Text(locale.clone())]
+    if !name.is_empty() { columns.push("display_name"); fields.push(.Text(name.clone())) }
+    let new_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"locales" },
+        cols:move columns,rows:[move fields],
+        conflict:.Some(.DoNothing(.Columns(["tenant","locale"])))
+    }) ?? fail .Unavailable
+    let written = admin.db.exec(mut db, new_row)?
+    if written != 1 { fail admin.db.Error.Conflict }
+    let selection = admin.db.project("locales",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('locale', locale)")), [
+            bf_select.compare(bf_select.column<str>("locale"),.Eq,.Text(locale.clone()))])?
+    admin.db.query_row(mut db, selection)?
+}
+
+test "a tag in its canonical spelling is accepted" {
+    for locale in ["en", "ms", "zho", "en-US", "ms-MY", "sr-419", "zh-Hans", "en-Latn-US", "zho-Hans-152"] {
+        assert canonical(locale)
+    }
+}
+
+test "a tag at the wrong widths is refused" {
+    for locale in ["", "e", "engi", "english", "en-U", "en-USA", "en-usa", "en-1", "en-12", "en-1234",
+        "zh-Han", "zh-Hanss", "zh-Hans-CN-NZ", "zho-Hans-152-419"] {
+        assert !canonical(locale)
+    }
+}
+
+test "a tag carrying anything but its own letters is refused" {
+    for locale in ["EN", "En", "eN", "en-us", "EN-US", "En-Us", "zh-hans", "zh-HANS", "zh-hAns",
+        "en_US", "en US", "en--US", "-en", "en-", "en-US-", "en-US-NZ", "zh-Hans-Hant", "1",
+        "en-1US", "日", "én", "én-US", "en-Usá", "en-Latn-x-private"] {
+        assert !canonical(locale)
+    }
+}
+
+test "a registration carries only the locale and no second member" {
+    assert parse((r#"{"locale":"en-US"}"#)) == .Some("en-US")
+    assert parse((r#"{"locale":"zh-Hans-CN"}"#)) == .Some("zh-Hans-CN")
+    for body in [r#"{"locale":"en-us"}"#, r#"{"locale":"en","default":true}"#, r#"{"default":true}"#,
+        r#"{"lang":"en"}"#, r#"{"locale":""}"#, r#"{"locale":1}"#, r#"{"locale":null}"#, r#"{}"#,
+        r#"["en"]"#, r#""en""#, r#"{"locale":"en"} trailing"#, ""] {
+        assert parse((body)).is_none()
+    }
+}
+
+pub fn storefront(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let pick = bf_select.Select.new(bf_select.row1(bf_select.column<str>("id")))
+        .from_table("market.stores").r#where(critical.tenant_filter(tenant,[
+            bf_select.compare(bf_select.column<bool>("active"),.Eq,.Bool(true))]) ?? fail .Invalid)
+        .order(bf_select.Order.asc(bf_select.column<str>("id"))).limit(1)
+    let link = critical.tenant_join("sl","l",bf_select.equal(bf_select.column<str>("l.locale"),
+        bf_select.column<str>("sl.locale_code"))) ?? fail .Invalid
+    let query = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            jsonb_build_object('locales',coalesce(jsonb_agg(jsonb_build_object(
+                'code',l.locale,'name',coalesce(l.display_name,l.locale)) ORDER BY sl.position),'[]'))
+            """))))
+        .from_aliased("market.store_locales","sl")
+        .join(.Inner,bf_select.Source.aliased("market.locales","l"),.Some(link))
+        .r#where(bf_select.equal(bf_select.column<str>("sl.store_id"),
+            bf_select.expr<str>(bf_select.Fragment.scalar(pick.into_query()))))
+    let stmt = critical.tenant_read(tenant,"sl",move query) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn store_tags(entries: std.json.Value) -> Option<Vec<str>> {
+    if !entries.is_array() || entries.len()>100 { return .None }
+    let tags: Vec<str> = []
+    for at in 0..entries.len() {
+        let item = entries.at(at) ?? return .None
+        if !item.is_object() || item.len()!=1 { return .None }
+        let tag = bloodline.json_member_text(item, "locale_code") ?? return .None
+        if !canonical(tag) || tags.contains(tag) { return .None }
+        tags.push(tag.clone())
+    }
+    .Some(tags)
+}
+
+pub fn configure(mut db: pg.Conn, tenant: str, store: str, entries: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let tags = store_tags(entries) ?? fail .Invalid
+    let touch = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"stores" },
+        sets:[bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(store.clone()))]
+    },1) ?? fail .Unavailable
+    let locked = admin.db.exec(mut db, touch.stmt)?
+    if locked!=1 { fail .Missing }
+    admin.db.clear_links(mut db,"store_locales",tenant,"store_id",store)?
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.store_locales(tenant,store_id,locale_code,position)"),
+            clauses:[
+                .Source("$1,$2,l.locale,ord"),
+                .From("""
+                    jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS x(tag,ord)
+                    JOIN market.locales l ON l.tenant=$1 AND l.locale=x.tag
+                """)
+            ]
+        }
+    }, [pg.Param.text(store),pg.Param.text(std.json.encode(tags))]) ?? fail admin.db.Error.Unavailable
+    let count = admin.db.exec(mut db, statement)?
+    if count!=tags.len().to_i64() { fail .Invalid }
+}

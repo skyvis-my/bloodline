@@ -1,0 +1,63 @@
+namespace admin.catalogwrite
+
+// A batch names a subset of the lanes market.catalog_batch reads.
+priv const BATCH_MEMBERS: u64 = 3
+
+// An edit names the product columns that same function updates.
+priv const EDIT_MEMBERS: u64 = 6
+
+// Both match the wire cap admin.routes.body_limit sets, and re-encoding only ever shortens the text.
+priv const BATCH_BYTES: u64 = 65_536
+
+priv const EDIT_BYTES: u64 = 2_048
+
+// The caller picks the members, so their count and encoded size are bounded here and the text that
+// was measured is what reaches the database. Lane and item names, types and ids stay the function's.
+priv fn measured(op: str, raw: str) -> str fails { admin.db.Error } {
+    // Only a delete arrives with no body; it names the subject in $3 instead.
+    if raw.is_empty() { return "{}" }
+    let doc = std.json.Value.parse(raw) ?? fail .Invalid
+    let rule = if op == "batch" {
+        bloodline.JsonMap.new().count(1, BATCH_MEMBERS).bytes(BATCH_BYTES)
+    } else {
+        bloodline.JsonMap.new().count(1, EDIT_MEMBERS).bytes(EDIT_BYTES)
+    }
+    let .Ok(text) = rule.check(doc) else { fail .Invalid }
+    move text
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let id = req.param(0) ?? ""
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    let op = match req.route_id {
+        admin.routes.CATALOG_BATCH => "batch",
+        admin.routes.CATALOG_EDIT => "edit",
+        admin.routes.CATALOG_DELETE | admin.routes.CATALOG_INVENTORY_DELETE => "delete",
+        _ => fail admin.db.Error.Missing,
+    }
+    if op != "delete" && raw.is_empty() { fail .Invalid }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"catalog_batch",arguments:["$1", """
+            CASE WHEN $2='delete' THEN jsonb_build_object('delete',jsonb_build_array($3::text))
+            WHEN $2='edit' THEN CASE WHEN $4::jsonb ? 'id' THEN '{}'::jsonb ELSE
+                jsonb_build_object('update',jsonb_build_array($4::jsonb||jsonb_build_object('id',$3::text))) END
+            ELSE $4::jsonb END
+        """],as_text:false
+        } }
+    }, [pg.Param.text(op),pg.Param.text(id),pg.Param.text(measured(op,raw)?)]) ?? fail admin.db.Error.Unavailable
+    let answer = admin.db.query_row(mut db, statement)?
+    match answer {
+        "\"missing\"" => fail .Missing,
+        "\"conflict\"" => fail .Conflict,
+        "\"invalid\"" => fail .Invalid,
+        _ => {},
+    }
+    if op == "edit" { return admin.products.get(mut db,actor.tenant,id)? }
+    if op == "delete" {
+        let kind = if req.route_id == admin.routes.CATALOG_DELETE { "product" } else { "inventory_item" }
+        return "{\"id\":${std.json.encode(id)},\"object\":\"$kind\",\"deleted\":true}"
+    }
+    answer
+}

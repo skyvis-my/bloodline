@@ -8,6 +8,10 @@ Run `blood --version` and `./bloodline-cli doctor` from the framework root. Use 
 
 For PostgreSQL profiles, run `blood pkg fetch` from the generated app. Confirm its lockfile pins the Borm commit in `borm.rev`.
 
+## The server exits before listening
+
+Read the field names in the startup error. For a generated API, unset `HP_PORT` to restore its default or choose a free port from 1 through 65535. An empty string still overrides the default. Run `doctor` with the same environment as the server. For a database app, check the URL scheme and host before investigating connectivity. See [startup configuration](configuration.md) for a reproducible failure with multiple fields.
+
 ## Health fails or the old handler still runs
 
 Compare the port with the [starter matrix](contracts.md). Check startup output and the most recent rebuild result. A failed reload can leave the previous worker running. Stop the watcher, build the actual entry point, and launch the resulting binary directly. For database starters, inspect migration evidence, pool bounds and configured cache connectivity before retrying.

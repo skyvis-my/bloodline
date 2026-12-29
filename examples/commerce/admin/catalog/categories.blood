@@ -1,0 +1,510 @@
+namespace admin.categories
+
+
+// A category tree is read as flat rows and nested here, so one walk bound keeps
+// a single request from fetching a whole catalog.
+pub const NODE_LIMIT: u64 = 256
+
+pub const DEPTH_LIMIT: u64 = 32
+
+pub const NAME_LIMIT: u64 = 128
+
+pub const PAGE_LIMIT: u64 = 100
+
+pub const OFFSET_LIMIT: u64 = 1_000_000
+
+priv const FIELDS: Vec<str> = ["rank", "name", "handle", "created_at", "external_id", "id"]
+
+priv const KEYS: Vec<str> = ["q", "limit", "offset", "order", "handle", "external_id",
+    "parent_category_id", "is_internal", "is_active",
+    "include_descendants_tree", "include_ancestors_tree"]
+
+// One category row, held as the JSON that children or parents get grafted onto.
+priv struct Limb {
+    parent: str,
+    id: str,
+    text: str,
+}
+
+priv struct Query {
+    term: str,
+    handle: str,
+    external: str,
+    pmode: str,
+    parent: str,
+    internal: str,
+    active: str,
+    order: str,
+    limit: u64,
+    offset: u64,
+    descendants: bool,
+    ancestors: bool,
+}
+
+priv fn handle_of(head: str) -> str {
+    ("COALESCE(${head}.handle, lower(regexp_replace(trim(${head}.name), '[[:space:]]+', '-', 'g')))")
+}
+
+priv fn projection(head: str) -> str {
+    """
+        jsonb_build_object('id', ${head}.id, 'name', ${head}.name, 'description', ${head}.description,
+        'external_id', ${head}.external_id, 'metadata', ${head}.metadata, 'rank', ${head}.rank,
+        'is_active', ${head}.is_active, 'is_internal', ${head}.is_internal, 'handle', ${handle_of(head)},
+        'created_at', ${head}.created_at, 'updated_at', ${head}.updated_at,
+        'parent_category_id', ${head}.parent_id)
+        """
+}
+
+// The walk hangs a row off its parent column, and a top-level row has none, so the
+// key comes back empty rather than NULL.
+priv fn carried(q: bf_select.Builder, parent: bf_select.Projection<str>) -> bf_select.Projection<str> {
+    q.expr<str>(bf_select.Fragment.sql("COALESCE(").append(parent.fragment())
+        .append(bf_select.Fragment.sql(", '')")))
+}
+
+priv fn cuts() -> str {
+    let handle = handle_of("t")
+    """
+        AND ($2::text = '' OR strpos(lower(t.name), lower($2)) > 0
+             OR strpos(${handle}, lower($2)) > 0)
+        AND ($3::text = '' OR ${handle} = $3)
+        AND ($4::text = '' OR t.external_id = $4)
+        AND ($5::text = 'any'
+             OR ($5::text = 'none' AND t.parent_id IS NULL)
+             OR ($5::text = 'one' AND t.parent_id = $6))
+        AND ($7::text = '' OR t.is_internal = ($7::text = 'true'))
+        AND ($8::text = '' OR t.is_active = ($8::text = 'true'))
+    """
+}
+
+// jsonb text always closes the object with '}', so one key is added by hand.
+priv fn graft(node: str, key: str, value: str) -> str {
+    if node.len() < 2 || node.byte(node.len() - 1) != '}' { return node.clone() }
+    let body = node[0..node.len() - 1]
+    let seam = if body.len() > 1 { "," } else { "" }
+    ("$body$seam\"$key\":$value}")
+}
+
+priv fn listed(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for at in 0..items.len() { parts.push(items[at].clone()) }
+    ("[${std.text.join(parts, ",")}]")
+}
+
+// A finished level, kept as the node each row hangs from plus that row's document.
+priv fn group(keys: Vec<str>, texts: Vec<str>, id: str) -> str {
+    let kids: Vec<str> = []
+    for at in 0..keys.len() {
+        if keys[at] == id { kids.push(texts[at].clone()) }
+    }
+    listed(kids)
+}
+
+priv fn chain(keys: Vec<str>, texts: Vec<str>, id: str) -> str {
+    for at in 0..keys.len() {
+        if keys[at] == id { return texts[at].clone() }
+    }
+    ""
+}
+
+priv fn flag(value: str) -> Option<bool> {
+    if value == "true" { return .Some(true) }
+    if value == "false" { return .Some(false) }
+    .None
+}
+
+priv fn spelling(held: bool) -> str { if held { "true" } else { "false" } }
+
+priv fn parse_query(raw: str) -> Option<Query> {
+    let schema = bloodline.QuerySchema {
+        allowed: KEYS, repeated: [], max_bytes: admin.catalog.QUERY_LIMIT, max_fields: KEYS.len()
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    let term = ""
+    let handle = ""
+    let external = ""
+    let pmode = "any"
+    let parent = ""
+    let internal = ""
+    let active = ""
+    let order = "rank"
+    let page = bloodline.PageRules { default_limit: PAGE_LIMIT, min_limit: 1,
+        max_limit: PAGE_LIMIT, max_offset: OFFSET_LIMIT }.window(pairs) ?? return .None
+    let limit = page.limit
+    let offset = page.offset
+    let descendants = false
+    let ancestors = false
+    for at in 0..pairs.len() {
+        let key = pairs[at].0.clone()
+        let value = pairs[at].1.clone()
+        if value.is_empty() && key != "q" { return .None }
+        if value.len() > NAME_LIMIT { return .None }
+        if key == "q" {
+            term = value.clone()
+        } else if key == "handle" {
+            if !bloodline.identifier_part(value, NAME_LIMIT) { return .None }
+            handle = value.clone()
+        } else if key == "external_id" {
+            if !bloodline.identifier_part(value, NAME_LIMIT) { return .None }
+            external = value.clone()
+        } else if key == "parent_category_id" {
+            pmode = if value == "null" { "none" } else { "one" }
+            parent = if value == "null" { "" } else { value.clone() }
+            if pmode == "one" && !bloodline.identifier_token(value, admin.catalog.ID_LIMIT) { return .None }
+        } else if key == "is_internal" {
+            internal = spelling(flag(value) ?? return .None)
+        } else if key == "is_active" {
+            active = spelling(flag(value) ?? return .None)
+        } else if key == "include_descendants_tree" {
+            descendants = flag(value) ?? return .None
+        } else if key == "include_ancestors_tree" {
+            ancestors = flag(value) ?? return .None
+        } else if key == "order" {
+            order = value.clone()
+        } else if key != "limit" && key != "offset" {
+            return .None
+        }
+    }
+    order = critical.stable_order(order, FIELDS, "id") ?? return .None
+    .Some(Query { term, handle, external, pmode, parent, internal, active, order,
+        limit, offset, descendants, ancestors })
+}
+
+priv fn window(req: http.Request) -> Query fails { admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    parse_query(raw) ?? fail .Invalid
+}
+
+// Seven slots, in the order cuts() reads them, after the tenant in $1.
+priv fn binds(query: Query) -> Vec<pg.Param> {
+    [pg.Param.text(query.term.clone()), pg.Param.text(query.handle.clone()),
+        pg.Param.text(query.external.clone()), pg.Param.text(query.pmode.clone()),
+        pg.Param.text(query.parent.clone()), pg.Param.text(query.internal.clone()),
+        pg.Param.text(query.active.clone())]
+}
+
+priv fn legs(rows: pg.QueryResult) -> Vec<Limb> fails { admin.db.Error } {
+    let out: Vec<Limb> = []
+    for at in 0..rows.rows.len() {
+        let parent = bf_pg_tx.cell(rows, at, 0) ?? fail .Unavailable
+        let id = bf_pg_tx.cell(rows, at, 1) ?? fail .Unavailable
+        let text = bf_pg_tx.cell(rows, at, 2) ?? fail .Unavailable
+        out.push(Limb { parent, id, text })
+    }
+    out
+}
+
+// The rows one more level may still fetch, plus one so a level that overruns the budget
+// answers with a row the walk can count and refuse rather than a silently cut branch.
+priv fn headroom(carried: u64) -> u64 { NODE_LIMIT - carried + 1 }
+
+// Children of the requested rows, kept together by parent and ordered by rank, capped at
+// the ceiling headroom handed the round.
+priv fn below_read(tenant: str, ids: Vec<str>, cap: u64) -> Option<bf_pg_tx.Bound> {
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_as(q, "t")
+    let wanted: Vec<bf_select.Bind> = []
+    for at in 0..ids.len() { wanted.push(.Text(ids[at].clone())) }
+    let scope = q.all_of([
+        q.compare(t.kind, .Eq, .Text("category")),
+        q.in_values(t.parent, wanted)])
+    critical.tenant_read(tenant, "t", q.select3(
+            carried(q, t.parent), t.id, q.expr<str>(bf_select.Fragment.sql(projection("t"))))
+        .from_aliased("market.taxonomy", "t")
+        .r#where(scope)
+        .order(bf_select.Order.asc(t.parent))
+        .order(bf_select.Order.asc(t.rank))
+        .order(bf_select.Order.asc(t.id))
+        .limit(cap))
+}
+
+priv fn below(mut db: pg.Conn, tenant: str, ids: Vec<str>, cap: u64) -> Vec<Limb>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if ids.is_empty() { return [] }
+    let statement = below_read(tenant, ids, cap) ?? fail admin.db.Error.Unavailable
+    legs(admin.db.query(mut db, statement)?)?
+}
+
+// Parents of the requested rows, keyed by the child each row hangs from, capped at the
+// ceiling headroom handed the round.
+priv fn above_read(tenant: str, ids: Vec<str>, cap: u64) -> Option<bf_pg_tx.Bound> {
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_as(q, "t")
+    let p = admin.catalog.taxonomy_as(q, "p")
+    let wanted: Vec<bf_select.Bind> = []
+    for at in 0..ids.len() { wanted.push(.Text(ids[at].clone())) }
+    let scope = q.all_of([
+        q.compare(t.kind, .Eq, .Text("category")),
+        q.in_values(t.id, wanted)])
+    let keyed = critical.tenant_join("t", "p", q.equal(p.id, t.parent)) ?? return .None
+    let parented = q.all_of([keyed, q.compare(p.kind, .Eq, .Text("category"))])
+    critical.tenant_read(tenant, "t", q.select3(
+            t.id, p.id, q.expr<str>(bf_select.Fragment.sql(projection("p"))))
+        .from_aliased("market.taxonomy", "t")
+        .join(.Inner, bf_select.Source.aliased("market.taxonomy", "p"), .Some(move parented))
+        .r#where(scope)
+        .order(bf_select.Order.asc(t.id))
+        .limit(cap))
+}
+
+priv fn above(mut db: pg.Conn, tenant: str, ids: Vec<str>, cap: u64) -> Vec<Limb>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if ids.is_empty() { return [] }
+    let statement = above_read(tenant, ids, cap) ?? fail admin.db.Error.Unavailable
+    legs(admin.db.query(mut db, statement)?)?
+}
+
+// One round of the walk, held level by level in flat columns so no row is copied.
+priv struct Walk {
+    parent: Vec<str>,
+    id: Vec<str>,
+    text: Vec<str>,
+    span: Vec<u64>,
+}
+
+priv fn gather(mut db: pg.Conn, tenant: str, roots: Vec<Limb>, depth: u64, upward: bool) -> Walk
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let walk = Walk { parent: [], id: [], text: [], span: [] }
+    // The frontier is always the row's own id, so above() has to hand back each
+    // parent document keyed by the child it was asked for.
+    let frontier: Vec<str> = []
+    for at in 0..roots.len() {
+        if !roots[at].id.is_empty() { frontier.push(roots[at].id.clone()) }
+    }
+    let carried: u64 = 0
+    let round: u64 = 0
+    while round < depth && !frontier.is_empty() {
+        // carried never passes NODE_LIMIT here, so the ceiling stays at least one row.
+        let room = headroom(carried)
+        let rows = if upward { above(mut db, tenant, frontier, room)? }
+            else { below(mut db, tenant, frontier, room)? }
+        if rows.is_empty() { break }
+        carried += rows.len()
+        if carried > NODE_LIMIT { fail .Invalid }
+        let next: Vec<str> = []
+        walk.span.push(walk.id.len())
+        for at in 0..rows.len() {
+            // The round owns every row it read and drops them at the end of the level, so
+            // the documents move into the walk and only the key is kept for the frontier.
+            let id = std.mem.take(mut rows[at].id)
+            walk.parent.push(std.mem.take(mut rows[at].parent))
+            walk.id.push(id.clone())
+            walk.text.push(std.mem.take(mut rows[at].text))
+            if !id.is_empty() { next.push(move id) }
+        }
+        frontier = next
+        round += 1
+    }
+    walk
+}
+
+// Children are grafted from the deepest level back up to the requested rows.
+priv fn branch(mut db: pg.Conn, tenant: str, roots: Vec<Limb>, depth: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let walk = gather(mut db, tenant, roots, depth, false)?
+    let keep: Vec<str> = []
+    let deep: Vec<str> = []
+    let stop = walk.id.len()
+    let round = walk.span.len()
+    while round > 0 {
+        round -= 1
+        let start = walk.span[round]
+        let next: Vec<str> = []
+        let done: Vec<str> = []
+        for cut in start..stop {
+            next.push(walk.parent[cut].clone())
+            done.push(graft(walk.text[cut].clone(), "category_children", group(keep, deep, walk.id[cut])))
+        }
+        keep = next
+        deep = done
+        stop = start
+    }
+    let out: Vec<str> = []
+    for at in 0..roots.len() {
+        out.push(graft(roots[at].text.clone(), "category_children", group(keep, deep, roots[at].id)))
+    }
+    out
+}
+
+// Parents are grafted from the outermost ancestor back down onto each row.
+priv fn crown(mut db: pg.Conn, tenant: str, roots: Vec<Limb>, depth: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let walk = gather(mut db, tenant, roots, depth, true)?
+    let keep: Vec<str> = []
+    let deep: Vec<str> = []
+    let stop = walk.id.len()
+    let round = walk.span.len()
+    while round > 0 {
+        round -= 1
+        let start = walk.span[round]
+        let next: Vec<str> = []
+        let done: Vec<str> = []
+        for cut in start..stop {
+            let up = chain(keep, deep, walk.id[cut])
+            next.push(walk.parent[cut].clone())
+            done.push(if up.is_empty() { walk.text[cut].clone() }
+                else { graft(walk.text[cut].clone(), "parent_category", up) })
+        }
+        keep = next
+        deep = done
+        stop = start
+    }
+    let out: Vec<str> = []
+    for at in 0..roots.len() {
+        let up = chain(keep, deep, roots[at].id)
+        out.push(if up.is_empty() { roots[at].text.clone() }
+            else { graft(roots[at].text.clone(), "parent_category", up) })
+    }
+    out
+}
+
+priv fn picked(mut db: pg.Conn, tenant: str, want: str) -> Option<Limb>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let q = bf_select.builder()
+    let t = admin.catalog.taxonomy_as(q, "t")
+    let scope = q.all_of([
+        q.compare(t.kind, .Eq, .Text("category")),
+        q.compare(t.id, .Eq, .Text(want.clone()))])
+    let statement = critical.tenant_read(tenant, "t", q.select3(
+            carried(q, t.parent), t.id, q.expr<str>(bf_select.Fragment.sql(projection("t"))))
+        .from_aliased("market.taxonomy", "t")
+        .r#where(scope)) ?? fail admin.db.Error.Unavailable
+    let rows = admin.db.query(mut db, statement)?
+    let found = legs(rows)?
+    if found.is_empty() { return .None }
+    .Some(Limb { parent: found[0].parent.clone(), id: found[0].id.clone(), text: found[0].text.clone() })
+}
+
+// One page of rows, each carrying its children and its parent chain.
+priv fn framed(mut db: pg.Conn, tenant: str, roots: Vec<Limb>, query: Query) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let nested = branch(mut db, tenant, roots, if query.descendants { DEPTH_LIMIT } else { 1 })?
+    let wide: Vec<Limb> = []
+    for at in 0..nested.len() {
+        wide.push(Limb { parent: roots[at].parent.clone(), id: roots[at].id.clone(), text: nested[at].clone() })
+    }
+    crown(mut db, tenant, wide, if query.ancestors { DEPTH_LIMIT } else { 1 })?
+}
+
+pub fn one(mut db: pg.Conn, tenant: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = window(req)?
+    let found = picked(mut db, tenant, id)?
+    let .Some(root) = found else { fail .Missing }
+    let body = framed(mut db, tenant, [move root], query)?.get_cloned(0) ?? fail .Unavailable
+    ("{\"product_category\":$body,\"category\":$body}")
+}
+
+pub fn page(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant, 96) { fail .Invalid }
+    let query = window(req)?
+    let filter = "t.tenant = $1 AND t.kind = 'category' ${cuts()}"
+    let total = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("count(*)::text"),
+            clauses: [.From("market.taxonomy t"), .Filter(filter.clone())]
+        }
+    }, binds(query)) ?? fail .Unavailable
+    let count = admin.db.number(admin.db.query(mut db, total)?)?
+    let params = binds(query)
+    params.push(pg.Param.text("${query.limit}"))
+    params.push(pg.Param.text("${query.offset}"))
+    let page = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("COALESCE(t.parent_id, ''), t.id, ${projection("t")}"),
+            clauses: [.From("market.taxonomy t"), .Filter(filter), .Order(query.order.clone()),
+                .Limit("$9::bigint"), .Offset("$10::bigint")]
+        }
+    }, move params) ?? fail .Unavailable
+    let rows = admin.db.query(mut db, page)?
+    let trees = framed(mut db, tenant, legs(rows)?, query)?
+    ("{\"product_categories\":${listed(trees)},\"count\":$count,\"limit\":${query.limit},\"offset\":${query.offset}}")
+}
+
+test "a grafted key lands inside the object jsonb handed back" {
+    assert graft(r#"{"id":"pcat_1"}"#, "category_children", "[]") == r#"{"id":"pcat_1","category_children":[]}"#
+    assert graft("{}", "parent_category", r#"{"id":"pcat_0"}"#) == r#"{"parent_category":{"id":"pcat_0"}}"#
+    assert graft(r#"{"name":"a}b"}"#, "rank", "0") == r#"{"name":"a}b","rank":0}"#
+    for torn in ["", "{", "[]", "null"] {
+        assert graft(torn, "category_children", "[]") == torn
+    }
+}
+
+test "a finished level keeps only the rows that named it" {
+    let keys: Vec<str> = ["pcat_a", "pcat_a", "pcat_b"]
+    let texts: Vec<str> = [r#"{"id":"c"}"#, r#"{"id":"d"}"#, r#"{"id":"e"}"#]
+    assert group(keys, texts, "pcat_a") == r#"[{"id":"c"},{"id":"d"}]"#
+    assert group(keys, texts, "pcat_b") == r#"[{"id":"e"}]"#
+    assert group(keys, texts, "pcat_z") == "[]"
+    assert group([], [], "pcat_a") == "[]"
+    assert chain(["pcat_a"], [r#"{"id":"b"}"#], "pcat_a") == r#"{"id":"b"}"#
+    assert chain(["pcat_a"], ["{}"], "pcat_b") == ""
+}
+
+test "the category window reads the filters the admin screen sends" {
+    let .Some(open) = parse_query("") else { assert false; return }
+    assert open.limit == PAGE_LIMIT && open.offset == 0 && open.order == r#""rank" ASC, "id" ASC"#
+    assert !open.descendants && !open.ancestors && open.pmode == "any"
+    let .Some(named) = parse_query("q=Mens&limit=7&offset=3&order=-name") else { assert false; return }
+    assert named.term == "Mens" && named.limit == 7 && named.offset == 3 && named.order == r#""name" DESC, "id" ASC"#
+    let .Some(under) = parse_query("parent_category_id=null") else { assert false; return }
+    assert under.pmode == "none" && under.parent == ""
+    let .Some(held) = parse_query("parent_category_id=pcat_9") else { assert false; return }
+    assert held.pmode == "one" && held.parent == "pcat_9"
+    let .Some(flags) = parse_query("include_descendants_tree=true&include_ancestors_tree=false") else {
+        assert false
+        return
+    }
+    assert flags.descendants && !flags.ancestors
+    let .Some(marks) = parse_query("handle=sweater&external_id=ext-0&is_internal=true&is_active=false") else {
+        assert false
+        return
+    }
+    assert marks.handle == "sweater" && marks.external == "ext-0"
+    assert marks.internal == "true" && marks.active == "false"
+    let .Some(empty) = parse_query("q=") else { assert false; return }
+    assert empty.term == ""
+}
+
+test "the category window refuses what it cannot bind" {
+    let filler = std.text.repeat("a", NAME_LIMIT + 1)
+    for raw in ["q=men&q=two", ("q=$filler"), "limit=0", "limit=101", "limit=-1", "limit=1e3",
+        "offset=-2", "order=tenant", "order=name; DROP TABLE market.taxonomy", "order=",
+        "is_internal=yes", "include_descendants_tree=1", "parent_category_id=", "parent_category_id=a b",
+        "handle=", "fields=id", "unknown=1", "qq=1"] {
+        assert parse_query(raw).is_none()
+    }
+    let .Some(sorted) = parse_query("order=id") else { assert false; return }
+    assert sorted.order == r#""id" ASC"#
+}
+
+test "only the projected columns reach a category document" {
+    let root = projection("t")
+    assert root.contains("'parent_category_id', t.parent_id") && root.contains("'is_internal', t.is_internal")
+    assert root.contains("COALESCE(t.handle, lower(regexp_replace(trim(t.name)") && !root.contains("category_children")
+    let wide = projection("p")
+    assert wide.contains("p.updated_at") && !wide.contains("t.name")
+    let held = cuts()
+    assert held.contains("$5::text = 'none' AND t.parent_id IS NULL") && !held.contains("t.tenant")
+}
+
+test "each level read stops one row past what the budget still allows" {
+    let ceiling = headroom(0)
+    assert ceiling == NODE_LIMIT + 1 && headroom(NODE_LIMIT) == 1
+    // A round that overruns the walk still reads back the row past the ceiling, and
+    // that row is the one gather() counts into a refusal.
+    let spent = NODE_LIMIT - 1
+    assert spent + headroom(spent) > NODE_LIMIT
+    let ids: Vec<str> = ["pcat_a", "pcat_b"]
+    let down = below_read("shop-a", ids, ceiling).get()?
+    let thin = below_read("shop-a", ids, headroom(NODE_LIMIT)).get()?
+    assert down.sql.contains("LIMIT $ceiling") && thin.sql.contains("LIMIT 1")
+    assert down.params.len() == thin.params.len()
+    let spare = headroom(3)
+    let up = above_read("shop-a", ids, spare).get()?
+    assert up.sql.contains("LIMIT $spare")
+    for read in [down.sql.clone(), up.sql.clone()] {
+        assert !read.contains("shop-a") && !read.contains("pcat_a")
+    }
+}

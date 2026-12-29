@@ -1,0 +1,148 @@
+namespace admin.localeread
+
+// Admin locale reads answer from two sources: the catalog the platform ships and the tags a tenant
+// registered. The catalog names every tag it carries, a registration overrides that name for its
+// own tenant, and only a tenant's own registrations answer a read by code. Medusa seeds the same
+// catalog into its locale entity when the translation module starts, so a tenant that registered
+// nothing still lists the full set.
+
+priv const CODES_MAX: u64 = 64
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const SEARCH_MAX: u64 = 64
+
+priv fn names() -> Vec<str> { ["code", "name"] }
+
+priv fn limits() -> admin.readwindow.Limits {
+    admin.readwindow.Limits { codes_max: CODES_MAX, query_max: QUERY_MAX }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let single = req.route_id==admin.routes.GET_LOCALES_ID
+    if !single && req.route_id!=admin.routes.GET_LOCALES { fail .Missing }
+    let fields = ""
+    let order = ""
+    let search = ""
+    let codes: Vec<str> = []
+    let pairs = admin.readwindow.read(limits(), req, single) ?? fail .Invalid
+    let page = admin.readwindow.paging(limits(), pairs) ?? fail .Invalid
+    for pair in pairs {
+        if pair.1.is_empty() { fail .Invalid }
+        if pair.0 == "code" {
+            if codes.len() >= CODES_MAX || !admin.locales.canonical(pair.1) { fail .Invalid }
+            codes.push(pair.1.clone())
+            continue
+        }
+        // The paging names belong to the window, not the filter loop.
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        match pair.0 {
+            "fields" => fields=pair.1.clone(),
+            "q" => {
+                if pair.1.len() > SEARCH_MAX { fail .Invalid }
+                search=pair.1.clone()
+            },
+            "order" => order=pair.1.clone(),
+            _ => fail .Invalid,
+        }
+    }
+    let selected = critical.projection(fields,names(),names()) ?? fail .Invalid
+    let keys = std.json.encode(selected)
+    if single { return entry(mut db,actor.tenant,req.param(0) ?? "",keys)? }
+    listing(mut db,actor.tenant,keys,search,std.json.encode(codes),order,page.limit,page.offset)?
+}
+
+// A tag reads back with the name its tenant gave it, else the catalog's, else the tag itself.
+priv fn entry(mut db: pg.Conn, tenant: str, code: str, keys: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.locales.canonical(code) { fail .Missing }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('locale',(SELECT jsonb_object_agg(key,value) FROM jsonb_each(
+                    json_build_object('code',l.locale,'name',coalesce(nullif(l.display_name,''),c.name,l.locale))::jsonb) f
+                    WHERE $3::jsonb ? f.key))
+                """),
+            clauses:[
+                .From("market.locales l LEFT JOIN market.locale_catalog() c ON c.code = l.locale"),
+                .Filter("l.tenant = $1 AND l.locale = $2")
+            ]
+        }
+    }, [pg.Param.text(code),pg.Param.text(keys)]) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn listing(mut db: pg.Conn, tenant: str, keys: str, search: str, tags: str, order: str, take: u64, skip: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let sort = critical.stable_order(order,names(),"code") ?? fail .Invalid
+    let stmt = critical.page(critical.Listing {
+        tenant:tenant.clone(), key:"locales", order:"position", limit:take, offset:skip,
+        binds:[keys.clone(),search.clone(),tags.clone()],
+        body:shelf(sort)
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The catalog and the registrations meet on the tag, so a tenant that registered a catalog tag
+// keeps one row and the name it chose wins over the platform's.
+priv fn shelf(sort: str) -> str {
+    """
+        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,
+            (SELECT jsonb_object_agg(key,value) FROM jsonb_each(to_jsonb(v)) WHERE $2::jsonb ? key) AS doc
+        FROM (SELECT coalesce(c.code,r.code) AS code,coalesce(nullif(r.named,''),c.name,r.code) AS name
+            FROM market.locale_catalog() c
+            FULL JOIN (SELECT locale AS code,coalesce(display_name,'') AS named FROM market.locales
+                WHERE tenant = $1) r ON r.code = c.code) v
+        WHERE ($3 = '' OR strpos(lower(v.name),lower($3))>0 OR strpos(v.code,lower($3))>0)
+            AND ($4::jsonb = '[]'::jsonb OR $4::jsonb ? v.code)
+        """
+}
+
+test "the locale window reads every code spelling and holds its other names single" {
+    let listed = admin.readwindow.window(limits(), false)
+    assert listed.parse("code=fr-FR&code[]=en-US&code[1]=de-DE&order=-name&q=french&fields=code") is .Some(_)
+    assert listed.parse("code=en-US&limit=5&offset=5") is .Some(_)
+    assert listed.parse("") is .Some(_)
+    let filler = std.text.repeat("x", QUERY_MAX)
+    for bad in ["code=en-US&code=en-US&q=one&q=two", "fields=code&fields=name", "code=en-US&tenant=1",
+        ("q=$filler")] {
+        assert listed.parse(bad).is_none()
+    }
+    assert admin.readwindow.window(limits(), true).parse("fields=code") is .Some(_)
+    assert admin.readwindow.window(limits(), true).parse("fields=code&limit=1").is_none()
+    assert admin.readwindow.window(limits(), true).parse("code=en-US").is_none()
+}
+
+priv fn paged(raw: str) -> Option<bloodline.PageWindow> {
+    let pairs = admin.readwindow.window(limits(), false).parse(raw) ?? return .None
+    admin.readwindow.paging(limits(), pairs)
+}
+
+test "the locale listing takes its own paging bounds and skips the filters" {
+    let quiet = paged("").get()?
+    assert quiet.limit == admin.readwindow.DEFAULT_TAKE && quiet.offset == 0
+    let read = paged("limit=5&offset=5&q=french&code=en-US").get()?
+    assert read.limit == 5 && read.offset == 5
+    assert paged("limit=0").get()?.limit == 0
+    assert paged("limit=1000").get()?.limit == admin.readwindow.TAKE_CAP
+    assert paged("offset=1000000").get()?.offset == admin.readwindow.SKIP_CAP
+    for raw in ["limit=1001", "offset=1000001", "limit=", "offset=", "limit=x", "limit=-1", "limit=+1",
+        "limit=1.0", "limit=0x1", "limit=1e3", "limit= 1", "offset=1_0", "limit=10000000",
+        "offset=10000000", "limit=1&limit=2", "offset=1&offset=2"] {
+        assert paged(raw).is_none()
+    }
+}
+
+test "the locale listing guards its tenant and carries the caller's order and filters" {
+    let sort = critical.stable_order("-name",names(),"code").get()?
+    assert sort == r#""name" DESC, "code" ASC"#
+    let body = shelf(sort)
+    assert body.contains(r#"row_number() OVER (ORDER BY "name" DESC, "code" ASC)"#)
+    assert body.contains("SELECT $1::text AS tenant") && body.contains("WHERE tenant = $1")
+    assert body.contains("FROM market.locale_catalog() c") && body.contains("FULL JOIN")
+    assert body.contains("$2::jsonb ? key") && body.contains("lower($3)")
+    assert body.contains("$4::jsonb ? v.code")
+    assert !body.contains("$5") && !body.contains(";")
+}

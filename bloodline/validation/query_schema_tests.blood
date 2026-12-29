@@ -1,0 +1,292 @@
+namespace bloodline
+
+priv fn query_fixture_sized(bytes: u64) -> str {
+    let text: str = "q="
+    for _ in 0..bytes { text.push("a") }
+    move text
+}
+
+priv fn query_fixture_first(read: Option<Vec<(str, str)>>) -> str {
+    let .Some(pairs) = read else { return "" }
+    if pairs.is_empty() { return "" }
+    pairs[0].0.clone()
+}
+
+priv fn query_fixture_spelled(read: Option<Vec<(str, str)>>) -> str {
+    let .Some(pairs) = read else { return "" }
+    let text: str = ""
+    for pair in pairs {
+        if !text.is_empty() { text.push(" ") }
+        text.push(pair.0)
+        text.push("=")
+        text.push(pair.1)
+    }
+    move text
+}
+
+priv fn query_wired(target: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let cut = rx.len()
+    let head = http.parse_head(rx.view_of(), cut) ?? return .None
+    let wire = http.WireRequest { head, body: std.bytes.Span { off: cut.to_u32(), len: 0 } }
+    .Some(http.Request.from_wire(wire, move rx))
+}
+
+// Readings render to text so a refused query, an empty one, and a broken fixture stay distinct.
+priv fn query_fixture_shown(read: Option<Vec<(str, str)>>) -> str {
+    let .Some(pairs) = read else { return "!refused" }
+    let text: str = "!read "
+    for pair in pairs {
+        text.push(pair.0)
+        text.push("=")
+        text.push(pair.1)
+        text.push(" ")
+    }
+    move text
+}
+
+priv fn query_fixture_parse(schema: QuerySchema, raw: str) -> str {
+    query_fixture_shown(schema.parse(raw))
+}
+
+priv fn query_fixture_read(schema: QuerySchema, raw: str) -> str {
+    let .Some(req) = query_wired("/x?$raw") else { return "!wire" }
+    query_fixture_shown(schema.read(req))
+}
+
+priv fn query_fixture_text(target: str) -> str {
+    let .Some(req) = query_wired(target) else { return "!wire" }
+    let .Some(raw) = query_text(req) else { return "!binary" }
+    let copy: str = ""
+    copy.push(raw)
+    move copy
+}
+
+// Schemas and query text are built outside the window, so only the reading is
+// counted. An accepted reading reports the sentinel rather than zero.
+priv fn query_parse_allocations(schema: QuerySchema, raw: str) -> u64 {
+    let before = std.perf.heap_allocs()
+    let refused = schema.parse(raw).is_none()
+    let spent = std.perf.heap_allocs() - before
+    if !refused { return std.u64.MAX }
+    spent
+}
+
+priv fn query_read_allocations(schema: QuerySchema, target: str) -> u64 {
+    let .Some(req) = query_wired(target) else { return std.u64.MAX }
+    let before = std.perf.heap_allocs()
+    let refused = schema.read(req).is_none()
+    let spent = std.perf.heap_allocs() - before
+    if !refused { return std.u64.MAX }
+    spent
+}
+
+test "only the named fields survive and an escape cannot spoof one" {
+    let schema = query_fixture_page()
+    assert schema.parse("q=sun&limit=2") is .Some(_)
+    assert schema.parse("q=sun&utm=x") is .None
+    assert schema.parse("=%20") is .None
+    assert query_fixture_first(schema.parse("%63ity=Austin")) == "city"
+    let token = QuerySchema { allowed:["token"], max_bytes:64, max_fields:1 }
+    assert query_fixture_first(token.parse("t%6fken=0123456789abcdef0123456789abcdef0123")) == "token"
+    assert token.parse("token[]=0123456789abcdef0123456789abcdef0123") is .None
+    assert token.parse("secret=0123456789abcdef0123456789abcdef0123") is .None
+}
+
+test "a name repeated is ambiguous unless the schema declares it repeated" {
+    let schema = query_fixture_page()
+    assert schema.parse("q=1&q=2") is .None
+    assert schema.parse("q=1&%71=2") is .None
+    assert schema.parse("city[]=a") is .None
+    assert schema.parse("city=a&city=b") is .Some(_)
+    assert schema.parse("q=1&city=a&city=b&limit=2") is .Some(_)
+}
+
+test "a repeated field keeps every value in the order it was sent" {
+    let schema = query_fixture_page()
+    assert query_fixture_spelled(schema.parse("city=a&q=1&city=b")) == "city=a q=1 city=b"
+    assert query_fixture_spelled(schema.parse("city=b&city=a&city=c")) == "city=b city=a city=c"
+}
+
+test "array spellings name one field and an index stays inside the cap" {
+    let schema = query_fixture_channels()
+    assert query_fixture_first(schema.parse("sales_channel_id=a")) == "sales_channel_id"
+    assert query_fixture_first(schema.parse("sales_channel_id[]=a")) == "sales_channel_id"
+    assert query_fixture_first(schema.parse("sales_channel_id[3]=a")) == "sales_channel_id"
+    assert query_fixture_first(schema.parse("sales_channel_id[03]=a")) == "sales_channel_id"
+    assert schema.parse("sales_channel_id[4]=a") is .None
+    assert schema.parse("sales_channel_id[private]=a") is .None
+    assert schema.parse("sales_channel_id[1]=a&sales_channel_id[01]=b") is .Some(_)
+    assert schema.parse("sales_channel_id[]=a&sales_channel_id=b") is .Some(_)
+    assert schema.parse("sales_channel_id=a&other=b") is .None
+}
+
+test "an index cap may sit apart from the field cap" {
+    let wide = QuerySchema { repeated:["sales_channel_id"], index_limit:64, max_bytes:512, max_fields:4 }
+    assert query_fixture_first(wide.parse("sales_channel_id[63]=a")) == "sales_channel_id"
+    assert wide.parse("sales_channel_id[64]=a") is .None
+    assert wide.parse("sales_channel_id=a&sales_channel_id[]=b&sales_channel_id[0]=c&sales_channel_id[1]=d&sales_channel_id[2]=e") is .None
+}
+
+test "the field cap counts every pair and the byte cap reads the raw query" {
+    let schema = query_fixture_channels()
+    assert schema.parse("sales_channel_id=a&sales_channel_id[]=b&sales_channel_id[0]=c&sales_channel_id[1]=d") is .Some(_)
+    assert schema.parse("sales_channel_id=a&sales_channel_id=b&sales_channel_id=c&sales_channel_id=d&sales_channel_id=e") is .None
+    let token = QuerySchema { allowed:["token"], max_bytes:64, max_fields:1 }
+    assert token.parse("token=0123456789abcdef0123456789abcdef0123&x=1") is .None
+    assert query_fixture_page().parse(query_fixture_sized(511)) is .None
+    assert query_fixture_page().parse(query_fixture_sized(510)) is .Some(_)
+}
+
+test "empty separators and escapes keep the pair count of a full parse" {
+    let page = query_fixture_page()
+    assert query_fixture_spelled(page.parse("q=1&&&&&&&&&&&limit=2")) == "q=1 limit=2"
+    assert query_fixture_spelled(page.parse("&&&&&&&&&&&&q=1")) == "q=1"
+    assert query_fixture_spelled(page.parse("&q=1&city=a&")) == "q=1 city=a"
+    assert query_fixture_spelled(page.parse("q=1&city=a&city=b&&&&&offset=2")) == "q=1 city=a city=b offset=2"
+    let token = QuerySchema { allowed:["token"], max_bytes:256, max_fields:1 }
+    assert query_fixture_first(token.parse("token=a%26b%26c%26d%26e")) == "token"
+    assert token.parse("token=a%26b&x=1") is .None
+}
+
+test "an over-cap query is refused before the pairs are built" {
+    let wide = "q=1&offset=2&limit=3&city=a&city=b&city=c&offset=4&limit=5&q=2&limit=9"
+    assert query_parse_allocations(query_fixture_page(), wide) == 0
+    assert query_read_allocations(query_fixture_page(), "/x?$wide") == 0
+    let five = "sales_channel_id=a&sales_channel_id=b&sales_channel_id=c&sales_channel_id=d&sales_channel_id=e"
+    assert query_parse_allocations(query_fixture_channels(), five) == 0
+    assert query_read_allocations(query_fixture_channels(), "/x?$five") == 0
+}
+
+test "a malformed escape, a stray separator, and an absent query keep their old reading" {
+    let schema = query_fixture_page()
+    assert schema.parse("city=%C3%28") is .None
+    assert schema.parse("city=%ff") is .None
+    assert schema.parse("q=a%") is .None
+    assert schema.parse("") is .Some(_)
+    assert query_fixture_first(schema.parse("")).is_empty()
+    assert query_fixture_spelled(schema.parse("q=a&&limit=2")) == "q=a limit=2"
+    assert query_fixture_spelled(schema.parse("q&city=a")) == "q= city=a"
+}
+
+test "a request reading follows the same rules as a raw reading" {
+    let page = query_fixture_page()
+    let channels = query_fixture_channels()
+    for raw in [
+        "", "q=sun&limit=2", "q=sun&utm=x", "=%20", "%63ity=Austin",
+        "q=1&q=2", "q=1&%71=2", "city=a&city=b", "q=a&&limit=2", "q&city=a",
+        "city=%C3%28", "city=%ff", "city[]=a", "q=1&city=a&city=b&limit=2",
+        "sales_channel_id[3]=a", "sales_channel_id[4]=a", "sales_channel_id[]=a&sales_channel_id=b",
+        "&", "&q=1", "q=1&", "q=1&&&&&&&&&&&limit=2", "&&&&&&&&&&&&q=1",
+        "sales_channel_id=a&&&&&sales_channel_id=b&&&&&&&&&&&",
+    ] {
+        assert query_fixture_read(page, raw) == query_fixture_parse(page, raw)
+        assert query_fixture_read(channels, raw) == query_fixture_parse(channels, raw)
+    }
+}
+
+test "the request reading stops at the byte cap on the raw query" {
+    let page = query_fixture_page()
+    let kept = query_fixture_read(page, query_fixture_sized(510))
+    assert kept.starts_with("!read q=")
+    assert kept == query_fixture_parse(page, query_fixture_sized(510))
+    assert query_fixture_read(page, query_fixture_sized(511)) == "!refused"
+    assert query_fixture_read(page, query_fixture_sized(511)) == query_fixture_parse(page, query_fixture_sized(511))
+    let token = QuerySchema { allowed:["token"], max_bytes:64, max_fields:1 }
+    assert query_fixture_read(token, "token=0123456789abcdef0123456789abcdef0123") == "!read token=0123456789abcdef0123456789abcdef0123 "
+    assert query_fixture_read(token, "token=0123456789abcdef0123456789abcdef0123&x=1") == "!refused"
+}
+
+test "query text is the undecoded query and an absent one reads empty" {
+    assert query_fixture_text("/x?q=a%20b&caf=caf%C3%A9&plus=x+y") == "q=a%20b&caf=caf%C3%A9&plus=x+y"
+    assert query_fixture_text("/p/p?q=1") == "q=1"
+    assert query_fixture_text("/x") == ""
+    assert query_fixture_text("/x?") == ""
+}
+
+test "an escape that is not text fails the reading while the query text survives" {
+    let page = query_fixture_page()
+    assert query_fixture_read(page, "city=%ff") == "!refused"
+    assert query_fixture_text("/x?city=%ff") == "city=%ff"
+    assert query_fixture_read(page, "q=a%20b&city=%E2%9C%93") == "!read q=a b city=✓ "
+}
+
+test "a schema that normalizes keeps a sign that opens no escape as text" {
+    let wild = query_fixture_wild()
+    let page = query_fixture_page()
+    assert query_fixture_spelled(wild.parse("q=100%")) == "q=100%"
+    assert query_fixture_spelled(wild.parse("q=%descri%")) == "q=%descri%"
+    assert query_fixture_spelled(wild.parse("q=a%zzb")) == "q=a%zzb"
+    assert query_fixture_spelled(wild.parse("q=a%&limit=2")) == "q=a% limit=2"
+    assert page.parse("q=100%") is .None
+    assert page.parse("q=a%zzb") is .None
+    assert wild.parse("q=%&q=%25") is .None
+}
+
+test "normalization leaves every escape it found to the decoder" {
+    let wild = query_fixture_wild()
+    assert query_fixture_spelled(wild.parse("q=a%20b")) == "q=a b"
+    assert query_fixture_spelled(wild.parse("q=%E2%9C%93")) == "q=✓"
+    assert query_fixture_spelled(wild.parse("q=%25")) == "q=%"
+    assert query_fixture_first(wild.parse("%63ity=Austin")) == "city"
+    assert wild.parse("%25city=Austin") is .None
+    assert wild.parse("city=%C3%28") is .None
+    assert wild.parse("q=%E2%9C") is .None
+    assert wild.parse("q=a%C3%") is .None
+    assert query_fixture_spelled(wild.parse("city=%ff")) == "city=%ff"
+}
+
+// A query that names no sign which opens nothing reads the same either way, so the
+// opt-in only reaches the requests a strict decoder would have refused.
+test "an opt-in changes no query that opens only escapes" {
+    let wild = query_fixture_wild()
+    let page = query_fixture_page()
+    for raw in [
+        "", "q=a%20b", "q=%25", "q=%C3%A9", "%63ity=Austin", "q=1&limit=2", "city=a&city=b",
+        "q=a%26b%26c", "q=a+b", "q&city=a", "q=1&&limit=2", "q=%25%25",
+    ] {
+        assert query_fixture_spelled(wild.parse(raw)) == query_fixture_spelled(page.parse(raw))
+    }
+}
+
+test "the written-out query stops at the same ceiling as the raw one" {
+    let wild = query_fixture_wild()
+    // The raw span is 172 bytes and each sign costs two more, so 170 land on the ceiling.
+    assert wild.parse(query_fixture_signed(170)).is_some()
+    assert wild.parse(query_fixture_signed(171)).is_none()
+    assert query_parse_allocations(wild, query_fixture_signed(171)) == 0
+    assert query_parse_allocations(wild, query_fixture_signed(400)) == 0
+    assert query_fixture_spelled(wild.parse(query_fixture_signed(3))) == "q=%%%"
+}
+
+test "a request reading normalizes the query it was given" {
+    let wild = query_fixture_wild()
+    assert query_fixture_read(wild, "q=%25") == "!read q=% "
+    for raw in [
+        "", "q=a%20b", "q=%25", "q=%E2%9C%93", "%63ity=Austin", "q=%25descri%25",
+        "q=a%26b&limit=2", "city=a&city=b", "&", "q=1&&limit=2",
+    ] {
+        assert query_fixture_read(wild, raw) == query_fixture_parse(wild, raw)
+    }
+}
+
+priv fn query_fixture_page() -> QuerySchema {
+    QuerySchema { allowed:["q","offset","limit"], repeated:["city"], max_bytes:512, max_fields:8 }
+}
+
+priv fn query_fixture_channels() -> QuerySchema {
+    QuerySchema { allowed:[], repeated:["sales_channel_id"], index_limit:4, max_bytes:512, max_fields:4 }
+}
+
+// The same window as the page fixture with the opt-in taken, so a difference between
+// the two readings can only be a sign that opened nothing.
+priv fn query_fixture_wild() -> QuerySchema {
+    QuerySchema { allowed:["q","offset","limit"], repeated:["city"], max_bytes:512, max_fields:8, normalize:true }
+}
+
+priv fn query_fixture_signed(strays: u64) -> str {
+    let text: str = "q="
+    for _ in 0..strays { text.push("%") }
+    move text
+}

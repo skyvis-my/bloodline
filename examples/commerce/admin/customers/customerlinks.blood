@@ -1,0 +1,173 @@
+namespace admin.customerlinks
+
+priv const SIDE_LIMIT: u64 = 256
+
+priv const GROUPS_LIMIT: u64 = 64
+
+priv fn valid_handle(id: str) -> bool { admin.customers.valid_handle(id) }
+
+priv fn parse(body: [u8]) -> Option<bloodline.ChangeSet> {
+    bloodline.changes(body, SIDE_LIMIT, valid_handle, true)
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, subject: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('customer', c.subject, 'groups',
+            COALESCE((SELECT json_agg(g ORDER BY g.id)
+                      FROM (SELECT m.group_id AS id, gr.name
+                            FROM market.group_members m
+                            JOIN market.groups gr ON gr.tenant = m.tenant AND gr.id = m.group_id
+                            WHERE m.tenant = c.tenant AND m.subject = c.subject) g), '[]'::json))
+        """))
+    let query = bf_select.Select.new(bf_select.row1(envelope))
+        .from_aliased("market.customers", "c")
+        .r#where(bf_select.compare(bf_select.qualified<str>("c", "subject"), .Eq, .Text(subject.clone())))
+    let statement = critical.tenant_read(tenant, "c", move query) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn named(change: bloodline.ChangeSet) -> Vec<str> {
+    let union: Vec<str> = []
+    for at in 0..change.add.len() { union.push(change.add[at].clone()) }
+    for at in 0..change.remove.len() { union.push(change.remove[at].clone()) }
+    union.sort()
+    union
+}
+
+priv fn members() -> bf_pg_tx.Membership {
+    bf_pg_tx.Membership { schema:"market", table:"group_members", owner:"subject", member:"group_id" }
+}
+
+priv fn batch(tenant: str, subject: str, change: bloodline.ChangeSet) -> critical.MemberDelta {
+    critical.MemberDelta { tenant:tenant.clone(), parent:subject.clone(),
+        add:change.add.clone(), remove:change.remove.clone(), cap:GROUPS_LIMIT }
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, subject: str, change: bloodline.ChangeSet) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let union = named(change)
+    admin.db.lock_required_ids(mut db,"groups",tenant,union)?
+    let owned = admin.db.lookup(mut db, "customers", "subject", tenant, "subject", subject, .Update)?
+    if owned.rows.is_empty() { fail .Missing }
+    match critical.membership_delta(mut db,members(),batch(tenant,subject,change))? {
+        .Applied => (),
+        .Invalid | .Over => fail .Invalid,
+        .Internal => fail .Unavailable,
+    }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let subject = req.param(0) ?? fail admin.db.Error.Invalid
+    let change = parse(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    if !admin.customers.valid_handle(subject) { fail admin.db.Error.Invalid }
+    if req.query().len==0 {
+        apply(mut db,actor.tenant,subject,change)?
+        return list(mut db,actor.tenant,subject)?
+    }
+    let pairs = bloodline.QuerySchema {
+        allowed: ["fields"],
+        repeated: [],
+        max_bytes: 8192,
+        max_fields: 1,
+    }.parse(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    if pairs.len()!=1 || !critical.field_selection(pairs[0].1,["groups.id"]) { fail .Invalid }
+    apply(mut db,actor.tenant,subject,change)?
+    admin.customeradmin.documents(mut db,actor.tenant,subject,"","",true,false)?
+}
+
+priv fn request(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn listing(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"$prefix$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "a batch names both sides in the order they arrived" {
+    let .Some(change) = parse(request(r#"["group_b","group_a"]"#, r#"["group_c"]"#)) else {
+        assert false
+        return
+    }
+    assert change.add.len() == 2 && change.add[0] == "group_b"
+    assert change.remove.len() == 1 && change.remove[0] == "group_c"
+    assert parse(request(r#"["group_a"]"#, "[]")).get()?.remove.is_empty()
+    assert parse(request("[]", r#"["group_a"]"#)).get()?.add.is_empty()
+}
+
+test "a batch that names no group asks for no change" {
+    assert parse(request("[]", "[]")).is_none()
+}
+
+test "a group is named once across both sides" {
+    assert parse(request(r#"["group_a","group_b"]"#, r#"["group_c"]"#)).is_some()
+    assert parse(request(r#"["group_a","group_a"]"#, "[]")).is_none()
+    assert parse(request("[]", r#"["group_a","group_a","group_a"]"#)).is_none()
+    assert parse(request(r#"["group_a"]"#, r#"["group_a"]"#)).is_none()
+    assert parse(request(r#"["group_a","group_b"]"#, r#"["group_b"]"#)).is_none()
+    assert parse(request(r#"["group_b"]"#, r#"["group_a","group_b"]"#)).is_none()
+}
+
+test "each side carries handles either registry issues" {
+    for id in ["", "group a", "group/a", "group.a", "group%", "group,c", "group#1", "group?a", "súb", "北",
+        " ", "\""] {
+        assert parse(request("[\"$id\"]", "[]")).is_none()
+        assert parse(request("[]", "[\"$id\"]")).is_none()
+    }
+    assert parse(request(r#"["Group_A","group-a","0","g1","-","_"]"#, "[]")).is_some()
+    let widest = std.text.repeat("g", admin.customers.HANDLE_LIMIT)
+    assert parse(request("[\"$widest\"]", "[]")).is_some()
+    assert parse(request("[\"${widest}x\"]", "[]")).is_none()
+}
+
+test "a membership change names either side or both" {
+    assert parse(r#"{"add":["g"]}"#).is_some()
+    assert parse(r#"{"remove":["g"]}"#).is_some()
+    for body in ["{}", "[]", "null", "\"add\"", "", "3",
+        r#"{"adds":["g"],"remove":[]}"#, r#"{"joins":["g"],"removes":[]}"#, r#"{"groups":["g"],"remove":[]}"#,
+        r#"{"add":["g"],"mode":"replace"}"#,
+        r#"{"add":["g"],"remove":["g"],"extra":1}"#,
+        r#"{"add":"group_a","remove":[]}"#, r#"{"add":null,"remove":[]}"#, r#"{"add":3,"remove":[]}"#,
+        r#"{"add":{},"remove":[]}"#, r#"{"add":[1],"remove":[]}"#, r#"{"add":[null],"remove":[]}"#,
+        r#"{"add":[["group_a"]],"remove":[]}"#, r#"{"add":[{"id":"group_a"}],"remove":[]}"#,
+        r#"{"add":["group_a",1],"remove":[]}"#] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"remove":["group_b"],"add":["group_a"]}"#).is_some()
+}
+
+test "each side takes the ceiling and no further" {
+    assert parse(request(listing("g", 0), listing("h", 1))).is_some()
+    assert parse(request(listing("g", SIDE_LIMIT), "[]")).is_some()
+    assert parse(request("[]", listing("g", SIDE_LIMIT))).is_some()
+    assert parse(request(listing("g", SIDE_LIMIT + 1), "[]")).is_none()
+    assert parse(request("[]", listing("g", SIDE_LIMIT + 1))).is_none()
+    assert parse(request(listing("a", SIDE_LIMIT), listing("b", SIDE_LIMIT))).is_some()
+}
+
+test "the lock runs over both sides together" {
+    let change = parse(request(listing("a", 3), listing("b", 2))).get()?
+    let union = named(change)
+    assert union.len() == 5
+    assert union[0] == "a0" && union[4] == "b1"
+    assert parse(request(listing("a", GROUPS_LIMIT), "[]")).is_some()
+    let joined = parse(request(r#"["group_a"]"#, "[]")).get()?
+    let split = parse(request("[]", r#"["group_a"]"#)).get()?
+    assert named(joined).len() == 1 && named(split).len() == 1
+}
+
+test "the delta carries both sides, the owner and the ceiling" {
+    let change = parse(request(listing("a", 3), listing("b", 2))).get()?
+    let held = batch("shop-a","customer-1",change)
+    assert held.tenant == "shop-a" && held.parent == "customer-1"
+    assert held.add.len() == 3 && held.add[0] == "a0"
+    assert held.remove.len() == 2 && held.remove[0] == "b0"
+    assert held.cap == GROUPS_LIMIT
+    assert critical.delta_ok(members(),held)
+    let widest = batch("shop-a","customer-1",parse(request(listing("g", GROUPS_LIMIT), "[]")).get()?)
+    assert widest.add.len() == GROUPS_LIMIT && widest.remove.is_empty()
+    assert critical.delta_ok(members(),widest)
+}

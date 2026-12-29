@@ -1,0 +1,481 @@
+namespace admin.channels
+
+pub const ID_LIMIT: u64 = 64
+
+pub const NAME_LIMIT: u64 = 256
+
+priv const DESCRIPTION_LIMIT: u64 = 4096
+
+priv const KINDS: [str; 4] = ["online", "retail", "wholesale", "marketplace"]
+
+priv const DEFAULT_KIND: str = "online"
+
+priv const DEFAULT_CURRENCY: str = "usd"
+
+priv const QUERY_LIMIT: u64 = 512
+
+priv const FIELD_LIMIT: u64 = 7
+
+priv const WIDTH: u64 = 20
+
+priv const PAGE_CEILING: u64 = 1000
+
+priv const STEP_CEILING: u64 = 1000000
+
+priv const PAGE_DIGITS: u64 = 7
+
+priv struct Channel {
+    id: Option<str>,
+    name: str,
+    kind: str,
+    currency: Option<str>,
+    description: Option<str>,
+    disabled: bool,
+}
+
+priv struct Asking {
+    name: str,
+    term: str,
+    retired: str,
+    keyed: str,
+    located: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn shown(name: str) -> bool { !name.trim().is_empty() && name.len() <= NAME_LIMIT }
+
+priv fn member(doc: std.json.Value, key: str) -> bool { doc.get_view(key).is_some() }
+
+// A channel either carries its whole identity or leaves all of it to the server: the registry shape
+// names its own row, while the hosted shape only says what the channel is called.
+priv fn parse(body: [u8]) -> Option<Channel> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let keyed = member(doc, "id")
+    let typed = member(doc, "kind")
+    let priced = member(doc, "currency")
+    let noted = member(doc, "description")
+    let flagged = bloodline.optional_bool(doc, "is_disabled") ?? return .None
+    let rested = !flagged.is_none()
+    if keyed != typed || keyed != priced { return .None }
+    let wanted: u64 = 1
+    if keyed { wanted += 1 }
+    if typed { wanted += 1 }
+    if priced { wanted += 1 }
+    if noted { wanted += 1 }
+    if rested { wanted += 1 }
+    if wanted != doc.len() || !member(doc, "name") { return .None }
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    if !shown(name) { return .None }
+    let read = Channel { id: .None, name: name.clone(), kind: DEFAULT_KIND, currency: .None,
+        description: .None, disabled: false }
+    if keyed {
+        read.id = .Some(bloodline.json_identifier(doc, "id", ID_LIMIT) ?? return .None)
+    }
+    if typed {
+        read.kind = bloodline.json_choice(doc, "kind", KINDS) ?? return .None
+    }
+    if priced {
+        // A channel stores the code it was handed, so admin.region's byte check refuses capitals
+        // rather than folding them the way the store document does.
+        let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+        if !admin.region.valid_currency(currency) { return .None }
+        read.currency = .Some(currency.clone())
+    }
+    if noted {
+        let given = doc.get("description") ?? return .None
+        if !given.is_null() {
+            let note = given.as_str() ?? return .None
+            if note.len() > DESCRIPTION_LIMIT { return .None }
+            read.description = .Some(note.clone())
+        }
+    }
+    read.disabled = flagged ?? false
+    .Some(read)
+}
+
+priv fn asked() -> Asking {
+    Asking { name: "", term: "", retired: "", keyed: "", located: "", limit: WIDTH, offset: 0 }
+}
+
+priv fn window(raw: str) -> Option<Asking> {
+    let schema = bloodline.QuerySchema {
+        allowed: ["name", "q", "is_disabled", "publishable_key_id", "location_id", "limit",
+            "offset"],
+        repeated: [],
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: WIDTH,
+        min_limit: 0,
+        max_limit: PAGE_CEILING,
+        max_offset: STEP_CEILING,
+        max_digits: PAGE_DIGITS,
+        max_fields: FIELD_LIMIT,
+    }.window(pairs) ?? return .None
+    let wanted = asked()
+    wanted.limit = page.limit
+    wanted.offset = page.offset
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "name" { wanted.name = pair.1.clone() }
+        else if pair.0 == "q" { wanted.term = pair.1.clone() }
+        else if pair.0 == "is_disabled" {
+            if pair.1 != "true" && pair.1 != "false" { return .None }
+            wanted.retired = pair.1.clone()
+        }
+        else if pair.0 == "publishable_key_id" {
+            if !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            wanted.keyed = pair.1.clone()
+        }
+        else if pair.0 == "location_id" {
+            if !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            wanted.located = pair.1.clone()
+        }
+        else { return .None }
+    }
+    .Some(wanted)
+}
+
+priv const PAGE: str = """
+    SELECT c.tenant,row_number() OVER (ORDER BY c.created_at,c.id) AS position,
+        to_jsonb(c)-'tenant' AS doc
+    FROM market.channels c
+    WHERE c.tenant=$1 AND c.deleted_at IS NULL
+        AND ($2='' OR c.name=$2)
+        AND ($3='' OR strpos(lower(c.name),lower($3))>0
+            OR strpos(lower(coalesce(c.description,'')),lower($3))>0)
+        AND ($4='' OR c.is_disabled=($4='true'))
+        AND ($5='' OR EXISTS (SELECT FROM market.api_key_channels a
+            WHERE a.tenant=c.tenant AND a.channel_id=c.id AND a.key_id=$5))
+        AND ($6='' OR EXISTS (SELECT FROM market.location_sales_channels s
+            WHERE s.tenant=c.tenant AND s.channel_id=c.id AND s.location_id=$6))
+    """
+
+priv fn listing(tenant: str, wanted: Asking) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing {
+        tenant: tenant.clone(),
+        key: "sales_channels",
+        order: "position",
+        body: PAGE,
+        binds: [wanted.name.clone(), wanted.term.clone(), wanted.retired.clone(), wanted.keyed.clone(), wanted.located.clone()],
+        limit: wanted.limit,
+        offset: wanted.offset,
+    })
+}
+
+// The document arrives in one statement: the scoped row stays a typed subquery so the renderer numbers
+// the tenant and the handle, and the envelope is the projection over the row it holds.
+priv fn picked(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let filters: Vec<bf_select.Fragment> = [
+        bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(id.clone())),
+        bf_select.is_null(bf_select.column<str>("deleted_at"))]
+    let rows = bf_select.Select.dynamic<str>([]).from_table("market.channels").star(.None)
+        .r#where(critical.tenant_filter(tenant, filters) ?? return .None)
+        .into_query()
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('channel', json_build_object(
+            'id', id, 'name', name, 'kind', kind, 'currency', currency,
+            'description', description, 'is_disabled', is_disabled,
+            'created_at', created_at, 'updated_at', updated_at, 'deleted_at', deleted_at),
+            'sales_channel',to_jsonb(c)-'tenant' || jsonb_build_object('stock_locations',
+                COALESCE((SELECT jsonb_agg(to_jsonb(l)-'tenant' ORDER BY l.id)
+                FROM market.location_sales_channels s JOIN market.locations l
+                  ON l.tenant=s.tenant AND l.id=s.location_id
+                WHERE s.tenant=c.tenant AND s.channel_id=c.id),'[]'::jsonb)))
+        """))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope)).from_query(rows,"c"))
+}
+
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "channels", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "name", kind: .Text },
+        bf_mutations.Column { name: "kind", kind: .Text },
+        bf_mutations.Column { name: "currency", kind: .Text },
+        bf_mutations.Column { name: "description", kind: .Text, nullable: true, has_default: true },
+        bf_mutations.Column { name: "is_disabled", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "deleted_at", kind: .Text, nullable: true, has_default: true }
+    ] }
+}
+
+// Retiring a channel keeps the row to point at, so a handle that was retired stays reusable: the
+// tombstone is rewritten instead of refusing a create for a name nobody is holding.
+priv fn revived(mut db: pg.Conn, tenant: str, id: str, draft: Channel, money: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let back = critical.tenant_update(tenant, bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("name", .Text(draft.name.clone())),
+            bf_mutations.Assignment.set("kind", .Text(draft.kind.clone())),
+            bf_mutations.Assignment.set("currency", .Text(money.clone())),
+            critical.nullable_text("description", draft.description.clone()),
+            bf_mutations.Assignment.set("is_disabled", .Bool(draft.disabled)),
+            bf_mutations.Assignment.raw("deleted_at", "NULL"),
+            bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP")],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone())),
+            bf_mutations.Predicate.is_not_null("deleted_at")]
+    }, 1) ?? fail .Unavailable
+    if admin.db.exec(mut db, back.stmt)? != 1 { fail .Conflict }
+    get(mut db, tenant, id)?
+}
+
+// A channel that is not told otherwise sells in the store's currency.
+priv fn pricing(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let created = bf_select.column<str>("created_at")
+    let keyed = bf_select.column<str>("id")
+    let stmt = critical.tenant_read(tenant,"stores",bf_select.Select.new(bf_select.row1(
+        bf_select.column<str>("currency")))
+        .from_aliased("market.stores","stores")
+        .order(bf_select.Order.asc(created))
+        .order(bf_select.Order.asc(keyed))
+        .limit(1)) ?? fail .Invalid
+    let rows = admin.db.query(mut db, stmt)?
+    if rows.rows.is_empty() { return DEFAULT_CURRENCY }
+    admin.db.row(rows)?
+}
+
+priv fn fresh() -> Option<str> needs { std.sys.Random } {
+    critical.prefixed_id("sc_")
+}
+
+priv fn sent(mut db: pg.Conn, tenant: str, wanted: Asking) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = listing(tenant, wanted) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn browse(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let wanted = window(raw) ?? fail .Invalid
+    sent(mut db, tenant, wanted)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = picked(tenant, id) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// Locked, so a writer either sees a live channel or waits, and never links onto a retired one.
+pub fn standing(mut db: pg.Conn, tenant: str, id: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project("channels", tenant, bf_select.column<str>("id"), [
+        bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(id.clone())),
+        bf_select.is_null(bf_select.column<str>("deleted_at"))])?
+    let held = admin.db.locked(mut db, selection, .Update)?
+    !held.rows.is_empty()
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let made = fresh() ?? fail .Unavailable
+    let id = draft.id.clone() ?? made
+    let named = draft.currency.clone() ?? ""
+    let money = if named.is_empty() { pricing(mut db, tenant)? } else { named }
+    let cols: Vec<str> = ["tenant", "id", "name", "kind", "currency", "is_disabled"]
+    let row: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(id.clone()),
+        .Text(draft.name.clone()), .Text(draft.kind.clone()), .Text(money.clone()), .Bool(draft.disabled)]
+    if !draft.description.is_none() {
+        cols.push("description")
+        row.push(.Text(draft.description.clone() ?? ""))
+    }
+    let stmt = bf_pg_tx.insert(bf_mutations.Insert {
+        table: registry(), cols, rows: [row],
+        conflict: .Some(bf_mutations.Conflict.DoNothing(
+            bf_mutations.ConflictTarget.Columns(["tenant", "id"])))
+    }) ?? fail .Invalid
+    if admin.db.exec(mut db, stmt)? != 1 {
+        return revived(mut db, tenant, id, draft, money)?
+    }
+    get(mut db, tenant, id)?
+}
+
+test "the registry reads bind the tenant ahead of the handle" {
+    let every = listing("shop-a", asked()).get()?
+    assert every.params.len() == 8 && every.sql.contains("tenant = $1")
+    assert !every.sql.contains("shop-a") && every.sql.contains("c.deleted_at IS NULL")
+    assert every.sql.contains("'sales_channels'") && every.sql.contains("'count'")
+    let one = picked("shop-a", "web store").get()?
+    assert one.params.len() == 2 && !one.sql.contains("shop-a") && !one.sql.contains("web store")
+    assert one.sql.find(r#""tenant""#)? < one.sql.find(r#""id""#)?
+    assert one.sql.contains("FROM (SELECT") && one.sql.contains("to_jsonb(c)")
+    assert listing("", asked()).is_none() && picked("", "web").is_none()
+}
+
+test "no listing filter reaches the statement text" {
+    let wanted = Asking { name: "Web store", term: "lower(name)", retired: "true", keyed: "pk_1",
+        located: "loc_1", limit: 3, offset: 9000 }
+    let stmt = listing("shop-a", wanted).get()?
+    assert !stmt.sql.contains("Web store") && !stmt.sql.contains("lower(name)")
+    assert !stmt.sql.contains("pk_1") && !stmt.sql.contains("loc_1") && !stmt.sql.contains("9000")
+    assert stmt.params.len() == 8
+}
+
+priv fn channel_payload(id: str, name: str, kind: str, currency: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"kind\":\"$kind\",\"currency\":\"$currency\"}"
+}
+
+priv fn kept(id: str, name: str, kind: str, currency: str) -> bool {
+    let read = parse(channel_payload(id, name, kind, currency)) ?? return false
+    let handle = read.id.clone() ?? ""
+    let code = read.currency.clone() ?? ""
+    handle == id && read.name == name && read.kind == kind && code == currency &&
+        read.description.is_none() && !read.disabled
+}
+
+priv fn refused(id: str, name: str, kind: str, currency: str) -> bool {
+    parse(channel_payload(id, name, kind, currency)).is_none()
+}
+
+test "keeps a channel with the four members it was given" {
+    assert kept("web-store", "Web store", "online", "usd")
+    assert kept("a_1-b", "Counter", "retail", "nzd")
+    assert kept("0", "0", "wholesale", "eur")
+}
+
+test "names a channel without an identity and keeps the members apart" {
+    let bare = parse(r#"{"name":"Web"}"#).get()?
+    assert bare.id.is_none() && bare.kind == DEFAULT_KIND && bare.currency.is_none()
+    assert bare.description.is_none() && !bare.disabled
+    let told = parse(r#"{"name":"Web","description":"Open on Sundays","is_disabled":true}"#).get()?
+    assert told.id.is_none() && (told.description.clone() ?? "") == "Open on Sundays"
+    assert told.disabled
+    let marked = parse(r#"{"id":"web","name":"Web","kind":"online","currency":"usd","description":"","is_disabled":false}"#).get()?
+    assert (marked.id.clone() ?? "") == "web" && (marked.description.clone() ?? "") == ""
+    assert parse(r#"{"name":"Web","description":null}"#).get()?.description.is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":"usd","note":"x"}"#).is_none()
+    assert parse(r#"{"name":"Web","is_disabled":"true"}"#).is_none()
+    assert parse(r#"{"name":"Web","is_disabled":1}"#).is_none()
+    assert parse(r#"{"name":"Web","is_disabled":null}"#).is_none()
+}
+
+test "refuses a half identity" {
+    assert parse(r#"{"id":"web","name":"Web","kind":"online"}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","currency":"usd"}"#).is_none()
+    assert parse(r#"{"name":"Web","kind":"online"}"#).is_none()
+    assert parse(r#"{"name":"Web","currency":"usd"}"#).is_none()
+    assert parse(r#"{"kind":"online","currency":"usd"}"#).is_none()
+    assert parse(r#"{"name":"Web","description":"only a note"}"#).is_some()
+}
+
+test "refuses anything but the members it knows" {
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":"usd","status":"open"}"#).is_none()
+    assert parse(r#"{"id":"web","id":"pos","name":"Web","kind":"online","currency":"usd"}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":null}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":1}"#).is_none()
+    assert parse("{}").is_none()
+    assert parse("").is_none()
+    assert parse(r#"[{"id":"web","name":"Web","kind":"online","currency":"usd"}]"#).is_none()
+    assert parse(r#"{"name":"Web","kind":"online","currency":"usd","id":"web"}"#).is_some()
+    assert parse(r#"{"description":"Only a note"}"#).is_none()
+}
+
+test "refuses an id that is not one path segment" {
+    assert refused("web store", "W", "online", "usd")
+    assert refused("web/store", "W", "online", "usd")
+    assert refused("web.store", "W", "online", "usd")
+    assert refused("Web", "W", "online", "usd")
+    assert refused("web!", "W", "online", "usd")
+    assert refused("wéb", "W", "online", "usd")
+    assert refused("-", "W", "online", "usd")
+    assert refused("_web", "W", "online", "usd")
+    assert refused("-web", "W", "online", "usd")
+    assert refused("", "W", "online", "usd")
+    assert kept("0", "W", "online", "usd")
+    assert kept("web-_1", "W", "online", "usd")
+    assert kept(std.text.repeat("a", ID_LIMIT), "W", "online", "usd")
+    assert refused(std.text.repeat("a", ID_LIMIT + 1), "W", "online", "usd")
+}
+
+test "refuses a kind outside the registry list" {
+    assert kept("web", "W", "online", "usd")
+    assert kept("web", "W", "retail", "usd")
+    assert kept("web", "W", "wholesale", "usd")
+    assert kept("web", "W", "marketplace", "usd")
+    assert refused("web", "W", "", "usd")
+    assert refused("web", "W", "Online", "usd")
+    assert refused("web", "W", "onlin", "usd")
+    assert refused("web", "W", "onlines", "usd")
+    assert refused("web", "W", " online", "usd")
+    assert refused("web", "W", "online ", "usd")
+    assert refused("web", "W", "日本", "usd")
+}
+
+test "refuses a currency that is not three lowercase letters" {
+    assert kept("web", "W", "online", "nzd")
+    assert refused("web", "W", "online", "")
+    assert refused("web", "W", "online", "us")
+    assert refused("web", "W", "online", "usdx")
+    assert refused("web", "W", "online", "usd ")
+    assert refused("web", "W", "online", " usd")
+    assert refused("web", "W", "online", "u d")
+    assert refused("web", "W", "online", "USD")
+    assert refused("web", "W", "online", "us1")
+    assert refused("web", "W", "online", "us_")
+    assert refused("web", "W", "online", "日")
+}
+
+test "a channel is refused where a fold would have read a code" {
+    let folded = critical.alpha_key("USD", 3).get()?
+    assert folded == "usd" && !admin.region.valid_currency("USD")
+    assert refused("web", "W", "online", "USD") && refused("web", "W", "online", "UsD")
+    assert refused("web", "W", "online", "uSd")
+    assert kept("web", "W", "online", folded) && admin.region.valid_currency(folded)
+    let taken = parse(r#"{"id":"web","name":"W","kind":"online","currency":"usd"}"#).get()?
+    assert (taken.currency.clone() ?? "") == "usd"
+}
+
+test "refuses a name with nothing to show" {
+    assert refused("web", "", "online", "usd")
+    assert refused("web", " ", "online", "usd")
+    assert refused("web", "   ", "online", "usd")
+    assert refused("web", "\\t", "online", "usd")
+    assert refused("web", "\\n", "online", "usd")
+    assert kept("web", "  Flagship  ", "online", "usd")
+    assert kept("web", std.text.repeat("W", NAME_LIMIT), "online", "usd")
+    assert refused("web", std.text.repeat("W", NAME_LIMIT + 1), "online", "usd")
+    assert parse(r#"{"name":"","kind":"online","currency":"usd"}"#).is_none()
+    assert parse(r#"{"name":"  Flagship  "}"#).is_some()
+}
+
+test "refuses a note past the column" {
+    assert parse(r#"{"name":"W","description":""}"#).is_some()
+    assert parse(r#"{"name":"W","description":"too long"}"#).is_some()
+    let long = std.text.repeat("d", DESCRIPTION_LIMIT + 1)
+    assert parse("{\"name\":\"W\",\"description\":\"$long\"}").is_none()
+}
+
+test "keeps a listing window to the filters it knows" {
+    let open = window("").get()?
+    assert open.limit == WIDTH && open.offset == 0 && open.term.is_empty()
+    let search = window("q=2").get()?
+    assert search.term == "2" && search.name.is_empty() && search.limit == WIDTH
+    let named = window("name=test+name&limit=3&offset=20").get()?
+    assert named.name == "test name" && named.limit == 3 && named.offset == 20
+    let scoped = window("q=2&publishable_key_id=pk_01ab&is_disabled=false").get()?
+    assert scoped.term == "2" && scoped.keyed == "pk_01ab" && scoped.retired == "false"
+    let placed = window("location_id=loc_main").get()?
+    assert placed.located == "loc_main"
+    assert window("name=").is_none()
+    assert window("q=2&q=3").is_none()
+    assert window("status=open").is_none()
+    assert window("fields=id").is_none()
+    assert window("is_disabled=yes").is_none()
+    assert window("publishable_key_id=pk+01").is_none()
+    assert window("limit=1001").is_none()
+    assert window("limit=-1").is_none()
+    assert window("limit=0").get()?.limit == 0
+    let full = window("name=a&q=b&is_disabled=true&publishable_key_id=pk_1&location_id=l1&limit=2&offset=3").get()?
+    assert full.limit == 2 && full.offset == 3 && full.name == "a" && full.term == "b"
+    assert window("name=a&q=b&is_disabled=true&publishable_key_id=pk_1&location_id=l1&limit=2&offset=3&extra=1").is_none()
+}

@@ -1,0 +1,930 @@
+namespace admin.localecfg
+
+
+priv const NAME_MAX: u64 = 32
+
+priv const ID_MAX: u64 = 64
+
+priv const ENTRIES: u64 = 8
+
+priv const FIELDS_MAX: u64 = 8
+
+priv const LOCALES_MAX: u64 = 8
+priv const IDS_MAX: u64 = 4
+
+priv const QUERY_MAX: u64 = 512
+priv const FIELDS_CAP: u64 = 7
+
+priv const PAGE: u64 = 20
+priv const OFFSET_MAX: u64 = 10_000
+priv const DIGITS: u64 = 7
+
+priv struct Sift { kind: str, named: bool, active: bool }
+
+priv struct Paging { kind: str, ids: Vec<str>, limit: u64, offset: u64 }
+
+priv struct Scopes { kinds: Vec<str>, locales: Vec<str> }
+
+@derive(std.Json)
+priv struct Kind { entity_type: str, fields: Vec<str> }
+
+@derive(std.Json)
+priv struct Creation { entity_type: str, fields: Vec<str>, is_active: bool }
+
+@derive(std.Json)
+priv struct Correction { entity_type: str, fields: Vec<str>, writes: bool, names: bool, is_active: bool }
+
+priv struct Batch { creates: Vec<Creation>, edits: Vec<Correction>, drops: Vec<str>, made: Vec<str>, moved: Vec<str> }
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    match req.route_id {
+        admin.routes.LOCALECFG_SETTINGS => settings(mut db, actor.tenant, req)?,
+        admin.routes.LOCALECFG_ENTITIES => entities(mut db, actor.tenant, req)?,
+        admin.routes.LOCALECFG_STATISTICS => coverage(mut db, actor.tenant, req)?,
+        admin.routes.LOCALECFG_SETTINGS_BATCH => apply(mut db, actor.tenant, req.body_bytes())?,
+        _ => fail .Missing,
+    }
+}
+
+priv fn settings(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let want = sift(filters(), sent(req) ?? fail .Invalid) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"listed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("e->>'entity_type' AS entity_type, (e->'fields')::jsonb AS fields"),
+                    clauses:[
+                        .From("jsonb_array_elements($2::jsonb) AS e(entry)")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"filed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        n.entity_type, s.is_active AS standing, n.fields AS wants,
+                        CASE WHEN s.is_active THEN s.fields ELSE '[]'::jsonb END AS shown
+                    """),
+                    clauses:[
+                        .From("listed n JOIN market.translation_settings s ON s.entity_type = n.entity_type"),
+                        .Filter("""
+                            s.tenant = $1 AND ($3::text = '' OR s.entity_type = $3::text)
+                            AND ($4::text = '' OR s.is_active = ($4::text = 'true'))
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"kept",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        f.entity_type, f.standing, f.shown,
+                        COALESCE((SELECT jsonb_agg(w.f ORDER BY w.pos)
+                            FROM jsonb_array_elements_text(f.wants) WITH ORDINALITY AS w(f, pos)
+                            WHERE NOT (w.f IN (SELECT x FROM jsonb_array_elements_text(f.shown) AS x))),
+                            '[]'::jsonb) AS rest
+                    """),
+                    clauses:[
+                        .From("filed f")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('translation_settings', COALESCE((
+                    SELECT jsonb_object_agg(k.entity_type, json_build_object('id', k.entity_type,
+                        'fields', k.shown, 'inactive_fields', k.rest, 'is_active', k.standing)
+                        ORDER BY k.entity_type) FROM kept k), '{}'::jsonb))
+            """)
+        }
+    }, [pg.Param.text(std.json.encode(registry())), pg.Param.text(want.kind.clone()),
+                  pg.Param.text(flagged(want))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn flagged(want: Sift) -> str {
+    if !want.named { return "" }
+    if want.active { return "true" }
+    "false"
+}
+
+priv fn entities(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let page = paging(listing(), sent(req) ?? fail .Invalid) ?? fail .Invalid
+    let rows = source(page.kind) ?? return r#"{"data":[],"count":0}"#
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"setting",
+                body:bf_pg_tx.Body {
+                    operation:.Select("s.fields AS fields"),
+                    clauses:[
+                        .From("market.translation_settings s"),
+                        .Filter("s.tenant = $1 AND s.entity_type = $2 AND s.is_active")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"chosen",
+                body:bf_pg_tx.Body {
+                    operation:.Select("r.id, r.doc"),
+                    clauses:[
+                        .From("(${rows}) AS r(id, doc)"),
+                        .Filter("""
+                            EXISTS (SELECT 1 FROM setting)
+                            AND ($3::jsonb = '[]'::jsonb
+                                OR r.id IN (SELECT v FROM jsonb_array_elements_text($3::jsonb) AS v))
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"paged",
+                body:bf_pg_tx.Body {
+                    operation:.Select("c.id, c.doc"),
+                    clauses:[
+                        .From("chosen c"),
+                        .Order("c.id"),
+                        .Limit("$4::bigint"),
+                        .Offset("$5::bigint")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"wanted",
+                body:bf_pg_tx.Body {
+                    operation:.Select("f"),
+                    clauses:[
+                        .From("""
+                            jsonb_array_elements_text(
+                            COALESCE((SELECT fields FROM setting), '[]'::jsonb)) AS f
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"speaking",
+                body:bf_pg_tx.Body {
+                    operation:.Select("l.locale AS tag, lower(l.locale) AS key"),
+                    clauses:[
+                        .From("market.locales l"),
+                        .Filter("l.tenant = $1")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"shown",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        p.id AS named, jsonb_build_object('id', p.id)
+                        || COALESCE((SELECT jsonb_object_agg(w.f, p.doc -> w.f) FROM wanted w), '{}'::jsonb)
+                        || jsonb_build_object('translations', COALESCE((SELECT jsonb_agg(hit.item ORDER BY hit.tag)
+                            FROM (SELECT sp.tag, jsonb_object_agg(w.f, tr.value) AS item FROM speaking sp
+                                CROSS JOIN wanted w
+                                JOIN market.translations tr ON tr.tenant = $1
+                                    AND tr.id = $2 || '-' || p.id || '-' || w.f || '-' || sp.key
+                                GROUP BY sp.tag) hit), '[]'::jsonb)) AS row
+                    """),
+                    clauses:[
+                        .From("paged p")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('data', COALESCE((SELECT jsonb_agg(s.row ORDER BY s.named) FROM shown s),
+                    '[]'::jsonb),
+                'count', (SELECT count(*) FROM chosen), 'offset', $5::bigint, 'limit', $4::bigint)
+            """)
+        }
+    }, [pg.Param.text(page.kind),
+                  pg.Param.text(std.json.encode(page.ids)), pg.Param.text("${page.limit}"),
+                  pg.Param.text("${page.offset}")]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn coverage(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let asked = scoping(scopes(), sent(req) ?? fail .Invalid) ?? fail .Invalid
+    let arms: Vec<str> = []
+    for at in 0..asked.kinds.len() {
+        let kind = asked.kinds[at]
+        let rows = source(kind) ?? continue
+        arms.push("'${kind}' AS entity_type, id FROM (${rows}) AS one")
+    }
+    if arms.is_empty() { arms.push("NULL::text AS entity_type, NULL::text AS id WHERE false") }
+    let listed = std.text.join(arms, " UNION ALL SELECT ")
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"asking",
+                body:bf_pg_tx.Body {
+                    operation:.Select("v AS entity_type"),
+                    clauses:[
+                        .From("jsonb_array_elements_text($2::jsonb) AS v")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"speaking",
+                body:bf_pg_tx.Body {
+                    operation:.Select("l AS locale, lower(l) AS key"),
+                    clauses:[
+                        .From("jsonb_array_elements_text($3::jsonb) AS l")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"setting",
+                body:bf_pg_tx.Body {
+                    operation:.Select("s.entity_type, f"),
+                    clauses:[
+                        .From("""
+                            market.translation_settings s
+                            CROSS JOIN LATERAL jsonb_array_elements_text(s.fields) AS f
+                        """),
+                        .Filter("s.tenant = $1 AND s.is_active AND s.entity_type IN (SELECT entity_type FROM asking)")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"listed",
+                body:bf_pg_tx.Body { operation:.Select(listed.clone()) }
+            },
+            bf_pg_tx.Stage {
+                name:"cells",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        g.entity_type, g.locale,
+                        count(*) FILTER (WHERE s.f IS NOT NULL AND r.id IS NOT NULL) AS total,
+                        count(*) FILTER (WHERE tr.id IS NOT NULL) AS done
+                    """),
+                    clauses:[
+                        .From("""
+                            (SELECT a.entity_type, p.locale, p.key FROM asking a CROSS JOIN speaking p) g
+                            LEFT JOIN setting s ON s.entity_type = g.entity_type
+                            LEFT JOIN listed r ON r.entity_type = g.entity_type
+                            LEFT JOIN market.translations tr ON tr.tenant = $1
+                                AND tr.id = g.entity_type || '-' || r.id || '-' || s.f || '-' || g.key
+                        """),
+                        .Group("g.entity_type, g.locale")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('statistics', COALESCE((
+                SELECT jsonb_object_agg(c.locale, c.per_type) FROM (
+                    SELECT locale, jsonb_object_agg(entity_type, json_build_object('total', total,
+                        'translated', done, 'missing', total - done, 'coverage',
+                        CASE WHEN total = 0 THEN 0 ELSE round(done::numeric * 100 / total, 2) END)) AS per_type
+                    FROM cells GROUP BY locale) c), '{}'::jsonb) ||
+                COALESCE((SELECT jsonb_object_agg(entity_type, summary) FROM (
+                    SELECT entity_type, jsonb_build_object(
+                        'expected', sum(total), 'translated', sum(done), 'missing', sum(total - done),
+                        'by_locale', jsonb_object_agg(locale, jsonb_build_object(
+                            'expected', total, 'translated', done, 'missing', total - done))) AS summary
+                    FROM cells GROUP BY entity_type) totals), '{}'::jsonb))
+            """)
+        }
+    }, [pg.Param.text(std.json.encode(asked.kinds)),
+                  pg.Param.text(std.json.encode(asked.locales))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let batch = decoding(body) ?? fail .Invalid
+    if !batch.creates.is_empty() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Insert("market.translation_settings (tenant, entity_type, fields, inactive_fields, is_active)"),
+                clauses:[
+                    .Source("$1, e->>'entity_type', (e->'fields')::jsonb, '[]'::jsonb, (e->>'is_active')::boolean"),
+                    .From("jsonb_array_elements($2::jsonb) AS e(entry)"),
+                    .Conflict("(tenant, entity_type) DO NOTHING")
+                ]
+            }
+        }, [pg.Param.text(std.json.encode(batch.creates))]) ?? fail admin.db.Error.Unavailable
+        let filed = admin.db.exec(mut db, statement)?
+        if filed != batch.creates.len().to_i64() { fail .Conflict }
+    }
+    if !batch.edits.is_empty() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Update("market.translation_settings s"),
+                clauses:[
+                    .Set("""
+                        fields = CASE WHEN u.writes THEN u.fields ELSE s.fields END,
+                        inactive_fields = CASE WHEN u.writes THEN COALESCE((
+                            SELECT jsonb_agg(DISTINCT gone ORDER BY gone) FROM (
+                                SELECT k FROM jsonb_array_elements_text(s.inactive_fields) AS k
+                                UNION SELECT k FROM jsonb_array_elements_text(s.fields) AS k
+                                EXCEPT SELECT k FROM jsonb_array_elements_text(u.fields) AS k) once(gone)
+                            ), '[]'::jsonb) ELSE s.inactive_fields END,
+                        is_active = CASE WHEN u.names THEN u.is_active ELSE s.is_active END,
+                        updated_at = CURRENT_TIMESTAMP
+                    """),
+                    .From("""
+                        (SELECT e->>'entity_type' AS entity_type, (e->'fields')::jsonb AS fields,
+                        (e->>'writes')::boolean AS writes, (e->>'names')::boolean AS names,
+                        (e->>'is_active')::boolean AS is_active
+                        FROM jsonb_array_elements($2::jsonb) AS e(entry)) u
+                    """),
+                    .Filter("s.tenant = $1 AND s.entity_type = u.entity_type")
+                ]
+            }
+        }, [pg.Param.text(std.json.encode(batch.edits))]) ?? fail admin.db.Error.Unavailable
+        let moved = admin.db.exec(mut db, statement)?
+        if moved != batch.edits.len().to_i64() { fail .Missing }
+    }
+    if !batch.drops.is_empty() {
+        let wanted = batch.drops.len()
+        let members: Vec<bf_mutations.Value> = []
+        for kind in batch.drops { members.push(.Text(kind.clone())) }
+        let action = critical.tenant_delete(tenant, bf_mutations.Delete {
+            table:bf_mutations.Table { schema:.Some("market"),name:"translation_settings" },
+            filters:[bf_mutations.Predicate.list(.In,"entity_type",move members)]
+        },wanted) ?? fail admin.db.Error.Unavailable
+        let retired = admin.db.exec(mut db, action.stmt)?
+        if retired != wanted.to_i64() { fail .Missing }
+    }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('created', COALESCE((SELECT jsonb_agg(json_build_object('id', s.entity_type, 'entity_type', s.entity_type,
+                        'fields', s.fields, 'inactive_fields', s.inactive_fields, 'is_active', s.is_active,
+                        'created_at', s.created_at, 'updated_at', s.updated_at)
+                    ORDER BY array_position(ARRAY(SELECT jsonb_array_elements_text($2::jsonb)), s.entity_type)) FROM market.translation_settings s
+                    WHERE s.tenant = $1 AND $2::jsonb <> '[]'::jsonb
+                        AND s.entity_type IN (SELECT k FROM jsonb_array_elements_text($2::jsonb) AS k)),
+                    '[]'::jsonb),
+                'updated', COALESCE((SELECT jsonb_agg(json_build_object('id', s.entity_type, 'entity_type', s.entity_type,
+                        'fields', s.fields, 'inactive_fields', s.inactive_fields, 'is_active', s.is_active,
+                        'created_at', s.created_at, 'updated_at', s.updated_at)
+                    ORDER BY array_position(ARRAY(SELECT jsonb_array_elements_text($3::jsonb)), s.entity_type)) FROM market.translation_settings s
+                    WHERE s.tenant = $1 AND $3::jsonb <> '[]'::jsonb
+                        AND s.entity_type IN (SELECT k FROM jsonb_array_elements_text($3::jsonb) AS k)),
+                    '[]'::jsonb),
+                'deleted', json_build_object('ids', $4::jsonb, 'object', 'translation_settings', 'deleted', true))
+            """)
+        }
+    }, [pg.Param.text(std.json.encode(batch.made)),
+                  pg.Param.text(std.json.encode(batch.moved)), pg.Param.text(std.json.encode(batch.drops))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn invalid_settings(body: [u8]) -> str {
+    let complaints = grievances(body) ?? return ""
+    if complaints.is_empty() { return "" }
+    let headed = std.text.join(complaints, "\n")
+    "Invalid translation settings:\n$headed"
+}
+
+priv fn grievances(body: [u8]) -> Option<Vec<str>> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let complaints: Vec<str> = []
+    for section in 0..2 {
+        let creating = section == 0
+        let group = if creating { "create" } else { "update" }
+        let handle = if creating { "entity_type" } else { "id" }
+        if doc.get_view(group).is_none() { continue }
+        let listed = doc.get(group) ?? return .None
+        if !listed.is_array() { return .None }
+        for at in 0..listed.len() {
+            let entry = listed.at(at) ?? return .None
+            if !entry.is_object() { return .None }
+            let kind = bloodline.json_member_text(entry, handle) ?? return .None
+            let fields: Vec<str> = []
+            if entry.get_view("fields").is_some() {
+                let given = entry.get("fields") ?? return .None
+                if !given.is_array() { return .None }
+                for word in 0..given.len() {
+                    fields.push((given.at(word) ?? return .None).as_str() ?? return .None)
+                }
+            } else if creating {
+                return .None
+            }
+            let grievance = complaint(kind, fields)
+            if !grievance.is_empty() { complaints.push(grievance) }
+        }
+    }
+    .Some(complaints)
+}
+
+priv fn complaint(kind: str, fields: Vec<str>) -> str {
+    let .Some(one) = named(kind) else { return "- $kind is not a translatable entity" }
+    let stray: Vec<str> = []
+    for at in 0..fields.len() {
+        if !one.fields.contains(fields[at]) { stray.push(fields[at].clone()) }
+    }
+    if stray.is_empty() { return "" }
+    "- $kind doesn't have the following fields set as translatable: ${std.text.join(stray, ", ")}"
+}
+
+priv fn registry() -> Vec<Kind> {
+    let listed: Vec<Kind> = [
+        Kind { entity_type: "product", fields: ["title"] },
+        Kind { entity_type: "product_variant", fields: ["title", "material"] },
+        Kind { entity_type: "product_collection", fields: ["title"] },
+        Kind { entity_type: "product_category", fields: ["name", "description"] },
+        Kind { entity_type: "collection", fields: ["name"] },
+        Kind { entity_type: "category", fields: ["name", "description"] },
+        Kind { entity_type: "campaign", fields: ["title"] },
+        Kind { entity_type: "region", fields: ["name"] },
+    ]
+    listed
+}
+
+priv fn named(kind: str) -> Option<Kind> {
+    for one in registry() {
+        if one.entity_type == kind { return .Some(one.clone()) }
+    }
+    .None
+}
+
+priv fn supports(kind: str) -> bool { named(kind).is_some() }
+
+priv fn carries(kind: str, field: str) -> bool {
+    let .Some(one) = named(kind) else { return false }
+    one.fields.contains(field)
+}
+
+priv fn source(kind: str) -> Option<str> {
+    match kind {
+        "product" => .Some("SELECT id, jsonb_build_object('title', title) AS doc FROM market.products WHERE tenant = $1"),
+        "product_variant" => .Some("SELECT id, jsonb_build_object('title', title, 'material', NULL) AS doc FROM market.variants WHERE tenant = $1"),
+        "product_collection" => .Some("SELECT id, jsonb_build_object('title', name) AS doc FROM market.taxonomy WHERE tenant = $1 AND kind = 'collection'"),
+        "product_category" => .Some("SELECT id, jsonb_build_object('name', name, 'description', description) AS doc FROM market.taxonomy WHERE tenant = $1 AND kind = 'category'"),
+        "collection" => .Some("SELECT id, jsonb_build_object('name', name) AS doc FROM market.taxonomy WHERE tenant = $1 AND kind = 'collection'"),
+        "category" => .Some("SELECT id, jsonb_build_object('name', name, 'description', description) AS doc FROM market.taxonomy WHERE tenant = $1 AND kind = 'category'"),
+        "campaign" => .Some("SELECT id, jsonb_build_object('title', title) AS doc FROM market.campaigns WHERE tenant = $1"),
+        "region" => .Some("SELECT id, jsonb_build_object('name', name) AS doc FROM market.regions WHERE tenant = $1"),
+        _ => .None,
+    }
+}
+
+priv fn sent(req: http.Request) -> Option<str> {
+    .Some(bloodline.query_text(req) ?? return .None)
+}
+
+priv fn filters() -> bloodline.QuerySchema {
+    bloodline.QuerySchema { allowed: ["entity_type", "is_active"], max_bytes: QUERY_MAX, max_fields: 2 }
+}
+
+priv fn listing() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["type", "limit", "offset"],
+        repeated: ["id"],
+        max_bytes: QUERY_MAX,
+        max_fields: FIELDS_CAP
+    }
+}
+
+priv fn scopes() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        repeated: ["entity_types", "locales"],
+        max_bytes: QUERY_MAX,
+        max_fields: ENTRIES + LOCALES_MAX
+    }
+}
+
+priv fn sift(schema: bloodline.QuerySchema, raw: str) -> Option<Sift> {
+    let listed = schema.parse(raw) ?? return .None
+    let kind: str = ""
+    let named: bool = false
+    let active: bool = true
+    for pair in listed {
+        let name = pair.0
+        let value = pair.1
+        if name == "entity_type" {
+            if !supports(value) { return .None }
+            kind = value.clone()
+        } else if name == "is_active" {
+            named = true
+            active = yes_no(value) ?? return .None
+        } else {
+            return .None
+        }
+    }
+    .Some(Sift { kind, named, active })
+}
+
+priv fn paging(schema: bloodline.QuerySchema, raw: str) -> Option<Paging> {
+    let listed = schema.parse(raw) ?? return .None
+    let page = window(listed) ?? return .None
+    let kind: str = ""
+    let ids: Vec<str> = []
+    for pair in listed {
+        let name = pair.0
+        let value = pair.1
+        // The paging names belong to the window, not the filter loop.
+        if name == "limit" || name == "offset" { continue }
+        if name == "type" {
+            if !name_ok(value) { return .None }
+            kind = value.clone()
+        } else if name == "id" {
+            if ids.len() >= IDS_MAX || !entry_ok(value) { return .None }
+            ids.push(value.clone())
+        } else {
+            return .None
+        }
+    }
+    if kind.is_empty() { return .None }
+    let wanted = bloodline.sorted_unique(move ids) ?? return .None
+    .Some(Paging { kind, ids: wanted, limit: page.limit, offset: page.offset })
+}
+
+// The read carries its own filters, so the window reads the paging pair out of the parsed query.
+priv fn window(pairs: Vec<(str, str)>) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules {
+        default_limit: PAGE,
+        min_limit: 1,
+        max_limit: PAGE,
+        max_offset: OFFSET_MAX,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELDS_CAP,
+    }.window(pairs)
+}
+
+priv fn scoping(schema: bloodline.QuerySchema, raw: str) -> Option<Scopes> {
+    let listed = schema.parse(raw) ?? return .None
+    let kinds: Vec<str> = []
+    let locales: Vec<str> = []
+    for pair in listed {
+        let name = pair.0
+        let value = pair.1
+        if name == "entity_types" {
+            if kinds.len() >= registry().len() || !name_ok(value) { return .None }
+            kinds.push(value.clone())
+        } else if name == "locales" {
+            if locales.len() >= LOCALES_MAX { return .None }
+            // The score joins on the lowercased tag a filing stores, so a locale is read in the
+            // spelling a filing takes; a registered tag carrying a script has nothing to score.
+            let locale = admin.localegrammar.canonical_locale(value)
+            if !admin.localegrammar.valid_locale(locale) { return .None }
+            locales.push(locale.clone())
+        } else {
+            return .None
+        }
+    }
+    if kinds.is_empty() || locales.is_empty() { return .None }
+    let typed = bloodline.sorted_unique(move kinds) ?? return .None
+    let spoken = bloodline.sorted_unique(move locales) ?? return .None
+    .Some(Scopes { kinds: typed, locales: spoken })
+}
+
+priv fn decoding(body: [u8]) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let sections: u64 = 0
+    for lane in ["create", "update", "delete"] {
+        if doc.get_view(lane).is_some() { sections += 1 }
+    }
+    if sections < 1 || doc.len() != sections { return .None }
+    let span = registry().len()
+    let lanes = bloodline.partial_batch(doc, span, span, true) ?? return .None
+    let creates: Vec<Creation> = []
+    let edits: Vec<Correction> = []
+    let drops: Vec<str> = []
+    let made: Vec<str> = []
+    let moved: Vec<str> = []
+    for at in 0..lanes.create.len() {
+        let entry = lanes.create.at(at) ?? return .None
+        if !entry.is_object() || entry.len() < 2 || entry.len() > 3 { return .None }
+        let kind = bloodline.json_member_text(entry, "entity_type") ?? return .None
+        if !supports(kind) { return .None }
+        let fields = pick((entry.get("fields") ?? return .None), kind) ?? return .None
+        let active: bool = true
+        if entry.get_view("is_active").is_some() {
+            if entry.len() != 3 { return .None }
+            active = (entry.get("is_active") ?? return .None).as_bool() ?? return .None
+        } else if entry.len() != 2 {
+            return .None
+        }
+        made.push(kind.clone())
+        creates.push(Creation { entity_type: kind, fields, is_active: active })
+    }
+    for at in 0..lanes.update.len() {
+        let entry = lanes.update.at(at) ?? return .None
+        if !entry.is_object() || entry.len() < 2 || entry.len() > 4 { return .None }
+        let kind = bloodline.json_member_text(entry, "id") ?? return .None
+        if !supports(kind) { return .None }
+        let carried: u64 = 1
+        if entry.get_view("entity_type").is_some() {
+            if bloodline.json_member_text(entry, "entity_type") != .Some(kind.clone()) { return .None }
+            carried += 1
+        }
+        let fields: Vec<str> = []
+        let writes: bool = false
+        let names: bool = false
+        let active: bool = true
+        if entry.get_view("fields").is_some() {
+            fields = pick((entry.get("fields") ?? return .None), kind) ?? return .None
+            writes = true
+            carried += 1
+        }
+        if entry.get_view("is_active").is_some() {
+            active = (entry.get("is_active") ?? return .None).as_bool() ?? return .None
+            names = true
+            carried += 1
+        }
+        if carried < 2 || entry.len() != carried { return .None }
+        moved.push(kind.clone())
+        edits.push(Correction { entity_type: kind, fields, writes, names, is_active: active })
+    }
+    for at in 0..lanes.delete.len() {
+        let kind = (lanes.delete.at(at) ?? return .None).as_str() ?? return .None
+        if !supports(kind) { return .None }
+        drops.push(kind.clone())
+    }
+    let slots: Vec<str> = []
+    for at in 0..made.len() { slots.push(made[at].clone()) }
+    for at in 0..moved.len() { slots.push(moved[at].clone()) }
+    for at in 0..drops.len() { slots.push(drops[at].clone()) }
+    if bloodline.sorted_unique(move slots).is_none() { return .None }
+    .Some(Batch { creates, edits, drops, made, moved })
+}
+
+priv fn pick(given: std.json.Value, kind: str) -> Option<Vec<str>> {
+    if !given.is_array() || given.len() < 1 || given.len() > FIELDS_MAX { return .None }
+    let out: Vec<str> = []
+    for at in 0..given.len() {
+        let name = (given.at(at) ?? return .None).as_str() ?? return .None
+        if !carries(kind, name) { return .None }
+        for earlier in 0..out.len() {
+            if out[earlier] == name { return .None }
+        }
+        out.push(name.clone())
+    }
+    .Some(out)
+}
+
+priv fn yes_no(value: str) -> Option<bool> {
+    match value {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX { return false }
+    for at in 0..name.len() {
+        let b = name.byte(at)
+        let low = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if at == 0 {
+            if b < 'a' || b > 'z' { return false }
+        } else if !low {
+            return false
+        }
+    }
+    true
+}
+
+priv fn entry_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_MAX { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn create(kind: str, fields: str) -> str {
+    ("{\"create\":[{\"entity_type\":\"$kind\",\"fields\":$fields}]}")
+}
+
+priv fn correct(id: str, fields: str) -> str {
+    ("{\"update\":[{\"id\":\"$id\",\"fields\":$fields}]}")
+}
+
+priv fn retire(kinds: str) -> str { ("{\"delete\":$kinds}") }
+
+test "the registry names a type only when it can read its rows and name its text" {
+    assert registry().len() == ENTRIES
+    for one in registry() {
+        let kind = one.entity_type.clone()
+        assert supports(kind) && name_ok(kind) && source(kind).is_some()
+        assert named(kind).get()?.entity_type == kind
+        assert one.fields.len() >= 1 && one.fields.len() <= 2
+        for field in one.fields {
+            assert carries(kind, field)
+            assert source(kind).get()?.contains(field)
+        }
+    }
+    for kind in ["product", "product_variant", "product_collection", "product_category",
+        "collection", "category", "campaign", "region"] {
+        assert supports(kind)
+    }
+    for kind in ["", "product ", "Product", "promotion", "order", "customer", "sku", "translation",
+        "NonExistentEntity", std.text.repeat("a", NAME_MAX + 1)] {
+        assert !supports(kind) && named(kind).is_none() && source(kind).is_none()
+    }
+    assert !carries("product", "sku") && !carries("product", "unit_price") && !carries("product", "id")
+    assert carries("product", "title") && carries("category", "description")
+    assert carries("product_variant", "material") && carries("product_collection", "title")
+    assert !carries("campaign", "description") && !carries("collection", "title")
+    assert !carries("product_collection", "name") && !carries("product_category", "title")
+}
+
+test "a name is a lowercase word and an id is a handle segment" {
+    assert name_ok("product") && name_ok("product_variant") && name_ok("a") && name_ok("a9")
+    for bad in ["", "Product", "product-variant", "_a", "9a", "a b", "a.b", "én",
+        std.text.repeat("a", NAME_MAX + 1)] {
+        assert !name_ok(bad)
+    }
+    assert name_ok(std.text.repeat("a", NAME_MAX))
+    assert entry_ok("tea") && entry_ok("prod-1_x") && entry_ok(std.text.repeat("a", ID_MAX))
+    for bad in ["", "Tea", "tea! title", "a/b", "a.b", std.text.repeat("a", ID_MAX + 1)] {
+        assert !entry_ok(bad)
+    }
+}
+
+test "a settings read carries at most two filters and spells its flag one way" {
+    let narrow = sift(filters(), "entity_type=product&is_active=false").get()?
+    assert narrow.kind == "product" && narrow.named == true && narrow.active == false
+    assert sift(filters(), "entity_type=product").get()?.named == false
+    assert sift(filters(), "is_active=true").get()?.active == true
+    assert sift(filters(), "").get()?.kind == ""
+    let filler = std.text.repeat("x", QUERY_MAX)
+    for bad in ["entity_type=product&entity_type=campaign", "is_active=true&is_active=false", "is_active=1",
+        "is_active=True", "is_active=", "order=product", "limit=5", "entity_type=Product", "entity_type=",
+        "entity_type[]=product", "is_active=$filler",
+        "entity_type=product&is_active=false&order=id"] {
+        assert sift(filters(), bad).is_none()
+    }
+    assert sift(filters(), "entity_type=promotion").is_none()
+    assert sift(filters(), "entity_type=product_collection").get()?.kind == "product_collection"
+    assert flagged(sift(filters(), "entity_type=product").get()?) == ""
+    assert flagged(sift(filters(), "is_active=true").get()?) == "true"
+    assert flagged(sift(filters(), "entity_type=product&is_active=false").get()?) == "false"
+}
+
+test "an entity read needs a type it can list and may narrow to bounded ids" {
+    let page = paging(listing(), "type=product&id=tea&id=mug&limit=5&offset=10").get()?
+    assert page.kind == "product" && page.ids.len() == 2 && page.limit == 5 && page.offset == 10
+    assert paging(listing(), "type=product").get()?.limit == PAGE
+    for bad in ["", "type=", "type=invalid-kind", "type=product&type=campaign", "type=product&id=",
+        "type=product&id=Tea", "type=product&id=tea&id=tea", "type=product&id[]=tea", "type=product&id[7]=tea",
+        "type[]=product", "type=product&id=tea&id=mug&id=spoon&id=box&id=lid", "type=product&limit=0",
+        "type=product&limit=21", "type=product&limit=-1", "type=product&limit=5&limit=6",
+        "type=product&offset=-2", "type=product&offset=10001", "type=product&q=tea"] {
+        assert paging(listing(), bad).is_none()
+    }
+    assert paging(listing(), "type=product&id=mug&id=tea").is_some()
+    assert paging(listing(), "type=product&limit=20&offset=10000").is_some()
+}
+
+test "a statistics read scores named locales against named types and nothing else" {
+    let asked = scoping(scopes(), "locales=en&locales=fr-FR&entity_types=product&entity_types=campaign").get()?
+    assert asked.locales.len() == 2 && asked.kinds.len() == 2
+    for bad in ["locales=en", "entity_types=product", "", "locales=en&locales=en", "entity_types=promotion",
+        "entity_types=product&entity_types=product", "entity_types=product&order=id", "locales=en&limit=5",
+        "locale=en", "locales[]=en", "locales[14]=en",
+        "entity_types=product&locales=en&locales=fr-FR&locales=de&locales=es&locales=it&locales=ja&locales=ko&locales=nl&locales=pl"] {
+        assert scoping(scopes(), bad).is_none()
+    }
+    let widest = scoping(scopes(), "locales=en-US&entity_types=product&entity_types=product_variant&entity_types=product_collection&entity_types=product_category&entity_types=collection&entity_types=category&entity_types=campaign&entity_types=region").get()?
+    assert widest.kinds.len() == ENTRIES
+}
+
+test "a statistics locale is the spelling a translation could already be filed under" {
+    for tag in ["en", "EN", "eN", "zho", "en-US", "en-us", "EN-us", "Ms-mY", "zho-419", "ZHO-419"] {
+        let filed = admin.translations.mark_of("product", "prod_1", tag).get()?
+        let asked = scoping(scopes(), "locales=${tag}&entity_types=product").get()?
+        assert asked.locales.len() == 1 && asked.locales[0] == filed.locale
+    }
+    let folded = scoping(scopes(), "locales=en-us&locales=ZHO-419&entity_types=product").get()?
+    assert folded.locales[0] == "en-US" && folded.locales[1] == "zho-419"
+    assert scoping(scopes(), "locales=en-US&locales=en-us&entity_types=product").is_none()
+    assert admin.locales.canonical("zh-Hans") && !admin.localegrammar.valid_locale("zh-Hans")
+    for tag in ["", "e", "engi", "en-USA", "en-US-NZ", "en-Latn-US", "zh-Hans", "zh-hans", "ZH-HANS",
+        "en_us", "en US", "én", "en-", "-en", "en--us", "日本"] {
+        assert admin.translations.mark_of("product", "prod_1", tag).is_none()
+        assert scoping(scopes(), "locales=${tag}&entity_types=product").is_none()
+    }
+}
+
+test "a batch files a type with fields the type carries" {
+    let alone = decoding(create("product", r#"["title"]"#)).get()?
+    assert alone.creates.len() == 1 && alone.made.len() == 1
+    assert alone.creates[0].entity_type == "product" && alone.creates[0].is_active == true
+    let both = decoding(r#"{"create":[{"entity_type":"category","fields":["description","name"],"is_active":false},{"entity_type":"region","fields":["name"]}],"delete":["campaign"]}"#).get()?
+    assert both.creates.len() == 2 && both.creates[0].fields.len() == 2
+    assert both.creates[0].is_active == false && both.creates[0].fields[0] == "description"
+    assert both.drops.len() == 1 && both.drops[0] == "campaign"
+    let moved = decoding(r#"{"create":[{"fields":["name"],"entity_type":"collection"}]}"#).get()?
+    assert moved.creates[0].fields[0] == "name"
+}
+
+test "a batch keeps the fields in the order the body set them" {
+    let variant = decoding(create("product_variant", r#"["title","material"]"#)).get()?
+    assert variant.creates[0].fields.len() == 2
+    assert variant.creates[0].fields[0] == "title" && variant.creates[0].fields[1] == "material"
+    let filed = decoding(create("product_category", r#"["description","name"]"#)).get()?
+    assert filed.creates[0].fields[0] == "description" && filed.creates[0].fields[1] == "name"
+    assert decoding(create("category", r#"["name","name"]"#)).is_none()
+    assert decoding(r#"{"update":[{"id":"category","fields":["description","name"]}]}"#).is_some()
+}
+
+test "a batch corrects only what the body carried" {
+    let dropped = decoding(correct("product", r#"["title"]"#)).get()?
+    assert dropped.edits[0].writes == true && dropped.edits[0].names == false
+    let switched = decoding(r#"{"update":[{"id":"campaign","is_active":false}]}"#).get()?
+    assert switched.edits[0].names == true && switched.edits[0].is_active == false
+    assert switched.edits[0].writes == false && switched.edits[0].fields.is_empty()
+    let stated = decoding(r#"{"update":[{"id":"product_variant","entity_type":"product_variant","fields":["title","material"],"is_active":false}]}"#).get()?
+    assert stated.edits[0].writes == true && stated.edits[0].names == true
+    assert stated.edits[0].entity_type == "product_variant" && stated.edits[0].fields.len() == 2
+    let dimmed = decoding(r#"{"update":[{"id":"product_collection","entity_type":"product_collection","is_active":false}]}"#).get()?
+    assert dimmed.edits[0].writes == false && dimmed.edits[0].is_active == false
+    assert decoding(r#"{"update":[{"id":"campaign"}]}"#).is_none()
+    assert decoding(r#"{"update":[{"id":"campaign","entity_type":"product"}]}"#).is_none()
+    assert decoding(r#"{"update":[{"id":"campaign","entity_type":true}]}"#).is_none()
+    assert decoding(r#"{"update":[{"id":"campaign","fields":["title"],"title":"Spring"}]}"#).is_none()
+}
+
+test "a batch is three sections of complete rows and nothing beside them" {
+    for bad in ["", "{}", "[]", "null", r#"{"create":{},"update":[]}"#,
+        r#"{"create":{"entity_type":"product","fields":["title"]}}"#,
+        r#"{"create":[{"entity_type":"product"}]}"#, r#"{"create":[{"fields":["title"]}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":[]}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":"title"}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":[1]}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":["sku"]}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":["title"],"id":"product"}]}"#,
+        r#"{"create":[{"entity_type":"product","fields":["title"],"is_active":"true"}]}"#,
+        r#"{"create":[{"entity_type":"promotion","fields":["name"]}]}"#,
+        r#"{"update":[{"id":"promotion","fields":["name"]}]}"#, r#"{"update":[{"fields":["name"]}]}"#,
+        r#"{"delete":"product"}"#, r#"{"delete":[1]}"#, r#"{"delete":[""]}"#,
+        r#"{"delete":["promotion"]}"#, r#"{"delete":["product","product"]}"#,
+        r#"{"create":[{"entity_type":"product","fields":["title"]}],"draft":[]}"#,
+        r#"{"create":[{"entity_type":"product","fields":["title"]}],"fields":["name"]}"#] {
+        assert decoding((bad)).is_none()
+    }
+    assert decoding(r#"{"create":[{"entity_type":"product","fields":["title"]}],"delete":["product"]}"#).is_none()
+    assert decoding(r#"{"update":[{"id":"region","is_active":false}],"delete":["campaign","region"]}"#).is_none()
+    assert decoding(r#"{"create":[{"entity_type":"product","fields":["title"]}],"update":[{"id":"campaign","is_active":false}],"delete":["region"]}"#).is_some()
+}
+
+test "a batch may name a section it leaves empty" {
+    let dropped = decoding(r#"{"delete":[]}"#).get()?
+    assert dropped.drops.is_empty() && dropped.made.is_empty()
+    let filed = decoding(r#"{"create":[]}"#).get()?
+    assert filed.creates.is_empty()
+    let whole = decoding(r#"{"create":[],"update":[],"delete":[]}"#).get()?
+    assert whole.creates.is_empty() && whole.edits.is_empty() && whole.drops.is_empty()
+    assert whole.made.is_empty() && whole.moved.is_empty()
+    assert decoding(r#"{"create":[],"delete":["product"]}"#).is_some()
+}
+
+test "a batch stays inside the set one call writes" {
+    let eight = decoding(r#"{"create":[{"entity_type":"product","fields":["title"]},{"entity_type":"product_variant","fields":["title"]},{"entity_type":"product_collection","fields":["title"]},{"entity_type":"product_category","fields":["name"]},{"entity_type":"collection","fields":["name"]},{"entity_type":"category","fields":["name"]},{"entity_type":"campaign","fields":["title"]},{"entity_type":"region","fields":["name"]}]}"#).get()?
+    assert eight.creates.len() == ENTRIES
+    assert decoding(retire(r#"["product","product_variant","product_collection","product_category","collection","category","campaign","region"]"#)).is_some()
+    assert decoding(retire(r#"["product","product_variant","product_collection","product_category","collection","category","campaign","region","product"]"#)).is_none()
+    assert decoding(create("category", r#"["name","description","name","description","name","description","name","description","name"]"#)).is_none()
+}
+
+test "a refused batch names the settings that upstream would reject" {
+    assert invalid_settings(r#"{"create":[{"entity_type":"NonExistentEntity","fields":["title"],"is_active":true}]}"#) ==
+        "Invalid translation settings:\n- NonExistentEntity is not a translatable entity"
+    assert invalid_settings(r#"{"create":[{"entity_type":"product_variant","fields":["title","invalid_field","another_invalid"]}]}"#) ==
+        "Invalid translation settings:\n- product_variant doesn't have the following fields set as translatable: invalid_field, another_invalid"
+    assert invalid_settings(r#"{"create":[{"entity_type":"NonExistentEntity","fields":["title"]},{"entity_type":"product_variant","fields":["title","invalid_field"]}]}"#) ==
+        "Invalid translation settings:\n- NonExistentEntity is not a translatable entity\n- product_variant doesn't have the following fields set as translatable: invalid_field"
+    assert invalid_settings(r#"{"update":[{"id":"product","entity_type":"product","fields":["sku"]}]}"#) ==
+        "Invalid translation settings:\n- product doesn't have the following fields set as translatable: sku"
+    assert invalid_settings(r#"{"update":[{"id":"promotion","is_active":false}]}"#) ==
+        "Invalid translation settings:\n- promotion is not a translatable entity"
+    assert invalid_settings(r#"{"delete":["promotion"]}"#) == ""
+    assert invalid_settings(r#"{"create":[{"entity_type":"product","fields":["title"]}]}"#) == ""
+    assert invalid_settings(r#"{"create":[{"entity_type":"product","fields":["title"]}],"update":[{"id":"region","is_active":true}]}"#) == ""
+    assert invalid_settings(r#"{"create":[{"entity_type":"product"}]}"#) == ""
+    assert invalid_settings("") == ""
+    assert invalid_settings("[]") == ""
+}
+
+test "a locale tag is one a string could already be filed under" {
+    for locale in ["en", "zho", "en-US", "ms-MY", "zho-419"] {
+        assert admin.localegrammar.valid_locale(locale)
+    }
+    for locale in ["", "e", "engi", "EN", "en-us", "en-USA", "en-12", "en--US", "-en", "en-", "en-US-NZ",
+        "zh-Hans", "en_Latn_US", "én", "日本", "en US", std.text.repeat("a", admin.localegrammar.LOCALE_MAX + 1)] {
+        assert !admin.localegrammar.valid_locale(locale)
+    }
+}
+
+test "a flag is one of two words" {
+    assert yes_no("true") == .Some(true) && yes_no("false") == .Some(false)
+    assert yes_no("TRUE").is_none() && yes_no("").is_none() && yes_no("1").is_none()
+}

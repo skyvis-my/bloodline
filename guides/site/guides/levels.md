@@ -27,4 +27,4 @@ Start a new Codex session. Try one of these prompts.
 
 ## Work through the documentation
 
-Begin with the [quickstart](start.md), then [generate a feature](../../DX_WORKFLOWS.md) and [review its contracts](../../DEVELOPMENT.md). For persistent services, read the [Borm starter guide](../../../extensions/borm/README.md) and [Borm runbook](../../../extensions/borm/starter/README.md). Review [operations](../../OPERATIONS.md), [security](../../../SECURITY.md) and [Kubernetes deployment](../../../deploy/kubernetes/README.md) before planning a rollout.
+Begin with the [quickstart](start.md), then [generate a feature](../../DX_WORKFLOWS.md) and [review its contracts](../../DEVELOPMENT.md). For persistent services, read the [Borm starter guide](../../../extensions/borm/README.md) and [Borm runbook](../../../extensions/borm/starter/README.md). Review [operations](../../OPERATIONS.md), [security](../../../SECURITY.md) and [Kubernetes deployment](../../../examples/kubernetes/README.md) before planning a rollout.

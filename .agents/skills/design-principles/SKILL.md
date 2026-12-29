@@ -1,0 +1,79 @@
+---
+name: design-principles
+description: Use /design-principles to choose between Bloodline designs, explain a trade-off or revisit a recurring decision using repository history.
+---
+
+# Choose a design
+
+Apply the [existing principles](../../../guides/project/DESIGN_PRINCIPLES.md) first. Secure
+defaults are already required. The five historical interpretations below
+are approved by the owner. Cite the relevant choice,
+explain the rejected alternative and say what evidence would change the pick.
+
+1. **Require explicit access.** Keep permission checks ahead of protected work.
+   4c48a11 “Require explicit exposure” and ef3d4ae “Exercise API authorization policies”.
+2. **Keep optional capabilities out of the default path.** Require evidence of
+   general need before expanding it. a1d2127 “Make six Bloodline add-ons opt-in”
+   and 3257f2c “opt-in telemetry”.
+3. **Keep developer workflows native.** Prefer Blood for reusable tools and
+   keep wrappers thin. 9d06733 “Restore native-only CI with Blood verification tools”
+   and d7ad762 “Port Bloodline tooling and test clients to Blood”.
+4. **Bound work by available resources.** Prefer explicit limits and recovery
+   over uncontrolled admission. 317b5bb “Size Bloodline listeners from Linux
+   memory and descriptor limits” and 4fc0c3e “Adapt live socket admission”.
+5. **Require comparable evidence.** Match workloads and retain raw results
+   before recommending an optimization. d29ee51 “paired keep-alive and
+   fresh-socket trials” and 36b1ebe “raw measurements”.
+
+On refresh, inspect up to 100 recent commits and relevant PR reviews in
+skyvis-my/bloodline. Check actual diffs for exceptions. Distinguish inferred
+preferences from explicit approvals. Ask before adopting revisions. Use the
+[blind evaluation](../empirical-research/SKILL.md) before independent decisions.
+
+## Lessons
+
+Commit practice, 2026-12-29 — 3/5 with a fresh evaluator given summarized
+rules. Scoped replay (842b244), bounded subscription lag (b999ab0) and the
+Blood benchmark harness (d7ad762) matched. Two proposed refinements follow.
+
+- Opt-in status alone does not justify retaining a feature. Check whether
+  it still belongs in this framework. The evaluator chose retention where
+  352f4ab removed approval and state-transition extensions.
+- Fix the benchmark environment while allowing production limits to adapt.
+  The evaluator chose fixed connections where 9657051 scaled to memory.
+
+Only four PRs were available and none had formal reviews. These examples
+are now visible and ineligible for future blind evaluation.
+
+Advisory observation, 2026-12-29. Check dependencies per generated application.
+[Critical command receipts](../../../extensions/critical/README.md) belong to
+the transaction. [Webhooks](../../../extensions/webhooks/extension_webhooks.blood)
+call the HTTP receipt helper. A shared term alone does not justify installing
+both implementations. See the [removal experiment](../project-goals/SKILL.md#lessons).
+
+Advisory observation, 2026-12-29. For an additive command such as
+[restock](../../../examples/commerce/admin/admin/admin.blood#L27), require a
+stable intent key in a new API when the same delivery may be retried. A journal
+records both unkeyed attempts. A new key still permits another delivery.
+Review compatibility before changing an existing optional key. See the
+[restock experiment](../project-goals/SKILL.md#restock-experiment).
+
+2026-12-30 — [Selection and ownership](../../../extensions/README.md).
+Applications select extensions or packs. Resolve mandatory dependencies
+without mounting routes, granting access or executing migrations. Preserve
+independent owners on removal. The standalone Critical runtime and command
+service export different APIs under the same package name, so reject a
+combined selection before changing the workspace. See the
+[profile checks](../../../extensions/borm/verify_starters.sh).
+
+Advisory follow-up, 2026-12-30. When comparing commerce adapters, keep the
+same Critical coordinator, HTTP identity checks, database grants and stock
+fixtures. Test rollback at the [outbox insert](../../../examples/commerce/prototype/sql/fault.sql)
+before retrying the original command. A replay response alone cannot show
+whether inventory was restored. See the [paired trial](../project-goals/SKILL.md#inventory-and-checkout-trial).
+
+Owner correction, 2026-12-30. A minimal API example must start a real HTTP
+server and show a request someone can send. Keep the handler and listener
+visible in [minimal.blood](../../../examples/sample/minimal.blood).
+Test-only fixtures do not meet this requirement. Verify the served API
+separately with the [wire checks](../../../tests/runtime/extension_examples.sh).

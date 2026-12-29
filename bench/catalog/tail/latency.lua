@@ -1,5 +1,3 @@
--- Each process owns one route. wrk associates timing with each connection,
--- so responses completing out of order still have the right start times.
 local threads = {}
 function setup(thread)
     threads[#threads + 1] = thread

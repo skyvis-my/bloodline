@@ -245,6 +245,51 @@ pub fn main() fails { std.sys.IoError } {
 }
 "#
 
+priv fn verify_uploads_pack(tmp: str, cli: str) needs { std.sys.Fs, std.sys.Process }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let app = "$tmp/uploads"
+    let state = "$app/.bloodline-extensions"
+    let _ = run(tmp, cli, ["new", app.clone(), "--starter", "rest", "--pack", "uploads", "--with", "webhooks"])?
+    let listing = run(app, cli, ["extensions", "list"])?
+    for line in ["file-storage: enabled (pack uploads)", "image-validation: enabled (pack uploads)",
+                 "webhooks: enabled (explicit)", "receipts: enabled (required by webhooks)"] {
+        require(listing.contains("$line\n"), "The mixed starter missed $line\n$listing")?
+    }
+    require(std.sys.Fs.exists(state)?, "The mixed starter did not record extension ownership")?
+    let _ = run(app, cli, ["extensions", "disable", "receipts"], "webhooks requires receipts")?
+    let _ = run(app, cli, ["extensions", "enable", "receipts", "file-storage"])?
+    let shared = run(app, cli, ["extensions", "list"])?
+    require(shared.contains("file-storage: enabled (explicit, pack uploads)\n"), "Explicit enable lost pack ownership\n$shared")?
+    let _ = run(app, cli, ["extensions", "disable", "receipts"], "webhooks requires receipts")?
+
+    let image = "$app/bloodline/extension_image_validation_images.blood"
+    let original = std.sys.Fs.read_text(image)?
+    let before = std.sys.Fs.read(state)?
+    std.sys.write_text(image, "$original\n// local edit\n")?
+    let _ = run(app, cli, ["packs", "disable", "uploads"], "modified")?
+    require(std.sys.Fs.read(state)? == before, "A refused pack removal changed ownership")?
+    std.sys.write_text(image, original)?
+
+    let _ = run(app, cli, ["packs", "disable", "uploads"])?
+    let _ = run(app, cli, ["extensions", "disable", "webhooks"])?
+    let remaining = run(app, cli, ["extensions", "list"])?
+    for line in ["file-storage: enabled (explicit)", "image-validation: disabled", "receipts: enabled (explicit)",
+                 "webhooks: disabled (requires receipts)"] {
+        require(remaining.contains("$line\n"), "Removing owners missed $line\n$remaining")?
+    }
+    require(!std.sys.Fs.exists(image)?, "Pack removal left the unshared image-validation sources")?
+    let packs = run(app, cli, ["packs", "list"])?
+    require(packs.contains("uploads: disabled"), "Pack removal did not change the listing\n$packs")?
+
+    std.sys.Fs.remove(state)?
+    let _ = run(app, cli, ["packs", "enable", "uploads"])?
+    let reenabled = run(app, cli, ["packs", "list"])?
+    require(reenabled.contains("uploads: enabled"), "Pack enable did not change the listing\n$reenabled")?
+    let _ = run(app, cli, ["packs", "disable", "uploads"])?
+    let restored = run(app, cli, ["extensions", "list"])?
+    require(restored == remaining, "Enabling a pack in a workspace without ownership metadata did not preserve its existing extensions\n$restored")?
+}
+
 priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
     let cli = "$root/bloodline-cli"
     let app = "$tmp/app"
@@ -282,14 +327,11 @@ priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys
         }
     }
     require(registered.len() == directories.len(), "Missing disabled extensions\n$listing")?
-    for name in requirements.keys_view() {
-        let need = requirements.get(name) ?? ""
-        let _ = run(app, cli, ["extensions", "enable", name.clone()], "requires $need")?
-        let _ = run(tmp, cli, ["new", "bad-$name", "--with", name.clone()], "requires $need")?
-        require(!std.sys.Fs.exists("$tmp/bad-$name")?, "A refused new left a workspace")?
-    }
     let _ = run(app, cli, ["extensions", "enable", "unknown"], "Unknown extension")?
+    let _ = run(tmp, cli, ["new", "bad-extension", "--with", "unknown"], "Unknown extension")?
+    require(!std.sys.Fs.exists("$tmp/bad-extension")?, "A refused new left a workspace")?
     require(installed(library)? == 0, "A refusal installed extensions")?
+    verify_uploads_pack(tmp, cli)?
 
     let probe = "$app/api/probe.blood"
     std.sys.write_text(probe, PROBE)?
@@ -297,6 +339,18 @@ priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys
     std.sys.Fs.remove(probe)?
     let manifest = std.sys.Fs.read("$library/package.blood")?
     let lock = std.sys.Fs.read("$app/package.lock")?
+    // Removing the pack must preserve the Redis manifest and pins.
+    let _ = run(app, cli, ["extensions", "enable", "redis-cache"])?
+    let cached_manifest = std.sys.Fs.read("$library/package.blood")?
+    let cached_lock = std.sys.Fs.read("$app/package.lock")?
+    let _ = run(app, cli, ["packs", "enable", "response-optimization"])?
+    let _ = run(app, "blood", ["test", "bloodline/extension_compression_tests.blood"])?
+    let _ = run(app, cli, ["packs", "disable", "response-optimization"])?
+    require(std.sys.Fs.read("$library/package.blood")? == cached_manifest && std.sys.Fs.read("$app/package.lock")? == cached_lock,
+        "Removing response-optimization changed the Redis dependency set")?
+    let _ = run(app, cli, ["extensions", "disable", "redis-cache"])?
+    require(std.sys.Fs.read("$library/package.blood")? == manifest && std.sys.Fs.read("$app/package.lock")? == lock,
+        "Removing Redis after compression did not restore the core dependency set")?
     let bare = release(app)?
     let core = shards(app, "ir-core")?
     let markers: Vec<str> = ["outcome_unknown", ".receive_once", ".charge$"]
@@ -329,7 +383,7 @@ priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys
         require(markers.len() > before, "$name shares every symbol and string with the core release")?
         for title in extension.titles.items_view() { require(titles.insert(title.clone()), "Duplicate extension test title $title")? }
         let dependencies = selected(name, requirements)?
-        let _ = run(app, cli, command("enable", dependencies))?
+        let _ = run(app, cli, command("enable", [name.clone()]))?
         let args: Vec<str> = ["check"]
         for dependency in dependencies {
             let current = module(root, dependency)?
@@ -340,7 +394,7 @@ priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys
         }
         require(installed(library)? == args.len() - 1, "Wrong files installed for $name")?
         let _ = run(app, "blood", args)?
-        let _ = run(app, cli, command("disable", dependencies))?
+        let _ = run(app, cli, command("disable", [name.clone()]))?
         require(installed(library)? == 0, "An isolated extension was left installed")?
     }
 
@@ -432,7 +486,7 @@ priv fn verify(tmp: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys
     }
     let _ = run(tmp, cli, args)?
     require(installed("$tmp/selected/bloodline")? == total, "new --with did not install all extensions")?
-    std.sys.Stdio.write_out("Verified isolated extensions, dependency checks, release reachability and removal\n")?
+    std.sys.Stdio.write_out("Verified isolated extensions, pack ownership, dependency checks, release reachability and removal\n")?
 }
 
 priv fn suite() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {

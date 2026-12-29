@@ -1,0 +1,234 @@
+namespace admin.payments
+
+priv const COLLECTION_PREFIX: str = admin.paykeys.COLLECTION_PREFIX
+
+priv const SESSION_PREFIX: str = admin.paykeys.SESSION_PREFIX
+
+priv const PROVIDER: str = "offline"
+
+pub fn parse(body: [u8]) -> Option<str> {
+    let value = bloodline.exact_object(body, 1) ?? return .None
+    let cart_id = bloodline.json_member_text(value, "cart_id") ?? return .None
+    if !admin.keys.cart(cart_id) { return .None }
+    .Some(move cart_id)
+}
+
+pub fn provider_id(body: [u8]) -> Option<str> {
+    let value = bloodline.exact_object(body, 2) ?? return .None
+    let provider = bloodline.json_member_text(value, "provider_id") ?? return .None
+    if bloodline.optional_bool(value, "offline") != .Some(.Some(true)) { return .None }
+    if provider != PROVIDER { return .None }
+    .Some(move provider)
+}
+
+pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let cart_id = parse(body) ?? fail .Invalid
+    let subject = pg.Param.text(actor.subject)
+    let cart = pg.Param.text(cart_id)
+    let cart_state = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            CASE WHEN c.completed THEN 'closed'
+                        WHEN c.quote IS NULL AND c.region_id IS NOT NULL AND c.price_snapshot IS NULL
+                            THEN 'regional'
+                        WHEN c.quote IS NULL AND c.region_id IS NOT NULL
+                            AND c.price_snapshot = market.current_prices(c.tenant,c.id) THEN 'priced'
+                        WHEN c.quote IS NULL OR c.quote->>'total' IS NULL
+                            OR c.quote->>'currency' IS NULL THEN 'unquoted'
+                        WHEN c.price_snapshot IS NULL
+                            OR c.price_snapshot = market.current_prices(c.tenant, c.id) THEN 'priced'
+                        ELSE 'repriced' END
+            """))))
+        .from_aliased("market.carts","c")
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("c.subject"),.Eq,.Text(actor.subject.clone())),
+            bf_select.compare(bf_select.column<str>("c.id"),.Eq,.Text(cart_id.clone()))]))
+    let row_query = critical.tenant_read(actor.tenant,"c",move cart_state) ?? fail .Unavailable
+    let quoted = admin.db.locked(mut db, row_query, .Update)?
+    let state = admin.db.row(quoted)?
+    if state == "closed" { fail .Conflict }
+    if state == "unquoted" || state == "repriced" { fail .Stale }
+    if state == "regional" {
+        // Freeze only the line prices. Checkout still needs its own delivery and tax quote.
+        let freeze = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Update("market.carts c"),
+                clauses:[
+                    .Set("price_snapshot=market.current_prices(c.tenant,c.id)"),
+                    .Filter("""
+                        c.tenant=$1 AND c.subject=$2 AND c.id=$3 AND c.region_id IS NOT NULL
+                        AND c.quote IS NULL AND c.price_snapshot IS NULL AND NOT c.completed
+                        AND (SELECT count(*)>0 AND count(*)=count(l.price)
+                            AND bool_and(market.cart_eligible(l.tenant,l.cart_id,l.product_id))
+                            AND count(*)=(SELECT count(*) FROM market.lines x
+                                WHERE x.tenant=c.tenant AND x.cart_id=c.id)
+                            FROM market.cart_priced_lines l WHERE l.tenant=c.tenant AND l.cart_id=c.id)
+                    """)
+                ]
+            }
+        }, [subject.clone(),cart.clone()]) ?? fail .Unavailable
+        if admin.db.exec(mut db, freeze)? != 1 { fail .Stale }
+    } else if state != "priced" { fail .Unavailable }
+    let id = critical.prefixed_id(COLLECTION_PREFIX) ?? fail .Unavailable
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.payment_collections (tenant, id, cart_id, version, currency, amount)"),
+            clauses:[
+                .Source("""
+                    c.tenant, $4, c.id, c.version, coalesce(c.quote->>'currency',v.document->>'currency_code'),
+                    coalesce((c.quote->>'total')::bigint,((v.document->>'total')::numeric*100)::bigint)
+                """),
+                .From("market.carts c JOIN market.store_carts v ON v.tenant=c.tenant AND v.id=c.id AND v.subject=c.subject"),
+                .Filter("""
+                    c.tenant = $1 AND c.subject = $2 AND c.id = $3
+                    AND NOT c.completed AND (c.quote IS NOT NULL OR c.price_snapshot=market.current_prices(c.tenant,c.id))
+                """),
+                .Conflict("(tenant, cart_id, version) DO NOTHING")
+            ]
+        }
+    }, [subject.clone(), cart.clone(), pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    let priced = critical.tenant_join("p","c",bf_select.all_of([
+        bf_select.equal(bf_select.column<str>("c.id"),bf_select.column<str>("p.cart_id")),
+        bf_select.equal(bf_select.column<str>("c.version"),bf_select.column<str>("p.version"))]))
+        ?? fail admin.db.Error.Unavailable
+    let receipt = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('payment_collection', json_build_object(
+            'id', p.id, 'cart_id', p.cart_id, 'version', p.version, 'currency', p.currency,
+            'amount', CASE WHEN c.region_id IS NULL THEN p.amount ELSE p.amount/100.0 END,
+            'amount_minor',p.amount,'currency_code',p.currency,
+            'sessions', (SELECT COALESCE(json_agg(s ORDER BY s.provider), '[]'::json)
+                FROM (SELECT ss.provider, ss.status FROM market.current_sessions ss
+                      WHERE ss.tenant = p.tenant AND ss.collection_id = p.id) s)))
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(priced))
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("p.cart_id"),.Eq,.Text(cart_id.clone())),
+            bf_select.compare(bf_select.column<str>("c.subject"),.Eq,.Text(actor.subject.clone()))]))
+    let shown = critical.tenant_read(actor.tenant,"p",move receipt)
+        ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, shown)?
+}
+
+pub fn session(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, COLLECTION_PREFIX) { fail .Missing }
+    let want = requested(body) ?? fail .Invalid
+    let status = admin.payment.label(.Pending)
+    let link = critical.tenant_join("p","c",bf_select.equal(bf_select.column<str>("c.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let cart_state = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            CASE WHEN c.completed THEN 'closed'
+            WHEN c.version <> p.version THEN 'moved'
+            WHEN c.price_snapshot IS NULL
+                OR c.price_snapshot = market.current_prices(c.tenant, c.id) THEN 'open'
+            ELSE 'repriced' END
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(link))
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())),
+            bf_select.compare(bf_select.column<str>("c.subject"),.Eq,.Text(actor.subject.clone()))]))
+    let probe = critical.tenant_read(actor.tenant,"p",move cart_state)
+        ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .Share)?
+    let state = admin.db.row(held)?
+    if state == "closed" { fail .Conflict }
+    if state == "moved" || state == "repriced" { fail .Stale }
+    if state != "open" { fail .Unavailable }
+    let new_id = critical.prefixed_id(SESSION_PREFIX) ?? fail .Unavailable
+    let mint = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema:.Some("market"), name:"payment_sessions" },
+        cols: ["tenant", "id", "collection_id", "provider", "status"],
+        rows: [[.Text(actor.tenant.clone()), .Text(new_id), .Text(id.clone()),
+                .Text(want.clone()), .Text(status.clone())]],
+        conflict: .Some(.DoNothing(.Expressions {
+            exprs: ["tenant", "collection_id"], predicate: .Some("retired_at IS NULL") }))
+    }) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, mint)?
+    let collected = critical.tenant_join("s","p",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("s.collection_id"))) ?? fail admin.db.Error.Unavailable
+    let ordered = critical.tenant_join("p","c",bf_select.all_of([
+        bf_select.equal(bf_select.column<str>("c.id"),bf_select.column<str>("p.cart_id")),
+        bf_select.equal(bf_select.column<str>("c.version"),bf_select.column<str>("p.version"))]))
+        ?? fail admin.db.Error.Unavailable
+    let receipt = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("market.session_response(s,p)"))))
+        .from_aliased("market.payment_sessions","s")
+        .join(.Inner,bf_select.Source.aliased("market.payment_collections","p"),.Some(collected))
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(ordered))
+        .r#where(bf_select.all_of([
+            bf_select.is_null(bf_select.column<str>("s.retired_at")),
+            bf_select.compare(bf_select.column<str>("s.collection_id"),.Eq,.Text(id.clone())),
+            bf_select.compare(bf_select.column<str>("s.provider"),.Eq,.Text(want.clone())),
+            bf_select.compare(bf_select.column<str>("c.subject"),.Eq,.Text(actor.subject.clone()))]))
+    let statement = critical.tenant_read(actor.tenant,"s",move receipt)
+        ?? fail admin.db.Error.Unavailable
+    let result = admin.db.query(mut db, statement)?
+    if result.rows.is_empty() { fail .Conflict }
+    admin.db.row(result)?
+}
+
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+
+priv fn kept(body: str) -> bool { parse(body).is_some() }
+
+test "a collection request carries one cart id and nothing else" {
+    assert kept("{\"cart_id\":\"cart_0123456789abcdef0123456789abcdef\"}")
+    assert kept("{ \"cart_id\" : \"cart_0123456789abcdef0123456789abcdef\" }")
+    let .Some(found) = parse("{\"cart_id\":\"cart_0123456789abcdef0123456789abcdef\"}") else {
+        assert false
+        return
+    }
+    assert found == CART
+    let priced = "{\"cart_id\":\"${CART}\",\"amount\":1200}"
+    let named = "{\"cart_id\":\"${CART}\",\"currency\":\"usd\"}"
+    let tagged = "{\"cart_id\":\"${CART}\",\"version\":2}"
+    let widened = "{\"cart_id\":\"${CART}0\"}"
+    let upper = "{\"cart_id\":\"cart_0123456789ABCDEF0123456789abcdef\"}"
+    for bad in ["{}", "{\"cart\":\"x\"}", "{\"cart_id\":\"\"}", "{\"cart_id\":3}",
+        "{\"cart_id\":null}", priced, named, tagged, widened, upper,
+        "{\"cart_id\":\"${CART}G\"}", "{\"cart_id\":\"${COLLECTED}\"}",
+        "{\"cart_id\":\"${SESSIONED}\"}", "[]", "null", "\"${CART}\""] {
+        assert !kept(bad)
+    }
+}
+
+priv fn asked(body: str) -> bool { provider_id(body).is_some() }
+
+test "a session request has to agree with the provider that is wired" {
+    assert asked("{\"provider_id\":\"offline\",\"offline\":true}")
+    assert asked("{ \"offline\" : true , \"provider_id\" : \"offline\" }")
+    for bad in ["{}", "{\"provider_id\":\"offline\"}", "{\"offline\":true}",
+        "{\"provider_id\":\"pp_system_default\",\"offline\":true}",
+        "{\"provider_id\":\"stripe\",\"offline\":false}",
+        "{\"provider_id\":\"offline\",\"offline\":false}",
+        "{\"provider_id\":\"offline\",\"offline\":\"true\"}",
+        "{\"provider_id\":\"offline\",\"offline\":1}", "{\"provider_id\":\"offline\",\"offline\":0}",
+        "{\"provider_id\":\"offline\",\"offline\":null}", "{\"provider_id\":\"OFFLINE\",\"offline\":true}",
+        "{\"provider_id\":\"offline \",\"offline\":true}", "{\"provider_id\":\"\",\"offline\":true}",
+        "{\"provider_id\":\"offline\",\"offline\":true,\"data\":{}}", "[]", "true", "null",
+        "{\"provider_id\":\"offline\"}}"] {
+        assert !asked(bad)
+    }
+}
+
+test "an identifier belongs to the surface whose prefix it carries" {
+    assert critical.minted(COLLECTED, COLLECTION_PREFIX)
+    assert critical.minted(SESSIONED, SESSION_PREFIX)
+    assert !critical.minted(SESSIONED, COLLECTION_PREFIX)
+    assert !critical.minted(COLLECTED, SESSION_PREFIX)
+    assert !critical.minted(CART, COLLECTION_PREFIX)
+    let long = "${COLLECTED}0"
+    let upper = "paycol_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paycol 0123456789abcdef0123456789abcdef"
+    let wide = "${COLLECTED}é"
+    for bad in ["", "paycol_", COLLECTION_PREFIX, long, upper, spaced, wide] {
+        assert !critical.minted(bad, COLLECTION_PREFIX)
+    }
+}

@@ -1,0 +1,189 @@
+namespace admin.credit
+
+
+priv const NOTE_MAX: u64 = 256
+
+pub const MIN_ISSUE: u64 = 1
+pub const MAX_ISSUE: u64 = 100_000_000
+
+pub const MAX_BALANCE: u64 = 1_000_000_000
+
+pub const WINDOW: u64 = 100
+
+pub struct Grant {
+    pub subject: str,
+    pub currency: str,
+    pub amount: u64,
+    pub note: str
+}
+
+priv const GRANT_KEYS: [str; 4] = ["subject", "currency", "amount", "note"]
+
+priv fn currency_ok(code: str) -> bool {
+    if code.len() != 3 { return false }
+    for at in 0..3 {
+        if !bloodline.lower_ascii(code.byte(at)) { return false }
+    }
+    true
+}
+
+pub fn parse(body: [u8]) -> Option<Grant> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(value, GRANT_KEYS) { return .None }
+    let subject = bloodline.json_member_text(value, "subject") ?? return .None
+    let currency = bloodline.json_member_text(value, "currency") ?? return .None
+    if !currency_ok(currency) { return .None }
+    let amount = bloodline.json_count(value, "amount", MIN_ISSUE, MAX_ISSUE) ?? return .None
+    let .Some(written) = bloodline.optional_text(value, "note", NOTE_MAX) else { return .None }
+    .Some(Grant { subject, currency, amount, note: written ?? "" })
+}
+
+priv fn addressable(actor: admin.identity.Actor, subject: str) -> bool {
+    admin.identity.valid(admin.identity.Actor { tenant: actor.tenant.clone(), subject: subject.clone(), admin: actor.admin })
+}
+
+priv fn resolve(mut db: pg.Conn, tenant: str, shopper: str, code: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = admin.db.project("credit_accounts", tenant, bf_select.column<str>("id"), [
+        bf_select.compare(bf_select.column<str>("subject"), .Eq, .Text(shopper.clone())),
+        bf_select.compare(bf_select.column<str>("currency"), .Eq, .Text(code.clone()))])?
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn list(mut db: pg.Conn, actor: admin.identity.Actor) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = bf_select.Select.new(bf_select.row6(
+            bf_select.column<str>("id"), bf_select.column<str>("subject"),
+            bf_select.column<str>("currency"), bf_select.column<i64>("balance"),
+            bf_select.column<i64>("granted"), bf_select.column<str>("created_at")))
+        .from_table("market.credit_accounts")
+        .r#where(critical.tenant_filter(actor.tenant, [
+            bf_select.compare(bf_select.column<str>("subject"), .Eq, .Text(actor.subject.clone()))]) ?? fail .Invalid)
+        .order(bf_select.Order.desc(bf_select.column<str>("created_at")))
+        .order(bf_select.Order.asc(bf_select.column<str>("id")))
+        .limit(WINDOW)
+        .into_query()
+    let receipt = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('credit_accounts',
+                COALESCE(json_agg(a ORDER BY a.created_at DESC, a.id), '[]'::json))
+            """))))
+        .from_query(query,"a")
+    let stmt = bf_pg_tx.read(receipt) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn issue(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let grant = parse(body) ?? fail .Invalid
+    if !addressable(actor, grant.subject) { fail .Invalid }
+    let known = admin.db.lookup(mut db, "customers", "subject", actor.tenant, "subject", grant.subject, .Read)?
+    if known.rows.is_empty() { fail .Missing }
+    let opening_id = critical.prefixed_id("scacc_") ?? fail .Unavailable
+    let amount = "${grant.amount}"
+    let ceiling = pg.Param.text("${MAX_BALANCE}")
+    let opening = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("market"), name: "credit_accounts" },
+        cols: ["tenant", "id", "subject", "currency"],
+        rows: [[.Text(actor.tenant.clone()), .Text(opening_id.clone()),
+                .Text(grant.subject.clone()), .Text(grant.currency.clone())]],
+        conflict: .Some(bf_mutations.Conflict.DoNothing(
+            bf_mutations.ConflictTarget.Columns(["tenant", "subject", "currency"]))),
+        returning: bf_mutations.Returning.Only(["id"])
+    }) ?? fail .Invalid
+    let opened = admin.db.query(mut db, opening)?
+    let account = if opened.rows.is_empty() {
+        resolve(mut db, actor.tenant, grant.subject, grant.currency)?
+    } else {
+        admin.db.row(opened)?
+    }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.credit_accounts"),
+            clauses:[
+                .Set("balance = balance + $3, granted = granted + $3, updated_at = CURRENT_TIMESTAMP"),
+                .Filter("tenant = $1 AND id = $2 AND balance + $3 <= $4"),
+                .Returning("""
+                    json_build_object('credit_account', json_build_object(
+                    'id', id, 'subject', subject, 'currency', currency, 'balance', balance, 'granted', granted))
+                """)
+            ]
+        }
+    }, [pg.Param.text(account.clone()), pg.Param.text(amount.clone()), ceiling]) ?? fail admin.db.Error.Unavailable
+    let bumped = admin.db.query(mut db, statement)?
+    if bumped.rows.is_empty() { fail .Conflict }
+    let ledger = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("market"), name: "credit_activities" },
+        cols: ["tenant", "account_id", "actor", "amount", "note"],
+        rows: [[.Text(actor.tenant.clone()), .Text(account), .Text(actor.subject.clone()),
+                .Text(amount), .Text(grant.note.clone())]]
+    }) ?? fail .Invalid
+    let written = admin.db.exec(mut db, ledger)?
+    if written != 1 { fail .Unavailable }
+    admin.db.row(bumped)?
+}
+
+priv fn three(subject: str, currency: str, amount: u64) -> str {
+    ("{\"subject\":\"$subject\",\"currency\":\"$currency\",\"amount\":$amount}")
+}
+
+priv fn four(subject: str, currency: str, amount: u64, note: str) -> str {
+    ("{\"subject\":\"$subject\",\"currency\":\"$currency\",\"amount\":$amount,\"note\":\"$note\"}")
+}
+
+test "a grant names a shopper, a currency and an amount, and the note is optional" {
+    assert parse(three("ada", "usd", 2500)).is_some()
+    assert parse(four("ada", "usd", 2500, "goodwill")).is_some()
+    assert parse(four("ada", "usd", 2500, "")).is_some()
+    assert parse(three("ada", "usd", MIN_ISSUE)).is_some()
+    assert parse(three("ada", "usd", MAX_ISSUE)).is_some()
+    assert parse(three("_svc-2", "eur", 1)).is_some()
+}
+
+test "the member set is the three required keys, or those three and a note" {
+    for blank in ["", "{}", "[]", "null", "0", "\"ada\"", "{\"subject\":\"ada\"}"] {
+        assert parse((blank)).is_none()
+    }
+    assert parse((r#"{"subject":"ada","currency":"usd"}"#)).is_none()
+    assert parse((r#"{"subject":"ada","amount":1,"note":"n"}"#)).is_none()
+    assert parse(three("ada", "usd", 1)).is_some()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":1,"region":"us"}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":1,"note":"n","region":"us"}"#)).is_none()
+}
+
+test "the amount is an integer minor unit inside the declared bounds" {
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":0}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":100000001}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":99999999999999999999999}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":1.5}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":"2500"}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":-1}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":null}"#)).is_none()
+}
+
+test "the currency is three lowercase letters and nothing else" {
+    for code in ["", "u", "us", "usdd", "usd ", " usd", "USD", "Usd", "uSd", "us1", "u_d", "u-d", "éu", "us€"] {
+        assert parse(three("ada", code, 1)).is_none()
+    }
+    assert parse(three("ada", "zzz", 1)).is_some()
+}
+
+test "a note is taken as text and bounded to the request" {
+    assert parse(four("ada", "usd", 1, std.text.repeat("n", NOTE_MAX))).is_some()
+    assert parse(four("ada", "usd", 1, std.text.repeat("n", NOTE_MAX + 1))).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":1,"note":7}"#)).is_none()
+    assert parse((r#"{"subject":"ada","currency":"usd","amount":1,"note":null}"#)).is_none()
+}
+
+test "credit cannot be parked on a subject no token could resolve to" {
+    let staff = admin.identity.Actor { tenant: "acme", subject: "ops", admin: true }
+    assert addressable(staff, "ada")
+    assert addressable(staff, "User_42")
+    assert addressable(staff, std.text.repeat("b", 64))
+    for near in ["", " ada", "ada ", "a b", "ada\x00", "ada\x00ops", "ada\r\nX-Admin: true", "ada/../etc",
+        "ada@b", "ada:b", "ada.b", "é", "ｱdａ", std.text.repeat("b", 65)] {
+        assert !addressable(staff, near)
+    }
+    assert addressable(staff, "other-shop")
+}

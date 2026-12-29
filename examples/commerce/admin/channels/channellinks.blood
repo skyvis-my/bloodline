@@ -1,0 +1,215 @@
+namespace admin.channellinks
+
+priv const ID_LIMIT: u64 = 64
+priv const MEMBERS_LIMIT: u64 = 256
+
+priv struct Batch {
+    whole: bool,
+    listing: str,
+    adding: str,
+    taking: str,
+}
+
+priv fn member_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+priv fn names(doc: std.json.Value, key: str) -> Option<str> {
+    let ids = bloodline.unique_strings(doc, key, MEMBERS_LIMIT, member_id) ?? return .None
+    .Some(std.text.join(ids, ","))
+}
+
+// The registry names the whole set it wants on the channel; the hosted body moves members one way
+// only, so the two shapes never share a body.
+priv fn filing(body: [u8]) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let kept = doc.get_view("products").is_some()
+    let adding = doc.get_view("add").is_some()
+    let taking = doc.get_view("remove").is_some()
+    let wanted: u64 = 0
+    if kept { wanted += 1 }
+    if adding { wanted += 1 }
+    if taking { wanted += 1 }
+    if wanted == 0 || wanted != doc.len() { return .None }
+    if kept == (adding || taking) { return .None }
+    let read = Batch { whole: kept, listing: "", adding: "", taking: "" }
+    if kept { read.listing = names(doc, "products") ?? return .None }
+    if adding { read.adding = names(doc, "add") ?? return .None }
+    if taking { read.taking = names(doc, "remove") ?? return .None }
+    .Some(read)
+}
+
+priv fn members(body: [u8], key: str) -> Option<str> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 1 { return .None }
+    names(doc, key)
+}
+
+priv fn pairs() -> bf_pg_tx.Membership {
+    bf_pg_tx.Membership { schema: "market", table: "channel_products", owner: "channel_id",
+        member: "product_id" }
+}
+
+// Only products the tenant owns may be listed, and a missing one refuses the whole write.
+priv fn stocked(mut db: pg.Conn, tenant: str, ids: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("unnest(string_to_array($2::text, ',')) AS wanted (product_id)"),
+                .Filter("""
+                    NOT (EXISTS (SELECT 1 FROM market.products p
+                    WHERE p.tenant = $1 AND p.id = wanted.product_id))
+                """)
+            ]
+        }
+    }, [pg.Param.text(ids)]) ?? fail admin.db.Error.Unavailable
+    admin.db.number(admin.db.query(mut db, statement)?)? == 0
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('channellinks', json_build_object(
+                'channel', c.id,
+                'products', COALESCE((SELECT json_agg(m.product_id ORDER BY m.product_id)
+                                      FROM market.channel_products m
+                                      WHERE m.tenant = c.tenant AND m.channel_id = c.id), '[]'::json)),
+                'sales_channel', to_jsonb(c)-'tenant')
+            """),
+            clauses:[
+                .From("market.channels c"),
+                .Filter("c.tenant = $1 AND c.id = $2 AND c.deleted_at IS NULL")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let batch = filing(body) ?? fail .Invalid
+    if !admin.channels.standing(mut db, tenant, id)? { fail .Missing }
+    if batch.whole {
+        if !stocked(mut db, tenant, batch.listing)? { fail .Missing }
+        if bf_pg_tx.link_set(mut db,pairs(),tenant,id,batch.listing,.Replace)? != .Applied {
+            fail .Unavailable
+        }
+    }
+    if !batch.adding.is_empty() {
+        if !stocked(mut db, tenant, batch.adding)? { fail .Missing }
+        if bf_pg_tx.link_set(mut db,pairs(),tenant,id,batch.adding,.Attach)? != .Applied {
+            fail .Unavailable
+        }
+    }
+    if !batch.taking.is_empty() {
+        if bf_pg_tx.link_set(mut db,pairs(),tenant,id,batch.taking,.Detach)? != .Applied {
+            fail .Unavailable
+        }
+    }
+    list(mut db, tenant, id)?
+}
+
+priv fn request(products: str) -> str { ("{\"products\":$products}") }
+
+priv fn listing(count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"p$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "a listing joins the members in the order they arrived" {
+    assert members(request(r#"["web-crate","a_1","b-2"]"#), "products").get()? == "web-crate,a_1,b-2"
+    assert members(request(r#"["single"]"#), "products").get()? == "single"
+    assert members(request(r#"["0","z9","a-b_c"]"#), "products").is_some()
+    assert members(request("[]"), "products").get()? == ""
+}
+
+test "a listing keeps an identifier inside one path segment" {
+    for id in ["", "web store", "web/store", "web.store", "Web", "hub!", "húb", "-", "_", "-hub", "_hub",
+        "hub%", "hub,c"] {
+        assert members(request("[\"$id\"]"), "products").is_none()
+    }
+    let widest = std.text.repeat("a", ID_LIMIT)
+    assert members(request("[\"$widest\"]"), "products").get()? == widest
+    assert members(request("[\"${widest}x\"]"), "products").is_none()
+}
+
+test "a listing refuses a product it already names" {
+    assert members(request(r#"["hub","shelf"]"#), "products").is_some()
+    assert members(request(r#"["hub","hub"]"#), "products").is_none()
+    assert members(request(r#"["hub","shelf","hub"]"#), "products").is_none()
+}
+
+test "a listing takes members up to the ceiling and no further" {
+    assert members(request(listing(0)), "products").is_some()
+    assert members(request(listing(1)), "products").is_some()
+    assert members(request(listing(MEMBERS_LIMIT)), "products").is_some()
+    assert members(request(listing(MEMBERS_LIMIT + 1)), "products").is_none()
+}
+
+test "a filing needs one member and nothing else" {
+    for body in ["{}", "[]", "null", "\"products\"", "", "{\"product\":[\"hub\"]}",
+        "{\"products\":\"hub\"}", "{\"products\":null}", "{\"products\":{}}", "{\"products\":3}",
+        "{\"products\":[\"hub\"],\"active\":true}", "{\"products\":[\"hub\"],\"products\":[\"alt\"]}",
+        "{\"products\":[1]}", "{\"products\":[null]}", "{\"products\":[[\"hub\"]]}",
+        "{\"products\":[{\"id\":\"hub\"}]}", "{\"products\":[\"hub\",1]}"] {
+        assert filing(body).is_none()
+    }
+}
+
+test "a filing names the whole set or moves one way" {
+    let whole = filing(request(r#"["hub","shelf"]"#)).get()?
+    assert whole.whole && whole.listing == "hub,shelf" && whole.adding.is_empty()
+    let added = filing(r#"{"add":["prod_1"]}"#).get()?
+    assert !added.whole && added.adding == "prod_1" && added.taking.is_empty() && added.listing.is_empty()
+    let taken = filing(r#"{"remove":["prod_1","prod_2"]}"#).get()?
+    assert taken.taking == "prod_1,prod_2" && taken.adding.is_empty()
+    let moved = filing(r#"{"add":["prod_1"],"remove":["prod_2"]}"#).get()?
+    assert moved.adding == "prod_1" && moved.taking == "prod_2"
+    assert filing(r#"{"add":[]}"#).get()?.adding.is_empty()
+    assert filing(r#"{"add":[],"remove":[]}"#).is_some()
+}
+
+test "a filing refuses a shape it cannot read" {
+    assert filing(r#"{"products":["hub"],"add":["shelf"]}"#).is_none()
+    assert filing(r#"{"products":["hub"],"remove":["shelf"]}"#).is_none()
+    assert filing(r#"{"add":["hub"],"take":["shelf"]}"#).is_none()
+    assert filing(r#"{"add":["hub"],"add":["shelf"]}"#).is_none()
+    assert filing(r#"{"add":"hub"}"#).is_none()
+    assert filing(r#"{"add":null}"#).is_none()
+    assert filing(r#"{"remove":[{"id":"hub"}]}"#).is_none()
+    assert filing(r#"{"add":["hub!"]}"#).is_none()
+    assert filing(r#"{"add":["hub","hub"]}"#).is_none()
+    assert filing(r#"{"add":["hub"],"extra":1}"#).is_none()
+    assert filing("{}").is_none()
+    assert filing("").is_none()
+    assert filing("[]").is_none()
+}
+
+// Only Admin can expand a product or stock location into its live sales channels.
+pub fn related(mut db: pg.Conn, tenant: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if (bloodline.query_text(req) ?? fail .Invalid) != "fields=*sales_channels" { fail .Invalid }
+    let product = req.route_id == admin.routes.GET_PRODUCTS_ONE
+    if !product && req.route_id != admin.routes.LOCATIONS_GET { fail .Invalid }
+    let owner = if product { "market.products p" } else { "market.locations p" }
+    let key = if product { "product" } else { "stock_location" }
+    let links = if product { "market.channel_products" } else { "market.location_sales_channels" }
+    let column = if product { "product_id" } else { "location_id" }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('${key}',json_build_object('id',p.id,'sales_channels',
+                    COALESCE((SELECT jsonb_agg(to_jsonb(c)-'tenant' ORDER BY c.id)
+                    FROM ${links} l JOIN market.channels c ON c.tenant=l.tenant AND c.id=l.channel_id
+                    WHERE l.tenant=p.tenant AND l.${column}=p.id AND c.deleted_at IS NULL),'[]'::jsonb)))
+                """),
+            clauses:[.From(owner),.Filter("p.tenant=$1 AND p.id=$2")]
+        }
+    },[pg.Param.text(id.clone())]) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}

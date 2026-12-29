@@ -1,0 +1,287 @@
+namespace storefront.verify
+
+
+priv struct PayOrder { id: str, total: u64, coin: str }
+
+priv fn payadmin_listed(rows: std.json.Value, want: str, spare: str) -> PayOrder fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "order list shape" }
+        let status = (row.get("status") ?? fail Failure { detail: "order status" }).as_str() ?? fail Failure { detail: "order status" }
+        if status != want && status != spare { continue }
+        let id = (row.get("id") ?? fail Failure { detail: "order id" }).as_str() ?? fail Failure { detail: "order id" }
+        let quote = row.get("quote") ?? fail Failure { detail: "order quote" }
+        let total = (quote.get("total") ?? fail Failure { detail: "quoted total" }).as_u64() ?? fail Failure { detail: "quoted total" }
+        let coin = (row.get("currency") ?? fail Failure { detail: "order currency" }).as_str() ?? fail Failure { detail: "order currency" }
+        return PayOrder { id, total, coin }
+    }
+    fail Failure { detail: "no order listed as $want" }
+}
+
+priv fn payadmin_kept(doc: std.json.Value) -> std.json.Value fails { Failure } { field(doc, "payment_collection")? }
+
+priv fn payadmin_session(row: std.json.Value) -> std.json.Value fails { Failure } {
+    let list = field(row, "payment_sessions")?
+    if list.len() != 1 { fail Failure { detail: "one session expected in ${row.encode()}" } }
+    list.at(0) ?? fail Failure { detail: row.encode() }
+}
+
+priv fn payadmin_capture(row: std.json.Value) -> std.json.Value fails { Failure } {
+    let list = field(row, "payments")?
+    if list.len() != 1 { fail Failure { detail: "one capture expected in ${row.encode()}" } }
+    list.at(0) ?? fail Failure { detail: row.encode() }
+}
+
+priv fn payadmin_counted(row: std.json.Value, key: str, want: u64) fails { Failure } {
+    let member = row.get(key) ?? fail Failure { detail: "no $key in ${row.encode()}" }
+    if member.as_u64() != .Some(want) { fail Failure { detail: "$key is not $want in ${row.encode()}" } }
+}
+
+priv fn payadmin_sized(row: std.json.Value, key: str, want: u64) fails { Failure } {
+    let member = row.get(key) ?? fail Failure { detail: "no $key in ${row.encode()}" }
+    if member.len() != want { fail Failure { detail: "$key does not hold $want entries in ${row.encode()}" } }
+}
+
+priv fn payadmin_word(row: std.json.Value, key: str) -> str fails { Failure } {
+    field(row, key)?.as_str() ?? fail Failure { detail: row.encode() }
+}
+
+priv fn payadmin_handle(row: std.json.Value, key: str, prefix: str) -> str fails { Failure } {
+    let text = payadmin_word(row, key)?
+    if !text.starts_with(prefix) { fail Failure { detail: "$key is not a $prefix handle in ${row.encode()}" } }
+    text
+}
+
+priv fn payadmin_logged(rows: std.json.Value, order: str, action: str) -> bool fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "audit shape" }
+        let kept = payadmin_word(row, "order_id")?
+        let done = payadmin_word(row, "action")?
+        if kept == order && done == action { return true }
+    }
+    false
+}
+
+priv fn payadmin() needs { http.Client } fails { Failure } {
+    let listed = field(call("admin", .Get, "/admin/orders", 200)?, "orders")?
+    let open = payadmin_listed(listed, "placed", "shipped")?
+    let sent = payadmin_listed(listed, "delivered", "")?
+    let dropped = payadmin_listed(listed, "cancelled", "")?
+    if open.total < 2 { fail Failure { detail: "cannot split an order committed at ${open.total}" } }
+    let base = "/admin/payment-collections"
+    let part = open.total / 2
+    let more = open.total + 1
+    let claim = "{\"order_id\":\"${open.id}\",\"amount\":$part}"
+    let paying = r#"{"provider_id":"offline"}"#
+    let noted = r#"{"provider_id":"offline","data":{"reference":"counter-7"}}"#
+    let on_open = "{\"order_id\":\"${open.id}\"}"
+    let on_sent = "{\"order_id\":\"${sent.id}\"}"
+    let phantom = "paycol_0123456789abcdef0123456789abcdef"
+    let ghost = "paysess_0123456789abcdef0123456789abcdef"
+    let naming = "{\"payment_session_id\":\"$ghost\"}"
+    let nowhere = "{\"order_id\":\"cart_00000000000000000000000000000000\",\"amount\":10}"
+
+    let _ = call_with("alice", .Post, base, 403, claim, CallOptions {label: "payadmin-buyer-claim"})?
+    let _ = call_with("second-admin", .Post, base, 404, claim, CallOptions {label: "payadmin-other-claim"})?
+    let _ = call_with("alice", .Post, "$base/$phantom/payment-sessions", 403, paying,
+        CallOptions {label: "payadmin-buyer-session"})?
+    let _ = call_with("alice", .Post, "$base/$phantom/mark-as-paid", 403, on_open,
+        CallOptions {label: "payadmin-buyer-paid"})?
+    let _ = call_with("alice", .Delete, "$base/$phantom", 403, "", CallOptions {label: "payadmin-buyer-delete"})?
+    let _ = call_with("alice", .Post, "/admin/orders/${open.id}/payment-sessions/authorize", 403, naming,
+        CallOptions {label: "payadmin-buyer-authorize"})?
+    let _ = call_with("second-admin", .Post, "/admin/orders/${open.id}/payment-sessions/authorize", 404, naming,
+        CallOptions {label: "payadmin-other-authorize"})?
+
+    let refused = 0u64
+    for body in ["{}", "{\"order_id\":\"${open.id}\"}", "{\"amount\":10}", "{\"order_id\":\"cart_x\",\"amount\":10}",
+        "{\"order_id\":\"${open.id}\",\"amount\":0}", "{\"order_id\":\"${open.id}\",\"amount\":\"10\"}",
+        "{\"order_id\":\"$phantom\",\"amount\":10}", "{\"order_id\":\"${open.id}\",\"amount\":10,\"currency\":\"${open.coin}\"}",
+        "{\"order_id\":\"${open.id}\",\"amount\":10,\"provider_id\":\"offline\"}"] {
+        refused += 1
+        let _ = call_with("admin", .Post, base, 400, body, CallOptions {label: "payadmin-shape-${refused}"})?
+    }
+    let _ = call_with("admin", .Post, base, 404, nowhere, CallOptions {label: "payadmin-unknown"})?
+    let _ = call_with("admin", .Post, base, 409, "{\"order_id\":\"${dropped.id}\",\"amount\":1}",
+        CallOptions {label: "payadmin-cancelled"})?
+    let _ = call_with("admin", .Post, base, 409, "{\"order_id\":\"${open.id}\",\"amount\":$more}",
+        CallOptions {label: "payadmin-over"})?
+
+    let raised = payadmin_kept(call_with("admin", .Post, base, 200, claim,
+        CallOptions {key: "payadmin-claim", label: "payadmin-claim"})?)?
+    let cid = payadmin_handle(raised, "id", "paycol_")?
+    check_text(raised, "order_id", open.id.clone())?
+    check_text(raised, "cart_id", open.id.clone())?
+    check_text(raised, "currency", open.coin.clone())?
+    check_text(raised, "status", "pending")?
+    payadmin_counted(raised, "amount", part)?
+    payadmin_counted(raised, "captured_amount", 0)?
+    payadmin_sized(raised, "payment_sessions", 0)?
+    payadmin_sized(raised, "payments", 0)?
+    if field(raised, "manual")?.as_bool() != .Some(true) { fail Failure { detail: "claim not marked manual" } }
+    check_text(raised, "requested_by", "admin")?
+    let replay = call_with("admin", .Post, base, 200, claim,
+        CallOptions {key: "payadmin-claim", replayed: true, label: "payadmin-claim-replay"})?
+    if field(replay, "decision")?.as_str() != .Some("replayed") { fail Failure { detail: replay.encode() } }
+    if replay.len() != 1 { fail Failure { detail: "replay raised a second collection" } }
+    let _ = call_with("admin", .Post, base, 409, "{\"order_id\":\"${open.id}\",\"amount\":1}",
+        CallOptions {label: "payadmin-again"})?
+    let _ = call_with("admin", .Post, base, 409, claim, CallOptions {label: "payadmin-second"})?
+
+    let _ = call_with("admin", .Post, "$base/$cid/payment-sessions", 400, r#"{"provider_id":"stripe"}"#,
+        CallOptions {label: "payadmin-stripe"})?
+    let _ = call_with("admin", .Post, "$base/$cid/payment-sessions", 400, "{}",
+        CallOptions {label: "payadmin-bare-session"})?
+    let _ = call_with("admin", .Post, "$base/paycol_0/payment-sessions", 404, paying,
+        CallOptions {label: "payadmin-absent"})?
+    let opened = payadmin_kept(call_with("admin", .Post, "$base/$cid/payment-sessions", 200, noted,
+        CallOptions {label: "payadmin-session"})?)?
+    payadmin_sized(opened, "payment_sessions", 1)?
+    let first = payadmin_session(opened)?
+    let sid = payadmin_handle(first, "id", "paysess_")?
+    check_text(first, "provider", "offline")?
+    check_text(first, "status", "pending")?
+    check_text(field(first, "data")?, "reference", "counter-7")?
+    payadmin_counted(opened, "captured_amount", 0)?
+    payadmin_sized(opened, "payments", 0)?
+    let again = payadmin_kept(call_with("admin", .Post, "$base/$cid/payment-sessions", 200, paying,
+        CallOptions {label: "payadmin-session-again"})?)?
+    payadmin_sized(again, "payment_sessions", 1)?
+    check_text(payadmin_session(again)?, "id", sid.clone())?
+
+    let _ = call_with("admin", .Post, "$base/$cid/mark-as-paid", 400, "{}", CallOptions {label: "payadmin-paid-bare"})?
+    let _ = call_with("admin", .Post, "$base/$cid/mark-as-paid", 409, on_sent,
+        CallOptions {label: "payadmin-paid-contradict"})?
+    let _ = call_with("admin", .Post, "$base/paycol_0/mark-as-paid", 404, on_open,
+        CallOptions {label: "payadmin-paid-absent"})?
+    let paid = payadmin_kept(call_with("admin", .Post, "$base/$cid/mark-as-paid", 200, on_open,
+        CallOptions {label: "payadmin-paid"})?)?
+    check_text(paid, "status", "completed")?
+    payadmin_counted(paid, "captured_amount", part)?
+    let money = payadmin_handle(payadmin_capture(paid)?, "id", "paycap_")?
+    check_text(payadmin_capture(paid)?, "session_id", sid.clone())?
+    payadmin_counted(payadmin_capture(paid)?, "amount", part)?
+    check_text(payadmin_capture(paid)?, "currency", open.coin.clone())?
+    check_text(payadmin_capture(paid)?, "provider_id", "offline")?
+    check_text(payadmin_capture(paid)?, "created_by", "admin")?
+    if payadmin_word(payadmin_capture(paid)?, "captured_at")?.is_empty() {
+        fail Failure { detail: "an attested capture carries no instant in ${payadmin_capture(paid)?.encode()}" }
+    }
+    let twice = payadmin_kept(call_with("admin", .Post, "$base/$cid/mark-as-paid", 200, on_open,
+        CallOptions {label: "payadmin-paid-again"})?)?
+    payadmin_sized(twice, "payments", 1)?
+    payadmin_counted(twice, "captured_amount", part)?
+    let shown = field(call("admin", .Get, "/admin/payments/$sid", 200)?, "payment_session")?
+    check_text(shown, "collection_id", cid.clone())?
+    check_text(shown, "status", "pending")?
+    check_text(field(shown, "capture")?, "id", money.clone())?
+    payadmin_counted(field(shown, "capture")?, "amount", part)?
+    let _ = call_with("admin", .Delete, "$base/$cid", 409, "", CallOptions {label: "payadmin-paid-kept"})?
+    let _ = call_with("admin", .Post, base, 409, claim, CallOptions {label: "payadmin-paid-second"})?
+
+    let auth = "/admin/orders/${open.id}/payment-sessions/authorize"
+    let before = field(call("admin", .Get, "/admin/orders/${open.id}", 200)?, "order")?
+    let billed = payadmin_word(before, "payment")?
+    let named = "{\"payment_session_id\":\"$sid\"}"
+    let _ = call_with("admin", .Post, auth, 400, "{}", CallOptions {label: "payadmin-auth-bare"})?
+    let _ = call_with("admin", .Post, auth, 400, "{\"payment_session_id\":\"$cid\"}",
+        CallOptions {label: "payadmin-auth-collection"})?
+    let _ = call_with("admin", .Post, auth, 404, "{\"payment_session_id\":\"$ghost\"}",
+        CallOptions {label: "payadmin-auth-stray"})?
+    let _ = call_with("admin", .Post, "/admin/orders/cart_x/payment-sessions/authorize", 404, named,
+        CallOptions {label: "payadmin-auth-malformed"})?
+    let _ = call_with("admin", .Post, "/admin/orders/${dropped.id}/payment-sessions/authorize", 404, named,
+        CallOptions {label: "payadmin-auth-foreign"})?
+    let half = call_with("admin", .Post, auth, 200, named, CallOptions {label: "payadmin-half"})?
+    check_text(field(half, "order")?, "id", open.id.clone())?
+    check_text(field(half, "order")?, "payment", billed.clone())?
+    if field(half, "is_authorized")?.as_bool() != .Some(false) { fail Failure { detail: half.encode() } }
+    let echoed = call_with("admin", .Post, auth, 200, named, CallOptions {label: "payadmin-half-again"})?
+    if field(echoed, "is_authorized")?.as_bool() != .Some(false) { fail Failure { detail: echoed.encode() } }
+    let held = field(call("admin", .Get, "/admin/payments/$sid", 200)?, "payment_session")?
+    check_text(field(held, "capture")?, "id", money.clone())?
+
+    let asking = "{\"order_id\":\"${sent.id}\",\"amount\":100}"
+    let stray = payadmin_kept(call_with("admin", .Post, base, 200, asking, CallOptions {label: "payadmin-drop"})?)?
+    let wid = payadmin_handle(stray, "id", "paycol_")?
+    check_text(stray, "requested_by", "admin")?
+    let doomed = payadmin_session(payadmin_kept(call_with("admin", .Post, "$base/$wid/payment-sessions", 200,
+        paying, CallOptions {label: "payadmin-drop-session"})?)?)?
+    let gone = payadmin_handle(doomed, "id", "paysess_")?
+    let removed = call_with("admin", .Delete, "$base/$wid", 200, "", CallOptions {label: "payadmin-removed"})?
+    check_text(removed, "object", "payment-collection")?
+    check_text(removed, "id", wid.clone())?
+    if field(removed, "deleted")?.as_bool() != .Some(true) { fail Failure { detail: removed.encode() } }
+    if removed.len() != 3 { fail Failure { detail: "withdrawal reported more than the handle ${removed.encode()}" } }
+    let _ = call("admin", .Get, "/admin/payments/$gone", 404)?
+    let _ = call_with("admin", .Post, "/admin/orders/${sent.id}/payment-sessions/authorize", 404,
+        "{\"payment_session_id\":\"$gone\"}", CallOptions {label: "payadmin-vanished"})?
+    let _ = call_with("admin", .Delete, "$base/$wid", 404, "", CallOptions {label: "payadmin-twice-gone"})?
+    let _ = call_with("admin", .Post, "$base/$wid/payment-sessions", 404, paying,
+        CallOptions {label: "payadmin-gone-session"})?
+    let _ = call_with("admin", .Post, "$base/$wid/mark-as-paid", 404, on_sent, CallOptions {label: "payadmin-gone-paid"})?
+    let whole = "{\"order_id\":\"${sent.id}\",\"amount\":${sent.total}}"
+    let second = payadmin_kept(call_with("admin", .Post, base, 200, whole, CallOptions {label: "payadmin-reclaim"})?)?
+    let nid = payadmin_handle(second, "id", "paycol_")?
+    if nid == wid { fail Failure { detail: "a withdrawn claim's handle was reused" } }
+    payadmin_counted(second, "amount", sent.total)?
+    payadmin_sized(second, "payment_sessions", 0)?
+    let _ = call_with("admin", .Post, "/admin/orders/${sent.id}/payment-sessions/authorize", 400,
+        "{\"payment_session_id\":\"$nid\"}", CallOptions {label: "payadmin-auth-handle"})?
+    let settled = payadmin_session(payadmin_kept(call_with("admin", .Post, "$base/$nid/payment-sessions", 200,
+        noted, CallOptions {label: "payadmin-reclaim-session"})?)?)?
+    let tid = payadmin_handle(settled, "id", "paysess_")?
+
+    let _ = call_with("admin", .Post, "$base/$nid/mark-as-paid", 409,
+        "{\"order_id\":\"${sent.id}\",\"provider_id\":\"pp_system_default_2\"}",
+        CallOptions {label: "payadmin-paid-holder"})?
+    let rejected = 0u64
+    for holder in ["manual", "", "pp_pending-auth_pending-auth", "PP_SYSTEM_DEFAULT", "pp_", "pp_sys tem",
+        "pp_thing; DROP TABLE market.payment_captures"] {
+        rejected += 1
+        let _ = call_with("admin", .Post, "$base/$nid/mark-as-paid", 400,
+            "{\"order_id\":\"${sent.id}\",\"provider_id\":\"${holder}\"}",
+            CallOptions {label: "payadmin-paid-handle-${rejected}"})?
+    }
+    let attested = payadmin_kept(call_with("admin", .Post, "$base/$nid/mark-as-paid", 200,
+        "{\"order_id\":\"${sent.id}\",\"provider_id\":\"offline\"}", CallOptions {label: "payadmin-paid-named"})?)?
+    check_text(attested, "status", "completed")?
+    payadmin_counted(attested, "captured_amount", sent.total)?
+    let stated = payadmin_capture(attested)?
+    check_text(stated, "session_id", tid.clone())?
+    check_text(stated, "provider_id", "offline")?
+    check_text(stated, "created_by", "admin")?
+
+    let full = call_with("admin", .Post, "/admin/orders/${sent.id}/payment-sessions/authorize", 200,
+        "{\"payment_session_id\":\"$tid\"}", CallOptions {label: "payadmin-full"})?
+    if field(full, "is_authorized")?.as_bool() != .Some(true) { fail Failure { detail: full.encode() } }
+    check_text(field(full, "order")?, "id", sent.id.clone())?
+    check_text(field(full, "order")?, "status", "delivered")?
+    let posted = field(call("admin", .Get, "/admin/orders/${sent.id}", 200)?, "order")?
+    check_text(field(full, "order")?, "payment", payadmin_word(posted, "payment")?)?
+    let kept = payadmin_kept(call_with("admin", .Post, "$base/$nid/mark-as-paid", 200, on_sent,
+        CallOptions {label: "payadmin-full-again"})?)?
+    payadmin_sized(kept, "payments", 1)?
+    payadmin_counted(kept, "captured_amount", sent.total)?
+    check_text(payadmin_capture(kept)?, "session_id", tid.clone())?
+    let _ = call_with("admin", .Delete, "$base/$nid", 409, "", CallOptions {label: "payadmin-full-kept"})?
+    let _ = call_with("admin", .Post, base, 409, whole, CallOptions {label: "payadmin-fifth"})?
+
+    let logs = field(call("admin", .Get, "/admin/audit-logs", 200)?, "audit_logs")?
+    for action in ["payment.collected", "payment.session", "payment.paid"] {
+        if !payadmin_logged(logs, open.id, action)? {
+            fail Failure { detail: "no audit row for $action on ${open.id}" }
+        }
+    }
+    for action in ["payment.collected", "payment.session", "payment.deleted", "payment.paid"] {
+        if !payadmin_logged(logs, sent.id, action)? {
+            fail Failure { detail: "no audit row for $action on ${sent.id}" }
+        }
+    }
+    // Mark-as-paid recorded the capture. Reading its authorization must not record a second capture.
+    if payadmin_logged(logs, sent.id, "payment.authorized")? { fail Failure { detail: "duplicate authorization" } }
+    let quiet = field(call("second-admin", .Get, "/admin/audit-logs", 200)?, "audit_logs")?
+    if payadmin_logged(quiet, open.id.clone(), "payment.collected")? ||
+        payadmin_logged(quiet, sent.id.clone(), "payment.paid")? {
+        fail Failure { detail: "another tenant's operator read these payment actions" }
+    }
+}

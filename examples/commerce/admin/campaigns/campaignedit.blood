@@ -1,0 +1,142 @@
+namespace admin.campaigns
+
+priv fn writes(patch: Draft) -> (Vec<bf_mutations.Assignment>, Option<Budget>) {
+    let sets: Vec<bf_mutations.Assignment> = []
+    if patch.named {
+        let title = patch.name.clone() ?? ""
+        sets.push(bf_mutations.Assignment.set("name", .Text(title.clone())))
+        sets.push(bf_mutations.Assignment.set("title", .Text(title)))
+    }
+    if patch.referred {
+        sets.push(bf_mutations.Assignment.set("campaign_identifier", .Text(patch.identifier.clone() ?? "")))
+    }
+    if patch.noted {
+        sets.push(critical.nullable_text("description", patch.note.clone()))
+    }
+    if patch.opens {
+        sets.push(critical.nullable_text("starts_at", patch.starts_at.clone()))
+    }
+    if patch.closes {
+        sets.push(critical.nullable_text("ends_at", patch.ends_at.clone()))
+    }
+    sets.push(bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP"))
+    let kept = patch.budget.clone()
+    (sets, kept)
+}
+
+priv fn columns(sets: Vec<bf_mutations.Assignment>) -> str {
+    let out: Vec<str> = []
+    for set in sets { out.push(set.column.clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn spent(mut db: pg.Conn, tenant: str, id: str, purse: Budget) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !purse.wanted { return true }
+    let sets: Vec<bf_mutations.Assignment> = []
+    if purse.listed {
+        sets.push(bf_mutations.Assignment.set("amount", .Int(purse.ceiling)))
+    } else {
+        sets.push(bf_mutations.Assignment.raw("amount", "NULL"))
+    }
+    sets.push(bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP"))
+    let mutation = critical.tenant_update(tenant, bf_mutations.Update {
+        table: bf_mutations.Table { schema:.Some("market"), name:"campaign_budgets" },
+        filters:[bf_mutations.Predicate.cmp(.Eq,"campaign_id",.Text(id.clone()))],
+        sets: move sets }, 1) ?? return false
+    admin.db.exec(mut db, mutation.stmt)? == 1
+}
+
+pub fn edit(mut db: pg.Conn, tenant: str, id: str, body: [u8], req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    write(mut db, tenant, id, body, admin.campaigns.picked(raw) ?? fail .Invalid)?
+}
+
+priv fn write(mut db: pg.Conn, tenant: str, id: str, body: [u8], fields: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !valid_handle(id) { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let patch = drafted(doc, false) ?? fail .Invalid
+    if !patch.id.is_empty() && patch.id != id { fail .Invalid }
+    let (sets, held) = writes(patch)
+    let mutation = critical.tenant_update(tenant.clone(), bf_mutations.Update {
+        table: bf_mutations.Table { schema:.Some("market"), name:"campaigns" },
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))],
+        sets: move sets }, 1) ?? fail .Invalid
+    if admin.db.exec(mut db, mutation.stmt)? != 1 { fail .Missing }
+    let .Some(purse) = held else { return entry(mut db, tenant, id, fields)? }
+    if !spent(mut db, tenant.clone(), id.clone(), purse)? { fail .Invalid }
+    entry(mut db, tenant, id, fields)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !valid_handle(id) { fail .Invalid }
+    let removal = admin.db.delete_action("campaigns", tenant, id, 1)?
+    if admin.db.exec(mut db, removal.stmt)? != removal.expect.to_i64() { fail .Missing }
+    ("{\"id\":${std.json.encode(id)},\"object\":\"campaign\",\"deleted\":true}")
+}
+
+priv fn patched(body: str) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    drafted(doc, false)
+}
+
+priv fn purse_of(body: str) -> Option<Budget> {
+    let .Some(patch) = patched(body) else { return .None }
+    patch.budget
+}
+
+test "an update writes only the members the body named" {
+    assert columns(writes(patched("{}").get()?).0) == "updated_at"
+    let renamed = writes(patched(r#"{"name":"test-update"}"#).get()?).0
+    assert columns(renamed) == "name title updated_at"
+    assert renamed[0] == bf_mutations.Assignment.set("name", .Text("test-update"))
+    assert renamed[1] == bf_mutations.Assignment.set("title", .Text("test-update"))
+    let whole = writes(patched(
+        r#"{"name":"c","campaign_identifier":"i","description":"d","starts_at":"2023-01-01","ends_at":"2024-01-01"}"#
+    ).get()?).0
+    assert columns(whole) == "name title campaign_identifier description starts_at ends_at updated_at"
+    let cleared = writes(patched(r#"{"description":null,"ends_at":null}"#).get()?).0
+    assert columns(cleared) == "description ends_at updated_at"
+    assert cleared[0] == bf_mutations.Assignment.raw("description", "NULL")
+    assert cleared[1] == bf_mutations.Assignment.raw("ends_at", "NULL")
+    assert columns(writes(patched(r#"{"budget":{"limit":2000}}"#).get()?).0) == "updated_at"
+    assert columns(writes(patched(r#"{"campaign_identifier":"test-1"}"#).get()?).0) ==
+        "campaign_identifier updated_at"
+}
+
+test "a budget patch keeps the type and the currency it already had" {
+    let raised = purse_of(r#"{"budget":{"limit":2000}}"#).get()?
+    assert raised.wanted
+    assert raised.listed
+    assert raised.ceiling == 2000
+    assert raised.kind == ""
+    assert raised.currency == ""
+    let cleared = purse_of(r#"{"budget":{"limit":null}}"#).get()?
+    assert cleared.wanted
+    assert !cleared.listed
+    let silent = purse_of(r#"{"budget":{}}"#).get()?
+    assert !silent.wanted
+    assert !silent.listed
+    assert purse_of(r#"{"budget":null}"#).is_none()
+    assert patched(r#"{"budget":{"currency_code":"usd"}}"#).is_none()
+    assert patched(r#"{"budget":{"limit":"2000"}}"#).is_none()
+    assert patched(r#"{"budget":{"limit":2000,"type":"spend"}}"#).is_none()
+    assert patched(r#"{"budget":{"limit":-1}}"#).is_none()
+    assert patched(r#"{"budget":{"limit":100000000}}"#).is_some()
+}
+
+test "an update body refuses what the campaign route does not take" {
+    for body in [r#"{"promotions":["promo_1"]}"#, r#"{"status":"active"}"#, r#"{"title":"Legacy"}"#,
+        r#"{"id":"no spaces"}"#, r#"{"id":"procamp/../x"}"#, r#"{"budget":[]}"#, r#"{"name":""}"#,
+        r#"{"name":"   "}"#, r#"{"campaign_identifier":" "}"#, r#"{"starts_at":"01/01/2023"}"#,
+        r#"{"ends_at":"2023-02-29"}"#, "[]", "null"] {
+        assert patched(body).is_none()
+    }
+    assert patched(r#"{"description":"test description"}"#).is_some()
+    assert patched(r#"{"starts_at":"2023-01-01T00:00:00.000Z"}"#).is_some()
+    assert patched(r#"{"additional_data":{"seed":true}}"#).is_some()
+    assert patched(r#"{"id":"procamp_0123456789abcdef01234567","name":"c"}"#).is_some()
+}

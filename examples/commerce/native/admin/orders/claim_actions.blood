@@ -1,0 +1,77 @@
+namespace storefront.verify
+
+priv fn orders_claim_actions() needs { http.Client } fails { Failure } {
+    let history = array_field(call("alice", .Get, "/store/orders", 200)?, "orders")?
+    let order = ""
+    for at in 0..history.len() {
+        let row = history.at(at) ?? fail Failure { detail: "missing order history row" }
+        if bloodline.expect_text(row, "status", "shipped") && bloodline.expect_uint(row, "total", 3324) {
+            order = field(row, "id")?.as_str() ?? fail Failure { detail: "missing shipped order ID" }
+            break
+        }
+    }
+    if order.is_empty() { fail Failure { detail: "missing shipped tea and mug order" } }
+    let input = "{\"order_id\":\"$order\",\"kind\":\"fulfillment\",\"amount\":0,\"note\":\"Replace cracked tea\"}"
+    let draft = field(call("admin", .Post, "/admin/claims", 200, input)?, "claim")?
+    let id = field(draft, "id")?.as_str() ?? fail Failure { detail: "missing draft claim ID" }
+    let path = "/admin/claims/$id"
+    let inbound = "$path/inbound/items"
+    let batch = r#"{"items":[{"id":"tea","quantity":1},{"id":"tea","quantity":2}]}"#
+    let _ = call("alice", .Post, inbound, 403, batch, "claim-action-denied", 1)?
+    let _ = call("second-admin", .Post, inbound, 404, batch, "claim-action-foreign", 1)?
+    let _ = call("admin", .Post, inbound, 400, batch, "claim-action-unversioned")?
+    let _ = call("admin", .Post, inbound, 409, batch, "claim-action-rollback", 1)?
+    let after_conflict = field(call("admin", .Get, path, 200)?, "claim")?
+    if !bloodline.expect_uint(after_conflict, "version", 1) || array_field(after_conflict, "actions")?.len() != 0 {
+        fail Failure { detail: "claim action batch left changes after a conflict" }
+    }
+
+    let revision = 1u64
+    for lane in ["inbound/items", "outbound/items", "inbound/shipping-method", "outbound/shipping-method", "claim-items"] {
+        let root = "$path/$lane"
+        let shipping = lane.ends_with("shipping-method")
+        let add_body = match lane {
+            "inbound/items" => r#"{"items":[{"id":"tea","quantity":1,"reason_id":"rr_damage"}],"location_id":"loc_demo"}"#,
+            "outbound/items" => r#"{"items":[{"variant_id":"variant_tea","quantity":1}]}"#,
+            "claim-items" => r#"{"items":[{"id":"tea","quantity":1,"reason":"wrong_item"}]}"#,
+            _ => r#"{"shipping_option_id":"ground"}"#,
+        }
+        let key = "claim-action-$revision"
+        let added = call("admin", .Post, root, 200, add_body, key, revision)?
+        let actions = array_field(field(added, "order_preview")?, "actions")?
+        let action = actions.at(0) ?? fail Failure { detail: "missing action for $lane" }
+        if actions.len() != 1 || !bloodline.expect_text(action, "type", lane) ||
+            !bloodline.expect_uint(field(added, "claim")?, "version", revision + 1) ||
+            (shipping && !bloodline.expect_uint(action, "amount", 300)) {
+            fail Failure { detail: added.encode() }
+        }
+        let action_id = field(action, "id")?.as_str() ?? fail Failure { detail: action.encode() }
+        let detail = "$root/$action_id"
+        if lane == "inbound/items" {
+            let _ = call("admin", .Post, root, 200, add_body, key, revision, false, true)?
+        }
+        let patch = if shipping { r#"{"custom_amount":2}"# } else { r#"{"quantity":2}"# }
+        let _ = call("admin", .Post, detail, 412, patch, "claim-action-stale-$revision", revision)?
+        revision += 1
+        if lane == "inbound/items" {
+            let wrong = "$path/outbound/items/$action_id"
+            let _ = call("admin", .Delete, wrong, 404, "", "claim-action-wrong-lane", revision)?
+        }
+        let edited = call("admin", .Post, detail, 200, patch, "claim-action-$revision", revision)?
+        let changed = array_field(field(edited, "claim")?, "actions")?.at(0) ??
+            fail Failure { detail: "missing edited action for $lane" }
+        let property = if shipping { "amount" } else { "quantity" }
+        if !bloodline.expect_uint(changed, property, 2) || !bloodline.expect_text(changed, "id", action_id) {
+            fail Failure { detail: edited.encode() }
+        }
+        revision += 1
+        let removed = call("admin", .Delete, detail, 200, "", "claim-action-$revision", revision)?
+        if array_field(field(removed, "claim")?, "actions")?.len() != 0 {
+            fail Failure { detail: removed.encode() }
+        }
+        revision += 1
+    }
+
+    let _ = call("admin", .Post, "$path/request", 200, "", "claim-action-submit", revision)?
+    let _ = call("admin", .Post, inbound, 409, batch, "claim-action-submitted", revision + 1)?
+}

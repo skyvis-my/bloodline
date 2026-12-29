@@ -1,0 +1,454 @@
+namespace admin.dataexports
+
+
+priv const COLUMN_LIMIT: u64 = 16
+priv const NAME_LIMIT: u64 = 32
+priv const QUERY_LIMIT: u64 = 1_024
+priv const FILTER_LIMIT: u64 = 3
+priv const VALUE_LIMIT: u64 = 64
+priv const BATCH_DEFAULT: u64 = 200
+priv const BATCH_MAX: u64 = 1_000
+priv const CONTENT_LIMIT: u64 = 65_536
+priv const LINE_COUNT: str = "CASE WHEN jsonb_typeof(o.items) = 'array' THEN jsonb_array_length(o.items) END"
+priv const CREATED_C: str = "extract(epoch from c.created_at)::bigint"
+priv const UPDATED_C: str = "extract(epoch from c.updated_at)::bigint"
+priv const UPDATED_O: str = "extract(epoch from o.updated_at)::bigint"
+priv const ARCHIVED_O: str = "extract(epoch from o.archived_at)::bigint"
+priv const ON_HAND: str = "(held.available + held.reserved)"
+
+priv struct Field {
+    name: str,
+    cell: str,
+    value: str,
+}
+
+priv struct Narrow {
+    name: str,
+    cell: str,
+    value: str,
+}
+
+priv struct Shape {
+    table: str,
+    alias: str,
+    ordered: Vec<str>,
+}
+
+priv struct Wanted {
+    names: Vec<str>,
+    filter: Vec<Narrow>,
+    format: str,
+    batch: u64,
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let resource = match req.route_id {
+        admin.routes.DATAEXPORTS_PRODUCTS => "products",
+        admin.routes.DATAEXPORTS_CUSTOMERS => "customers",
+        admin.routes.DATAEXPORTS_ORDERS => "orders",
+        admin.routes.DATAEXPORTS_INVENTORY => "inventory",
+        _ => fail admin.db.Error.Missing,
+    }
+    let wanted = read(resource, req.query(), req.body_bytes()) ?? fail admin.db.Error.Invalid
+    sheet(mut db, actor, resource, wanted)?
+}
+
+priv fn sheet(mut db: pg.Conn, actor: admin.identity.Actor, resource: str, wanted: Wanted) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let allowed = fields(resource)
+    let columns = project(allowed, wanted.names) ?? fail admin.db.Error.Invalid
+    let form = reading(resource)
+    let csv = wanted.format == "csv"
+    let filters: Vec<bf_select.Fragment> = []
+    for held in wanted.filter {
+        let cell = bf_select.expr<str>(bf_select.Fragment.sql("(${held.cell})::text"))
+        filters.push(bf_select.compare(cell,.Eq,.Text(held.value.clone())))
+    }
+    let cells: Vec<str> = []
+    let keys: Vec<str> = []
+    let labels: Vec<str> = []
+    let quoted: Vec<str> = []
+    for slot in columns {
+        cells.push("(${slot.cell})::text")
+        keys.push("'${slot.name}', ${slot.value}")
+        labels.push("'${slot.name}'")
+        quoted.push("\"${slot.name}\"")
+    }
+    let header = std.text.join(labels, ",")
+    let projection = std.text.join(cells, ",")
+    let objects = std.text.join(keys, ",")
+    let listed = std.text.join(quoted, ",")
+    let gap = if csv { "chr(10)" } else { "','" }
+    let line = if csv { "market.export_row(ARRAY[${projection}])" } else { "json_build_object(${objects})::text" }
+    let q = bf_select.builder()
+    let order = std.text.join(form.ordered, ", ")
+    let written = q.select2(
+        q.expr<i64>(bf_select.Fragment.sql("row_number() OVER (ORDER BY ${order})")).aliased("n"),
+        q.expr<str>(bf_select.Fragment.sql(line)).aliased("line"))
+        .from_aliased(form.table,form.alias)
+    if resource == "inventory" {
+        written = written.join(.Left,stock_totals()?,.Some(bf_select.Fragment.sql("true")))
+    }
+    if !critical.identity_shape_ok(actor.tenant,96) { fail admin.db.Error.Unavailable }
+    let scope = critical.tenant_filter(actor.tenant,filters) ?? fail admin.db.Error.Unavailable
+    written = written.r#where(scope).limit(wanted.batch + 1)
+    for column in form.ordered {
+        written = written.order(bf_select.Order.asc(q.column<str>(column)))
+    }
+    let summary = q.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('header', market.export_row(ARRAY[${header}]),
+        'records', count(*), 'sheet',
+        coalesce(string_agg(written.line, ${gap} ORDER BY written.n), ''))
+        """))
+    let statement = bf_pg_tx.read(q.select1(summary).from_query(written.into_query(),"written"))
+        ?? fail admin.db.Error.Unavailable
+    let raw = admin.db.query_row(mut db, statement)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail admin.db.Error.Unavailable
+    let head = (doc.get("header") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    let rows = (doc.get("records") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+    let body = (doc.get("sheet") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    if rows > wanted.batch { fail admin.db.Error.Conflict }
+    let content = "$head\n$body"
+    if body.is_empty() { content = head.clone() }
+    if !csv { content = "[$body]" }
+    if content.len() > CONTENT_LIMIT { fail admin.db.Error.Conflict }
+    let handle = critical.prefixed_id("exp_") ?? fail admin.db.Error.Unavailable
+    let label = "$resource.csv"
+    let media = "text/csv"
+    if !csv {
+        label = "$resource.json"
+        media = "application/json"
+    }
+    let filed = bf_pg_tx.create(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"artifacts" },
+        cols:["tenant", "id", "name", "media_type", "content", "size"],
+        rows:[[.Text(actor.tenant.clone()), .Text(handle.clone()),
+               .Text(label.clone()), .Text(media.clone()),
+               .Text(content.clone()), .Int(content.len().to_i64())]]
+    },1) ?? fail .Unavailable
+    let stored = bf_pg_tx.batch(mut db,[filed]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match stored {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    let bounds = "[${listed}]"
+    let tests: Vec<str> = []
+    for picked in wanted.filter { tests.push("\"${picked.name}\":\"${picked.value}\"") }
+    let bound = std.text.join(tests, ",")
+    let recorded = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("""
+                market.dataexports (tenant, id, resource, subject, format, fields, filter, batch_size, row_count, bytes)
+                """),
+            clauses:[
+                .Values("($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"),
+                .Returning("""
+                    json_build_object('transaction_id', id, 'export', json_build_object(
+                    'id', id, 'resource', resource, 'subject', subject, 'format', format, 'fields', fields,
+                    'filter', filter, 'batch_size', batch_size, 'row_count', row_count, 'bytes', bytes,
+                    'artifact_id', id, 'created_at', extract(epoch from created_at)::bigint))
+                """)
+            ]
+        }
+    }, [pg.Param.text(handle.clone()), pg.Param.text(resource.clone()), pg.Param.text(actor.subject),
+        pg.Param.text(wanted.format), pg.Param.text(bounds), pg.Param.text("{${bound}}"),
+        pg.Param.text("${wanted.batch}"), pg.Param.text("${rows}"), pg.Param.text("${content.len()}")])
+        ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, recorded)?
+}
+
+priv fn fields(resource: str) -> Vec<Field> {
+    if resource == "customers" {
+        let people: Vec<Field> = [
+            Field { name: "id", cell: "c.subject", value: "c.subject" },
+            Field { name: "subject", cell: "c.subject", value: "c.subject" },
+            Field { name: "email", cell: "c.email", value: "c.email" },
+            Field { name: "first_name", cell: "c.first_name", value: "c.first_name" },
+            Field { name: "last_name", cell: "c.last_name", value: "c.last_name" },
+            Field { name: "phone", cell: "c.phone", value: "c.phone" },
+            Field { name: "created_at", cell: CREATED_C, value: CREATED_C },
+            Field { name: "updated_at", cell: UPDATED_C, value: UPDATED_C },
+        ]
+        return people
+    }
+    if resource == "orders" {
+        let placed: Vec<Field> = [
+            Field { name: "id", cell: "o.id", value: "o.id" },
+            Field { name: "subject", cell: "o.subject", value: "o.subject" },
+            Field { name: "status", cell: "o.status", value: "o.status" },
+            Field { name: "payment", cell: "o.payment", value: "o.payment" },
+            Field { name: "currency", cell: "o.currency", value: "o.currency" },
+            Field { name: "email", cell: "o.email", value: "o.email" },
+            Field { name: "lines", cell: LINE_COUNT, value: LINE_COUNT },
+            Field { name: "subtotal", cell: "o.quote->>'subtotal'", value: "o.quote->'subtotal'" },
+            Field { name: "discount", cell: "o.quote->>'discount'", value: "o.quote->'discount'" },
+            Field { name: "tax", cell: "o.quote->>'tax'", value: "o.quote->'tax'" },
+            Field { name: "shipping", cell: "o.quote->>'shipping'", value: "o.quote->'shipping'" },
+            Field { name: "total", cell: "o.quote->>'total'", value: "o.quote->'total'" },
+            Field { name: "metadata", cell: "o.metadata::text", value: "o.metadata" },
+            Field { name: "updated_at", cell: UPDATED_O, value: UPDATED_O },
+            Field { name: "archived_at", cell: ARCHIVED_O, value: ARCHIVED_O },
+        ]
+        return placed
+    }
+    if resource == "inventory" {
+        let shelves: Vec<Field> = [
+            Field { name: "id", cell: "p.id", value: "p.id" },
+            Field { name: "title", cell: "p.title", value: "p.title" },
+            Field { name: "stock", cell: "p.stock", value: "p.stock" },
+            Field { name: "available", cell: "held.available", value: "held.available" },
+            Field { name: "reserved", cell: "held.reserved", value: "held.reserved" },
+            Field { name: "on_hand", cell: ON_HAND, value: ON_HAND },
+            Field { name: "levels", cell: "held.levels", value: "held.levels" },
+        ]
+        return shelves
+    }
+    let catalog: Vec<Field> = [
+        Field { name: "id", cell: "p.id", value: "p.id" },
+        Field { name: "title", cell: "p.title", value: "p.title" },
+        Field { name: "unit_price", cell: "p.unit_price", value: "p.unit_price" },
+        Field { name: "stock", cell: "p.stock", value: "p.stock" },
+        Field { name: "metadata", cell: "p.metadata::text", value: "p.metadata" },
+    ]
+    catalog
+}
+
+priv fn filters(resource: str) -> Vec<Field> {
+    let named = names(resource)
+    let allowed: Vec<Field> = []
+    for slot in fields(resource) {
+        for name in named {
+            if slot.name == name {
+                let held = Field { name: slot.name.clone(), cell: slot.cell.clone(), value: slot.value.clone() }
+                allowed.push(held)
+            }
+        }
+    }
+    allowed
+}
+
+priv fn names(resource: str) -> Vec<str> {
+    if resource == "customers" {
+        let people: Vec<str> = ["id", "subject", "email"]
+        return people
+    }
+    if resource == "orders" {
+        let placed: Vec<str> = ["id", "subject", "status", "payment", "currency"]
+        return placed
+    }
+    let handles: Vec<str> = ["id", "title"]
+    handles
+}
+
+priv fn reading(resource: str) -> Shape {
+    if resource == "customers" {
+        return Shape { table: "market.customers", alias: "c", ordered: ["c.created_at","c.subject"] }
+    }
+    if resource == "orders" {
+        return Shape { table: "market.orders", alias: "o", ordered: ["o.id"] }
+    }
+    Shape { table: "market.products", alias: "p", ordered: ["p.id"] }
+}
+
+priv fn stock_totals() -> bf_select.Source fails { admin.db.Error } {
+    let q = bf_select.builder()
+    let scope = critical.tenant_join("p","l",q.equal(q.column<str>("p.id"),q.column<str>("l.product")))
+        ?? fail .Unavailable
+    let totals = q.select3(
+        q.expr<i64>(bf_select.Fragment.sql("coalesce(sum(l.available), 0)")).aliased("available"),
+        q.expr<i64>(bf_select.Fragment.sql("coalesce(sum(l.reserved), 0)")).aliased("reserved"),
+        q.expr<i64>(bf_select.Fragment.sql("count(l.id)")).aliased("levels"))
+        .from_aliased("market.stock_levels","l").r#where(scope)
+    bf_select.Source.expr(bf_select.Fragment.sql("LATERAL ")
+        .append(bf_select.Fragment.scalar(totals.into_query()))
+        .append(bf_select.Fragment.sql(" AS held")))
+}
+
+priv fn read(resource: str, query: [u8], body: [u8]) -> Option<Wanted> {
+    let asked = typed(query) ?? return .None
+    if body.is_empty() {
+        return .Some(Wanted { names: move asked, filter: [], format: "csv", batch: BATCH_DEFAULT })
+    }
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let columns = doc.get_view("fields")
+    let bounds = doc.get_view("filter")
+    let style = doc.get_view("format")
+    let limit = doc.get_view("batch_size")
+    let seen: u64 = 0
+    if columns.is_some() { seen += 1 }
+    if bounds.is_some() { seen += 1 }
+    if style.is_some() { seen += 1 }
+    if limit.is_some() { seen += 1 }
+    if seen != doc.len() { return .None }
+    if columns is .Some(list) {
+        let wanted = strings(list) ?? return .None
+        if !asked.is_empty() && std.text.join(asked, ",") != std.text.join(wanted, ",") { return .None }
+        if !wanted.is_empty() { asked = wanted }
+    }
+    let filter: Vec<Narrow> = []
+    if bounds is .Some(held) {
+        if !held.is_object() { return .None }
+        let allowed = filters(resource)
+        let hit: u64 = 0
+        for slot in allowed {
+            let value = held.get_view(slot.name)
+            if value.is_some() {
+                let text = (value ?? return .None).as_str() ?? return .None
+                if !quiet(text) || filter.len() >= FILTER_LIMIT { return .None }
+                let pick = Narrow { name: slot.name.clone(), cell: slot.cell.clone(), value: text.clone() }
+                filter.push(pick)
+                hit += 1
+            }
+        }
+        if hit != held.len() { return .None }
+    }
+    let format = "csv"
+    if style is .Some(claim) {
+        let text = claim.as_str() ?? return .None
+        if text != "csv" && text != "json" { return .None }
+        format = text.clone()
+    }
+    let batch = BATCH_DEFAULT
+    if limit is .Some(claim) {
+        let width = claim.as_u64() ?? return .None
+        if width < 1 || width > BATCH_MAX { return .None }
+        batch = width
+    }
+    .Some(Wanted { names: move asked, filter: move filter, format: move format, batch })
+}
+
+priv fn typed(query: [u8]) -> Option<Vec<str>> {
+    if query.len() > QUERY_LIMIT { return .None }
+    let raw = std.text.from_utf8_slice(query) ?? return .None
+    let asked: Vec<str> = []
+    if raw.is_empty() { return .Some(asked) }
+    let pairs = bloodline.QuerySchema {
+        allowed: ["fields"],
+        repeated: [],
+        max_bytes: QUERY_LIMIT,
+        max_fields: 1
+    }.parse(raw) ?? return .None
+    if pairs.len() != 1 { return .None }
+    for name in pairs[0].1.split(",") {
+        if name.is_empty() || name.len() > NAME_LIMIT || asked.len() >= COLUMN_LIMIT { return .None }
+        if asked.contains(name) { return .None }
+        asked.push(name.clone())
+    }
+    .Some(asked)
+}
+
+priv fn strings(list: std.json.Value) -> Option<Vec<str>> {
+    if !list.is_array() || list.len() == 0 || list.len() > COLUMN_LIMIT { return .None }
+    let out: Vec<str> = []
+    for at in 0..list.len() {
+        let item = list.at(at) ?? return .None
+        let name = item.as_str() ?? return .None
+        if name.is_empty() || name.len() > NAME_LIMIT { return .None }
+        out.push(name.clone())
+    }
+    .Some(out)
+}
+
+priv fn project(allowed: Vec<Field>, names: Vec<str>) -> Option<Vec<Field>> {
+    let asked: Vec<str> = []
+    for name in names { asked.push(name.clone()) }
+    if asked.is_empty() {
+        for slot in allowed { asked.push(slot.name.clone()) }
+    }
+    let chosen: Vec<Field> = []
+    for name in asked {
+        if chosen.len() >= COLUMN_LIMIT { return .None }
+        for done in chosen {
+            if done.name == name { return .None }
+        }
+        let slot = lookup(allowed, name) ?? return .None
+        chosen.push(slot)
+    }
+    if chosen.is_empty() { return .None }
+    .Some(chosen)
+}
+
+priv fn lookup(allowed: Vec<Field>, name: str) -> Option<Field> {
+    for slot in allowed {
+        if slot.name == name {
+            let held = Field { name: slot.name.clone(), cell: slot.cell.clone(), value: slot.value.clone() }
+            return .Some(held)
+        }
+    }
+    .None
+}
+
+priv fn quiet(value: str) -> bool {
+    if value.is_empty() || value.len() > VALUE_LIMIT { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b < ' ' || b == 127 || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+test "a projection is agreed between the query and the body, and nothing else is read" {
+    let .Some(wanted) = read("products", "fields=id,title", "{\"fields\":[\"id\",\"title\"]}") else {
+        assert false
+        return
+    }
+    assert wanted.names.len() == 2
+    assert wanted.format == "csv"
+    assert wanted.batch == BATCH_DEFAULT
+    let catalog = fields("products")
+    let .Some(columns) = project(catalog, wanted.names) else { assert false; return }
+    assert columns.len() == 2
+    assert columns[1].cell == "p.title"
+    assert read("products", "fields=id", "{\"fields\":[\"id\",\"title\"]}").is_none()
+    assert read("products", "fields=id&limit=1", "").is_none()
+    assert read("products", "fields=id,id", "").is_none()
+    assert read("products", "", "{\"fields\":[\"id\"],\"columns\":[]}").is_none()
+    assert read("products", "", "{}").is_some()
+    assert read("products", "", "").is_some()
+}
+
+test "a filter names a column the sheet shows and a value it cannot escape" {
+    let .Some(wanted) = read("orders", "", "{\"filter\":{\"id\":\"o_1\",\"status\":\"placed\"}}") else {
+        assert false
+        return
+    }
+    assert wanted.filter.len() == 2
+    assert wanted.filter[0].cell == "o.id"
+    assert read("orders", "", "{\"filter\":{\"unit_price\":\"1\"}}").is_none()
+    assert read("orders", "", "{\"filter\":{\"id\":1}}").is_none()
+    assert read("orders", "", "{\"filter\":{\"id\":\"a\\\"b\"}}").is_none()
+    assert read("orders", "", "{\"filter\":{\"id\":\"\"}}").is_none()
+    let wide = read("orders", "", "{\"filter\":{\"id\":\"a\",\"subject\":\"b\",\"status\":\"c\"}}")
+    assert wide.is_some()
+    let beyond = read("orders", "", "{\"filter\":{\"id\":\"a\",\"subject\":\"b\",\"status\":\"c\",\"payment\":\"d\"}}")
+    assert beyond.is_none()
+    assert read("orders", "", "{\"format\":\"xml\"}").is_none()
+    assert read("orders", "", "{\"batch_size\":0}").is_none()
+    assert read("orders", "", "{\"batch_size\":1001}").is_none()
+    assert read("orders", "", "{\"batch_size\":\"2\"}").is_none()
+}
+
+test "a resource writes the columns its admin reads and is ordered by its handle" {
+    let people = fields("customers")
+    let .Some(all) = project(people, []) else { assert false; return }
+    assert all.len() == 8
+    assert all[0].cell == "c.subject"
+    let catalog = fields("products")
+    let picked: Vec<str> = ["metadata", "id"]
+    let .Some(two) = project(catalog, picked) else { assert false; return }
+    assert two.len() == 2
+    assert two[0].name == "metadata"
+    assert project(catalog, ["secret"]).is_none()
+    assert reading("customers").alias == "c"
+    assert reading("orders").ordered[0] == "o.id"
+    assert reading("inventory").table == "market.products"
+    assert filters("inventory").len() == 2
+    assert filters("orders").len() == 5
+}

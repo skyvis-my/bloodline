@@ -8,7 +8,7 @@ Complete the [installation steps](start.md) first. From the Bloodline checkout, 
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../workshop --template rest
+"$cli" new ../workshop --starter rest
 cd ../workshop
 blood pkg fetch
 blood test api

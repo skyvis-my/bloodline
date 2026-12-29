@@ -1,0 +1,89 @@
+namespace api
+
+priv struct Config {
+    port: u16,
+    secret: str,
+}
+
+priv fn config() -> Config needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let env = bloodline.EnvConfig.new()
+    let settings = Config {
+        port: read_port(mut env),
+        secret: env.text("BLOODLINE_WEBHOOK_SECRET", .None, 32, 128),
+    }
+    finish_settings<Config>(move env, move settings)?
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let settings = config()?
+        // A future-dated delivery can remain valid for twice the 300-second tolerance.
+        let store = bloodline.ReplayStore.new(128, 601000)
+        defer bloodline.ReplayStore.release(move store)
+        let routes = bloodline.public_group("inbox", "")
+        routes.limit_body(1024)
+        routes.service_route(.Post, "/events", prepare_delivery)
+        provide { Provider(std.bytes.of_str(settings.secret)), bloodline.LocalReceipts(store), DeliveryAudit, Inbox,
+                  bloodline.Serve(bloodline.single(move routes)) } {
+            bloodline.serve_auto(settings.port)?
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct BookPublished { book: u64 }
+
+priv fn event_header(req: http.Request, name: str) -> Option<str> {
+    bloodline.unique_wire_header(req.head, req.rx.view_of(), name)
+}
+
+priv fn valid_event_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for at in 0..id.len() {
+        let byte = id.byte(at)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '_' { return false }
+    }
+    true
+}
+
+priv layer Provider(key: Vec<u8>): bloodline.DeliveryVerifier {
+    fn verify(req: http.Request) -> Result<bloodline.Delivery, bloodline.Fault> {
+        let event_id = event_header(req, "X-Event-Id") ?? return .Err(.Denied)
+        let raw_time = event_header(req, "X-Signed-At") ?? return .Err(.Denied)
+        let signature = event_header(req, "X-Signature") ?? return .Err(.Denied)
+        if !valid_event_id(event_id) || signature.len() != 64 { return .Err(.Denied) }
+        let signed_at = std.num.parse_u64(raw_time) ?? return .Err(.Denied)
+        if raw_time != "$signed_at" { return .Err(.Denied) }
+        let message = std.bytes.Bytes.new()
+        message.push_bytes("$event_id.$raw_time.")
+        message.push_bytes(req.body_bytes())
+        let tag = std.enc.hex_32(std.crypto.hmac_sha256(key, message.view_of()))
+        if !std.crypto.ct_eq(tag, signature) { return .Err(.Denied) }
+        let scope = bloodline.CommandScope { tenant: "catalog", actor: "book-provider", resource: "inbox" }
+        .Ok(bloodline.Delivery { scope, event_id, signed_at })
+    }
+}
+
+priv layer DeliveryAudit: bloodline.AuditSink needs { std.sys.Stdio } {
+    fn record(event: bloodline.AuditEvent) -> bool {
+        std.sys.Stdio.eprintln("delivery ${event.stage}")
+        true
+    }
+}
+
+priv fn accept(req: http.Request, delivery: bloodline.Delivery, ticket: u64) -> bloodline.Effect {
+    let shape = bloodline.Shape.new().uint("book", 1, std.u64.MAX)
+    let .Ok(book) = bloodline.decode<BookPublished>(req.body_bytes(), shape) else { return .Rejected(.Invalid) }
+    .Applied(bloodline.SavedReply { status: 201, revision: ticket, body: std.json.encode(book) })
+}
+
+priv layer Inbox: bloodline.Backend
+    needs { bloodline.DeliveryVerifier, bloodline.Receipts, bloodline.AuditSink, std.sys.Clock } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        bloodline.receive_once("book.published", req, accept)
+    }
+}
+
+priv fn prepare_delivery(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> {
+    .Ok("inbox")
+}

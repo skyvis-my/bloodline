@@ -1,0 +1,540 @@
+namespace admin.orderread
+
+// The change trail and the lines of one order. Both answers are read from the rows the writers leave
+// behind, narrowed to what the caller named in `fields`, and always scoped to the actor's tenant.
+//
+// A staged edit has no actors, revision or confirmation clock of its own, so those members answer null
+// instead of restating a column that is not the same fact. A transfer carries them and is read whole.
+
+pub const WINDOW: u64 = 100
+
+priv const ID_MAX: u64 = 64
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const VALUES_MAX: u64 = 32
+
+priv const FIELD_MAX: u64 = VALUES_MAX * 4 + 9
+
+priv const NESTED: str = "actions."
+
+priv const DEEP: str = "item."
+
+priv struct Trail {
+    keys: str,
+    subkeys: str,
+    picks: str,
+    states: str,
+    kinds: str,
+    same: str,
+    apart: str,
+    after: str,
+    since: str,
+    before: str,
+    until: str,
+}
+
+priv struct Lines {
+    keys: str,
+    subkeys: str,
+    picks: str,
+    goods: str,
+    editions: str,
+}
+
+// The members a change answers with, for a staged edit and for a transfer alike.
+priv fn named() -> Vec<str> {
+    ["id", "order_id", "return_id", "claim_id", "exchange_id", "version", "change_type", "actions",
+        "description", "status", "internal_note", "created_by", "requested_by", "requested_at",
+        "confirmed_by", "confirmed_at", "declined_by", "declined_reason", "declined_at",
+        "canceled_by", "canceled_at", "metadata", "carry_over_promotions", "no_notification",
+        "created_at", "updated_at", "deleted_at"]
+}
+
+// The steps a change is made of. `details` is the payload and leaves with any presented token removed.
+priv fn stages() -> Vec<str> {
+    ["id", "order_id", "return_id", "claim_id", "exchange_id", "ordering", "version", "reference",
+        "reference_id", "action", "details", "amount", "internal_note", "applied", "applied_at",
+        "created_at", "updated_at", "deleted_at"]
+}
+
+// The steps an order was placed with, collapsed to one entry per line.
+priv fn lines() -> Vec<str> {
+    ["id", "order_id", "item_id", "version", "item", "history"]
+}
+
+// The members a stored line carries. Nothing writes them today beyond the cart checkout.
+priv fn bodies() -> Vec<str> {
+    ["id", "product_id", "variant_id", "title", "subtitle", "quantity", "unit_price", "discount",
+        "metadata", "version"]
+}
+
+priv fn exposed(list: Vec<str>, members: Vec<str>, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in list { out.push(name.clone()) }
+    for name in members { out.push("${mark}${name}") }
+    out
+}
+
+priv fn trail_states() -> Vec<str> {
+    ["pending", "requested", "confirmed", "declined", "canceled"]
+}
+
+priv fn changes_window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["fields", "created_at[$$eq]", "created_at[$$ne]", "created_at[$$gt]",
+            "created_at[$$gte]", "created_at[$$lt]", "created_at[$$lte]"],
+        repeated: ["id", "status", "change_type"],
+        index_limit: VALUES_MAX,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX
+    }
+}
+
+priv fn items_window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["fields", "version"],
+        repeated: ["id", "item_id"],
+        index_limit: VALUES_MAX,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX
+    }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let changes = req.route_id == admin.routes.GET_ORDERS_ID_CHANGES
+    if !changes && req.route_id != admin.routes.GET_ORDERS_ID_LINE_ITEMS { fail .Missing }
+    let id = req.param(0) ?? fail .Missing
+    if !critical.identity_shape_ok(id, ID_MAX) { fail .Missing }
+    if changes {
+        let pairs = changes_window().read(req) ?? fail .Invalid
+        return stepped(mut db, actor.tenant, id, pairs)?
+    }
+    let pairs = items_window().read(req) ?? fail .Invalid
+    counted(mut db, actor.tenant, id, pairs)?
+}
+
+// One row per change the order has been through, newest first, with the event trail the local flow
+// already answers kept beside it under its original name.
+priv fn stepped(mut db: pg.Conn, tenant: str, id: str, pairs: Vec<(str, str)>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let view = trail(pairs) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select(record().trim()),
+            clauses: [.From(lateral()), .Filter("o.tenant = $1 AND o.id = $2")]
+        }
+    }, [pg.Param.text(id), pg.Param.text(view.keys.clone()), pg.Param.text(view.subkeys.clone()),
+        pg.Param.text(view.picks.clone()), pg.Param.text(view.states.clone()),
+        pg.Param.text(view.kinds.clone()), pg.Param.text(view.same.clone()),
+        pg.Param.text(view.apart.clone()), pg.Param.text(view.after.clone()),
+        pg.Param.text(view.since.clone()), pg.Param.text(view.before.clone()),
+        pg.Param.text(view.until.clone()), pg.Param.text("${WINDOW}")]) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn record() -> str {
+    """
+        json_build_object('order_id', o.id,
+        'changes', COALESCE(kept.steps, '[]'::json),
+        'order_changes', COALESCE(found.docs, '[]'::jsonb))
+    """
+}
+
+// An edit and a transfer are read as one trail because a caller sees a single change list. The state
+// of an edit is mapped before the filter so a caller names the state the answer carries, and an
+// unrecorded kind simply matches no row. Each source is cut to the window by the order the
+// aggregation reads by, so a trail costs the rows it answers rather than the change history.
+priv fn lateral() -> str {
+    """
+        market.orders o
+        CROSS JOIN LATERAL (
+            SELECT json_agg(placed ORDER BY placed.seq DESC) AS steps FROM (
+                SELECT seq, kind, created_at FROM market.outbox
+                WHERE tenant = o.tenant AND order_id = o.id
+                ORDER BY seq DESC LIMIT $14::bigint) placed
+        ) kept
+        CROSS JOIN LATERAL (
+            SELECT jsonb_agg(chosen.doc ORDER BY chosen.stamp DESC, chosen.key DESC) AS docs FROM (
+                (SELECT market.order_change_document(e, $3::jsonb, $4::jsonb) AS doc,
+                    e.created_at AS stamp, e.id AS key
+                FROM market.edits e
+                WHERE e.tenant = o.tenant AND e.order_id = o.id
+                    AND ($5::jsonb = '[]'::jsonb OR e.id IN
+                        (SELECT one.v FROM jsonb_array_elements_text($5::jsonb) one (v)))
+                    AND ($6::jsonb = '[]'::jsonb OR market.order_change_state(e.status) IN
+                        (SELECT two.v FROM jsonb_array_elements_text($6::jsonb) two (v)))
+                    AND ($7::jsonb = '[]'::jsonb OR 'edit' IN
+                        (SELECT three.v FROM jsonb_array_elements_text($7::jsonb) three (v)))
+                    AND (NULLIF($8,'') IS NULL OR e.created_at = NULLIF($8,'')::timestamptz)
+                    AND (NULLIF($9,'') IS NULL OR e.created_at <> NULLIF($9,'')::timestamptz)
+                    AND (NULLIF($10,'') IS NULL OR e.created_at > NULLIF($10,'')::timestamptz)
+                    AND (NULLIF($11,'') IS NULL OR e.created_at >= NULLIF($11,'')::timestamptz)
+                    AND (NULLIF($12,'') IS NULL OR e.created_at < NULLIF($12,'')::timestamptz)
+                    AND (NULLIF($13,'') IS NULL OR e.created_at <= NULLIF($13,'')::timestamptz)
+                ORDER BY e.created_at DESC, e.id DESC LIMIT $14::bigint)
+                UNION ALL
+                (SELECT market.transfer_change_document(o.tenant, moved.id, $3::jsonb, $4::jsonb) AS doc,
+                    moved.created_at AS stamp, moved.id AS key
+                FROM market.transfer_changes moved
+                WHERE moved.tenant = o.tenant AND moved.order_id = o.id
+                    AND ($5::jsonb = '[]'::jsonb OR moved.id IN
+                        (SELECT four.v FROM jsonb_array_elements_text($5::jsonb) four (v)))
+                    AND ($6::jsonb = '[]'::jsonb OR market.order_change_state(moved.status) IN
+                        (SELECT five.v FROM jsonb_array_elements_text($6::jsonb) five (v)))
+                    AND ($7::jsonb = '[]'::jsonb OR 'transfer' IN
+                        (SELECT six.v FROM jsonb_array_elements_text($7::jsonb) six (v)))
+                    AND (NULLIF($8,'') IS NULL OR moved.created_at = NULLIF($8,'')::timestamptz)
+                    AND (NULLIF($9,'') IS NULL OR moved.created_at <> NULLIF($9,'')::timestamptz)
+                    AND (NULLIF($10,'') IS NULL OR moved.created_at > NULLIF($10,'')::timestamptz)
+                    AND (NULLIF($11,'') IS NULL OR moved.created_at >= NULLIF($11,'')::timestamptz)
+                    AND (NULLIF($12,'') IS NULL OR moved.created_at < NULLIF($12,'')::timestamptz)
+                    AND (NULLIF($13,'') IS NULL OR moved.created_at <= NULLIF($13,'')::timestamptz)
+                ORDER BY moved.created_at DESC, moved.id DESC LIMIT $14::bigint)
+            ) chosen
+        ) found
+    """
+}
+
+// The stored array keeps its original name and shape; the collapsed entries are the added answer.
+priv fn counted(mut db: pg.Conn, tenant: str, id: str, pairs: Vec<(str, str)>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let view = lined(pairs) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('order_id', o.id, 'line_items', o.items,
+                'order_items', market.order_items_document(o.id, o.items, $3::jsonb, $4::jsonb,
+                    $5::bigint, $6::jsonb, $7::jsonb, $8::jsonb))
+            """.trim()),
+            clauses: [.From("market.orders o"), .Filter("o.tenant = $1 AND o.id = $2")]
+        }
+    }, [pg.Param.text(id), pg.Param.text(view.keys.clone()), pg.Param.text(view.subkeys.clone()),
+        pg.Param.text("${WINDOW}"), pg.Param.text(view.picks.clone()),
+        pg.Param.text(view.goods.clone()), pg.Param.text(view.editions.clone())])
+        ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// Names split into the members a record answers with and the members of the one narrowed child.
+// Naming the child itself keeps it whole, so the choice is made before the first name is read.
+// A star names a child whole and a plus adds one member: a list made entirely of marked names asks
+// for more than the base answer, so the members it carries by default stay in it. One plain name in
+// the list narrows it instead.
+priv fn shaped(raw: str, head: Vec<str>, members: Vec<str>, mark: str, nest: str)
+    -> Option<(Vec<str>, Vec<str>)> {
+    let paths: Vec<str> = []
+    let marked: u64 = 0
+    let total: u64 = 0
+    for path in raw.split(",") {
+        total = total + 1
+        let name = path.clone()
+        if name.starts_with("+") { name = name[1..name.len()].clone() }
+        if name.starts_with("*") { name = name[1..name.len()].clone() }
+        if name != path { marked = marked + 1 }
+        paths.push(name.clone())
+    }
+    let body = std.text.join(paths, ",")
+    let whole_list = marked > 0 && marked == total && !raw.starts_with(" ")
+    let joined = if whole_list { "+${body}" } else { body }
+    let whole = critical.projection(joined, head, exposed(head, members, mark)) ?? return .None
+    let kept = whole.contains(nest)
+    let top: Vec<str> = []
+    let deep: Vec<str> = []
+    for path in whole {
+        if path.starts_with(mark) {
+            if kept { continue }
+            deep.push(path[mark.len()..path.len()].clone())
+            if !top.contains(nest) { top.push(nest.clone()) }
+            continue
+        }
+        if !top.contains(path) { top.push(path.clone()) }
+    }
+    .Some((top, deep))
+}
+
+priv fn trail(pairs: Vec<(str, str)>) -> Option<Trail> {
+    let keys = named()
+    let subkeys: Vec<str> = []
+    let picks: Vec<str> = []
+    let states: Vec<str> = []
+    let kinds: Vec<str> = []
+    let same = ""
+    let apart = ""
+    let after = ""
+    let since = ""
+    let before = ""
+    let until = ""
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "fields" {
+            let picked = shaped(pair.1, named(), stages(), NESTED, "actions") ?? return .None
+            keys = picked.0
+            subkeys = picked.1
+            continue
+        }
+        if pair.0 == "id" {
+            if !admin.filters.held(mut picks, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "status" {
+            if !trail_states().contains(pair.1) { return .None }
+            if !admin.filters.held(mut states, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "change_type" {
+            if !admin.filters.held(mut kinds, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        // Postgres takes looser spellings against a different reading of them and aborts on an
+        // impossible one mid transaction, so an open or untrue instant is refused here.
+        if !critical.valid_instant(pair.1) { return .None }
+        match pair.0 {
+            "created_at[$$eq]" => same = pair.1.clone(),
+            "created_at[$$ne]" => apart = pair.1.clone(),
+            "created_at[$$gt]" => after = pair.1.clone(),
+            "created_at[$$gte]" => since = pair.1.clone(),
+            "created_at[$$lt]" => before = pair.1.clone(),
+            "created_at[$$lte]" => until = pair.1.clone(),
+            _ => return .None,
+        }
+    }
+    .Some(Trail { keys: std.json.encode(keys), subkeys: std.json.encode(subkeys),
+        picks: std.json.encode(picks), states: std.json.encode(states),
+        kinds: std.json.encode(kinds), same: same.clone(), apart: apart.clone(),
+        after: after.clone(), since: since.clone(), before: before.clone(),
+        until: until.clone() })
+}
+
+priv fn lined(pairs: Vec<(str, str)>) -> Option<Lines> {
+    let keys = lines()
+    let subkeys: Vec<str> = []
+    let picks: Vec<str> = []
+    let goods: Vec<str> = []
+    let editions: Vec<str> = []
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "fields" {
+            let picked = shaped(pair.1, lines(), bodies(), DEEP, "item") ?? return .None
+            keys = picked.0
+            subkeys = picked.1
+            continue
+        }
+        if pair.0 == "version" {
+            if bloodline.bounded_count(pair.1, 9, 0, std.u64.MAX).is_none() { return .None }
+            if !admin.filters.held(mut editions, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "id" {
+            if !admin.filters.held(mut picks, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "item_id" {
+            if !admin.filters.held(mut goods, pair.1, VALUES_MAX, ID_MAX) { return .None }
+            continue
+        }
+        return .None
+    }
+    .Some(Lines { keys: std.json.encode(keys), subkeys: std.json.encode(subkeys),
+        picks: std.json.encode(picks), goods: std.json.encode(goods),
+        editions: std.json.encode(editions) })
+}
+
+// A stored line is collapsed by a version number, so only a plain reading is worth handing to the
+// read: the shape the column stores, with no sign, no fraction and no padding.
+test "the change window admits its filters and holds every other name out" {
+    let wide = changes_window()
+    assert wide.parse("status=requested&status=confirmed").is_some()
+    assert wide.parse("fields=id,actions.action") is .Some(_)
+    assert wide.parse("id=chg_one&id=chg_two&status=confirmed") is .Some(_)
+    assert wide.parse("id[0]=chg_one&id[31]=chg_two") is .Some(_)
+    assert wide.parse("change_type=transfer&created_at[$$gte]=2026-12-29T00:00:00Z") is .Some(_)
+    assert wide.parse("") is .Some(_)
+    for bad in ["fields=id&fields=action", "unknown=1",
+        "tenant=x", "created_at=2026-12-29T00:00:00Z", "created_at[$$in]=2026-12-29T00:00:00Z",
+        "limit=2", "offset=2", "order=-created_at", "id[32]=chg_one", "version=1"] {
+        assert wide.parse(bad).is_none()
+    }
+    let thin = items_window()
+    assert thin.parse("fields=item.title,history&version=2") is .Some(_)
+    assert thin.parse("expand=order").is_none()
+    assert thin.parse("id=line-9&item_id=tea&version=2") is .Some(_)
+    assert thin.parse("id[0]=line-9&id[15]=line-8") is .Some(_)
+    for bad in ["limit=5", "offset=1", "order=-id", "created_at[$$eq]=2026-12-29T00:00:00Z",
+        "status=pending", "change_type=edit"] {
+        assert thin.parse(bad).is_none()
+    }
+}
+
+priv fn named_pairs(raw: str) -> Option<(Vec<str>, Vec<str>)> {
+    shaped(raw, named(), stages(), NESTED, "actions")
+}
+
+priv fn lined_pairs(raw: str) -> Option<(Vec<str>, Vec<str>)> {
+    shaped(raw, lines(), bodies(), DEEP, "item")
+}
+
+test "a projection splits the actions of a change from the change itself" {
+    let full = named_pairs("").get()?
+    assert full.0.len() == 27 && full.1.is_empty()
+    let pair = named_pairs("id,actions.action").get()?
+    assert pair.0.len() == 2 && pair.0.contains("actions")
+    assert pair.1.len() == 1 && pair.1.contains("action")
+    let kept = named_pairs("actions,actions.action").get()?
+    assert kept.0.len() == 1 && kept.0.contains("actions") && kept.1.is_empty()
+    let wide = named_pairs("+actions.details").get()?
+    assert wide.0.len() == 27 && wide.1.is_empty()
+    let starred = named_pairs("*actions").get()?
+    assert starred.0.len() == 27 && starred.0.contains("actions") && starred.1.is_empty()
+    let mixed = named_pairs("id,*actions").get()?
+    assert mixed.0.len() == 2 && mixed.0.contains("actions") && mixed.1.is_empty()
+    assert named_pairs("*actions.nope").is_none()
+    assert named_pairs("id,*unknown").is_none()
+    let starred_line = lined_pairs("*item").get()?
+    assert starred_line.0.len() == 6 && starred_line.0.contains("item") && starred_line.1.is_empty()
+    assert named_pairs("actions.nope").is_none()
+    assert named_pairs("created_by,created_by").is_none()
+    let bare = lined_pairs("item.title,item.quantity").get()?
+    assert bare.0.len() == 1 && bare.0.contains("item")
+    assert bare.1.len() == 2 && bare.1.contains("title") && !bare.1.contains("item.title")
+    assert lined_pairs("").get()?.0.len() == 6
+    assert lined_pairs("item.variant_id,order_id").get()?.1.len() == 1
+    assert lined_pairs("item.nope").is_none()
+}
+
+test "only the states the flow answers with narrow a change trail" {
+    for state in trail_states() {
+        let wanted: Vec<(str, str)> = [("status", state.clone())]
+        let expected: Vec<str> = [state.clone()]
+        assert trail(wanted).get()?.states == std.json.encode(expected)
+    }
+    let stale: Vec<(str, str)> = [("status", "cancelled")]
+    assert trail(stale).is_none()
+    let future: Vec<(str, str)> = [("status", "archived")]
+    assert trail(future).is_none()
+    let twice: Vec<(str, str)> = [("status", "requested"), ("status", "confirmed")]
+    assert trail(twice).get()?.states == r#"["requested","confirmed"]"#
+    let kinds: Vec<(str, str)> = [("change_type", "transfer"), ("change_type", "return")]
+    assert trail(kinds).get()?.kinds == r#"["transfer","return"]"#
+}
+
+test "a change filter keeps its order, its bound and refuses a stray value" {
+    let pair: Vec<(str, str)> = [("id", "chg_one"), ("id", "chg_two")]
+    assert trail(pair).get()?.picks == r#"["chg_one","chg_two"]"#
+    let exact: u64 = VALUES_MAX
+    let full: Vec<(str, str)> = []
+    for at in 0..exact { full.push(("id", "chg_${at}")) }
+    assert trail(full).is_some()
+    let past: u64 = VALUES_MAX + 1
+    let wide: Vec<(str, str)> = []
+    for at in 0..past { wide.push(("id", "chg_${at}")) }
+    assert trail(wide).is_none()
+    for junk in [std.text.repeat("x", ID_MAX + 1), "chg one", "chg;x", "chg$$b", "chg=b", ""] {
+        let foul: Vec<(str, str)> = [("id", junk.clone())]
+        assert trail(foul).is_none()
+    }
+    let blank: Vec<(str, str)> = [("fields", "")]
+    assert trail(blank).is_none()
+}
+
+test "an impossible or open instant is refused before it reaches the driver" {
+    for open in ["2026-12-29", "2026-12-29T00:00:00", "2026-12-29T00:00:00.Z",
+        "2026-12-29T00:00:00+0100", "2026-12-29 00:00:00Z", "20261229T000000Z",
+        "2026-13-29T00:00:00Z", "2026-12-32T00:00:00Z", "2026-02-30T00:00:00Z",
+        "2026-02-29T00:00:00Z", "2026-12-00T00:00:00Z", "2026-12-29T24:00:00Z",
+        "2026-12-29T23:60:00Z", "2026-12-29T23:59:61Z", "2026-12-29T00:00:00Z "] {
+        assert !critical.valid_instant(open)
+        let raw: Vec<(str, str)> = [("created_at[$$gte]", open.clone())]
+        assert trail(raw).is_none()
+    }
+    for exact in ["2026-12-29T00:00:00Z", "2026-12-29T00:00:00.5Z", "2026-12-29T00:00:00.000Z",
+        "2026-12-29T00:00:00.000+01:00", "2026-12-29T00:00:00-05:30", "2024-02-29T12:00:00Z",
+        "2026-12-29T23:59:60Z"] {
+        assert critical.valid_instant(exact)
+    }
+    let bound: Vec<(str, str)> = [("created_at[$$eq]", "2026-12-29T00:00:00Z"),
+        ("created_at[$$ne]", "2026-12-01T00:00:00Z"),
+        ("created_at[$$gt]", "2026-11-01T00:00:00Z"),
+        ("created_at[$$gte]", "2026-10-01T00:00:00Z"),
+        ("created_at[$$lt]", "2027-01-01T00:00:00Z"),
+        ("created_at[$$lte]", "2027-02-01T00:00:00Z")]
+    let kept = trail(bound).get()?
+    assert kept.same == "2026-12-29T00:00:00Z" && kept.apart == "2026-12-01T00:00:00Z"
+    assert kept.after == "2026-11-01T00:00:00Z" && kept.since == "2026-10-01T00:00:00Z"
+    assert kept.before == "2027-01-01T00:00:00Z" && kept.until == "2027-02-01T00:00:00Z"
+    let quiet = trail([]).get()?
+    assert quiet.same == "" && quiet.apart == "" && quiet.after == ""
+    assert quiet.since == "" && quiet.before == "" && quiet.until == ""
+    assert quiet.keys == std.json.encode(named()) && quiet.subkeys == "[]"
+    assert quiet.picks == "[]" && quiet.states == "[]" && quiet.kinds == "[]"
+}
+
+test "the line view keeps the window whole and takes only a plain version" {
+    let none: Vec<(str, str)> = []
+    let full = lined(none).get()?
+    assert full.keys == std.json.encode(lines()) && full.subkeys == "[]"
+    assert full.picks == "[]" && full.goods == "[]" && full.editions == "[]"
+    let asked: Vec<(str, str)> = [("version", "3"), ("id", "line-9"), ("item_id", "tea")]
+    let seen = lined(asked).get()?
+    assert seen.editions == r#"["3"]"# && seen.picks == r#"["line-9"]"#
+    assert seen.goods == r#"["tea"]"#
+    for junk in ["", " 3", "3.0", "-3", "+3", std.text.repeat("9", 10), "3x", "0x3"] {
+        let raw: Vec<(str, str)> = [("version", junk.clone())]
+        assert lined(raw).is_none()
+    }
+    let stray: Vec<(str, str)> = [("unknown", "1")]
+    assert lined(stray).is_none()
+}
+
+test "the trail binds every filter and never carries the tenant or the order" {
+    let fields: Vec<(str, str)> = [("fields", "id,actions.action"), ("id", "chg_one"),
+        ("status", "confirmed"), ("change_type", "transfer"),
+        ("created_at[$$gte]", "2026-12-01T00:00:00Z")]
+    let view = trail(fields).get()?
+    let statement = critical.tenant_plan("shop-a", bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select(record().trim()),
+            clauses: [.From(lateral()), .Filter("o.tenant = $1 AND o.id = $2")]
+        }
+    }, [pg.Param.text("ord_one"), pg.Param.text(view.keys), pg.Param.text(view.subkeys),
+        pg.Param.text(view.picks), pg.Param.text(view.states), pg.Param.text(view.kinds),
+        pg.Param.text(view.same), pg.Param.text(view.apart), pg.Param.text(view.after),
+        pg.Param.text(view.since), pg.Param.text(view.before), pg.Param.text(view.until),
+        pg.Param.text("${WINDOW}")]).get()?
+    assert statement.params.len() == 14
+    assert statement.sql.starts_with("SELECT json_build_object('order_id', o.id,")
+    assert statement.sql.contains("WHERE o.tenant = $1 AND o.id = $2")
+    assert statement.sql.contains("LIMIT $14::bigint")
+    assert statement.sql.contains("market.order_change_document(e, $3::jsonb, $4::jsonb)")
+    assert statement.sql.contains("market.transfer_change_document(o.tenant, moved.id, $3::jsonb, $4::jsonb)")
+    assert statement.sql.contains("market.order_change_state(moved.status)")
+    assert !statement.sql.contains("$13::timestamptz") && !statement.sql.contains("$15")
+    assert !statement.sql.contains("shop-a") && !statement.sql.contains("ord_one")
+    assert !statement.sql.contains(";") && !statement.sql.contains("--")
+    assert statement.sql.contains("CROSS JOIN LATERAL") && statement.sql.contains("UNION ALL")
+    assert statement.sql.contains("'[]'::json")
+    assert statement.sql.contains("NULLIF($8,'') IS NULL")
+    assert statement.sql.contains("created_at <= NULLIF($13,'')::timestamptz")
+    assert !statement.sql.contains("$8 = ''")
+}
+
+// A union operand carries its own bound only when parenthesized, so each source is wrapped and cut to
+// the window by the order the aggregation reads by. The bound stays the one window bind.
+test "the trail cuts each change source to the window before it aggregates" {
+    let from = lateral()
+    let edits = "ORDER BY e.created_at DESC, e.id DESC LIMIT $14::bigint)"
+    let moves = "ORDER BY moved.created_at DESC, moved.id DESC LIMIT $14::bigint)"
+    assert from.contains(edits) && from.contains(moves)
+    assert from.contains("(SELECT market.order_change_document(e, $3")
+    assert from.contains("(SELECT market.transfer_change_document(o.tenant, moved.id, $3")
+    assert from.contains("jsonb_agg(chosen.doc ORDER BY chosen.stamp DESC, chosen.key DESC)")
+    assert from.split("UNION ALL").len() == 2 && from.contains(") chosen")
+    assert from.split("LIMIT $14::bigint").len() == 4
+    let edits_at = from.find(edits) ?? std.u64.MAX
+    let union = from.find("UNION ALL") ?? std.u64.MAX
+    let moves_at = from.find(moves) ?? std.u64.MAX
+    let chosen = from.find(") chosen") ?? std.u64.MAX
+    assert edits_at < union && union < moves_at && moves_at < chosen
+    assert !from.contains("$15") && !from.contains("100")
+}

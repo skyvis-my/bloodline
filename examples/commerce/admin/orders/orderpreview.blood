@@ -1,0 +1,100 @@
+namespace admin.orderpreview
+
+// What the order would look like if the change in flight were applied. market.order_preview prices it
+// out of the stored rows in one read, so the answer is never a half applied order and the tenant guard
+// is carried by the same bound that reads it.
+//
+// The route validates `fields` and `version` and then hands neither to the read, so a preview always
+// answers the whole document. Both names are admitted here, bounded, and dropped.
+
+priv const ID_MAX: u64 = 64
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const FIELD_MAX: u64 = 8
+
+priv fn window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["fields", "version"],
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX
+    }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let id = req.param(0) ?? fail .Missing
+    if !critical.identity_shape_ok(id, ID_MAX) { fail .Missing }
+    let pairs = window().read(req) ?? fail .Invalid
+    let _ = stated(pairs) ?? fail .Invalid
+    let statement = priced(actor.tenant, id) ?? fail .Unavailable
+    let answer = admin.db.query(mut db, statement)?
+    let outcome = bf_pg_tx.cell(answer,0,1) ?? fail .Unavailable
+    if outcome == "ok" { return bf_pg_tx.cell(answer,0,0) ?? fail .Unavailable }
+    if outcome == "missing" { fail .Missing }
+    if outcome == "conflict" { fail .Conflict }
+    fail .Invalid
+}
+
+// `fields` is free text upstream, so only its presence is checked, and `version` has to read as the
+// number the route would have parsed. Neither reaches the statement.
+priv fn stated(pairs: Vec<(str, str)>) -> Option<bool> {
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "version" && bloodline.bounded_count(pair.1, 9, 0, std.u64.MAX).is_none() { return .None }
+    }
+    .Some(true)
+}
+
+priv fn priced(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages: [bf_pg_tx.Stage {
+            name: "asked",
+            body: bf_pg_tx.Body {
+                operation: .Select("market.order_preview($1, $2) AS doc")
+            }
+        }],
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('order', doc -> 'order'), doc ->> 'outcome'
+            """.trim()),
+            clauses: [.From("asked")]
+        }
+    }, [pg.Param.text(id)])
+}
+
+test "the preview window admits only the names the route reads" {
+    let wide = window()
+    assert wide.parse("fields=id,total") is .Some(_)
+    assert wide.parse("version=3") is .Some(_)
+    assert wide.parse("") is .Some(_)
+    for bad in ["fields=id&fields=action", "limit=2", "offset=1", "order=-id", "expand=items",
+        "unknown=1", "tenant=x", "id=x", "fields[]=id"] {
+        assert wide.parse(bad).is_none()
+    }
+    let none: Vec<(str, str)> = []
+    assert stated(none).get()?
+    let kept: Vec<(str, str)> = [("fields", "id,items"), ("version", "0")]
+    assert stated(kept).get()?
+    for blank in [("fields", ""), ("version", "")] {
+        let raw: Vec<(str, str)> = [blank.clone()]
+        assert stated(raw).is_none()
+    }
+    for junk in ["x", "-3", "3.0", " 3", "+3", "0x3", std.text.repeat("9", 10)] {
+        let raw: Vec<(str, str)> = [("version", junk.clone())]
+        assert stated(raw).is_none()
+    }
+}
+
+test "the preview reads one bound and carries the tenant inside it" {
+    let statement = priced("shop-a", "ord_one").get()?
+    assert statement.params.len() == 2
+    assert statement.sql.starts_with("WITH")
+    assert statement.sql.contains("asked AS (SELECT market.order_preview($1, $2) AS doc)")
+    assert statement.sql.contains("json_build_object('order', doc -> 'order')")
+    assert statement.sql.contains("doc ->> 'outcome'") && statement.sql.contains("FROM asked")
+    assert !statement.sql.contains("$3") && !statement.sql.contains("shop-a")
+    assert !statement.sql.contains("ord_one") && !statement.sql.contains(";")
+    assert !statement.sql.contains("--") && !statement.sql.contains("RETURNING")
+}

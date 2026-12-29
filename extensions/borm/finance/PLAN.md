@@ -42,9 +42,9 @@ The checkout supports these commands. Use --dry-run before new to preview a Post
 
 ```sh
 bloodline-cli new hello
-bloodline-cli new inventory --with borm --db postgres
-bloodline-cli new sky --with borm --with-cache --db postgres
-bloodline-cli new bank --with critical --db postgres
+bloodline-cli new inventory --starter borm --db postgres
+bloodline-cli new sky --starter borm --with-cache --db postgres
+sh examples/critical/setup.sh bank
 ```
 
 - Fresh project generation includes local source snapshots, provider wiring, SQL, configuration and a guarded sample. Existing destinations are refused. Next add in-place module installation with conflict detection, a full manifest preview and repeatable no-op behavior.

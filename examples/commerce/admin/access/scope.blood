@@ -1,0 +1,125 @@
+namespace admin.scope
+
+pub fn selector(req: http.Request) -> str fails { admin.db.Error } {
+    if req.header("x-publishable-api-key").is_none() { return "" }
+    let key = admin.headers.single(req,"x-publishable-api-key") ?? fail .Invalid
+    if key.is_empty() { fail .Invalid }
+    key
+}
+
+pub fn channel_field(name: str) -> bool {
+    critical.array_parameter(name,"sales_channel_id",64)
+}
+
+pub fn cart_route(route: u32) -> bool {
+    match route {
+        admin.routes.CART | admin.routes.LINE | admin.routes.QUOTE | admin.routes.COMPLETE |
+        admin.routes.STATUS | admin.routes.LINEITEM_UPDATE | admin.routes.LINEITEM_REMOVE |
+        admin.routes.CONTACT_UPDATE | admin.routes.DELIVERY_SELECT | admin.routes.DELIVERY_TAXES |
+        admin.routes.DELIVERY_ADD | admin.routes.DELIVERY_CLEAR | admin.routes.LINK_CUSTOMER => true,
+        _ => false,
+    }
+}
+
+pub fn enter(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let route = req.route_id
+    let cart = cart_route(route)
+    let catalog = route==admin.routes.DISCOVERY_FIND || route==admin.routes.PRODUCTS || route==admin.routes.PRODUCT ||
+        route==admin.routes.DISCOVERY_VARIANTS || route==admin.routes.DISCOVERY_VARIANT
+    if !cart && !catalog && route!=admin.routes.CREATE { return }
+    let key = selector(req)?
+    let selected: Vec<str> = []
+    // Each endpoint validates its own filters. Only project the shared channel selector here.
+    if catalog && req.query().len>0 {
+        let pairs = http.parse_query_pairs(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+        for pair in pairs {
+            if channel_field(pair.0) {
+                if selected.len()>=64 || pair.1.is_empty() { fail .Invalid }
+                selected.push(pair.1.clone())
+            }
+        }
+    }
+    if !key.is_empty() || !selected.is_empty() {
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"allowed",
+                    body:bf_pg_tx.Body {
+                        operation:.Select("channel_id"),
+                        clauses:[
+                            .From("market.store_channels"),
+                            .Filter("tenant=$1 AND $2=''"),
+                            .Union("ALL"),
+                            .Source("channel_id"),
+                            .From("market.api_key_channels"),
+                            .Filter("tenant=$1 AND key_id=$2")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("""
+                    CASE WHEN $2<>'' AND NOT EXISTS (SELECT FROM market.api_keys
+                       WHERE tenant=$1 AND id=$2 AND (revoked_at IS NULL OR revoked_at>CURRENT_TIMESTAMP))
+                    THEN 'denied'
+                    WHEN EXISTS (SELECT jsonb_array_elements_text($3::jsonb) EXCEPT SELECT channel_id FROM allowed)
+                    THEN 'scope'
+                    ELSE set_config('market.selector',$2,true)||set_config('market.channels',$3::jsonb::text,true) END
+                """)
+            }
+        }, [pg.Param.text(key),pg.Param.text(std.json.encode(selected))]) ?? fail admin.db.Error.Unavailable
+        let answer = admin.db.query(mut db, statement)?
+        let status = admin.db.row(answer)?
+        if status=="denied" { fail .Denied }
+        if status=="scope" { fail .ChannelScope }
+    }
+    if !key.is_empty() && (route==admin.routes.CREATE || route==admin.routes.CONTACT_UPDATE) {
+        let channel = ""
+        if req.body_bytes().len>0 {
+            let data = std.json.Value.parse_bytes(req.body_bytes()) ?? fail .Invalid
+            if data.get_view("sales_channel_id") is .Some(field) {
+                channel = field.as_str() ?? fail .Invalid
+                if channel.is_empty() { fail .Invalid }
+            }
+        }
+        if !channel.is_empty() || route==admin.routes.CREATE {
+            let match_channel = bf_select.Fragment.from_sql(
+                "channel_id=coalesce(nullif(?,''),market.default_cart_channel(?))",
+                [.Text(channel.clone()),.Text(actor.tenant.clone())]) ?? fail .Invalid
+            let selection = admin.db.project("effective_channels",actor.tenant,
+                bf_select.column<str>("channel_id"),[move match_channel])?
+            let valid = admin.db.query(mut db, selection)?
+            if valid.rows.is_empty() { fail .CartScope }
+        }
+    }
+    if cart {
+        let id = req.param(0) ?? fail .Missing
+        let selected_key = bf_select.Fragment.from_sql("coalesce(c.store_key,'')=?",
+            [.Text(key.clone())]) ?? fail .Invalid
+        let channel = critical.tenant_join("c", "e",
+            bf_select.equal(bf_select.qualified<str>("c", "sales_channel_id"),
+                bf_select.qualified<str>("e", "channel_id"))) ?? fail .Unavailable
+        let one = bf_select.expr<str>(bf_select.Fragment.sql("1"))
+        let channels = bf_select.Select.new(bf_select.row1(one))
+            .from_aliased("market.effective_channels", "e").r#where(channel)
+        let permitted = bf_select.any_of([bf_select.is_null(bf_select.qualified<str>("c", "store_key")),
+            bf_select.Fragment.exists(channels.into_query())])
+        let filters = critical.tenant_filter(actor.tenant,[
+            bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(actor.subject.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())),
+            move selected_key, move permitted]) ?? fail .Invalid
+        let query = bf_select.Select.new(bf_select.row1(one))
+            .from_aliased("market.carts", "c").r#where(filters)
+        let stmt = bf_pg_tx.read(query) ?? fail .Unavailable
+        let allowed = admin.db.query(mut db, stmt)?
+        if allowed.rows.is_empty() { fail .Missing }
+    }
+}
+
+test "channel fields accept indexed and repeated array syntax only" {
+    assert channel_field("sales_channel_id[0]")
+    assert channel_field("sales_channel_id[]")
+    assert !channel_field("sales_channel_id[64]")
+    assert !channel_field("sales_channel_id[private]")
+}

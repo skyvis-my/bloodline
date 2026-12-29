@@ -1,0 +1,252 @@
+namespace admin
+
+priv fn price(mut db: pg.Conn, store: Store, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let details = admin.checkout.parse(body) ?? fail admin.db.Error.Invalid
+    admin.carts.lock_open(mut db,actor,id)?
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                sum(line_total)::text,sum(saving)::text,
+                coalesce(sum(line_total-saving) FILTER (WHERE NOT inclusive),0)::text,
+                jsonb_object_agg(id,jsonb_build_array(quantity,price,saving,inclusive))::text
+            """),
+            clauses:[
+                .From("""
+                    (
+                        SELECT l.id,l.quantity,l.price,l.inclusive,l.price*l.quantity AS line_total,l.saving FROM market.cart_priced_lines l
+                        JOIN market.products p ON p.tenant=l.tenant AND p.id=l.product_id
+                        WHERE l.tenant=$1 AND l.cart_id=$2 AND market.cart_eligible(l.tenant,l.cart_id,l.product_id) ORDER BY p.id FOR SHARE OF p
+                    ) priced
+                """),
+                .Having("count(*)>0 AND count(price)=count(*) AND count(*)=(SELECT count(*) FROM market.lines WHERE tenant=$1 AND cart_id=$2)")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let rows = admin.db.query(mut db, statement)?
+    if rows.rows.is_empty() { fail admin.db.Error.Invalid }
+    let amount = admin.db.number(rows)?
+    let automatic = bf_pg_tx.whole(bf_pg_tx.cell(rows,0,1) ?? fail admin.db.Error.Invalid) ?? fail admin.db.Error.Invalid
+    if automatic > amount { fail admin.db.Error.Invalid }
+    let coupon = savings(mut db, store, actor.tenant, details.coupon, amount-automatic)?
+    let net = shipping_base(amount-automatic, coupon) ?? fail admin.db.Error.Invalid
+    let fee = admin.shipping.quote(store.delivery, details.country, net) ?? fail admin.db.Error.Invalid
+    let taxable = bf_pg_tx.whole(bf_pg_tx.cell(rows,0,2) ?? fail .Invalid) ?? fail .Invalid
+    let snapshot = bf_pg_tx.cell(rows,0,3) ?? fail .Invalid
+    let quote = admin.pricing.mixed(amount,automatic,coupon,taxable,fee,store.tax_bps) ?? fail .Invalid
+    let raw = std.text.from_utf8_slice(body) ?? fail admin.db.Error.Invalid
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.carts"),
+            clauses:[
+                .Set("""
+                    version=version+1, details=$4::jsonb,price_snapshot=$8::jsonb,
+                    quote=$5::jsonb || jsonb_build_object('currency',$6::text,'delivery',$7::text)
+                """),
+                .Filter("tenant=$1 AND subject=$2 AND id=$3")
+            ]
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text(id),
+                  pg.Param.text(raw), pg.Param.text(std.json.encode(quote)), pg.Param.text(store.currency),
+                  pg.Param.text(store.delivery.id),pg.Param.text(snapshot)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    admin.carts.get(mut db, actor, id)?
+}
+
+priv fn evidence(mut db: pg.Conn, actor: admin.identity.Actor, id: str, kind: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.audit.record(mut db, actor, id, kind)?
+    admin.events.emit(mut db, actor.tenant, id, kind)?
+}
+
+priv fn complete(mut db: pg.Conn, store: Store, actor: admin.identity.Actor, id: str, version: u64, draft: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                quote->>'total',quote->>'subtotal',quote->>'discount',
+                coalesce((SELECT sum((v->>2)::bigint) FROM jsonb_each(price_snapshot) e(k,v)),0),
+                coalesce(details->>'coupon',''),
+                EXISTS (SELECT FROM market.payment_collections p JOIN market.current_sessions s
+                    ON s.tenant=p.tenant AND s.collection_id=p.id
+                    WHERE p.tenant=$1 AND p.cart_id=$3 AND p.version=$4 AND p.currency=$5
+                      AND p.amount=(market.carts.quote->>'total')::bigint AND s.status='authorized'
+                      AND s.provider='pp_system_default')
+            """),
+            clauses:[
+                .From("market.carts"),
+                .Filter("""
+                    tenant=$1 AND subject=$2 AND id=$3
+                    AND NOT EXISTS (
+                        SELECT FROM market.payment_collections pc JOIN market.current_sessions ps
+                          ON ps.tenant=pc.tenant AND ps.collection_id=pc.id
+                        JOIN market.session_reversals r ON r.tenant=ps.tenant AND r.session_id=ps.id
+                        WHERE pc.tenant=$1 AND pc.cart_id=$3 AND pc.version=$4)
+                    AND version=$4 AND NOT completed AND quote->>'currency'=$5
+                    AND (price_snapshot=market.current_prices($1,$3) OR (coalesce($6::text,'')<>'' AND price_snapshot IS NULL))
+                    AND (shipping_address IS NULL OR EXISTS (
+                        SELECT 1 FROM market.payment_collections pc
+                        JOIN market.current_sessions ps ON ps.tenant=pc.tenant AND ps.collection_id=pc.id
+                        WHERE pc.tenant=$1 AND pc.cart_id=$3 AND pc.version=$4 AND ps.provider IN ('offline','pp_system_default','pp_pending-auth_pending-auth')
+                          AND ps.status IN ('pending','pending_authorization','authorized')
+                    ))
+                """),
+                .Lock("UPDATE")
+            ]
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text(id),
+                  pg.Param.text("$version"), pg.Param.text(store.currency), pg.Param.text(draft)]) ?? fail admin.db.Error.Unavailable
+    let cart = admin.db.query(mut db, statement)?
+    if cart.rows.is_empty() { fail admin.db.Error.Stale }
+    let amount = admin.db.number(cart)?
+    if draft.is_empty() {
+        let subtotal = bf_pg_tx.whole(bf_pg_tx.cell(cart,0,1) ?? fail admin.db.Error.Stale) ?? fail admin.db.Error.Stale
+        let discount = bf_pg_tx.whole(bf_pg_tx.cell(cart,0,2) ?? fail admin.db.Error.Stale) ?? fail admin.db.Error.Stale
+        let gifts = bf_pg_tx.whole(bf_pg_tx.cell(cart,0,3) ?? fail admin.db.Error.Stale) ?? fail admin.db.Error.Stale
+        let code = bf_pg_tx.cell(cart,0,4) ?? fail admin.db.Error.Stale
+        if gifts > discount || discount > subtotal { fail admin.db.Error.Stale }
+        if savings(mut db, store, actor.tenant, code, subtotal-gifts)? != discount-gifts { fail admin.db.Error.Stale }
+    }
+    admin.reserve.stock(mut db, actor.tenant, id, false)?
+    let decide = store.payment
+    let paid = flag(bf_pg_tx.cell(cart,0,5) ?? fail admin.db.Error.Stale) ?? fail admin.db.Error.Stale
+    let payment = if paid { admin.payment.Decision.Authorized } else { decide(admin.payment.Request { tenant: actor.tenant.clone(), subject: actor.subject.clone(),
+        cart_id: id.clone(), currency: store.currency.clone(), amount, version }) }
+    if payment is .Declined { fail admin.db.Error.Conflict }
+    let inserted = if !draft.is_empty() {
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Insert("market.orders(tenant,id,subject,quote,details,payment,currency,items)"),
+                clauses:[
+                    .Source("c.tenant,c.id,c.subject,c.quote,c.details,$4,$5,d.items"),
+                    .From("market.carts c JOIN market.drafts d ON d.tenant=c.tenant AND d.subject=c.subject"),
+                    .Filter("c.tenant=$1 AND c.subject=$2 AND c.id=$3 AND d.id=$6 AND d.status='completed' AND d.order_id IS NULL")
+                ]
+            }
+        }, [pg.Param.text(actor.subject),pg.Param.text(id),
+                        pg.Param.text(admin.payment.label(payment)),pg.Param.text(store.currency),pg.Param.text(draft)]) ?? fail admin.db.Error.Unavailable
+        admin.db.exec(mut db, statement)?
+    } else {
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Insert("market.orders(tenant,id,subject,quote,details,payment,currency,items)"),
+                clauses:[
+                    .Source("""
+                        c.tenant,c.id,c.subject,c.quote,c.details,$4,$5,
+                        (SELECT jsonb_agg(jsonb_build_object('product_id',p.id,'title',p.title,
+                           'quantity',l.quantity,'unit_price',coalesce((c.price_snapshot->l.id->>1)::bigint,l.price)) ||
+                           CASE WHEN l.variant_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('id',l.id,'variant_id',l.variant_id,'subtitle',v.title) END ||
+                           CASE WHEN l.metadata='{}' THEN '{}'::jsonb ELSE jsonb_build_object('metadata',l.metadata) END ||
+                           CASE WHEN coalesce((c.price_snapshot->l.id->>2)::bigint,l.saving)=0 THEN '{}'::jsonb
+                                ELSE jsonb_build_object('discount',coalesce((c.price_snapshot->l.id->>2)::bigint,l.saving)) END ORDER BY p.id,l.variant_id,l.id)
+                         FROM market.cart_priced_lines l JOIN market.products p ON p.tenant=l.tenant AND p.id=l.product_id
+                         LEFT JOIN market.variants v ON v.tenant=l.tenant AND v.id=l.variant_id
+                         WHERE l.tenant=c.tenant AND l.cart_id=c.id)
+                    """),
+                    .From("market.carts c"),
+                    .Filter("c.tenant=$1 AND c.subject=$2 AND c.id=$3")
+                ]
+            }
+        }, [pg.Param.text(actor.subject), pg.Param.text(id),
+                      pg.Param.text(admin.payment.label(payment)), pg.Param.text(store.currency)]) ?? fail admin.db.Error.Unavailable
+        admin.db.exec(mut db, statement)?
+    }
+    if inserted != 1 { fail admin.db.Error.Unavailable }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.payment_sessions s"),
+            clauses:[
+                .Set("status='pending_authorization'"),
+                .From("market.payment_collections p"),
+                .Filter("""
+                    p.tenant=$1 AND p.cart_id=$2 AND p.version=$3 AND s.tenant=p.tenant
+                    AND s.collection_id=p.id AND s.retired_at IS NULL AND s.provider='pp_pending-auth_pending-auth' AND s.status='pending'
+                """)
+            ]
+        }
+    }, [pg.Param.text(id),pg.Param.text("$version")]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    let finalize = bf_pg_tx.Edit {
+        schema: "market", name: "carts", tenant: actor.tenant.clone(), id: id.clone(),
+        columns: [bf_mutations.Column { name: "subject", kind: .Text },
+                  bf_mutations.Column { name: "completed", kind: .Bool }],
+        changes: [bf_mutations.Change.to("completed",.Bool(true))],
+        scope: [bf_pg_tx.Guard.holds("subject",.Text(actor.subject.clone()))],
+        guards: [bf_pg_tx.Guard.holds("completed",.Bool(false))]
+    }
+    let updated = bf_pg_tx.apply_edit(mut db,finalize,version.to_i64())?
+    if updated == .Stale || updated == .Conflict || updated == .Missing { fail admin.db.Error.Stale }
+    if updated != .Applied { fail admin.db.Error.Unavailable }
+    evidence(mut db, actor, id, "order.placed")?
+    admin.receipts.reply(.Applied)
+}
+
+priv fn fulfill(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let next = admin.fulfillment.parse(body) ?? fail admin.db.Error.Invalid
+    transition(mut db, actor, id, next)?
+}
+
+priv fn savings(mut db: pg.Conn, store: Store, tenant: str, code: str, amount: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let discount = store.discount
+    if !code.is_empty() {
+        if !critical.identity_shape_ok(tenant,96) { fail admin.db.Error.Unavailable }
+        let price_rule = bf_select.Select.new(bf_select.row5(
+            bf_select.column<i64>("rate_bps"),bf_select.column<i64>("minimum"),bf_select.column<i64>("cap"),
+            bf_select.column<bool>("active"),
+            bf_select.expr<i64>(bf_select.Fragment.sql("1")).aliased("priority")))
+            .from_table("market.price_rules")
+            .r#where(critical.tenant_filter(tenant.clone(),[
+                bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(code.clone())),
+                bf_select.is_null(bf_select.column<str>("buy_product"))]) ?? fail admin.db.Error.Unavailable)
+        let campaign = bf_select.Select.new(bf_select.row5(
+            bf_select.column<i64>("rate_bps"),bf_select.column<i64>("minimum"),bf_select.column<i64>("cap"),
+            bf_select.expr<bool>(bf_select.compare(bf_select.column<str>("status"),.Eq,.Text("active"))),
+            bf_select.expr<i64>(bf_select.Fragment.sql("2"))))
+            .from_table("market.campaigns")
+            .r#where(critical.tenant_filter(tenant.clone(),[
+                bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(code.clone()))]) ?? fail admin.db.Error.Unavailable)
+        let chosen = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql(
+            "json_build_object('rate',rate_bps,'minimum',minimum,'cap',cap,'active',active)"))))
+            .from_query(price_rule.union_all(campaign).into_query(), "r")
+            .order(bf_select.Order.asc(bf_select.column<i64>("priority")))
+            .limit(1)
+        let statement = bf_pg_tx.read(chosen) ?? fail admin.db.Error.Unavailable
+        let rows = admin.db.query(mut db, statement)?
+        if !rows.rows.is_empty() {
+            let raw = admin.db.row(rows)?
+            let rule = std.json.Value.parse_bytes(raw) ?? fail admin.db.Error.Unavailable
+            if (rule.get("active") ?? fail admin.db.Error.Unavailable).as_bool() != .Some(true) { fail admin.db.Error.Invalid }
+            let rate = (rule.get("rate") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+            let minimum = (rule.get("minimum") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+            let cap = (rule.get("cap") ?? fail admin.db.Error.Unavailable).as_u64() ?? fail admin.db.Error.Unavailable
+            return admin.promotion.discount(amount,rate,minimum,cap) ?? fail admin.db.Error.Invalid
+        }
+    }
+    discount(code,amount) ?? fail admin.db.Error.Invalid
+}
+
+priv fn shipping_base(remaining: u64, coupon: u64) -> Option<u64> {
+    if coupon > remaining { return .None }
+    .Some(remaining - coupon)
+}
+
+priv fn flag(raw: str) -> Option<bool> {
+    if raw == "t" { return .Some(true) }
+    if raw == "f" { return .Some(false) }
+    .None
+}
+
+test "shipping refuses a hook discount that would overflow combined savings" {
+    assert shipping_base(99, std.u64.MAX) == .None
+    assert shipping_base(99, 99) == .Some(0)
+}
+
+test "only the encoded authorization answers move a checkout to an authorized payment" {
+    assert flag("t") == .Some(true)
+    assert flag("f") == .Some(false)
+    for unknown in ["", " ", "1", "0", "y", "true", "false", "TRUE", "T", "F", "tt", "ff"] {
+        assert flag(unknown).is_none()
+    }
+}

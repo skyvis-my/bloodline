@@ -1,0 +1,446 @@
+@derive(std.Json)
+priv struct Row {
+    workload: str,
+    concurrency: u64,
+    round: u64,
+    engine: str,
+    order: u64,
+    rps: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    cpu_ms_per_success: f64,
+    peak_rss_kib: u64,
+    requests: u64,
+    errors: u64,
+    denials: u64 = 0,
+    throttled: u64 = 0,
+    correct: bool,
+    secure: bool,
+    mismatches: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Meta {
+    environment: Vec<str> = [],
+    commits: Vec<str> = [],
+    commands: Vec<str> = [],
+    configs: Vec<str> = [],
+}
+
+priv struct Failure {
+    message: str,
+}
+
+@derive(Copy)
+priv struct Side {
+    rps: f64,
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    cpu: f64,
+    rss_mib: f64,
+}
+
+priv struct Cell {
+    workload: str,
+    concurrency: u64,
+    round: u64,
+    ours_first: bool,
+    ours: Side,
+    theirs: Side,
+    requests: u64,
+    denials: u64,
+    throttled: u64,
+}
+
+priv struct Options {
+    root: str,
+    sample: bool,
+    print: bool,
+}
+
+priv struct Lines {
+    medians: Vec<str>,
+    effects: Vec<str>,
+    notes: Vec<str>,
+}
+
+priv struct Input {
+    runs: str,
+    meta: str,
+}
+
+priv const CANDIDATE: str = "bloodline"
+priv const PEER: str = "better-auth"
+priv const PLANNED: u64 = 5
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn output(line: str = "") needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+}
+
+priv fn fixed(value: f64, digits: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, digits)
+}
+
+priv fn thousands(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn integer(value: f64) -> str {
+    thousands(fixed(value, 0))
+}
+
+priv fn signed(value: f64) -> str {
+    let magnitude = if value < 0.0 { 0.0 - value } else { value }
+    let sign = if value < 0.0 { "-" } else { "+" }
+    "$sign${fixed(magnitude, 2)}%"
+}
+
+priv fn median(mut items: Vec<f64>) -> f64 {
+    items.sort()
+    let center = items.len() / 2
+    if items.len() % 2 == 1 { return items[center] }
+    (items[center - 1] + items[center]) / 2.0
+}
+
+priv fn band(items: Vec<f64>) -> str {
+    let sorted = items.clone()
+    sorted.sort()
+    if sorted.len() < 2 { return "single pair" }
+    "${integer(sorted[0])}–${integer(sorted[sorted.len() - 1])}"
+}
+
+priv fn middle(items: Vec<f64>) -> str {
+    let sorted = items.clone()
+    let n = sorted.len()
+    if n < 2 { return "—" }
+    let half = (n + 1) / 2
+    let lower = sorted.slice(0, half)
+    let upper = sorted.slice(n - half, n)
+    "${signed(median(mut lower))} to ${signed(median(mut upper))}"
+}
+
+priv fn key(row: Row) -> str {
+    let stage = if row.engine == CANDIDATE { "Bloodline" } else { "Better Auth" }
+    "${row.workload} · $stage · c=${row.concurrency} · round ${row.round}"
+}
+
+priv fn check(row: Row) fails { Failure } {
+    let label = key(row)
+    require(row.engine == CANDIDATE || row.engine == PEER, "Unknown engine ${row.engine} in $label")?
+    require(!row.workload.is_empty(), "Empty workload name in $label")?
+    require(row.concurrency > 0, "Concurrency must be positive in $label")?
+    require(row.round > 0, "Rounds start at one in $label")?
+    require(row.requests > 0, "No measured responses in $label")?
+    require(row.errors == 0, "$label recorded ${row.errors} failed responses")?
+    require(row.correct, "$label failed its pre-timing correctness checks")?
+    require(row.secure, "$label differs in security semantics from its peer")?
+    let measures: Vec<f64> = [row.rps, row.p50_ms, row.p95_ms, row.p99_ms, row.cpu_ms_per_success,
+        row.peak_rss_kib.to_f64()]
+    for value in measures {
+        require(value > 0.0 && std.f64.is_finite(value), "Non-positive measurement in $label")?
+    }
+}
+
+priv fn side(row: Row) -> Side {
+    Side {
+        rps: row.rps, p50: row.p50_ms, p95: row.p95_ms, p99: row.p99_ms,
+        cpu: row.cpu_ms_per_success, rss_mib: row.peak_rss_kib.to_f64() / 1024.0,
+    }
+}
+
+priv fn before(a: Row, b: Row) -> Ordering {
+    if a.workload != b.workload { return std.text.cmp(a.workload, b.workload) }
+    if a.concurrency != b.concurrency { return if a.concurrency < b.concurrency { .Less } else { .Greater } }
+    if a.round != b.round { return if a.round < b.round { .Less } else { .Greater } }
+    std.text.cmp(a.engine, b.engine)
+}
+
+priv fn prepare(mut rows: Vec<Row>) -> Vec<Cell> fails { Failure } {
+    for row in rows { check(row)? }
+    rows.sort_by(before)
+    let pairs: Vec<Cell> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        require(i + 1 < rows.len(), "No pair for the last ${rows[i].workload} round ${rows[i].round} row")?
+        let a = rows[i]
+        let b = rows[i + 1]
+        let same = a.workload == b.workload && a.concurrency == b.concurrency && a.round == b.round
+        require(same, "Unpaired row for ${key(a)}")?
+        require(a.engine != b.engine, "Two ${a.engine} rows for ${a.workload} round ${a.round}")?
+        let orders = (a.order == 1 && b.order == 2) || (a.order == 2 && b.order == 1)
+        require(orders, "The ${a.workload} round ${a.round} pair must start one engine first")?
+        let ours = if a.engine == CANDIDATE { side(a) } else { side(b) }
+        let theirs = if a.engine == CANDIDATE { side(b) } else { side(a) }
+        let ours_first = (if a.order == 1 { a.engine } else { b.engine }) == CANDIDATE
+        pairs.push(Cell {
+            workload: a.workload.clone(), concurrency: a.concurrency, round: a.round, ours_first, ours, theirs,
+            requests: a.requests + b.requests, denials: a.denials + b.denials,
+            throttled: a.throttled + b.throttled,
+        })
+        i += 2
+    }
+    require(!pairs.is_empty(), "No complete pairs in runs.jsonl")?
+    pairs
+}
+
+priv fn mismatch_notes(rows: Vec<Row>) -> Vec<str> {
+    let notes: Vec<str> = []
+    for row in rows {
+        for note in row.mismatches { notes.push("${key(row)}: $note".clone()) }
+    }
+    notes
+}
+
+priv fn pull(items: Vec<Side>, field: u64) -> Vec<f64> {
+    let result: Vec<f64> = []
+    for item in items {
+        let value = match field {
+            0 => item.rps,
+            1 => item.p50,
+            2 => item.p95,
+            3 => item.p99,
+            4 => item.cpu,
+            _ => item.rss_mib,
+        }
+        result.push(value)
+    }
+    result
+}
+
+priv fn side_line(workload: str, concurrency: u64, engine: str, items: Vec<Side>) -> str {
+    let label = if engine == CANDIDATE { "Bloodline" } else { "Better Auth" }
+    let rate = pull(items, 0)
+    let speed = integer(median(mut rate))
+    let spread = band(rate)
+    let throughput = "$speed ($spread)"
+    let p50 = pull(items, 1)
+    let low = fixed(median(mut p50), 2)
+    let p95 = pull(items, 2)
+    let mid = fixed(median(mut p95), 2)
+    let p99 = pull(items, 3)
+    let tail = fixed(median(mut p99), 2)
+    let cpu = pull(items, 4)
+    let cost = fixed(median(mut cpu), 3)
+    let rss = pull(items, 5)
+    let memory = fixed(median(mut rss), 1)
+    "| $workload | $concurrency | $label | $throughput | $low | $mid | $tail | $cost | $memory |"
+}
+
+priv fn group_lines(pairs: Vec<Cell>, from: u64, to: u64) -> Lines fails { Failure } {
+    let head = pairs[from]
+    let workload = head.workload.clone()
+    let concurrency = head.concurrency
+    let count = to - from
+    for i in from..to {
+        require(pairs[i].round == i - from + 1, "Rounds for $workload c=$concurrency are not contiguous from one")?
+        if i > from {
+            require(pairs[i].ours_first != pairs[i - 1].ours_first,
+                "$workload c=$concurrency did not alternate which engine started round ${pairs[i].round}")?
+        }
+    }
+    let ours: Vec<Side> = []
+    let theirs: Vec<Side> = []
+    let change_rate: Vec<f64> = []
+    let change_p95: Vec<f64> = []
+    let change_p99: Vec<f64> = []
+    let change_cpu: Vec<f64> = []
+    let change_rss: Vec<f64> = []
+    let wins: u64 = 0
+    for i in from..to {
+        let a = pairs[i].ours
+        let b = pairs[i].theirs
+        ours.push(a)
+        theirs.push(b)
+        change_rate.push(100.0 * (a.rps / b.rps - 1.0))
+        change_p95.push(100.0 * (a.p95 / b.p95 - 1.0))
+        change_p99.push(100.0 * (a.p99 / b.p99 - 1.0))
+        change_cpu.push(100.0 * (a.cpu / b.cpu - 1.0))
+        change_rss.push(100.0 * (a.rss_mib / b.rss_mib - 1.0))
+        if a.rps > b.rps { wins += 1 }
+    }
+    let p95_change = median(mut change_p95)
+    let rate_change = median(mut change_rate)
+    let spread = middle(change_rate)
+    let p99_change = median(mut change_p99)
+    let cpu_change = median(mut change_cpu)
+    let rss_change = median(mut change_rss)
+    let notes: Vec<str> = []
+    if p95_change > 10.0 { notes.push("$workload c=$concurrency sits ${signed(p95_change)} on p95, past the 10% investigation threshold.".clone()) }
+    let effect = "| $workload | $concurrency | $count | ${signed(rate_change)} | $spread | $wins of $count | ${signed(p95_change)} | ${signed(p99_change)} | ${signed(cpu_change)} | ${signed(rss_change)} |"
+    Lines {
+        medians: [side_line(workload.clone(), concurrency, CANDIDATE, ours),
+            side_line(workload, concurrency, PEER, theirs)],
+        effects: [effect], notes,
+    }
+}
+
+priv fn list(title: str, items: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if items.is_empty() { return }
+    output("$title ${std.text.join(items, " · ")}")?
+}
+
+priv fn table(title: str, header: str, rows: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    output("\n$title\n")?
+    output(header)?
+    for row in rows { output(row)? }
+}
+
+priv fn grid(pairs: Vec<Cell>) -> u64 {
+    let levels: Vec<u64> = []
+    let names: Vec<str> = []
+    for cell in pairs {
+        if !names.contains(cell.workload.clone()) { names.push(cell.workload.clone()) }
+        if !levels.contains(cell.concurrency) { levels.push(cell.concurrency) }
+    }
+    names.len() * levels.len()
+}
+
+priv fn summarize(input: Input) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let parsed: Vec<Row> = []
+    for line in input.runs.trim().lines() {
+        require(!line.is_empty(), "runs.jsonl must hold one JSON object per line")?
+        parsed.push(std.json.decode<Row>(line)?)
+    }
+    let mismatches = mismatch_notes(parsed)
+    let pairs = prepare(mut parsed)?
+    output("# Bloodline auth benchmark · paired summary\n")?
+    output("${pairs.len()} paired rounds over ${grid(pairs)} cells at equal load. Ratios divide Bloodline by Better Auth inside each pair, so a positive throughput change and a negative latency, CPU or memory change favour Bloodline. Absolute medians may come from different pairs. No performance advantage is assumed.\n")?
+    let meta = if input.meta.is_empty() { Meta { environment: [], commits: [], commands: [], configs: [] } } else { std.json.decode<Meta>(input.meta)? }
+    list("Environment:", meta.environment)?
+    list("Commits:", meta.commits)?
+    list("Commands:", meta.commands)?
+    list("Sanitized configuration:", meta.configs)?
+    if mismatches.is_empty() {
+        output("Neither stack reported a configuration difference.")?
+    } else {
+        output("Reported configuration differences:")?
+        for note in mismatches { output("- $note")? }
+    }
+    let medians: Vec<str> = []
+    let effects: Vec<str> = []
+    let notes: Vec<str> = []
+    let grouped: u64 = 0
+    let short: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 1
+    while true {
+        let done = i == pairs.len()
+        let moved = !done && (pairs[i].workload != pairs[from].workload || pairs[i].concurrency != pairs[from].concurrency)
+        if done || moved {
+            let part = group_lines(pairs, from, i)?
+            for line in part.medians { medians.push(line.clone()) }
+            for line in part.effects { effects.push(line.clone()) }
+            for line in part.notes { notes.push(line.clone()) }
+            grouped += 1
+            if i - from < PLANNED { short += 1 }
+            from = i
+        }
+        if done { break }
+        i += 1
+    }
+    if short > 0 { notes.push("$short of $grouped cells held fewer than the planned ${PLANNED} paired repetitions.".clone()) }
+    table("Paired medians",
+        "| Workload | Clients | Engine | Req/s | p50 ms | p95 ms | p99 ms | CPU ms per success | Peak RSS MiB |\n|---|---:|---|---:|---:|---:|---:|---:|---:|", medians)?
+    table("Paired change",
+        "| Workload | Clients | Pairs | Req/s | Middle 50% | Faster on Bloodline | p95 | p99 | CPU | Peak RSS |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|", effects)?
+    let responses: u64 = 0
+    let denials: u64 = 0
+    let throttled: u64 = 0
+    for cell in pairs {
+        responses += cell.requests
+        denials += cell.denials
+        throttled += cell.throttled
+    }
+    let measured = thousands("$responses")
+    let denied = thousands("$denials")
+    let limited = thousands("$throttled")
+    output("\n$measured successful responses, $denied expected denials and $limited throttled responses across every pair, with no transport failure or unexpected status.")?
+    if !notes.is_empty() {
+        output("\n## Review\n")?
+        for note in notes { output("- $note")? }
+    }
+}
+
+priv fn load(root: str) -> Input needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let meta = std.path.join(root, "meta.json")
+    Input {
+        runs: std.sys.Fs.read_text(std.path.join(root, "runs.jsonl"))?,
+        meta: if std.sys.Fs.exists(meta)? { std.sys.Fs.read_text(meta)? } else { "" },
+    }
+}
+
+priv fn run(cfg: Options) needs { std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if cfg.print {
+        std.sys.Stdio.write_out(std.bytes.of_str("${SAMPLE_RUNS.trim()}\n"))?
+        return
+    }
+    let input = if cfg.sample { Input { runs: SAMPLE_RUNS.clone(), meta: SAMPLE_META.clone() } } else { load(cfg.root)? }
+    summarize(input)?
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Failure } {
+    let usage = "usage: blood run bench/auth/report.blood -- OUTPUT | --sample | --sample-runs"
+    require(args.len() == 1, usage)?
+    let cfg = Options { root: "", sample: false, print: false }
+    if args[0] == "--sample" {
+        cfg.sample = true
+    } else if args[0] == "--sample-runs" {
+        cfg.print = true
+    } else {
+        require(!args[0].starts_with("-"), "Unexpected argument ${args[0]}")?
+        cfg.root = args[0].clone()
+    }
+    cfg
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg = options(std.os.args()) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message)
+                return 2 }
+        }
+        run(cfg) catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message)
+                return 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Benchmark input unavailable: ${std.text.show(kind)} $path")
+                return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Malformed benchmark text")
+                return 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Malformed benchmark JSON")
+                return 1 }
+        }
+        0
+    }
+}
+
+priv const SAMPLE_META: str = r###"{"environment":["Apple M4 Pro, 14 cores, 24 GB","Blood 0.0.25, wrk 4.2.0, Node 22.14.0","PostgreSQL 17.5, durability full"],"commits":["bloodline 469ce8b","better-auth 1.7.32"],"commands":["sh bench/auth/run.sh /tmp/auth-pairs","blood run bench/auth/report.blood -- /tmp/auth-pairs"],"configs":["pool 10 per stack","session caching off on both","expiry 15 min","resend limit 3 per 10 min"]}"###
+
+priv const SAMPLE_RUNS: str = r###"{"workload":"lifecycle-denied","concurrency":1,"round":1,"engine":"better-auth","order":2,"rps":2690.4,"p50_ms":0.35,"p95_ms":0.76,"p99_ms":1.34,"cpu_ms_per_success":0.098,"peak_rss_kib":186220,"requests":161424,"errors":0,"denials":161424,"throttled":0,"correct":true,"secure":true}
+{"workload":"lifecycle-denied","concurrency":1,"round":1,"engine":"bloodline","order":1,"rps":2841.3,"p50_ms":0.33,"p95_ms":0.71,"p99_ms":1.22,"cpu_ms_per_success":0.061,"peak_rss_kib":51980,"requests":170478,"errors":0,"denials":170478,"throttled":0,"correct":true,"secure":true}
+{"workload":"lifecycle-denied","concurrency":1,"round":2,"engine":"better-auth","order":1,"rps":2733.8,"p50_ms":0.35,"p95_ms":0.75,"p99_ms":1.31,"cpu_ms_per_success":0.096,"peak_rss_kib":186880,"requests":164028,"errors":0,"denials":164028,"throttled":4,"correct":true,"secure":true}
+{"workload":"lifecycle-denied","concurrency":1,"round":2,"engine":"bloodline","order":2,"rps":2798.9,"p50_ms":0.34,"p95_ms":0.74,"p99_ms":1.28,"cpu_ms_per_success":0.063,"peak_rss_kib":52100,"requests":167934,"errors":0,"denials":167934,"throttled":0,"correct":true,"secure":true}
+{"workload":"lifecycle-denied","concurrency":1,"round":3,"engine":"better-auth","order":2,"rps":2654.1,"p50_ms":0.36,"p95_ms":0.79,"p99_ms":1.40,"cpu_ms_per_success":0.101,"peak_rss_kib":186010,"requests":159246,"errors":0,"denials":159246,"throttled":0,"correct":true,"secure":true}
+{"workload":"lifecycle-denied","concurrency":1,"round":3,"engine":"bloodline","order":1,"rps":2872.6,"p50_ms":0.33,"p95_ms":0.70,"p99_ms":1.19,"cpu_ms_per_success":0.060,"peak_rss_kib":51940,"requests":172356,"errors":0,"denials":172356,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":1,"round":1,"engine":"better-auth","order":2,"rps":4688.2,"p50_ms":0.21,"p95_ms":0.48,"p99_ms":0.93,"cpu_ms_per_success":0.121,"peak_rss_kib":184832,"requests":281292,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":1,"round":1,"engine":"bloodline","order":1,"rps":4921.6,"p50_ms":0.19,"p95_ms":0.42,"p99_ms":0.79,"cpu_ms_per_success":0.052,"peak_rss_kib":51712,"requests":295296,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":1,"round":2,"engine":"better-auth","order":1,"rps":4590.7,"p50_ms":0.22,"p95_ms":0.51,"p99_ms":0.98,"cpu_ms_per_success":0.126,"peak_rss_kib":185600,"requests":275442,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true,"mismatches":["challenge digests use HMAC-SHA256 against the Bloodline BLAKE3 keyed digest"]}
+{"workload":"session-read","concurrency":1,"round":2,"engine":"bloodline","order":2,"rps":4870.3,"p50_ms":0.20,"p95_ms":0.45,"p99_ms":0.84,"cpu_ms_per_success":0.054,"peak_rss_kib":51840,"requests":292218,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":1,"round":3,"engine":"better-auth","order":2,"rps":4732.1,"p50_ms":0.21,"p95_ms":0.47,"p99_ms":0.90,"cpu_ms_per_success":0.118,"peak_rss_kib":184410,"requests":283926,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":1,"round":3,"engine":"bloodline","order":1,"rps":4988.4,"p50_ms":0.19,"p95_ms":0.41,"p99_ms":0.76,"cpu_ms_per_success":0.051,"peak_rss_kib":51690,"requests":299304,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":1,"engine":"better-auth","order":1,"rps":26842.9,"p50_ms":0.55,"p95_ms":1.22,"p99_ms":2.38,"cpu_ms_per_success":0.061,"peak_rss_kib":196864,"requests":1610574,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":1,"engine":"bloodline","order":2,"rps":24118.7,"p50_ms":0.61,"p95_ms":1.34,"p99_ms":2.71,"cpu_ms_per_success":0.038,"peak_rss_kib":52410,"requests":1447122,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":2,"engine":"better-auth","order":2,"rps":27210.5,"p50_ms":0.54,"p95_ms":1.19,"p99_ms":2.31,"cpu_ms_per_success":0.059,"peak_rss_kib":197320,"requests":1632630,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":2,"engine":"bloodline","order":1,"rps":23890.4,"p50_ms":0.63,"p95_ms":1.39,"p99_ms":2.84,"cpu_ms_per_success":0.039,"peak_rss_kib":52688,"requests":1433424,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":3,"engine":"better-auth","order":1,"rps":26501.8,"p50_ms":0.56,"p95_ms":1.25,"p99_ms":2.44,"cpu_ms_per_success":0.062,"peak_rss_kib":196410,"requests":1590108,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}
+{"workload":"session-read","concurrency":16,"round":3,"engine":"bloodline","order":2,"rps":24360.2,"p50_ms":0.60,"p95_ms":1.31,"p99_ms":2.66,"cpu_ms_per_success":0.037,"peak_rss_kib":52350,"requests":1461612,"errors":0,"denials":0,"throttled":0,"correct":true,"secure":true}"###

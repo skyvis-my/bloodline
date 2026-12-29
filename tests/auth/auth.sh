@@ -16,7 +16,7 @@ digest() {
 }
 
 app_files() {
-    find . -type f -not -path './bloodline/*' | sort
+    find . -type f -not -path './bloodline/*' -not -path './.bloodline-extensions' | sort
 }
 
 lib_files() {
@@ -76,7 +76,7 @@ fi
 comm -13 "$tmp/state-0" "$tmp/state-1" > "$tmp/installed"
 test -s "$tmp/installed" || reject 'extensions enable auth installed no source'
 "$cli" extensions list > "$tmp/list-2"
-grep -q '^auth: enabled$' "$tmp/list-2" || { cat "$tmp/list-2" >&2; reject 'auth is not listed as enabled'; }
+grep -Fxq 'auth: enabled (explicit)' "$tmp/list-2" || { cat "$tmp/list-2" >&2; reject 'auth is not listed as explicitly enabled'; }
 "$cli" extensions enable auth > "$tmp/enable-2"
 cmp "$tmp/enable-1" "$tmp/enable-2" || reject 'A second enable reported a different result'
 lib_files | state_of > "$tmp/state-2"
@@ -106,7 +106,7 @@ while IFS= read -r path; do
     base=${path##*/}
     case "$path" in
         *.blood)
-            if [ -z "$composition" ] && grep -q 'email_code\|email-code\|LoginBackend' "$path"; then
+            if grep -q 'fn auth_gate(' "$path" && grep -q 'fn auth_verify(' "$path"; then
                 composition=$path
             fi ;;
     esac
@@ -122,7 +122,9 @@ while IFS= read -r path; do
         template=$path
     fi
 done < "$tmp/generated"
-test -n "$composition" || reject 'auth init generated no composition file naming the email-code preset'
+test -n "$composition" || reject 'auth init generated no composition file with both login gates'
+grep -Fxq 'email-code' .bloodline-auth || reject 'auth init did not record the email-code preset'
+grep -Fq '.with_login("/auth", auth_gate, auth_verify)' api/main.blood || reject 'auth init did not connect the login gates'
 test -n "$migration" || reject 'auth init generated no migration files'
 test -n "$template" || reject 'auth init generated no environment template'
 "$cli" routes > "$tmp/routes-auth"

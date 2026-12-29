@@ -1,0 +1,558 @@
+namespace admin.users
+
+priv const ID_LIMIT: u64 = 64
+priv const EMAIL_LIMIT: u64 = 254
+priv const NAME_LIMIT: u64 = 128
+priv const ROLE_LIMIT: u64 = 32
+priv const TERM_LIMIT: u64 = 64
+priv const ID_FILTERS: u64 = 16
+priv const QUERY_FIELDS: u64 = 24
+priv const QUERY_BYTES: u64 = 8192
+priv const DEFAULT_LIMIT: u64 = 50
+priv const MAX_LIMIT: u64 = 100
+priv const MAX_OFFSET: u64 = 10_000
+
+// The record a delete answers with: the directory has already removed the row, so the body names it
+// and nothing else. Kept as text so the route's shape is one readable line.
+priv const ERASED: str = "json_build_object('id', id, 'object', 'user', 'deleted', true)"
+
+priv struct User {
+    id: str,
+    email: str,
+    first_name: str,
+    last_name: str,
+    role: str,
+}
+
+priv struct Edit {
+    email: str,
+    first_name: str,
+    last_name: str,
+    role: str,
+}
+
+// One name a caller either states or leaves alone, and what it carries when stated.
+priv struct Slot {
+    stated: bool,
+    value: str,
+}
+
+// The two names the update route owns. An address and a role arrive on the create route only, and the
+// directory keeps no column for the avatar or metadata the upstream validator also admits.
+priv struct Names {
+    first: Slot,
+    last: Slot,
+}
+
+// The window a list request asked for, in the spellings the columns store.
+priv struct Listing {
+    term: str,
+    ids: Vec<str>,
+    email: str,
+    first_name: str,
+    last_name: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn blank(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 11 || byte == 12
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+priv fn valid_role(role: str) -> bool { bloodline.identifier(role, ROLE_LIMIT) }
+
+priv fn valid_email(email: str) -> bool {
+    if email.is_empty() || email.len() > EMAIL_LIMIT { return false }
+    for at in 0..email.len() {
+        if blank(email.byte(at)) { return false }
+    }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() { return false }
+    let host = parts[1]
+    if host.is_empty() || host.byte(0) == '.' || host.byte(host.len() - 1) == '.' { return false }
+    host.contains(".")
+}
+
+priv fn valid_name(name: str) -> bool {
+    (name.is_empty() || !name.trim().is_empty()) && name.len() <= NAME_LIMIT
+}
+
+priv fn fields(doc: std.json.Value) -> Option<Edit> {
+    let email = bloodline.json_member_text(doc, "email") ?? return .None
+    let first_name = bloodline.json_member_text(doc, "first_name") ?? return .None
+    let last_name = bloodline.json_member_text(doc, "last_name") ?? return .None
+    let role = bloodline.json_member_text(doc, "role") ?? return .None
+    if !valid_email(email) || !valid_name(first_name) || !valid_name(last_name) || !valid_role(role) {
+        return .None
+    }
+    .Some(Edit { email, first_name, last_name, role })
+}
+
+priv fn parse(body: [u8]) -> Option<User> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    if !valid_id(id) { return .None }
+    let edit = fields(doc)?
+    .Some(User { id, email: edit.email, first_name: edit.first_name, last_name: edit.last_name,
+                role: edit.role })
+}
+
+// A member the body never says stays as it is, a null clears the column and anything else is a
+// refusal: only the names above are this route's to write.
+priv fn stated(doc: std.json.Value, name: str) -> Option<Slot> {
+    let alone = Slot { stated: false, value: "" }
+    let found = doc.get(name) ?? return .Some(alone)
+    if found.is_null() { return .Some(Slot { stated: true, value: "" }) }
+    let text = found.as_str() ?? return .None
+    if !valid_name(text) { return .None }
+    .Some(Slot { stated: true, value: text.clone() })
+}
+
+priv fn members(doc: std.json.Value) -> Option<Vec<str>> {
+    let .Object { keys, .. } = doc else { return .None }
+    let seen: Vec<str> = []
+    for at in 0..keys.len() {
+        let name = keys[at].clone()
+        if name != "first_name" && name != "last_name" { return .None }
+        if seen.contains(name) { return .None }
+        seen.push(move name)
+    }
+    .Some(seen)
+}
+
+priv fn amended(body: [u8]) -> Option<Names> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    let held = members(doc) ?? return .None
+    if held.is_empty() || held.len() > 2 { return .None }
+    let first = stated(doc, "first_name") ?? return .None
+    let last = stated(doc, "last_name") ?? return .None
+    .Some(Names { first: first, last: last })
+}
+
+// Every name the list route reads, in the spelling a caller sends and the column it stands for.
+priv fn schema() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["q", "email", "first_name", "last_name", "limit", "offset"],
+        repeated: ["id"],
+        index_limit: ID_FILTERS,
+        max_bytes: QUERY_BYTES,
+        max_fields: QUERY_FIELDS,
+    }
+}
+
+// The paging pair is read by the shared rules, so a digit past the cap or a repeated name refuses
+// the query whole like any other unreadable part. A zero width stays a count-only read.
+priv fn paging(pairs: Vec<(str, str)>) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules { default_limit: DEFAULT_LIMIT, min_limit: 0, max_limit: MAX_LIMIT,
+        max_offset: MAX_OFFSET, max_digits: 7, max_bytes: QUERY_BYTES, max_fields: QUERY_FIELDS }
+        .window(pairs)
+}
+
+priv fn paged(raw: str) -> Option<Listing> {
+    let pairs = schema().parse(raw) ?? return .None
+    let page = paging(pairs) ?? return .None
+    let term: str = ""
+    let ids: Vec<str> = []
+    let email: str = ""
+    let first_name: str = ""
+    let last_name: str = ""
+    for pair in pairs {
+        // The window owns the pair, so the scan keeps the filters and their own widths.
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        let value = pair.1
+        if value.is_empty() { return .None }
+        match pair.0 {
+            "q" => {
+                if value.trim().is_empty() || value.len() > TERM_LIMIT { return .None }
+                term = value.clone()
+            },
+            "id" => {
+                if ids.len() >= ID_FILTERS || !valid_id(value) { return .None }
+                ids.push(value.clone())
+            },
+            "email" => {
+                if !valid_email(value) { return .None }
+                email = value.clone()
+            },
+            "first_name" => {
+                if !valid_name(value) { return .None }
+                first_name = value.clone()
+            },
+            "last_name" => {
+                if !valid_name(value) { return .None }
+                last_name = value.clone()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(Listing { term: term, ids: move ids, email: email, first_name: first_name,
+        last_name: last_name, limit: page.limit, offset: page.offset })
+}
+
+priv fn shelf() -> Option<bf_select.Allowlist> {
+    bf_select.Allowlist.new([
+        bf_select.Field { name: "id", column: "id", kind: .Text, ops: [.Eq, .In],
+            sortable: true, list_max: ID_FILTERS },
+        bf_select.Field { name: "email", column: "email", kind: .Text, ops: [.Eq, .Contains] },
+        bf_select.Field { name: "first_name", column: "first_name", kind: .Text,
+            ops: [.Eq, .Contains] },
+        bf_select.Field { name: "last_name", column: "last_name", kind: .Text,
+            ops: [.Eq, .Contains] }
+    ])
+}
+
+// The rows a request names, before the window cuts them. A term reaches the three columns the
+// directory marks searchable, and every other name is an exact value on its own column.
+priv fn kept(tenant: str, wanted: Listing) -> Option<bf_select.Select<(str,str,str,str,str,str,str)>> {
+    let fields = shelf() ?? return .None
+    let parts: Vec<bf_select.Filter> = []
+    if !wanted.term.is_empty() {
+        let hits: Vec<bf_select.Filter> = []
+        let searchable: Vec<str> = ["email", "first_name", "last_name"]
+        for name in searchable {
+            let one = bf_select.Filter.term(bf_select.Condition.of(name, .Contains,
+                [wanted.term.clone()]))
+            hits.push(one)
+        }
+        parts.push(bf_select.Filter.any(move hits))
+    }
+    if !wanted.ids.is_empty() {
+        parts.push(bf_select.Filter.term(bf_select.Condition.of("id", .In, wanted.ids.clone())))
+    }
+    if !wanted.email.is_empty() { parts.push(bf_select.Filter.equals("email", wanted.email.clone())) }
+    if !wanted.first_name.is_empty() {
+        parts.push(bf_select.Filter.equals("first_name", wanted.first_name.clone()))
+    }
+    if !wanted.last_name.is_empty() {
+        parts.push(bf_select.Filter.equals("last_name", wanted.last_name.clone()))
+    }
+    let none: Vec<bf_select.Fragment> = []
+    let query = bf_select.Select.new(bf_select.row7(bf_select.column<str>("id"),
+        bf_select.column<str>("email"), bf_select.column<str>("first_name"),
+        bf_select.column<str>("last_name"), bf_select.column<str>("role"),
+        bf_select.column<str>("created_at"), bf_select.column<str>("updated_at")))
+        .from_table("market.users")
+        .r#where(critical.tenant_filter(tenant, none) ?? return .None)
+    let filtered = query.filtered_by(fields, bf_select.Filter.all(move parts)) ?? return .None
+    let ordered = filtered.ordered_by(fields, [bf_select.SortKey.asc("id")]) ?? return .None
+    .Some(ordered)
+}
+
+// Bind the window once so the slice and its response use the same limit and offset.
+priv fn window(wanted: Listing, matches: bf_select.Query) -> Option<bf_pg_tx.Bound> {
+    let width = bf_select.Fragment.from_sql("?::bigint", [.Text("${wanted.limit}")]) ?? return .None
+    let start = bf_select.Fragment.from_sql("?::bigint", [.Text("${wanted.offset}")]) ?? return .None
+    let bounds = bf_select.Select.new(bf_select.row2(
+        bf_select.expr<i64>(width).aliased("width"),
+        bf_select.expr<i64>(start).aliased("start_at")))
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('users', COALESCE(json_agg(u ORDER BY u.id), '[]'::json),
+            'count', (SELECT count(*) FROM matches),
+            'limit', (SELECT width FROM bounds), 'offset', (SELECT start_at FROM bounds))
+        """))
+    let page = bf_select.Source.expr(bf_select.Fragment.sql("""
+        (SELECT * FROM matches ORDER BY id
+            LIMIT (SELECT width FROM bounds) OFFSET (SELECT start_at FROM bounds)) u
+        """))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .with_cte("matches", matches)
+        .with_cte("bounds", bounds.into_query())
+        .from(page))
+}
+
+priv fn carried(mut db: pg.Conn, tenant: str, wanted: Listing) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let matches = kept(tenant, wanted) ?? fail .Invalid
+    let stmt = window(wanted, matches.into_query()) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let wanted = paged("") ?? fail .Invalid
+    carried(mut db, tenant, wanted)?
+}
+
+// The same read with the query the request carried. `manage` hands `GET /admin/users` the tenant
+// only, so this is the entry point that wiring aims at; without it the filters stay unreachable.
+pub fn page(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let wanted = paged(raw) ?? fail .Invalid
+    carried(mut db, tenant, wanted)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let document = bf_select.expr<str>(bf_select.Fragment.sql(
+        "json_build_object('user', json_build_object('id', id, 'email', email, 'first_name', first_name, 'last_name', last_name, 'role', role, 'created_at', created_at, 'updated_at', updated_at))"))
+    let stmt = admin.db.by_id("users",tenant,id,document)?
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let user = parse(body) ?? fail .Invalid
+    let columns: Vec<str> = ["tenant", "id", "email", "role"]
+    let fields: Vec<bf_mutations.Value> = [
+        .Text(tenant.clone()), .Text(user.id.clone()), .Text(user.email.clone()),
+        .Text(user.role.clone())]
+    if !user.first_name.is_empty() { columns.push("first_name"); fields.push(.Text(user.first_name.clone())) }
+    if !user.last_name.is_empty() { columns.push("last_name"); fields.push(.Text(user.last_name.clone())) }
+    let filed = bf_pg_tx.create(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"users" },
+        cols:move columns,rows:[move fields],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    },1) ?? fail .Unavailable
+    let landed = bf_pg_tx.batch(mut db,[filed]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    get(mut db, tenant, user.id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let names = amended(body) ?? fail .Invalid
+    let sets: Vec<bf_mutations.Assignment> = []
+    if names.first.stated { sets.push(admin.db.optional_name("first_name", names.first.value)) }
+    if names.last.stated { sets.push(admin.db.optional_name("last_name", names.last.value)) }
+    sets.push(bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP"))
+    let change_user = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"users" },
+        sets:move sets,
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    let landed = bf_pg_tx.batch(mut db,[change_user]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Stale => fail admin.db.Error.Missing,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    get(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("users",tenant,id)?
+    let result = admin.db.returning(mut db, removal, ERASED)?
+    admin.db.row(result)?
+}
+
+// The seat a caller holds against its own record: upstream refuses the request rather than letting an
+// admin lock itself out. `remove` sees the tenant only, so this is the guard's entry point.
+pub fn erase(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if self_delete(actor.subject, id) { fail .Invalid }
+    remove(mut db, actor.tenant, id)?
+}
+
+priv fn self_delete(actor: str, id: str) -> bool { !id.is_empty() && actor == id }
+
+priv fn shaped(raw: str) -> Option<bf_pg_tx.Bound> {
+    let wanted = paged(raw) ?? return .None
+    let matches = kept("demo", wanted) ?? return .None
+    window(wanted, matches.into_query())
+}
+
+priv fn searched(raw: str, pattern: str) -> bool {
+    let wanted = paged(raw) ?? return false
+    let query = kept("demo", wanted) ?? return false
+    let stmt = query.render(.Postgres) ?? return false
+    stmt.sql.contains("LIKE LOWER(") && stmt.binds == [
+        bf_select.Bind.Text("demo"), bf_select.Bind.Text(pattern.clone()),
+        bf_select.Bind.Text(pattern.clone()), bf_select.Bind.Text(pattern.clone())]
+}
+
+priv fn refused(raw: str) -> bool { paged(raw).is_none() }
+
+priv fn request(id: str, email: str, first_name: str, last_name: str, role: str) -> str {
+    ("{\"id\":\"$id\",\"email\":\"$email\",\"first_name\":\"$first_name\",\"last_name\":\"$last_name\",\"role\":\"$role\"}")
+}
+
+priv fn keyed(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push(("id[]=usr-$at")) }
+    std.text.join(parts, "&")
+}
+
+test "parse reads an account at the widths the directory stores" {
+    let user = parse(request("usr_1", "ops@store.test", "Ada", "Lovelace", "admin")).get()?
+    assert user.id == "usr_1"
+    assert user.email == "ops@store.test"
+    assert user.first_name == "Ada"
+    assert user.last_name == "Lovelace"
+    assert user.role == "admin"
+    assert parse(request("a", "a@b.cd", "", "", "x")).is_some()
+    assert parse(request("z9_x", "a.b@c.def.ghi", "Nine", "", "sales-2")).is_some()
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "site ops", "ops/store", "ops.store", "Ops", "usr!", "usér", "-", "_", "a%"] {
+        assert parse(request(id, "a@b.cd", "Ada", "L", "admin")).is_none()
+    }
+    assert parse(request(std.text.repeat("a", ID_LIMIT), "a@b.cd", "Ada", "L", "admin")).is_some()
+    assert parse(request(std.text.repeat("a", ID_LIMIT + 1), "a@b.cd", "Ada", "L", "admin")).is_none()
+}
+
+test "parse takes one address the directory can mail" {
+    for email in ["", "a", "a@", "@b.cd", "a@@b.cd", "a@b", "a@.cd", "a@cd.", "a@b..cd ", " a@b.cd",
+        "a b@c.cd", "a\tb@c.cd", "a@b\ncd", "a@b cd", "a@b,cd"] {
+        assert parse(request("ops", email, "Ada", "L", "admin")).is_none()
+    }
+    assert parse(request("ops", "a.b+tag@sub.store.test", "Ada", "L", "admin")).is_some()
+    let wide = std.text.repeat("a", EMAIL_LIMIT - 5)
+    let past = std.text.repeat("a", EMAIL_LIMIT - 4)
+    assert parse(request("ops", "${wide}@b.cd", "Ada", "L", "admin")).is_some()
+    assert parse(request("ops", "${past}@b.cd", "Ada", "L", "admin")).is_none()
+}
+
+test "parse refuses a role that is not one handle" {
+    for role in ["", "-admin", "_admin", "Admin", "site ops", "admin!", "adm.in", "日本", "a b", "."] {
+        assert parse(request("ops", "a@b.cd", "Ada", "L", role)).is_none()
+    }
+    assert parse(request("ops", "a@b.cd", "Ada", "L", "9lives")).is_some()
+    assert parse(request("ops", "a@b.cd", "Ada", "L", std.text.repeat("a", ROLE_LIMIT))).is_some()
+    assert parse(request("ops", "a@b.cd", "Ada", "L", std.text.repeat("a", ROLE_LIMIT + 1))).is_none()
+}
+
+test "parse needs names that read as something" {
+    for name in [" ", "  ", "\t", "\n"] {
+        assert parse(request("ops", "a@b.cd", name, "L", "admin")).is_none()
+        assert parse(request("ops", "a@b.cd", "Ada", name, "admin")).is_none()
+    }
+    assert parse(request("ops", "a@b.cd", "  Flagship  ", "L", "admin")).is_some()
+    assert parse(request("ops", "a@b.cd", std.text.repeat("W", NAME_LIMIT), "L", "admin")).is_some()
+    assert parse(request("ops", "a@b.cd", std.text.repeat("W", NAME_LIMIT + 1), "L", "admin")).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in [r#"{}"#, r#"{"id":"ops"}"#,
+        r#"{"email":"a@b.cd","first_name":"Ada","last_name":"L","role":"admin"}"#,
+        r#"{"id":"ops","email":"a@b.cd","first_name":"Ada","last_name":"L","role":"admin","active":true}"#,
+        r#"{"id":"ops","id":"alt","email":"a@b.cd","first_name":"Ada","last_name":"L","role":"admin"}"#,
+        r#"{"id":1,"email":"a@b.cd","first_name":"Ada","last_name":"L","role":"admin"}"#,
+        r#"{"id":"ops","email":"a@b.cd","first_name":null,"last_name":"L","role":"admin"}"#,
+        "[]", "\"ops\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    assert parse((r#"{"role":"admin","last_name":"L","first_name":"Ada","email":"a@b.cd","id":"ops"}"#)).is_some()
+}
+
+test "an update writes the names it states and leaves the other alone" {
+    let both = amended(r#"{"first_name":"John","last_name":"Doe"}"#).get()?
+    assert both.first.stated && both.first.value == "John"
+    assert both.last.stated && both.last.value == "Doe"
+    let one = amended(r#"{"last_name":"Doe"}"#).get()?
+    assert !one.first.stated && one.first.value.is_empty()
+    assert one.last.stated && one.last.value == "Doe"
+    let cleared = amended(r#"{"first_name":null,"last_name":""}"#).get()?
+    assert cleared.first.stated && cleared.first.value.is_empty()
+    assert cleared.last.stated && cleared.last.value.is_empty()
+    assert amended(r#"{"first_name":"Ada"}"#).is_some()
+}
+
+test "an update refuses an address, a role and anything else it was not given" {
+    for body in ["{}", r#"{"email":"new@store.test"}"#, r#"{"role":"developer"}"#, r#"{"id":"ops"}"#,
+        r#"{"first_name":"Ada","role":"root"}"#, r#"{"first_name":"Ada","email":"a@b.cd"}"#,
+        r#"{"first_name":"Ada","last_name":"L","avatar_url":"https://cdn.test/a.png"}"#,
+        r#"{"first_name":1}"#, r#"{"first_name":["Ada"]}"#, r#"{"first_name":true}"#,
+        r#"{"first_name":" "}"#, r#"{"first_name":"Ada","last_name":" "}"#,
+        r#"{"first_name":"Ada","last_name":"Ada","email":"a@b.cd"}"#, "[]", "\"Ada\"", "null", ""] {
+        assert amended((body)).is_none()
+    }
+    let big = std.text.repeat("a", NAME_LIMIT + 1)
+    assert amended(("{\"first_name\":\"$big\"}")).is_none()
+}
+
+test "the list reads the window the caller asked for" {
+    let plain = paged("").get()?
+    assert plain.term.is_empty() && plain.ids.is_empty()
+    assert plain.limit == DEFAULT_LIMIT && plain.offset == 0
+    let moved = paged("limit=1&offset=2").get()?
+    assert moved.limit == 1 && moved.offset == 2
+    assert paged("limit=0").get()?.limit == 0
+    assert paged("limit=100&offset=10000").get()?.offset == 10000
+    let held = paged("q=user&id=usr-1&id[]=usr-2&id[2]=usr-3").get()?
+    assert held.term == "user" && held.ids.len() == 3
+    assert held.ids[0] == "usr-1" && held.ids[2] == "usr-3"
+    let named = paged("email=ops@store.test&first_name=Ada+L&last_name=Doe").get()?
+    assert named.email == "ops@store.test" && named.first_name == "Ada L" && named.last_name == "Doe"
+    // The pair and the filters are read from one query, so neither costs the other.
+    let both = paged("q=user&id=usr-1&email=ops@store.test&limit=0000007&offset=0").get()?
+    assert both.term == "user" && both.ids.len() == 1 && both.email == "ops@store.test"
+    assert both.limit == 7 && both.offset == 0
+    assert paged("id=%E5%95%86%E5%93%81").is_none()
+    assert paged("q=%E5%95%86%E5%93%81").get()?.term == "商品"
+}
+
+test "the list refuses a window it cannot read whole" {
+    for raw in ["unknown=1", "role=admin", "created_at=1735689600", "sort=email", "fields=id",
+        "expand=role", "limit=", "limit=0&limit=1", "limit=101", "limit=-1", "limit=1e3",
+        "limit=%2B5", "limit=00000001", "offset=10001", "offset=%20", "q=", "q=%20", "q=user&q=admin",
+        "q=user&email=", "email=a@b", "first_name=%20", "id=", "id=Ops", "id=usr/1",
+        "id[16]=usr-1", "id[]=usr-1&id[16]=usr-2"] {
+        assert refused(raw)
+    }
+    let full = paged(keyed(ID_FILTERS)).get()?
+    assert full.ids.len() == ID_FILTERS
+    assert paged(keyed(ID_FILTERS + 1)).is_none()
+    let twice = paged("id[0]=usr-1&id[1]=usr-2").get()?
+    assert twice.ids.len() == 2
+}
+
+test "a term reaches the searchable columns and keeps its own wildcards" {
+    assert searched("q=user", "%user%")
+    assert searched("q=a%25b", "%a!%b%")
+    assert searched("q=a_b", "%a!_b%")
+    assert searched("q=%E5%95%86%E5%93%81", "%商品%")
+    assert !searched("q=user", "user")
+}
+
+test "the window counts before it cuts and binds its own edges" {
+    let stmt = shaped("q=user&limit=2&offset=4").get()?
+    assert stmt.sql.contains(r#"WITH "matches" AS ("#)
+    assert stmt.sql.contains("'count', (SELECT count(*) FROM matches)")
+    assert stmt.sql.contains("'users', COALESCE(json_agg(u ORDER BY u.id), '[]'::json)")
+    assert stmt.sql.contains(r#"SELECT $5::bigint AS "width", $6::bigint AS "start_at""#)
+    assert stmt.sql.contains("'limit', (SELECT width FROM bounds), 'offset', (SELECT start_at FROM bounds)")
+    assert stmt.sql.contains("LIMIT (SELECT width FROM bounds) OFFSET (SELECT start_at FROM bounds)")
+    assert !stmt.sql.contains("LIMIT 2") && !stmt.sql.contains("OFFSET 4")
+    assert stmt.params.len() == 6
+    let bare = shaped("").get()?
+    assert bare.sql.contains("$2::bigint") && bare.params.len() == 3
+    let pair = shaped("id=usr-1&id=usr-2").get()?
+    assert pair.sql.contains(r#"SELECT $4::bigint AS "width", $5::bigint AS "start_at""#) && pair.params.len() == 5
+    assert !pair.sql.contains("usr-1")
+}
+
+test "the read is scoped to the tenant and ordered by the handle" {
+    let stmt = shaped("email=ops@store.test").get()?
+    assert stmt.sql.contains(r#""tenant""#)
+    assert !stmt.sql.contains("demo") && !stmt.sql.contains("ops@store.test")
+    assert stmt.sql.contains("ORDER BY")
+}
+
+test "a user is not the record it is asking to remove" {
+    assert self_delete("admin", "admin")
+    assert !self_delete("admin", "usr-admin-parity")
+    assert !self_delete("admin", "")
+    assert !self_delete("", "")
+}
+
+test "a removal answers with the record and nothing more" {
+    assert ERASED.contains("'id', id")
+    assert ERASED.contains("'object', 'user'")
+    assert ERASED.contains("'deleted', true")
+    assert !ERASED.contains("role") && !ERASED.contains("email")
+}

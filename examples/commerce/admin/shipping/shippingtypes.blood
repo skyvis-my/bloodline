@@ -1,0 +1,350 @@
+namespace admin.shippingtypes
+
+priv const LABEL_LIMIT: u64 = 256
+
+priv const CODE_LIMIT: u64 = 256
+
+priv const DESC_LIMIT: u64 = 4_096
+
+priv const QUERY_LIMIT: u64 = 2_048
+
+priv const DEFAULT_LIMIT: u64 = 10
+
+priv const MAX_LIMIT: u64 = 100
+
+priv const OFFSET_CAP: u64 = 1_000_000
+
+priv const PAGE_DIGITS: u64 = 7
+
+priv struct Fresh { label: str, code: str, note: Option<str> }
+
+priv struct Patch { label: Option<str>, code: Option<str>, note: Option<str> }
+
+priv struct Window { term: str, code: str, only: str, limit: u64, offset: u64 }
+
+priv fn labeled(text: str) -> bool {
+    !text.trim().is_empty() && text.len() <= LABEL_LIMIT
+}
+
+priv fn coded(text: str) -> bool {
+    !text.trim().is_empty() && text.len() <= CODE_LIMIT
+}
+
+priv fn noted(text: str) -> bool { text.len() <= DESC_LIMIT }
+
+priv fn fresh(body: [u8]) -> Option<Fresh> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() < 2 || doc.len() > 3 { return .None }
+    let label = bloodline.json_member_text(doc, "label") ?? return .None
+    let code = bloodline.json_member_text(doc, "code") ?? return .None
+    if !labeled(label) || !coded(code) { return .None }
+    let seen: u64 = 2
+    let note: Option<str> = .None
+    if doc.get_view("description").is_some() {
+        let text = bloodline.json_member_text(doc, "description") ?? return .None
+        if !noted(text) { return .None }
+        note = .Some(text.clone())
+        seen += 1
+    }
+    if seen != doc.len() { return .None }
+    .Some(Fresh { label: label.clone(), code: code.clone(), note })
+}
+
+priv fn revise(body: [u8]) -> Option<Patch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let named = doc.get_view("label").is_some()
+    let stated = doc.get_view("code").is_some()
+    let worded = doc.get_view("description").is_some()
+    let seen: u64 = 0
+    if named { seen += 1 }
+    if stated { seen += 1 }
+    if worded { seen += 1 }
+    if seen != doc.len() || seen == 0 { return .None }
+    let label: Option<str> = .None
+    if named {
+        let text = bloodline.json_member_text(doc, "label") ?? return .None
+        if !labeled(text) { return .None }
+        label = .Some(text.clone())
+    }
+    let code: Option<str> = .None
+    if stated {
+        let text = bloodline.json_member_text(doc, "code") ?? return .None
+        if !coded(text) { return .None }
+        code = .Some(text.clone())
+    }
+    let note: Option<str> = .None
+    if worded {
+        let text = bloodline.json_member_text(doc, "description") ?? return .None
+        if !noted(text) { return .None }
+        note = .Some(text.clone())
+    }
+    .Some(Patch { label, code, note })
+}
+
+priv fn windowed(raw: str) -> Option<Window> {
+    let schema = bloodline.QuerySchema {
+        allowed: ["q", "code", "id", "limit", "offset"],
+        repeated: [], max_bytes: QUERY_LIMIT, max_fields: 5 }
+    let pairs = schema.parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: DEFAULT_LIMIT, min_limit: 1, max_limit: MAX_LIMIT,
+        max_offset: OFFSET_CAP, max_digits: PAGE_DIGITS, max_bytes: QUERY_LIMIT,
+        max_fields: 5,
+    }.window(pairs) ?? return .None
+    let term: str = ""
+    let code: str = ""
+    let only: str = ""
+    for pair in pairs {
+        // The paging pair belongs to the window, not the filter names.
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        let key = pair.0.clone()
+        let value = pair.1
+        if value.is_empty() || value.len() > LABEL_LIMIT { return .None }
+        if key == "q" { term = value.clone() }
+        else if key == "code" { code = value.clone() }
+        else if key == "id" { only = value.clone() }
+        else { return .None }
+    }
+    .Some(Window { term, code, only, limit: page.limit, offset: page.offset })
+}
+
+// Medusa names the member label; the column stays name because promotion rule
+// attribute labels read it.
+priv const SHAPE: str = """
+    json_build_object('shipping_option_type', json_build_object(
+        'id', id, 'label', name, 'code', code, 'description', description,
+        'created_at', created_at, 'updated_at', updated_at))
+    """
+
+priv fn drafted(note: Option<str>) -> bf_mutations.Value {
+    match note {
+        .Some(text) => .Text(text.clone()),
+        .None => .Null,
+    }
+}
+
+priv fn browse(mut db: pg.Conn, tenant: str, term: str, code: str, only: str,
+               limit: u64, offset: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let listing = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"wanted",
+                body:bf_pg_tx.Body {
+                    operation:.Select("id,name AS label,code,description,created_at,updated_at"),
+                    clauses:[
+                        .From("market.shippingtypes"),
+                        .Filter("""
+                            tenant=$1
+                            AND ($2::text='' OR id=$2)
+                            AND ($3::text='' OR code=$3)
+                            AND ($4::text='' OR strpos(lower(name),lower($4))>0
+                                              OR strpos(lower(code),lower($4))>0
+                                              OR strpos(lower(coalesce(description,'')),$4)>0)
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"paged",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*"),
+                    clauses:[
+                        .From("wanted"),
+                        .Order("created_at,id"),
+                        .Limit("$5::bigint"),
+                        .Offset("$6::bigint")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"drawn",
+                body:bf_pg_tx.Body {
+                    operation:.Select(
+                        "COALESCE(jsonb_agg(paged ORDER BY created_at,id),'[]'::jsonb) AS items"),
+                    clauses:[
+                        .From("paged")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                jsonb_build_object('shipping_option_types',items,'count',
+                    (SELECT count(*) FROM wanted),'limit',$5::bigint,'offset',$6::bigint)
+            """),
+            clauses:[
+                .From("drawn")
+            ]
+        }
+    }, [pg.Param.text(only.clone()), pg.Param.text(code.clone()), pg.Param.text(term.clone()),
+        pg.Param.text("${limit}"), pg.Param.text("${offset}")]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, listing)?
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    browse(mut db, tenant, "", "", "", DEFAULT_LIMIT, 0)?
+}
+
+pub fn page(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let want = windowed(raw) ?? fail .Invalid
+    browse(mut db, tenant, want.term.clone(), want.code.clone(), want.only.clone(),
+        want.limit, want.offset)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("shippingtypes",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql(SHAPE)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let draft = fresh(body) ?? fail .Invalid
+    let id = critical.prefixed_id("sotype_") ?? fail .Unavailable
+    let cols: Vec<str> = ["tenant", "id", "name", "code"]
+    let values: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(id.clone()),
+        .Text(draft.label.clone()), .Text(draft.code.clone())]
+    if draft.note.is_some() {
+        cols.push("description")
+        values.push(drafted(draft.note))
+    }
+    let create_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shippingtypes" },
+        cols:move cols, rows:[move values]
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, create_row)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let draft = revise(body) ?? fail .Invalid
+    let sets: Vec<bf_mutations.Assignment> = []
+    if !draft.label.is_none() {
+        sets.push(bf_mutations.Assignment.set("name",.Text(draft.label.clone() ?? "")))
+    }
+    if !draft.code.is_none() {
+        sets.push(bf_mutations.Assignment.set("code",.Text(draft.code.clone() ?? "")))
+    }
+    if !draft.note.is_none() {
+        sets.push(bf_mutations.Assignment.set("description",.Text(draft.note.clone() ?? "")))
+    }
+    sets.push(bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP"))
+    let mutation = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shippingtypes" },
+        sets:move sets,
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt, SHAPE)?
+    admin.db.row(result)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("shippingtypes",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "jsonb_build_object('id', id, 'object', 'shipping_option_type', 'deleted', true)")?
+    admin.db.row(result)?
+}
+
+priv fn sent(body: str) -> bool { fresh((body)).is_some() }
+
+priv fn kept(body: str) -> bool { revise((body)).is_some() }
+
+priv fn typed(label: str, code: str, note: str) -> str {
+    "{\"label\":\"$label\",\"code\":\"$code\",\"description\":\"$note\"}"
+}
+
+priv fn named(label: str) -> str { "{\"label\":\"$label\"}" }
+
+test "a new type is labelled and coded and may carry prose" {
+    assert sent(r#"{"label":"Express","code":"express"}"#)
+    assert sent(r#"{"label":"Express","code":"express","description":"Overnight"}"#)
+    assert sent(r#"{"code":"express","label":"Express"}"#)
+    assert sent(r#"{"label":"Express","code":"express","description":""}"#)
+    assert !sent("{}")
+    assert !sent(r#"{"label":"Express"}"#)
+    assert !sent(r#"{"code":"express"}"#)
+    assert !sent(r#"{"label":"Express","code":"express","id":"sotype_1"}"#)
+    assert !sent(r#"{"label":"Express","code":"express","type":"delivery"}"#)
+    assert !sent(r#"{"label":"Express","code":"express","code":"other"}"#)
+    assert !sent(r#"{"label":1,"code":"express"}"#)
+    assert !sent(r#"{"label":"Express","code":null}"#)
+    assert !sent(r#"{"label":"Express","code":"express","description":null}"#)
+    assert !sent("[]")
+    assert !sent("")
+}
+
+test "a label and a code have something to show and stay inside their columns" {
+    let wide = std.text.repeat("a", LABEL_LIMIT)
+    let past = std.text.repeat("a", LABEL_LIMIT + 1)
+    let long = std.text.repeat("c", CODE_LIMIT)
+    let over = std.text.repeat("c", CODE_LIMIT + 1)
+    assert sent(typed("  Padded  ", "express", ""))
+    assert sent(typed(wide, "express", ""))
+    assert sent(typed("Express", long, ""))
+    assert !sent(typed("", "express", ""))
+    assert !sent(typed(" ", "express", ""))
+    assert !sent(typed(past, "express", ""))
+    assert !sent(typed("Express", "", ""))
+    assert !sent(typed("Express", "   ", ""))
+    assert !sent(typed("Express", over, ""))
+}
+
+test "a description is prose with room to run" {
+    let prose = std.text.repeat("z", DESC_LIMIT)
+    let endless = std.text.repeat("z", DESC_LIMIT + 1)
+    assert sent(typed("Express", "e", prose))
+    assert !sent(typed("Express", "e", endless))
+    assert !sent(r#"{"label":"Express","code":"e","description":7}"#)
+}
+
+test "an update renames one member or all three but never nothing" {
+    let past = std.text.repeat("a", LABEL_LIMIT + 1)
+    assert kept(r#"{"label":"Ground"}"#)
+    assert kept(r#"{"code":"ground"}"#)
+    assert kept(r#"{"description":""}"#)
+    assert kept(r#"{"label":"Ground","code":"ground","description":"By road"}"#)
+    assert !kept("{}")
+    assert !kept(r#"{"id":"sotype_1"}"#)
+    assert !kept(r#"{"label":"Ground","type":"return"}"#)
+    assert !kept(r#"{"label":"Ground","label":"Low"}"#)
+    assert !kept(r#"{"label":null}"#)
+    assert !kept(r#"{"code":"   "}"#)
+    assert !kept(r#"{"label":""}"#)
+    assert !kept(named(past))
+    assert !kept("[]")
+    assert !kept("")
+}
+
+test "a listing reads only the members it filters on" {
+    let .Some(open) = windowed("") else { assert false }
+    assert open.term == "" && open.code == "" && open.only == ""
+    assert open.limit == DEFAULT_LIMIT && open.offset == 0
+    let .Some(searched) = windowed("q=st1&code=test1&id=sotype_1&limit=5&offset=10") else {
+        assert false
+    }
+    assert searched.term == "st1" && searched.code == "test1" && searched.only == "sotype_1"
+    assert searched.limit == 5 && searched.offset == 10
+}
+
+test "a listing refuses paging it cannot honour" {
+    let endless = std.text.repeat("w", LABEL_LIMIT + 1)
+    let roomy = std.text.repeat("w", LABEL_LIMIT)
+    for raw in ["fields=id", "order=id", "with_deleted=true", "label=Test1", "q=st1&q=st2",
+        "limit=0", "limit=101", "limit=-1", "limit=abc", "limit=10000000000", "offset=abc",
+        "q=", "code=", "nope=1"] {
+        assert windowed((raw)).is_none()
+    }
+    assert windowed(("q=$endless")).is_none()
+    assert windowed(("q=$roomy")).is_some()
+    assert windowed(("limit=100")).is_some()
+    assert windowed(("offset=1000000")).is_some()
+}

@@ -1,0 +1,94 @@
+namespace admin.groups
+
+pub fn browse(mut db: pg.Conn, tenant: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let search = ("")
+    let expand = false
+    let pairs = bloodline.QuerySchema {
+        allowed: ["q", "fields"],
+        repeated: [],
+        max_bytes: 8192,
+        max_fields: 2,
+    }.parse(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    for pair in pairs {
+        if pair.0=="q" && id.is_empty() && search.is_empty() && !pair.1.is_empty() {
+            search = pair.1.clone()
+        } else if pair.0=="fields" && pair.1=="*customers" && !expand {
+            expand = true
+        } else { fail .Invalid }
+    }
+    documents(mut db,tenant,id,search,expand)?
+}
+
+pub fn documents(mut db: pg.Conn, tenant: str, id: str, search: str, expand: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant,96) { fail .Unavailable }
+    let document = bf_select.Fragment.from_sql("""
+        jsonb_build_object('id',g.id,'name',g.name,'metadata',g.metadata,
+            'members',coalesce(jsonb_agg(m.subject ORDER BY m.subject) FILTER (WHERE m.subject IS NOT NULL),'[]'))
+            || CASE WHEN ?::boolean THEN jsonb_build_object('customers',
+                coalesce(jsonb_agg(jsonb_build_object('id',c.subject,'email',c.email) ORDER BY c.subject)
+                FILTER (WHERE c.subject IS NOT NULL),'[]')) ELSE '{}'::jsonb END
+        """,[.Bool(expand)]) ?? fail .Unavailable
+    let group_id = bf_select.qualified<str>("g","id")
+    let group_tenant = bf_select.qualified<str>("g","tenant")
+    let members = critical.tenant_join("g","m",
+        bf_select.equal(group_id,bf_select.qualified<str>("m","group_id"))) ?? fail .Unavailable
+    let customers = critical.tenant_join("m","c",bf_select.equal(
+        bf_select.qualified<str>("m","subject"),bf_select.qualified<str>("c","subject"))) ?? fail .Unavailable
+    let sought = bf_select.Fragment.from_sql("strpos(lower(g.name),lower(?::text))>0",
+        [.Text(search.clone())]) ?? fail .Unavailable
+    let scope = bf_select.all_of([
+        bf_select.compare(group_tenant,.Eq,.Text(tenant.clone())),
+        bf_select.only_if(!id.is_empty(),bf_select.compare(group_id,.Eq,.Text(id.clone()))), sought
+    ])
+    let rows = bf_select.Select.new(bf_select.row2(group_id,
+        bf_select.Projection.aliased(bf_select.expr<str>(document),"doc")))
+        .from_aliased("market.groups","g")
+        .join(.Left,bf_select.Source.aliased("market.group_members","m"),.Some(members))
+        .join(.Left,bf_select.Source.aliased("market.customers","c"),.Some(customers))
+        .r#where(scope).group(group_tenant).group(group_id).into_query()
+    if !id.is_empty() {
+        let single = bf_select.expr<str>(bf_select.Fragment.sql(
+            "jsonb_build_object('customer_group',doc,'group',doc)"))
+        let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(single))
+            .from_query(rows,"docs")) ?? fail .Unavailable
+        return admin.db.query_row(mut db, statement)?
+    }
+
+    let items = bf_select.Projection.aliased(bf_select.expr<str>(bf_select.Fragment.sql(
+        "coalesce(jsonb_agg(doc ORDER BY id),'[]')")),"items")
+    let total = bf_select.Projection.aliased(bf_select.count_star(),"n")
+    let summary = bf_select.Select.new(bf_select.row2(items,total)).from_query(rows,"docs").into_query()
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql(
+        "jsonb_build_object('customer_groups',items,'groups',items,'count',n)"))
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .from_query(summary,"summary")) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn patch(mut db: pg.Conn, tenant: str, id: str, data: str, creating: bool) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"group_patch",arguments:["$1", "$2", "$3::jsonb", "$4::boolean"],as_text:false
+        } }
+    }, [pg.Param.text(id),pg.Param.text(data),
+             pg.Param.text(if creating { "true" } else { "false" })]) ?? fail admin.db.Error.Unavailable
+    let status = admin.db.command_row(mut db, statement)?
+    match status {
+        "duplicate" => fail .Conflict,
+        "ok" => (),
+        _ => fail .Invalid,
+    }
+}
+
+pub fn replaces(doc: std.json.Value) -> bool {
+    let _ = doc.get("members") ?? return false
+    true
+}
+
+pub fn group_name(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    (doc.get("name") ?? return "").as_str() ?? ""
+}

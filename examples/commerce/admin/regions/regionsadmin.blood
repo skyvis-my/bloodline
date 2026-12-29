@@ -1,0 +1,410 @@
+namespace admin.regionsadmin
+
+
+priv const TAX_CEILING: u64 = 10_000
+
+priv const MAX_QUERY_BYTES: u64 = 512
+priv const MAX_FIELDS: u64 = 4
+priv const PAGE_WIDTH: u64 = 50
+priv const MAX_LIMIT: u64 = 1000
+priv const MAX_OFFSET: u64 = 1_000_000
+priv const MAX_DIGITS: u64 = 7
+
+priv struct Region {
+    id: str,
+    name: str,
+    country: str,
+    currency: str,
+    tax_bps: u64,
+}
+
+priv struct Edit {
+    name: str,
+    country: str,
+    currency: str,
+    tax_bps: u64,
+}
+
+priv fn valid_id(id: str) -> bool {
+    bloodline.identifier(id, admin.region.ID_LIMIT) && !id.ends_with("-") && !id.ends_with("_")
+}
+
+priv fn priced(name: str, country: str, currency: str, tax_bps: u64) -> bool {
+    admin.region.valid_name(name) && admin.region.valid(country, currency) && tax_bps <= TAX_CEILING
+}
+
+priv fn parse(body: [u8]) -> Option<Region> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let tax_bps = bloodline.json_uint(doc, "tax_bps") ?? return .None
+    if !valid_id(id) || !priced(name, country, currency, tax_bps) { return .None }
+    .Some(Region { id, name, country, currency, tax_bps })
+}
+
+priv fn parse_edit(body: [u8]) -> Option<Edit> {
+    let doc = bloodline.exact_object(body, 4) ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let tax_bps = bloodline.json_uint(doc, "tax_bps") ?? return .None
+    if !priced(name, country, currency, tax_bps) { return .None }
+    .Some(Edit { name, country, currency, tax_bps })
+}
+
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"regions", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"country", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"currency", kind:.Text },
+        bf_mutations.Column { name:"tax_bps", kind:.Int },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"automatic_taxes", kind:.Bool, has_default:true } ] }
+}
+
+priv fn preferences() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"tax_preferences", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"attribute", kind:.Text },
+        bf_mutations.Column { name:"value", kind:.Text },
+        bf_mutations.Column { name:"is_tax_inclusive", kind:.Bool } ] }
+}
+
+// A region as the registry stores it: the tax rate is a number the driver binds, never text
+// folded into the statement, and the pair that identifies the row is the only clash it answers.
+priv fn filing(tenant: str, area: Region) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: registry(),
+        cols:["tenant", "id", "name", "country", "currency", "tax_bps"],
+        rows:[[.Text(tenant.clone()), .Text(area.id.clone()),
+               .Text(area.name.clone()), .Text(area.country.clone()),
+               .Text(area.currency.clone()), .Int(area.tax_bps.to_i64())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    })
+}
+
+// One region's tax preference, rewritten in place when the pair is already claimed.
+priv fn marking(tenant: str, area: str, held: bool) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: preferences(),
+        cols:["tenant","attribute","value","is_tax_inclusive"],
+        rows:[[.Text(tenant.clone()), .Text("region_id"), .Text(area.clone()), .Bool(held)]],
+        conflict:.Some(.DoUpdate {
+            target:.Columns(["tenant","attribute","value"]),
+            sets:[bf_mutations.Assignment.excluded("is_tax_inclusive")], check:.None })
+    })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let q = ""
+    let order = "created_at"
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let schema = bloodline.QuerySchema { allowed: ["q","order","limit","offset"], repeated: [],
+        max_bytes: MAX_QUERY_BYTES, max_fields: MAX_FIELDS }
+    let pairs = schema.parse(raw) ?? fail .Invalid
+    let page = bloodline.PageRules {
+        default_limit: PAGE_WIDTH,
+        min_limit: 0,
+        max_limit: MAX_LIMIT,
+        max_offset: MAX_OFFSET,
+        max_digits: MAX_DIGITS,
+        max_fields: MAX_FIELDS,
+    }.window(pairs) ?? fail .Invalid
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.1.is_empty() { fail .Invalid }
+        if pair.0 == "q" { q=pair.1.clone() }
+        else if pair.0 == "order" { order=pair.1.clone() }
+        else { fail .Invalid }
+    }
+    let sort = critical.stable_order(order,["id","name","created_at","currency_code","automatic_taxes"],"id") ?? fail .Invalid
+    let stmt = critical.page(critical.Listing {
+        tenant:tenant.clone(),key:"regions",order:"position",limit:page.limit,offset:page.offset,binds:[q],
+        body:"""
+            SELECT tenant,row_number() OVER (ORDER BY ${sort}) position,document doc
+            FROM market.admin_regions WHERE tenant=$1 AND strpos(lower(name),lower($2))>0
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("admin_regions",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("jsonb_build_object('region',document)")))?
+    admin.db.query_row(mut db,selection)?
+}
+
+// A revision may leave the label alone, but a written one answers to the same byte budget the
+// column and the parse paths use. Postgres length() weighs characters, so 171 multibyte letters
+// stayed inside 512 of them while overflowing the 512 bytes the row can hold.
+priv fn named(doc: std.json.Value) -> bool {
+    let .Some(written) = bloodline.optional_text(doc, "name", admin.region.NAME_LIMIT) else { return false }
+    match written {
+        .Some(name) => admin.region.valid_name(name),
+        .None => true,
+    }
+}
+
+priv fn configure(mut db: pg.Conn, tenant: str, key: str, doc: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !doc.is_object() || doc.len()==0 { fail .Invalid }
+    if !named(doc) { fail .Invalid }
+    let data = doc.encode()
+    let statement = bf_pg_tx.compose(bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("1"),
+            clauses:[
+                .From("(SELECT $1::jsonb j) input"),
+                .Filter("""
+                    j-ARRAY['name','currency_code','countries','is_tax_inclusive','automatic_taxes','payment_providers']='{}'
+                    AND (NOT j?'currency_code' OR EXISTS (SELECT FROM market.currency_catalog WHERE code=lower(j->>'currency_code')))
+                    AND (NOT j?'is_tax_inclusive' OR jsonb_typeof(j->'is_tax_inclusive')='boolean')
+                    AND (NOT j?'automatic_taxes' OR jsonb_typeof(j->'automatic_taxes')='boolean')
+                """)
+            ]
+        }
+    }, [pg.Param.text(data.clone())]) ?? fail admin.db.Error.Unavailable
+    let checked = admin.db.query(mut db, statement)?
+    if checked.rows.is_empty() { fail .Invalid }
+    let id = key.clone()
+    if key.is_empty() {
+        if doc.get_view("name").is_none() || doc.get_view("currency_code").is_none() { fail .Invalid }
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Insert("market.regions(tenant,id,name,currency,tax_bps,automatic_taxes)"),
+                clauses:[
+                    .Source("""
+                        $1,'reg_'||replace(gen_random_uuid()::text,'-',''),j->>'name',lower(j->>'currency_code'),0,
+                        coalesce((j->>'automatic_taxes')::boolean,true)
+                    """),
+                    .From("(SELECT $2::jsonb j) input"),
+                    .Returning("id")
+                ]
+            }
+        }, [pg.Param.text(data.clone())]) ?? fail admin.db.Error.Unavailable
+        id = admin.db.query_row(mut db, statement)?
+    } else {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Update("market.regions"),
+                clauses:[
+                    .Set("""
+                        name=coalesce(j->>'name',name),currency=coalesce(lower(j->>'currency_code'),currency),
+                        automatic_taxes=coalesce((j->>'automatic_taxes')::boolean,automatic_taxes)
+                    """),
+                    .From("(SELECT $3::jsonb j) input"),
+                    .Filter("tenant=$1 AND id=$2")
+                ]
+            }
+        }, [pg.Param.text(key),pg.Param.text(data.clone())]) ?? fail admin.db.Error.Unavailable
+        let written = admin.db.exec(mut db, statement)?
+        if written!=1 { fail .Missing }
+    }
+    if key.is_empty() || doc.get_view("is_tax_inclusive").is_some() {
+        let held = match doc.get_view("is_tax_inclusive") {
+            .Some(flag) => flag.as_bool() ?? false,
+            .None => false,
+        }
+        let statement = marking(tenant.clone(), id.clone(), held) ?? fail admin.db.Error.Unavailable
+        let _ = admin.db.exec(mut db, statement)?
+    }
+    if doc.get_view("countries") is .Some(countries) {
+        if !countries.is_array() || countries.len()>250 { fail .Invalid }
+        let codes: Vec<str> = []
+        for i in 0..countries.len() {
+            let code = (countries.at_view(i) ?? fail .Invalid).as_str() ?? fail .Invalid
+            codes.push(code.clone())
+        }
+        // Every member is weighed before a repeated one is named, because the fault reads the code
+        // back out of the body at the position it reports.
+        if bloodline.duplicate_index(codes) is .Some(at) { fail admin.db.Error.CountryAssigned(at) }
+        let check = critical.reference_check("market","country_catalog","iso_2",codes) ?? fail .Invalid
+        let unknown = admin.db.query(mut db, check)?
+        if !unknown.rows.is_empty() { fail admin.db.Error.CountryUnknown(admin.db.number(unknown)?) }
+        let claims = bf_pg_tx.Membership { schema:"market",table:"region_countries",owner:"region_id",member:"code" }
+        match critical.exclusive_members(mut db,claims,tenant,id,codes)? {
+            .Applied => {},
+            .Taken(index) => fail admin.db.Error.CountryAssigned(index),
+            .Invalid => fail .Invalid,
+        }
+    }
+    if doc.get_view("payment_providers") is .Some(providers) {
+        if !providers.is_array() || providers.len()>3 { fail .Invalid }
+        let csv = ""
+        let seen: Vec<str> = []
+        for i in 0..providers.len() {
+            let provider = (providers.at_view(i) ?? fail .Invalid).as_str() ?? fail .Invalid
+            if provider!="offline" && provider!="pp_system_default" && provider!="pp_pending-auth_pending-auth" { fail .Invalid }
+            seen.push(provider.clone())
+            csv = if csv.is_empty() { provider.clone() } else { "$csv,$provider" }
+        }
+        if bloodline.duplicate_index(seen).is_some() { fail .Invalid }
+        let links = bf_pg_tx.Membership { schema:"market", table:"region_providers", owner:"region_id", member:"provider_id" }
+        if bf_pg_tx.link_set(mut db,links,tenant,id,csv,.Replace)? != .Applied { fail .Unavailable }
+    }
+    get(mut db,tenant,id)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.get_view("currency_code").is_some() { return configure(mut db,tenant,"",doc)? }
+    let area = parse(body) ?? fail .Invalid
+    let handle = area.id.clone()
+    let creation = filing(tenant.clone(), area) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, creation)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, handle)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.get_view("country").is_none() { return configure(mut db,tenant,id,doc)? }
+    let edit = parse_edit(body) ?? fail .Invalid
+    let action = critical.tenant_update(tenant.clone(), bf_mutations.Update {
+        table: registry(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))],
+        sets:[bf_mutations.Assignment.set("name",.Text(edit.name.clone())),
+              bf_mutations.Assignment.set("country",.Text(edit.country.clone())),
+              bf_mutations.Assignment.set("currency",.Text(edit.currency.clone())),
+              bf_mutations.Assignment.set("tax_bps",.Int(edit.tax_bps.to_i64()))] },1) ?? fail .Invalid
+    if admin.db.exec(mut db, action.stmt)? != 1 { fail .Missing }
+    get(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("regions",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('region', json_build_object( 'id', id, 'name', name, 'country', country, 'currency', currency, 'currency_code', currency, 'deleted', true))")?
+    admin.db.row(result)?
+}
+
+priv fn fill(width: u64) -> str { std.text.repeat("a", width) }
+
+priv fn sent(id: str, name: str, country: str, currency: str, tax: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"tax_bps\":$tax}")
+}
+
+priv fn patch(name: str, country: str, currency: str, tax: str) -> str {
+    ("{\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"tax_bps\":$tax}")
+}
+
+priv fn configured(body: str) -> bool { named(std.json.Value.parse(body) ?? return false) }
+
+test "parse reads a region at the widths the registry stores" {
+    let area = parse(sent("eu", "Europe", "de", "eur", "190")).get()?
+    assert area.id == "eu"
+    assert area.name == "Europe"
+    assert area.country == "de"
+    assert area.currency == "eur"
+    assert area.tax_bps == 190
+    assert parse(sent("a_1", "Nordics", "no", "nok", "0")).is_some()
+    assert parse(sent("hub", "Hub", "my", "usd", "10000")).is_some()
+    assert parse(sent("hub", "Hub", "my", "usd", "10001")).is_none()
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "eu west", "eu/west", "eu.west", "EU", "eu!", "日本", "-", "_", "eu-", "-eu", "0-"] {
+        assert parse(sent(id, "Europe", "de", "eur", "190")).is_none()
+    }
+    assert parse(sent(fill(admin.region.ID_LIMIT), "Europe", "de", "eur", "190")).is_some()
+    assert parse(sent(fill(admin.region.ID_LIMIT + 1), "Europe", "de", "eur", "190")).is_none()
+    assert parse(sent("0", "Zero", "de", "eur", "190")).is_some()
+    assert parse(sent("eu_1-x", "Europe", "de", "eur", "190")).is_some()
+}
+
+test "parse refuses a destination, money or label that cannot be quoted" {
+    for country in ["", "d", "deu", "DE", "1e", "d ", "日本"] {
+        assert parse(sent("eu", "Europe", country, "eur", "190")).is_none()
+    }
+    for currency in ["", "eu", "euro", "EUR", "e1r", "éur"] {
+        assert parse(sent("eu", "Europe", "de", currency, "190")).is_none()
+    }
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(sent("eu", name, "de", "eur", "190")).is_none()
+    }
+    assert parse(sent("eu", "  Flagship  ", "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(admin.region.NAME_LIMIT), "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(admin.region.NAME_LIMIT + 1), "de", "eur", "190")).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for text in ["{}", "{\"id\":\"eu\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190,\"x\":1}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":\"190\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":-1}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":null}",
+        "{\"id\":\"eu\",\"id\":\"uk\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":1}",
+        "[]", "\"eu\"", "null", ""] {
+        assert parse(text).is_none()
+    }
+    assert parse(r#"{"tax_bps":190,"currency":"eur","country":"de","name":"Europe","id":"eu"}"#).is_some()
+}
+
+test "parse_edit rewrites the policy and never the handle" {
+    let edit = parse_edit(patch("Europe", "de", "eur", "190")).get()?
+    assert edit.name == "Europe"
+    assert edit.country == "de"
+    assert edit.currency == "eur"
+    assert edit.tax_bps == 190
+    assert parse_edit(patch("  Flagship  ", "my", "myr", "0")).is_some()
+    assert parse_edit(patch("Hub", "us", "usd", "10000")).is_some()
+    for text in ["{}", "{\"name\":\"Europe\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\"}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":10001}",
+        "{\"name\":\"\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"DE\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":\"190\"}"] {
+        assert parse_edit(text).is_none()
+    }
+    assert parse_edit(r#"{"tax_bps":500,"currency":"usd","country":"us","name":"States"}"#).is_some()
+}
+
+test "filing binds the rate and clashes on the pair that owns it" {
+    let area = parse(sent("eu", "Europe", "de", "eur", "190")).get()?
+    let creation = filing("shop-a", area).get()?
+    assert creation.params.len() == 6
+    assert creation.sql.starts_with(r#"INSERT INTO "market"."regions" ("tenant", "id", "name", "country", "currency", "tax_bps")"#)
+    assert creation.sql.contains(r#"VALUES ($1, $2, $3, $4, $5, $6)"#)
+    assert creation.sql.contains(r#"ON CONFLICT ("tenant", "id") DO NOTHING"#)
+    assert !creation.sql.contains("shop-a") && !creation.sql.contains("190")
+    assert creation.sql.contains(r#""tax_bps""#) && !creation.sql.contains(r#""automatic_taxes""#)
+}
+
+test "marking a preference rewrites the flag the pair already carries" {
+    let marked = marking("shop-a", "reg_1", true).get()?
+    assert marked.params.len() == 4
+    assert marked.sql.contains(r#"INSERT INTO "market"."tax_preferences""#)
+    assert marked.sql.contains(
+        r#"ON CONFLICT ("tenant", "attribute", "value") DO UPDATE SET "is_tax_inclusive" = excluded."is_tax_inclusive""#)
+    assert !marked.sql.contains("shop-a") && !marked.sql.contains("reg_1")
+}
+
+test "configure weighs the label in bytes, not in the characters a query would count" {
+    let fit = std.text.repeat("日", admin.region.NAME_LIMIT / 3)
+    let past = "${fit}日"
+    let wide = std.text.repeat("a", admin.region.NAME_LIMIT + 1)
+    assert fit.len() == admin.region.NAME_LIMIT - 2
+    assert past.len() == admin.region.NAME_LIMIT + 1
+    assert configured("{}")
+    assert configured("{\"name\":\"Europe\"}")
+    assert configured("{\"name\":\"  Flagship  \"}")
+    assert configured("{\"name\":\"$fit\"}")
+    assert !configured("{\"name\":\"$past\"}")
+    assert !configured("{\"name\":\"$wide\"}")
+    for body in ["{\"name\":\"\"}", "{\"name\":\" \"}", "{\"name\":\"  \"}", "{\"name\":null}",
+        "{\"name\":12}", "{\"name\":[\"Europe\"]}", "{\"name\":{\"a\":1}}"] {
+        assert !configured(body)
+    }
+}

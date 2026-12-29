@@ -1,5 +1,3 @@
-// Local development only. The supervisor publishes complete, uniquely named
-// images. Keep mappings alive because returned strings may refer to literals.
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
@@ -15,8 +13,6 @@ static handler active;
 static unsigned long seen;
 static struct stat last_marker;
 
-// Optional LLVM 23 C interface. Resolve it once, under the refresh lock.
-// Each generation gets a separate symbol table and shares only host exports.
 #include <string.h>
 #define ORC_API(X) \
     X(void, InitializeAArch64TargetInfo, (void)) \
@@ -103,8 +99,6 @@ static void refresh(const char *dir) {
     char path[PATH_MAX];
     int count = snprintf(path, sizeof path, "%s/current", dir);
     if (count < 0 || (size_t)count >= sizeof path) return;
-    // The supervisor atomically renames a fresh marker. Skip opening and
-    // parsing it on every request for an unchanged generation.
     struct stat st;
     if (stat(path, &st) != 0) return;
     if (seen && st.st_ino == last_marker.st_ino &&

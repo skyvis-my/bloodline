@@ -1,0 +1,273 @@
+namespace admin.products
+
+pub fn valid_id(id: str, maximum: u64) -> bool {
+    bloodline.identifier_token(id, maximum)
+}
+
+pub const SEARCH_WINDOW: u64 = 20
+
+priv const MAX_QUERY_BYTES: u64 = 256
+
+priv const MAX_TERM_BYTES: u64 = 64
+
+priv enum Filter { Category(str), Term(str) }
+
+pub fn list(mut db: pg.Conn, tenant: str, storefront: bool = false, limit: u64 = 50, offset: u64 = 0) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rows = catalog(tenant, storefront)?
+    if storefront {
+        let scoped = bf_pg_tx.read(rows) ?? fail .Unavailable
+        let statement = windowed(move scoped, "*", limit, offset) ?? fail .Unavailable
+        return admin.db.query_row(mut db, statement)?
+    }
+    let statement = summary(rows.into_query()) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn summary(rows: bf_select.Query) -> Option<bf_pg_tx.Bound> {
+    let document = bf_select.expr<str>(bf_select.Fragment.sql(
+        "json_build_object('count',count(*),'products', COALESCE(json_agg(p ORDER BY p.id), '[]'::json))"))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(document)).from_query(rows,"p"))
+}
+
+priv fn catalog(tenant: str, storefront: bool) -> bf_select.Select<(str,str,i64,i64)> fails { admin.db.Error } {
+    bf_select.Select.new(bf_select.row4(bf_select.column<str>("id"),bf_select.column<str>("title"),
+        bf_select.column<i64>("unit_price"),bf_select.column<i64>("stock")))
+        .from_table(if storefront { "market.store_products" } else { "market.products" })
+        .r#where(critical.tenant_filter(tenant, []) ?? fail .Invalid)
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str, storefront: bool = false) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rows = catalog(tenant, storefront)?
+        .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("""
+        jsonb_build_object('product',to_jsonb(p)||jsonb_build_object(
+            'metadata',src.metadata,'images',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'url',i.url) ORDER BY i.id)
+                FROM market.product_images i WHERE i.tenant=src.tenant AND i.product_id=p.id),'[]'::jsonb)))
+        """))
+    let key = bf_select.equal(bf_select.column<str>("src.id"),bf_select.column<str>("p.id"))
+    let query = bf_select.Select.new(bf_select.row1(document))
+        .from_aliased("market.products","src")
+        .join_query(.Inner,rows.into_query(),"p",.Some(key))
+    let statement = critical.tenant_read(tenant,"src",move query) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn listing(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if req.query().len == 0 { return list(mut db, tenant)? }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let chosen = filter(raw) ?? fail .Invalid
+    match chosen {
+        .Term(pattern) => search(mut db, tenant, pattern)?
+        .Category(category) => filed(mut db, tenant, category)?
+    }
+}
+
+// One name, one value: the term arrives whole or the request is refused whole, so a second
+// spelling cannot widen the window a caller is answered from.
+priv fn filter(raw: str) -> Option<Filter> {
+    let pairs = bloodline.QuerySchema {
+        allowed:["category_id[]","category_id","q"], repeated:[], max_bytes:MAX_QUERY_BYTES, max_fields:1
+    }.parse(raw) ?? return .None
+    if pairs.len() != 1 { return .None }
+    let value = pairs[0].1
+    if pairs[0].0 != "q" {
+        if !valid_id(value,64) { return .None }
+        return .Some(.Category(value.clone()))
+    }
+    let pattern = term(value) ?? return .None
+    .Some(.Term(move pattern))
+}
+
+priv fn term(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > MAX_TERM_BYTES || value.trim() != value { return .None }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b < ' ' || b == 127 { return .None }
+    }
+    critical.literal_pattern(value)
+}
+
+// The term as text on both sides of the LIKE, so an underscore inside a SKU stays a character
+// and the comparison folds case the way the free-text search of the dashboard does.
+priv fn like(column: str, move pattern: str) -> bf_select.Fragment {
+    bf_select.Fragment.sql("LOWER(").append(bf_select.Fragment.ident(column))
+        .append(bf_select.Fragment.sql(") LIKE LOWER("))
+        .append(bf_select.Fragment.param(.Text(move pattern)))
+        .append(bf_select.Fragment.sql(") ESCAPE '!'"))
+}
+
+// A variant carries its product into the result: one matching SKU returns the product, and the
+// product keeps every variant it has.
+priv fn carries(move pattern: str) -> bf_select.Fragment {
+    let held = bf_select.Select.new(bf_select.row1(bf_select.expr<i64>(bf_select.Fragment.sql("1"))))
+        .from_aliased("market.variants","v")
+        .r#where(bf_select.equal(bf_select.qualified<str>("v","tenant"),
+            bf_select.column<str>("market.products.tenant")))
+        .r#where(bf_select.equal(bf_select.qualified<str>("v","product_id"),
+            bf_select.column<str>("market.products.id")))
+        .r#where(like("v.sku", move pattern))
+    bf_select.Fragment.exists(held.into_query())
+}
+
+priv fn searched(tenant: str, pattern: str) -> bf_select.Select<(str,str,i64,i64)>
+    fails { admin.db.Error } {
+    catalog(tenant, false)?
+        .r#where(bf_select.any_of([like("title", pattern.clone()), carries(pattern.clone())]))
+}
+
+priv fn search(mut db: pg.Conn, tenant: str, pattern: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let body = bf_pg_tx.read(searched(tenant, pattern)?) ?? fail .Unavailable
+    let statement = search_window(move body) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn search_window(move body: bf_pg_tx.Bound) -> Option<bf_pg_tx.Bound> {
+    let scope = bf_mutations.Dialect.Postgres.placeholder(1)
+    let fields = """
+        m.id,m.title,m.unit_price,m.stock,
+        (SELECT COALESCE(json_agg(json_build_object('id',v.id,'sku',v.sku,'title',v.title,
+            'unit_price',v.unit_price) ORDER BY v.id),'[]'::json)
+         FROM market.variants v WHERE v.tenant=${scope} AND v.product_id=m.id) AS variants
+        """
+    windowed(move body, fields, SEARCH_WINDOW, 0)
+}
+
+// The window follows the binds the body produced, so a term bound once or twice cannot
+// silently renumber the row cut.
+priv fn windowed(move body: bf_pg_tx.Bound, fields: str, limit: u64, offset: u64) -> Option<bf_pg_tx.Bound> {
+    let held = body.params.len()
+    let wide = bf_mutations.Dialect.Postgres.placeholder(held + 1)
+    let back = bf_mutations.Dialect.Postgres.placeholder(held + 2)
+    body.params.push(pg.Param.text("$limit"))
+    body.params.push(pg.Param.text("$offset"))
+    let plan = bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage { name:"matches", body:bf_pg_tx.Body {
+                operation:.Select("*"), clauses:[.From("(${body.sql}) scoped")]
+            } },
+            bf_pg_tx.Stage { name:"page", body:bf_pg_tx.Body {
+                operation:.Select(fields.clone()),
+                clauses:[.From("matches m"), .Order("m.id"), .Limit("${wide}::bigint"), .Offset("${back}::bigint")]
+            } }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('count',(SELECT count(*) FROM matches),'limit',${wide}::bigint,'offset',${back}::bigint,
+                    'products', COALESCE(json_agg(p ORDER BY p.id), '[]'::json))
+                """),
+            clauses:[.From("page p")]
+        }
+    }
+    bf_pg_tx.compose(plan, move body.params)
+}
+
+priv fn filed(mut db: pg.Conn, tenant: str, category: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rows = catalog(tenant, false)?
+    let linked = bf_select.Select.new(bf_select.row1(bf_select.expr<i64>(bf_select.Fragment.sql("1"))))
+        .from_aliased("market.catalog_links","l")
+        .r#where(bf_select.equal(bf_select.column<str>("l.tenant"),bf_select.column<str>("market.products.tenant")))
+        .r#where(bf_select.equal(bf_select.column<str>("l.product_id"),bf_select.column<str>("market.products.id")))
+        .r#where(bf_select.compare(bf_select.column<str>("l.kind"),.Eq,.Text("category")))
+        .r#where(bf_select.compare(bf_select.column<str>("l.taxonomy_id"),.Eq,.Text(category.clone())))
+    let scoped = rows.r#where(bf_select.Fragment.exists(linked.into_query()))
+    let statement = summary(scoped.into_query()) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv const AT_LIMIT: str = "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const AT_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcd"
+priv const PAST_QUERY: str = "q=0123456789abcdefghij0123456789abcdefghij0123456789abcdefghijabcde"
+
+priv fn paged(raw: str) -> Option<bf_pg_tx.Bound> {
+    let chosen = filter(raw) ?? return .None
+    match chosen {
+        .Term(pattern) => {
+            let body = searched("demo", pattern) ?? return .None
+            let built = bf_pg_tx.read(body) ?? return .None
+            search_window(move built)
+        }
+        _ => .None
+    }
+}
+
+priv fn held(raw: str, pattern: str) -> bool {
+    let chosen = filter(raw) ?? return false
+    match chosen { .Term(kept) => kept == pattern, _ => false }
+}
+
+priv fn filed_as(raw: str, category: str) -> bool {
+    let chosen = filter(raw) ?? return false
+    match chosen { .Category(kept) => kept == category, _ => false }
+}
+
+priv fn refused(raw: str) -> bool { filter(raw).is_none() }
+
+test "one term asks the title and the variant skus of the same tenant" {
+    let stmt = paged("q=UNIQUE-SKU-12345").get()?
+    assert stmt.sql.contains("WITH matches AS (")
+    assert stmt.sql.contains(r#"LOWER("title") LIKE LOWER($2) ESCAPE '!'"#)
+    assert stmt.sql.contains(r#"EXISTS (SELECT 1 FROM "market"."variants" AS "v""#)
+    assert stmt.sql.contains(r#"LOWER("v"."sku") LIKE LOWER($3) ESCAPE '!'"#)
+    assert stmt.sql.contains(r#""v"."product_id" = "market"."products"."id""#)
+    assert stmt.sql.contains(r#""v"."tenant" = "market"."products"."tenant""#)
+    assert stmt.sql.contains(r#""tenant" = $1"#)
+    assert !stmt.sql.contains("UNIQUE-SKU-12345")
+    assert stmt.params.len() == 5
+}
+
+test "the total is counted before the window cuts it" {
+    let stmt = paged("q=SearchTerm").get()?
+    assert stmt.sql.contains("'count',(SELECT count(*) FROM matches)")
+    assert stmt.sql.contains("FROM matches m ORDER BY m.id")
+    assert stmt.sql.contains("COALESCE(json_agg(p ORDER BY p.id), '[]'::json)")
+}
+
+test "the window follows the binds the term produced" {
+    let stmt = paged("q=SearchTerm").get()?
+    let kept = stmt.params.len()
+    let wide = bf_mutations.Dialect.Postgres.placeholder(kept - 1)
+    let back = bf_mutations.Dialect.Postgres.placeholder(kept)
+    assert stmt.sql.contains("LIMIT ${wide}::bigint OFFSET ${back}::bigint")
+    assert stmt.sql.contains("'limit',${wide}::bigint,'offset',${back}::bigint")
+    assert !stmt.sql.contains("$6") && !stmt.sql.contains("LIMIT 20")
+}
+
+test "a matched product travels with every variant it owns, under its own tenant" {
+    let stmt = paged("q=MULTI-VAR-SMALL").get()?
+    assert stmt.sql.contains("FROM market.variants v WHERE v.tenant=$1 AND v.product_id=m.id")
+    assert stmt.sql.contains("json_build_object('id',v.id,'sku',v.sku,'title',v.title,")
+    assert stmt.sql.contains("'products', COALESCE(json_agg(p ORDER BY p.id)")
+}
+
+test "the term is read as text, never as an instruction" {
+    assert held("q=100%25", "%100!%%")
+    assert held("q=a_b", "%a!_b%")
+    assert held("q=a!b", "%a!!b%")
+    assert held("q=MULTI-VAR-SMALL", "%MULTI-VAR-SMALL%")
+    assert held("q=hot+tea", "%hot tea%")
+    assert held("q=%E5%95%86%E5%93%81", "%商品%")
+    assert held(AT_QUERY, "%${AT_LIMIT}%")
+}
+
+test "the category filter keeps the names it had" {
+    assert filed_as("category_id[]=cat-a", "cat-a")
+    assert filed_as("category_id=cat-a", "cat-a")
+    assert !held("category_id=cat-a", "%cat-a%")
+    assert paged("category_id=cat-a").is_none()
+}
+
+test "a query that is not one usable filter is refused whole" {
+    for raw in ["", "q", "q=", "q=%20", "q=%20tea", "q=tea%20", "q=tea%00", "q=tea%09",
+        "q=tea%7f", "q=tea&limit=5", "q=tea&offset=10", "q=tea&q=mint", "q=tea&%20q=mint",
+        "q=tea&category_id=cat-a", "category_id[]=cat-a&category_id=cat-b",
+        "category_id=bad%20id", "category_id=", "query=tea", PAST_QUERY] {
+        assert refused(raw)
+    }
+    assert !refused("q=NONEXISTENT-SKU-99999")
+    assert !refused("q=uppercase-sku-abc")
+}

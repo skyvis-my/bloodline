@@ -33,7 +33,7 @@ Use `sh bench/dx/toolchain/measure.sh "$tool" /tmp/new-blood-measurements` with 
 | [Direct cold](results/arm64-cold/cold.jsonl) | 4,374 ms | 3,543–6,901 ms |
 | [Direct numeric edit](results/arm64-numeric/hot.jsonl) | 60 ms | 59–70 ms |
 
-Both backends used the same patched compiler. The comparison measures backend choice with the watcher, and machine load varied. Neither handler nor cold runs reached 200 ms. The [direct reload log](results/arm64-handlers/reloads.txt) shows 199–356 ms in the rebuild itself. The [strict probe](results/strict.txt) confirms direct code generation for the CRC test and the application. The CRC test covers 513 lengths, eight starting offsets and three seeds. Run `sh tests/hot_reload.sh /tmp/new-blood-numeric` under the direct backend environment for the separate numeric regression check.
+Both backends used the same patched compiler. The comparison measures backend choice with the watcher, and machine load varied. Neither handler nor cold runs reached 200 ms. The [direct reload log](results/arm64-handlers/reloads.txt) shows 199–356 ms in the rebuild itself. The [strict probe](results/strict.txt) confirms direct code generation for the CRC test and the application. The CRC test covers 513 lengths, eight starting offsets and three seeds. Run `sh tests/reload/hot_reload.sh /tmp/new-blood-numeric` under the direct backend environment for the separate numeric regression check.
 
 ## Resident handler and native compiler follow-up
 
@@ -69,16 +69,16 @@ The final runs used Blood 0.0.25 build `a911d645` on Darwin arm64. Each row cont
 
 | Workload | Compiler jobs | Median | Range (ms) |
 | --- | ---: | ---: | ---: |
-| [Resident](results/loader-timing/resident-j4.jsonl) | 4 | 258.5 ms | 222.8–296.9 |
-| [Resident](results/loader-timing/resident-j2.jsonl) | 2 | 294.6 ms | 222.2–308.0 |
-| [Resident](results/loader-timing/resident.jsonl) | 8 | 302.5 ms | 277.1–507.1 |
-| [Direct handler rebuild](results/loader-timing/direct.jsonl) | 8 | 534.0 ms | 525.0–578.1 |
-| [Cold build](results/loader-timing/cold.jsonl) | 8 | 2,772.0 ms | 2,731.6–3,319.1 |
-| [Numeric edit](results/loader-timing/numeric.jsonl) | 8 | 62.1 ms | 55.6–69.2 |
+| [Resident](results/loader-timing/parallel/resident-j4.jsonl) | 4 | 258.5 ms | 222.8–296.9 |
+| [Resident](results/loader-timing/parallel/resident-j2.jsonl) | 2 | 294.6 ms | 222.2–308.0 |
+| [Resident](results/loader-timing/resident/resident.jsonl) | 8 | 302.5 ms | 277.1–507.1 |
+| [Direct handler rebuild](results/loader-timing/direct/direct.jsonl) | 8 | 534.0 ms | 525.0–578.1 |
+| [Cold build](results/loader-timing/cold/cold.jsonl) | 8 | 2,772.0 ms | 2,731.6–3,319.1 |
+| [Numeric edit](results/loader-timing/numeric/numeric.jsonl) | 8 | 62.1 ms | 55.6–69.2 |
 
-In the [four-job trace](results/loader-timing/resident-j4.txt), publishing an edit took 161–214 ms and loading it took 33–40 ms. Generation 1 is untimed startup. Load time varied considerably. An [earlier eight-job run](results/loader-timing/resident-earlier.txt) spent 274–743 ms loading each edited library, with a [571.5 ms median end to end](results/loader-timing/resident-earlier.jsonl) and [2,987.4 ms for cold builds](results/loader-timing/cold-earlier.jsonl). The runs do not isolate a causal speedup. Worker defaults are unchanged.
+In the [four-job trace](results/loader-timing/parallel/resident-j4.txt), publishing an edit took 161–214 ms and loading it took 33–40 ms. Generation 1 is untimed startup. Load time varied considerably. An [earlier eight-job run](results/loader-timing/resident/resident-earlier.txt) spent 274–743 ms loading each edited library, with a [571.5 ms median end to end](results/loader-timing/resident/resident-earlier.jsonl) and [2,987.4 ms for cold builds](results/loader-timing/cold/cold-earlier.jsonl). The runs do not isolate a causal speedup. Worker defaults are unchanged.
 
-A [separate cold profile](results/loader-timing/cold-profile.txt) recorded zero proof replays, 6,185 checks, 1,334 ms checking and 705 ms emitting code. Both stages individually exceed the end-to-end target. Reproducing a cold build requires a fresh database even when an application has been built previously.
+A [separate cold profile](results/loader-timing/cold/cold-profile.txt) recorded zero proof replays, 6,185 checks, 1,334 ms checking and 705 ms emitting code. Both stages individually exceed the end-to-end target. Reproducing a cold build requires a fresh database even when an application has been built previously.
 
 Run `sh bench/dx/toolchain/measure.sh "$tool" /tmp/new-blood-matrix` for the eight-job matrix. To repeat the worker experiment with the same rebuilt toolchain, run these commands from the framework checkout.
 
@@ -101,16 +101,16 @@ Use [compare.sh](compare.sh) with two compiler directories containing their own 
 sh bench/dx/toolchain/compare.sh bin/bltool4 bin/bltool5 /tmp/blood-compare
 ```
 
-The comparison used build `a911d645` and candidate `f1f1b312` on Darwin arm64. Both used the same probe, four jobs for resident edits with Apple Clang and eight jobs for cold builds with strict direct arm64. The cold runs use a new database and executable with the daemon disabled. Order was reversed between lanes. Each cell shows the median of five end-to-end trials and the observed range in milliseconds. Concurrent work on this machine produced substantial variation, recorded in the [run log](results/compiler-comparison/comparison.txt). The original 15-second watcher setup limit expired before the first run could serve health. The retry allowed 90 seconds for untimed startup only.
+The comparison used build `a911d645` and candidate `f1f1b312` on Darwin arm64. Both used the same probe, four jobs for resident edits with Apple Clang and eight jobs for cold builds with strict direct arm64. The cold runs use a new database and executable with the daemon disabled. Order was reversed between lanes. Each cell shows the median of five end-to-end trials and the observed range in milliseconds. Concurrent work on this machine produced substantial variation, recorded in the [run log](results/compiler-comparison/comparison/comparison.txt). The original 15-second watcher setup limit expired before the first run could serve health. The retry allowed 90 seconds for untimed startup only.
 
 | Workload | Previous | Candidate |
 | --- | ---: | ---: |
-| Resident GET | [814.2 (713.4–1,917.3)](results/compiler-comparison/before-resident.jsonl) | [557.8 (512.8–2,721.4)](results/compiler-comparison/after-resident.jsonl) |
-| Cold build | [7,135.3 (4,589.1–15,014.1)](results/compiler-comparison/before-cold.jsonl) | [6,599.1 (3,886.6–8,166.0)](results/compiler-comparison/after-cold.jsonl) |
+| Resident GET | [814.2 (713.4–1,917.3)](results/compiler-comparison/before/before-resident.jsonl) | [557.8 (512.8–2,721.4)](results/compiler-comparison/after/after-resident.jsonl) |
+| Cold build | [7,135.3 (4,589.1–15,014.1)](results/compiler-comparison/before/before-cold.jsonl) | [6,599.1 (3,886.6–8,166.0)](results/compiler-comparison/after/after-cold.jsonl) |
 
-Neither lane reached 200 ms. The [candidate watcher](results/compiler-comparison/after-resident.txt) took 395–1,049 ms to publish each edited handler before loading it. A [separate profile](results/compiler-comparison/cold-profile.txt) showed 6,185 checks, no standard proof replay, 2,517 ms checking and 1,674 ms emitting. [Arm64 detail](results/compiler-comparison/cold-arm64.txt) includes 533 ms verifying and 412 ms projecting code. These figures overlap the outer emit stage.
+Neither lane reached 200 ms. The [candidate watcher](results/compiler-comparison/after/after-resident.txt) took 395–1,049 ms to publish each edited handler before loading it. A [separate profile](results/compiler-comparison/cold/cold-profile.txt) showed 6,185 checks, no standard proof replay, 2,517 ms checking and 1,674 ms emitting. [Arm64 detail](results/compiler-comparison/cold/cold-arm64.txt) includes 533 ms verifying and 412 ms projecting code. These figures overlap the outer emit stage.
 
-Earlier candidate trials used the same HTTP probe. Four-job resident medians were [549.1 ms with Apple Clang](results/compiler-comparison/initial-clang.jsonl) and [663.0 ms with in-process LLVM 23.1.8](results/compiler-comparison/initial-llvm.jsonl). The latter was enabled only for the experiment. Eight-job medians were [3,682.2 ms cold](results/compiler-comparison/initial-cold.jsonl), [1,328.2 ms for direct handler edits](results/compiler-comparison/initial-direct.jsonl) and [112.6 ms for numeric edits](results/compiler-comparison/initial-num.jsonl). All 45 completed trials passed 19 HTTP checks each. The load and timing variability prevent a reliable estimate of the compiler changes' effect.
+Earlier candidate trials used the same HTTP probe. Four-job resident medians were [549.1 ms with Apple Clang](results/compiler-comparison/initial-clang/initial-clang.jsonl) and [663.0 ms with in-process LLVM 23.1.8](results/compiler-comparison/initial-llvm/initial-llvm.jsonl). The latter was enabled only for the experiment. Eight-job medians were [3,682.2 ms cold](results/compiler-comparison/initial-cold/initial-cold.jsonl), [1,328.2 ms for direct handler edits](results/compiler-comparison/initial-direct/initial-direct.jsonl) and [112.6 ms for numeric edits](results/compiler-comparison/initial-num/initial-num.jsonl). All 45 completed trials passed 19 HTTP checks each. The load and timing variability prevent a reliable estimate of the compiler changes' effect.
 
 ## Load development objects with LLVM ORC
 
@@ -123,8 +123,8 @@ Set `tool` to the build directory and `llvm` to the absolute path of the LLVM li
     export PATH="$tool:$PATH" BLOOD_STD_STORE="$tool/std-store"
     export BLOOD_LIBLLVM="$llvm" BLOOD_DEV_CC=libllvm BLOOD_DEV_ORC=1
     export BLOODLINE_LIVE_TIMING=1 BLOOD_JOBS=8
-    sh tests/resident_reload.sh
-    sh tests/resident_reload.sh --logic
+    sh tests/reload/resident_reload.sh
+    sh tests/reload/resident_reload.sh --logic
     blood run bench/dx/features/edits.blood -- "$PWD/bin/orc-handler" --resident
     blood run bench/dx/features/edits.blood -- "$PWD/bin/orc-lookup" --logic
 )
@@ -134,6 +134,6 @@ Use new output directories each time. Each edit includes the save, compilation, 
 
 ### End-to-end results for compiler 797bfca8
 
-Darwin arm64, Blood 0.0.25, LLVM 23.1.8 and eight build jobs. The [full HTTP handler](results/orc/resident.jsonl) took 263.5 ms at the median with the default compiler daemon budget. Its [loader timings](results/orc/resident.txt) were below 9 ms per edit. The [isolated lookup](results/orc/logic.jsonl) took 135.6 ms at the median, with all five edits below 200 ms. The [standalone cold run](results/orc/cold.jsonl) used strict arm64, a new database per trial and no daemon or ORC. Its median was 3,260.3 ms.
+Darwin arm64, Blood 0.0.25, LLVM 23.1.8 and eight build jobs. The [full HTTP handler](results/orc/baseline/resident.jsonl) took 263.5 ms at the median with the default compiler daemon budget. Its [loader timings](results/orc/baseline/resident.txt) were below 9 ms per edit. The [isolated lookup](results/orc/baseline/logic.jsonl) took 135.6 ms at the median, with all five edits below 200 ms. The [standalone cold run](results/orc/baseline/cold.jsonl) used strict arm64, a new database per trial and no daemon or ORC. Its median was 3,260.3 ms.
 
-To retain more compiler state for the full handler, add `export BLOOD_DAEMON_MAX_MB=3072 BLOOD_DAEMON_IDLE_MS=30000` inside the subshell before starting a new workspace. This raises the daemon RSS ceiling to 3 GiB and sets its idle timeout to 30 seconds. The [first](results/orc/retain.jsonl), [second](results/orc/retain2.jsonl) and [third](results/orc/retain3.jsonl) full-handler runs had medians of 199.4, 202.1 and 192.8 ms. Across the 15 edits, 8 finished below 200 ms and the slowest took 288.9 ms. The pooled median was 199.4 ms. Machine load varied across runs. These measurements cover the five demo edits and do not establish a latency bound for arbitrary code.
+To retain more compiler state for the full handler, add `export BLOOD_DAEMON_MAX_MB=3072 BLOOD_DAEMON_IDLE_MS=30000` inside the subshell before starting a new workspace. This raises the daemon RSS ceiling to 3 GiB and sets its idle timeout to 30 seconds. The [first](results/orc/retention/retain.jsonl), [second](results/orc/retention/retain2.jsonl) and [third](results/orc/retention/retain3.jsonl) full-handler runs had medians of 199.4, 202.1 and 192.8 ms. Across the 15 edits, 8 finished below 200 ms and the slowest took 288.9 ms. The pooled median was 199.4 ms. Machine load varied across runs. These measurements cover the five demo edits and do not establish a latency bound for arbitrary code.

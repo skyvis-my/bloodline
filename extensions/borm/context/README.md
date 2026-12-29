@@ -1,4 +1,4 @@
-# PostgreSQL tenant requests with Borm v0.3.0
+# PostgreSQL tenant requests with local Borm
 
 For a generated self-contained `Projects` service, see the
 [local Borm project starter](project.md). Use `bloodline-cli new DEST
@@ -7,7 +7,7 @@ the tenant integration and isolation checks.
 
 This opt-in adapter requires the Borm checkout that provides `borm.TenantDb`,
 `borm.Pinned` and `borm.install_request`. The generated starter pinned to
-v0.3.0 via `--with borm` uses explicit tenant predicates. Its default verifier denies access.
+v0.2.0 uses explicit tenant predicates. Its default verifier denies access.
 Core and ordinary database applications need no tenant provider.
 
 1. Use one matching Borm source for the application and runtime. See

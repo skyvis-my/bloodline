@@ -1,4 +1,3 @@
-// Isolated HTTP fixture using Adonis's server and body parser factories.
 import { createServer } from 'node:http'
 import { ServerFactory } from '@adonisjs/core/factories/http'
 import { BodyParserMiddlewareFactory } from '@adonisjs/core/factories/bodyparser'

@@ -1,0 +1,106 @@
+namespace storefront.provider
+
+pub struct Config {
+    pub url: str,
+    pub token: str,
+    pub local: bool,
+    pub kind: str,
+    pub sender: str,
+}
+
+// An empty pair disables a provider. Test mode accepts only the literal IPv4
+// loopback address, and never shares its private-IP reactor with HTTPS traffic.
+priv fn valid_url(raw: str, local: bool) -> bool {
+    if raw.is_empty() || raw.len() > 2048 || raw.contains("@") || raw.contains("#") ||
+        raw.contains("?") || raw.contains("\\") { return false }
+    for i in 0..raw.len() {
+        if raw.byte(i) <= 32 || raw.byte(i) >= 127 { return false }
+    }
+    let parsed = std.url.parse(raw) ?? return false
+    if parsed.host.is_empty() { return false }
+    if local {
+        let prefix = "http://127.0.0.1:"
+        if !raw.starts_with(prefix) || parsed.host != "127.0.0.1" { return false }
+        let slash = raw.find_from("/",prefix.len()) ?? return false
+        let port = std.num.parse_u64(raw[prefix.len()..slash]) ?? return false
+        return port > 0 && port <= 65535
+    }
+    parsed.scheme == "https" && raw.starts_with("https://") && !raw.starts_with("https:///")
+}
+
+priv fn valid_token(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096 { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn adapter_ok(name: str, cfg: Config) -> bool {
+    if cfg.kind == "generic" { return cfg.sender.is_empty() }
+    if name == "EMAIL" && cfg.kind == "resend" {
+        return mailbox(cfg.sender) && (cfg.local || cfg.url == "https://api.resend.com/emails")
+    }
+    name == "PAYMENT" && cfg.kind == "stripe" && (cfg.local || cfg.url == "https://api.stripe.com")
+}
+
+pub fn config(name: str) -> Config needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let env = bloodline.EnvConfig.new()
+    let local = env.flag("MARKET_PROVIDER_TEST",.Some("false"))
+    let url = env.optional("MARKET_${name}_PROVIDER_URL")
+    let token = env.optional("MARKET_${name}_PROVIDER_TOKEN")
+    let kind = if name == "WEBHOOK" { "generic" } else {
+        env.optional("MARKET_${name}_PROVIDER_KIND") ?? "generic"
+    }
+    let sender = if name == "EMAIL" { env.optional("MARKET_EMAIL_FROM") ?? "" } else { "" }
+    let active = url.is_some() || token.is_some() || kind != "generic" || !sender.is_empty()
+    let settings = Config { url:url ?? "", token:token ?? "", local:local && active, kind, sender }
+    let result = storefront.finish_settings<Config>(move env, move settings)?
+    if active && (!valid_url(result.url,local) || !valid_token(result.token) || !adapter_ok(name,result)) {
+        let message = "Invalid $name provider configuration. Check the adapter, endpoint and required settings."
+        std.sys.Stdio.eprintln(message)
+        fail std.sys.io(.Invalid, message)
+    }
+    result
+}
+
+// A transport failure is ambiguous. The caller must keep the same operation
+// key for retries. Provider bodies and authorization values stay out of logs.
+pub fn post(url: str, token: str, key: str, body: str) -> u16 needs { http.Client } {
+    send_json(url,token,key,body,false)
+}
+
+priv fn send_json(url: str, token: str, key: str, body: str, resend: bool) -> u16 needs { http.Client } {
+    if url.is_empty() || token.is_empty() || key.is_empty() { return 0 }
+    let req = http.ClientRequest.new(.Post,url)
+    req.timeout = http.ClientTimeout { connect_ms:3000, headers_ms:7000, total_ms:10000, idle_ms:5000 }
+    req.max_response_bytes = 65536
+    let _ = req.headers.set("Authorization","Bearer $token") ?? return 0
+    let _ = req.headers.set("Idempotency-Key",key) ?? return 0
+    let _ = req.headers.set("Content-Type","application/json") ?? return 0
+    req.body = .Json { data:body.clone() }
+    let res = http.Client.execute(req) ?? return 0
+    if resend && res.status == 409 {
+        let conflict = std.json.Value.parse_bytes(res.body) ?? return 409
+        if bloodline.json_member_text(conflict,"name") == .Some("concurrent_idempotent_requests") { return 0 }
+    }
+    if resend && res.status >= 200 && res.status < 300 {
+        let ack = std.json.Value.parse_bytes(res.body) ?? return 0
+        let id = bloodline.json_member_text(ack,"id") ?? return 0
+        if id.is_empty() { return 0 }
+    }
+    res.status
+}
+
+test "provider configuration separates TLS delivery from isolated loopback tests" {
+    assert valid_url("https://provider.example.test/v1",false)
+    assert !valid_url("http://provider.example.test/v1",false)
+    assert !valid_url("https://user@provider.example.test/",false)
+    assert !valid_url("https://provider.example.test/?token=example",false)
+    assert !valid_url("http://127.0.0.1:8080/email",false)
+    assert valid_url("http://127.0.0.1:8080/email",true)
+    assert !valid_url("http://127.0.0.1:8080@provider.example.test/",true)
+    assert !valid_url("http://127.0.0.1:0/email",true)
+    assert !valid_url("https://provider.example.test/",true)
+    assert !valid_token("first\r\nsecond")
+}

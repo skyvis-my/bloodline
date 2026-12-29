@@ -19,7 +19,7 @@ With the queue disabled, p99 fell in four pairs and rose in four. Changes ranged
 
 ## How we measured
 
-On 28 December 2026, we ran the [managed sample](../../sample/managed.blood) in release mode with Blood 0.0.25 on a shared Apple M4 Pro running macOS. Both versions used the timed greeting route, adaptive connection and request limits, and latency telemetry. The second configuration set the optional queue capacity to 4,096. The comparison covers the changes to [admission](../../bloodline/runtime/backpressure.blood) and [request monitoring](../../bloodline/control.blood).
+On 28 December 2026, we ran the [managed sample](../../examples/sample/transport/managed.blood) in release mode with Blood 0.0.25 on a shared Apple M4 Pro running macOS. Both versions used the timed greeting route, adaptive connection and request limits, and latency telemetry. The second configuration set the optional queue capacity to 4,096. The comparison covers the changes to [admission](../../bloodline/runtime/limits/backpressure.blood) and [request monitoring](../../bloodline/runtime/control.blood).
 
 Each pair started fresh servers and ran the two builds simultaneously on loopback. We alternated launch order and port assignments. Each wrk 4.2.0 client sent `GET /` with two threads and 16 keep-alive connections per build. A one-second warm-up preceded three measured seconds. We verified the greeting before and after load, checked status codes and transport errors during load, and divided process CPU time by completed requests.
 

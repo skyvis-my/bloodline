@@ -1,0 +1,916 @@
+namespace admin.invites
+
+priv const ID_LIMIT: u64 = 64
+
+priv const EMAIL_LIMIT: u64 = 254
+
+priv const HANDLE_LIMIT: u64 = 32
+
+priv const SCOPE_LIMIT: u64 = 64
+
+priv const NAME_LIMIT: u64 = 128
+
+priv const METADATA_LIMIT: u64 = 2048
+
+priv const SEATS_MAX: u64 = 8
+
+priv const TOKEN_LIMIT: u64 = 36
+
+priv const PAGE_LIMIT: u64 = 50
+
+priv const ID_PREFIX: str = "invite_"
+
+priv const STORE_SCOPE: str = "store"
+
+priv const ROLES: [str; 3] = ["admin", "staff", "viewer"]
+
+priv const INVITE_KEYS: [str; 5] = ["id", "email", "role", "roles", "metadata"]
+
+priv const SEAT_KEYS: [str; 2] = ["role_id", "scopes"]
+
+priv const SCOPE_KEYS: [str; 2] = ["type", "id"]
+
+priv const REDEEM_KEYS: [str; 2] = ["first_name", "last_name"]
+
+// The record a delete answers with: the invitation is gone, so the body names it and nothing else.
+priv const REMOVED: str =
+    "json_build_object('id', id, 'object', 'invite', 'deleted', true)"
+
+// The columns these writes touch, spelled once from the migrations and reused by every statement below,
+// so Borm resolves each name, kind and required column against the schema instead of rendering whatever
+// it is handed. A timestamp rides on `.Text` because no write supplies one: the server defaults it.
+// `token_digest` is `.Blob`, which is why no insert can carry a token text into it and only the composed
+// send below can, through sha256 in SQL.
+priv fn invitations() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "invites", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "email", kind: .Text },
+        bf_mutations.Column { name: "role", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "sent_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "expires_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "metadata", kind: .Json, nullable: true },
+        bf_mutations.Column { name: "token_digest", kind: .Blob, nullable: true },
+    ] }
+}
+
+// The offered seats, shaped like the directory rows they become.
+priv fn seating() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "invite_roles", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "invite_id", kind: .Text },
+        bf_mutations.Column { name: "role", kind: .Text },
+        bf_mutations.Column { name: "scope", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "scope_id", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "granted_at", kind: .Text, has_default: true },
+    ] }
+}
+
+// The directory row an acceptance files.
+priv fn directory() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "users", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "email", kind: .Text },
+        bf_mutations.Column { name: "first_name", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "last_name", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "role", kind: .Text },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true },
+    ] }
+}
+
+// The seats a directory row holds, recorded against the invitation that granted them.
+priv fn grants() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "user_roles", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "user_id", kind: .Text },
+        bf_mutations.Column { name: "role", kind: .Text },
+        bf_mutations.Column { name: "scope", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "scope_id", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "granted_by", kind: .Text },
+        bf_mutations.Column { name: "granted_at", kind: .Text, has_default: true },
+    ] }
+}
+
+priv struct Seat {
+    role: str,
+    scope: str,
+    scope_id: str,
+}
+
+// A create the route can carry out. The seats travel as the rows the write binds, so the set is read
+// once, and what is left to count afterwards is how many rows the write owes back.
+priv struct Request {
+    id: str,
+    email: str,
+    role: str,
+    seats: Vec<Seat>,
+    metadata: str,
+}
+
+// One invitation's worth of writes: the seat rows, the places they name that the tenant has to hold,
+// and the count the seat write owes back.
+priv struct Filing {
+    seats: bf_mutations.Insert,
+    places: Vec<str>,
+    offered: u64,
+}
+
+priv struct Names {
+    first_name: str,
+    last_name: str,
+}
+
+priv fn digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+priv fn valid_email(email: str) -> bool {
+    if email.is_empty() || email.len() > EMAIL_LIMIT { return false }
+    for at in 0..email.len() {
+        let b = email.byte(at)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    let parts = email.split("@")
+    if parts.len() != 2 || parts[0].is_empty() { return false }
+    let host = parts[1]
+    if host.is_empty() || host.byte(0) == '.' || host.byte(host.len() - 1) == '.' { return false }
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() { return false }
+    }
+    true
+}
+
+priv fn valid_role(role: str) -> bool {
+    for one in ROLES {
+        if one == role { return true }
+    }
+    false
+}
+
+priv fn valid_scope(id: str) -> bool { bloodline.identifier(id, SCOPE_LIMIT) }
+
+priv fn valid_name(name: str) -> bool {
+    (name.is_empty() || !name.trim().is_empty()) && name.len() <= NAME_LIMIT
+}
+
+// Upstream issues a generated token and reads it back from the query, so the shape is checked here
+// rather than leaving a digest scan open to whatever value arrives.
+priv fn token_ok(token: str) -> bool {
+    if token.len() != TOKEN_LIMIT { return false }
+    for at in 0..token.len() {
+        let b = token.byte(at)
+        let hex = digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex && b != '-' { return false }
+    }
+    true
+}
+
+// A member this route owns: stated as text inside the width the column stores, or absent. An empty
+// or non-text value is a refusal, since none of these columns holds one.
+priv fn written(doc: std.json.Value, key: str, max: u64) -> Option<str> {
+    let value = match bloodline.json_member(doc, key) {
+        .Absent => return .Some(""),
+        .Null => return .None,
+        .Value(member) => member,
+    }
+    let field = value.as_str() ?? return .None
+    if field.is_empty() || field.len() > max { return .None }
+    .Some(field)
+}
+
+// Metadata is the one member a caller hands over as it likes: kept as an object, so anything else,
+// and anything too wide to read back with every list, is a refusal.
+priv fn payload(doc: std.json.Value, key: str) -> Option<str> {
+    let value = match bloodline.json_member(doc, key) {
+        .Absent => return .Some(""),
+        .Null => return .Some(""),
+        .Value(member) => member,
+    }
+    if !value.is_object() { return .None }
+    let raw = value.encode()
+    if raw.len() > METADATA_LIMIT { return .None }
+    .Some(raw)
+}
+
+// One seat as upstream describes it: a role handle and the places it holds. A seat that names no
+// places is the whole-tenant seat the invitation column has always carried.
+priv fn placement(entry: std.json.Value, role: str) -> Option<Vec<Seat>> {
+    let listed = match bloodline.json_member(entry, "scopes") {
+        .Absent => {
+            let alone: Vec<Seat> = [Seat { role: role.clone(), scope: "", scope_id: "" }]
+            return .Some(alone)
+        },
+        .Null => return .None,
+        .Value(member) => member,
+    }
+    if !listed.is_array() || listed.len() < 1 || listed.len() > SEATS_MAX { return .None }
+    let held: Vec<Seat> = []
+    for at in 0..listed.len() {
+        let place = listed.at(at) ?? return .None
+        if !bloodline.json_keys_only(place, SCOPE_KEYS) { return .None }
+        let kind = written(place, "type", HANDLE_LIMIT) ?? return .None
+        let target = written(place, "id", SCOPE_LIMIT) ?? return .None
+        if kind != STORE_SCOPE || !valid_scope(target) { return .None }
+        held.push(Seat { role: role.clone(), scope: kind, scope_id: target })
+    }
+    .Some(held)
+}
+
+priv fn seats_offered(doc: std.json.Value) -> Option<Vec<Seat>> {
+    let listed = match bloodline.json_member(doc, "roles") {
+        .Absent => {
+            let none: Vec<Seat> = []
+            return .Some(none)
+        },
+        .Null => return .None,
+        .Value(member) => member,
+    }
+    if !listed.is_array() || listed.len() < 1 || listed.len() > SEATS_MAX { return .None }
+    let held: Vec<Seat> = []
+    let named: Vec<str> = []
+    for at in 0..listed.len() {
+        let entry = listed.at(at) ?? return .None
+        if !bloodline.json_keys_only(entry, SEAT_KEYS) { return .None }
+        let role = written(entry, "role_id", HANDLE_LIMIT) ?? return .None
+        if !valid_role(role) { return .None }
+        let places = placement(entry, role) ?? return .None
+        for seat_at in 0..places.len() {
+            if held.len() >= SEATS_MAX { return .None }
+            let kind = places[seat_at].scope.clone()
+            let target = places[seat_at].scope_id.clone()
+            let key = "${role}|${kind}|${target}"
+            if named.contains(key) { return .None }
+            named.push(move key)
+            held.push(Seat { role: role.clone(), scope: kind, scope_id: target })
+        }
+    }
+    .Some(held)
+}
+
+priv fn parse(body: [u8]) -> Option<Request> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, INVITE_KEYS) { return .None }
+    let email = written(doc, "email", EMAIL_LIMIT) ?? return .None
+    if !valid_email(email) { return .None }
+    let id = written(doc, "id", ID_LIMIT) ?? return .None
+    if !id.is_empty() && !valid_id(id) { return .None }
+    let role = written(doc, "role", HANDLE_LIMIT) ?? return .None
+    if !role.is_empty() && !valid_role(role) { return .None }
+    let held = seats_offered(doc) ?? return .None
+    if !role.is_empty() && !held.is_empty() { return .None }
+    let metadata = payload(doc, "metadata") ?? return .None
+    .Some(Request { id, email, role, seats: held, metadata })
+}
+
+// The names an accepting profile states about itself. Nothing in the body picks the address or the
+// seat: the invitation decides both, which is what makes somebody else's token a miss.
+priv fn redeem(body: [u8]) -> Option<Names> {
+    if body.len() == 0 { return .Some(Names { first_name: "", last_name: "" }) }
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, REDEEM_KEYS) { return .None }
+    let first_name = written(doc, "first_name", NAME_LIMIT) ?? return .None
+    let last_name = written(doc, "last_name", NAME_LIMIT) ?? return .None
+    if !valid_name(first_name) || !valid_name(last_name) { return .None }
+    .Some(Names { first_name, last_name })
+}
+
+// The words an unknown role earns upstream. The route answers 400 either way, so this only has to
+// name the handles for the reply path that carries the message.
+pub fn rejection(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    if !doc.is_object() { return "" }
+    let listed = match bloodline.json_member(doc, "roles") {
+        .Absent => return "",
+        .Null => return "",
+        .Value(member) => member,
+    }
+    if !listed.is_array() || listed.len() < 1 || listed.len() > SEATS_MAX { return "" }
+    let lost: Vec<str> = []
+    for at in 0..listed.len() {
+        let entry = listed.at(at) ?? return ""
+        let role = bloodline.json_member_text(entry, "role_id") ?? return ""
+        if role.len() > HANDLE_LIMIT || valid_role(role) || lost.contains(role) { continue }
+        lost.push(move role)
+    }
+    if lost.is_empty() { return "" }
+    ("The following role IDs do not exist: ${std.text.join(lost, ", ")}")
+}
+
+// One spelling of the invitation record, so a list, a retrieval and a send describe it alike.
+// `extra` adds the members only a sender is owed.
+priv fn shaped(extra: str) -> str {
+    let seats = """
+        COALESCE((SELECT json_agg(json_build_object('role',r.role,'scope',NULLIF(r.scope,''),
+            'scope_id',NULLIF(r.scope_id,'')) ORDER BY r.role,r.scope,r.scope_id)
+            FROM market.invite_roles r WHERE r.tenant=i.tenant AND r.invite_id=i.id),'[]'::json)
+        """
+    let fields = """
+        'id',i.id,'object','invite','email',i.email,'role',i.role,'created_at',i.created_at,
+        'sent_at',i.sent_at,'expires_at',i.expires_at,'metadata',i.metadata,'roles',$seats
+        """
+    if extra.is_empty() { return ("json_build_object($fields)") }
+    ("json_build_object($fields,$extra)")
+}
+
+// Count the tenant's invitations before taking the page, then aggregate the visible records.
+priv fn browse(tenant: str) -> Option<bf_pg_tx.Bound> {
+    if !critical.identity_shape_ok(tenant, 96) { return .None }
+    let document = shaped("")
+    let page = bf_select.Select.new(bf_select.row4(
+        bf_select.expr<str>(bf_select.Fragment.sql(document)).aliased("invite"),
+        bf_select.qualified<str>("i", "created_at").aliased("made"),
+        bf_select.qualified<str>("i", "id").aliased("spot"),
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*) OVER ()")).aliased("whole")))
+        .from_aliased("market.invites", "i")
+        .r#where(critical.tenant_filter(tenant, []) ?? return .None)
+        .order(bf_select.Order.asc(bf_select.qualified<str>("i", "created_at")))
+        .order(bf_select.Order.asc(bf_select.qualified<str>("i", "id")))
+        .limit(PAGE_LIMIT)
+        .offset(0)
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('invites',
+                COALESCE(json_agg(u.invite ORDER BY u.made,u.spot),'[]'::json),'count',
+                COALESCE(max(u.whole),0),'offset',0,'limit',${PAGE_LIMIT})
+        """))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .from_query(page.into_query(), "u"))
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = browse(tenant) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+// One invitation, addressed by the pair the primary key keeps. The read guard holds the tenant to the
+// same statement, so a foreign id is a miss rather than another shop's record.
+priv fn single(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let record = shaped("")
+    let document = ("json_build_object('invite', ${record})")
+    let query = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql(document))))
+        .from_aliased("market.invites", "i")
+        .r#where(bf_select.compare(bf_select.qualified<str>("i", "id"), .Eq, .Text(id.clone())))
+        .limit(1)
+    critical.tenant_read(tenant, "i", move query)
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !valid_id(id) { fail .Missing }
+    let statement = single(tenant, id) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+// Sending is the only write that knows the plaintext token, so it is also where the window opens: a
+// resend rotates the token and extends the window with it. Metadata arrives as text and becomes a
+// jsonb in the statement, since a bind carries no type of its own.
+priv fn send(tenant: str, id: str, metadata: str) -> Option<bf_pg_tx.Bound> {
+    let document = shaped("'token',f.token")
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"fresh",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("gen_random_uuid()::text AS token")
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Update("market.invites i"),
+            clauses:[
+                .Set("""
+        sent_at=CURRENT_TIMESTAMP,expires_at=CURRENT_TIMESTAMP+interval '7 days',
+                    metadata=coalesce(nullif($3,'')::jsonb,metadata),
+                    token_digest=sha256(convert_to(f.token,'UTF8'))
+        """),
+                .From("fresh f"),
+                .Filter("i.tenant=$1 AND i.id=$2"),
+                .Returning("json_build_object('invite',$document)")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(metadata)])
+}
+
+priv fn issued(mut db: pg.Conn, tenant: str, id: str, metadata: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = send(tenant, id, metadata) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The seats and the places they name, taken from the set the create validated in one pass. The rows go
+// to the seat write in the column order the directory keeps them in, and the places go to the store
+// check below, once each, so a seat two roles hold at one shop costs one lookup.
+priv fn filing(tenant: str, invite: str, seats: Vec<Seat>) -> Filing {
+    let rows: Vec<Vec<bf_mutations.Value>> = []
+    let places: Vec<str> = []
+    let offered = seats.len()
+    for at in 0..offered {
+        rows.push([.Text(tenant.clone()), .Text(invite.clone()), .Text(seats[at].role.clone()),
+            .Text(seats[at].scope.clone()), .Text(seats[at].scope_id.clone())])
+        if seats[at].scope.is_empty() { continue }
+        if !places.contains(seats[at].scope_id) { places.push(seats[at].scope_id.clone()) }
+    }
+    let filed = bf_mutations.Insert {
+        table: seating(),
+        cols: ["tenant", "invite_id", "role", "scope", "scope_id"],
+        rows: move rows,
+        conflict: .Some(.DoNothing(.Columns(["tenant", "invite_id", "scope", "scope_id", "role"])))
+    }
+    Filing { seats: filed, places: move places, offered }
+}
+
+// A scoped seat is only worth offering where the tenant has that place, the same rule the directory
+// applies when an admin grants the seat by hand. The places arrive as bound ids, so a missing shop is
+// a row the read does not carry rather than a document the server has to unpack.
+priv fn shelved(tenant: str, places: Vec<str>) -> Option<bf_pg_tx.Bound> {
+    let asked: Vec<bf_select.Bind> = []
+    for one in places { asked.push(.Text(one.clone())) }
+    let scope = critical.tenant_filter(tenant, [
+        bf_select.in_values(bf_select.column<str>("id"), asked)]) ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<str>("id")))
+        .from_table("market.stores").r#where(scope))
+}
+
+priv fn missing(mut db: pg.Conn, tenant: str, places: Vec<str>) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if places.is_empty() { return false }
+    let asked = places.len()
+    let statement = shelved(tenant, places) ?? fail .Invalid
+    let held = admin.db.query(mut db, statement)?
+    held.rows.len() != asked
+}
+
+// An address is spoken for once the tenant has invited it or staffs it. The check is a query rather
+// than a unique index because a re-sent or replaced invitation is allowed to name the same person.
+priv fn taken(tenant: str, email: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                ((EXISTS (SELECT 1 FROM market.invites i WHERE i.tenant=$1 AND lower(i.email)=lower($2))
+                  OR EXISTS (SELECT 1 FROM market.users u WHERE u.tenant=$1 AND lower(u.email)=lower($2)))::int)::text
+            """)
+        }
+    }, [pg.Param.text(email)])
+}
+
+priv fn used(mut db: pg.Conn, tenant: str, email: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = taken(tenant, email) ?? fail .Invalid
+    admin.db.number(admin.db.query(mut db, statement)?)? == 1
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let asked = parse(body) ?? fail .Invalid
+    if used(mut db, tenant, asked.email.clone())? { fail .Invalid }
+    let id = if asked.id.is_empty() {
+        critical.prefixed_id(ID_PREFIX) ?? fail .Unavailable
+    } else { asked.id.clone() }
+    let batch = filing(tenant, id, asked.seats)
+    if missing(mut db, tenant, batch.places)? { fail .Missing }
+    let columns: Vec<str> = ["tenant", "id", "email"]
+    let fields: Vec<bf_mutations.Value> = [
+        .Text(tenant.clone()), .Text(id.clone()), .Text(asked.email.clone())]
+    if !asked.role.is_empty() { columns.push("role"); fields.push(.Text(asked.role.clone())) }
+    let record = bf_pg_tx.create(bf_mutations.Insert {
+        table: invitations(),
+        cols: move columns,
+        rows: [move fields],
+        conflict: .Some(.DoNothing(.Columns(["tenant", "id"])))
+    },1) ?? fail .Invalid
+    let steps: Vec<bf_pg_tx.Action> = [record]
+    if batch.offered > 0 {
+        steps.push(bf_pg_tx.create(batch.seats,batch.offered) ?? fail .Invalid)
+    }
+    let landed = bf_pg_tx.batch(mut db,steps) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    issued(mut db, tenant, id, asked.metadata)?
+}
+
+pub fn resend(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    issued(mut db, tenant, id, "")?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let gone = critical.tenant_delete(tenant, bf_mutations.Delete {
+        table: invitations(),
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))]
+    }, 1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, gone.stmt, REMOVED)?
+    admin.db.row(result)?
+}
+
+// The invitation a token opens. The customer row is the other half of the match: an invitation opens
+// for the profile whose address it names, so a token somebody else holds is a miss rather than a
+// member of the tenant. The digest and the window are the two conditions no typed predicate states,
+// because the digest binds a value inside a SQL function, so both arrive as fragments carrying their
+// own text. The role falls back to the lowest seat the invitation offers, since the column is
+// nullable and the directory row an acceptance files has to name one.
+priv fn openable(tenant: str, subject: str, token: str) -> Option<bf_pg_tx.Bound> {
+    let fallback = """
+        COALESCE(i.role,(SELECT MIN(r.role) FROM market.invite_roles r
+            WHERE r.tenant=i.tenant AND r.invite_id=i.id),'viewer')
+        """
+    let digest = bf_select.Fragment.from_sql("i.token_digest = sha256(convert_to(?, 'UTF8'))",
+        [.Text(token.clone())]) ?? return .None
+    let window = bf_select.Fragment.sql("i.expires_at > CURRENT_TIMESTAMP")
+    let guarded = critical.tenant_join("i", "c",
+        bf_select.Fragment.sql("LOWER(i.email) = LOWER(c.email)")) ?? return .None
+    let query = bf_select.Select.new(bf_select.row3(
+        bf_select.qualified<str>("i", "id"),
+        bf_select.qualified<str>("i", "email"),
+        bf_select.expr<str>(bf_select.Fragment.sql(fallback))))
+        .from_aliased("market.invites", "i")
+        .join(.Inner, bf_select.Source.aliased("market.customers", "c"), .Some(guarded))
+        .r#where(bf_select.compare(bf_select.qualified<str>("c", "subject"), .Eq, .Text(subject.clone())))
+        .r#where(bf_select.all_of([move digest, move window]))
+    critical.tenant_read(tenant, "i", move query)
+}
+
+// The seats the invitation offers, read as the rows the grant writes rather than as a document the
+// server has to unpack. The read runs before the burn, because the seat rows hang off the invitation
+// and leave with it.
+priv fn assigned(tenant: str, invite: str) -> Option<bf_pg_tx.Bound> {
+    let scope = critical.tenant_filter(tenant, [
+        bf_select.compare(bf_select.column<str>("invite_id"), .Eq, .Text(invite.clone()))])
+        ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row3(
+        bf_select.column<str>("role"), bf_select.column<str>("scope"),
+        bf_select.column<str>("scope_id")))
+        .from_table("market.invite_roles").r#where(scope)
+        .order(bf_select.Order.asc(bf_select.column<str>("role")))
+        .order(bf_select.Order.asc(bf_select.column<str>("scope")))
+        .order(bf_select.Order.asc(bf_select.column<str>("scope_id"))))
+}
+
+// Deleting the invitation is the single-use gate, and it repeats every condition the read asked: a
+// token rotated or a window closed between the two statements spends nothing.
+priv fn spent(tenant: str, id: str, token: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.invites"),
+            clauses:[
+                .Filter("""
+                    tenant=$1 AND id=$2 AND token_digest=sha256(convert_to($3,'UTF8'))
+                    AND expires_at>CURRENT_TIMESTAMP
+                """)
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(token)])
+}
+
+priv fn joined(tenant: str, account: str, email: str, role: str, names: Names) ->
+    bf_mutations.Insert {
+    let columns: Vec<str> = ["tenant", "id", "email", "role"]
+    let fields: Vec<bf_mutations.Value> = [
+        .Text(tenant.clone()), .Text(account.clone()), .Text(email.clone()), .Text(role.clone())]
+    if !names.first_name.is_empty() { columns.push("first_name"); fields.push(.Text(names.first_name.clone())) }
+    if !names.last_name.is_empty() { columns.push("last_name"); fields.push(.Text(names.last_name.clone())) }
+    bf_mutations.Insert {
+        table: directory(),
+        cols: move columns,
+        rows: [move fields],
+        conflict: .Some(.DoNothing(.Columns(["tenant", "id"])))
+    }
+}
+
+// The seats move from the invitation onto the directory row, recorded against the invitation that
+// granted them. They arrive as the rows the read carried, so each one is a row of the write and the
+// columns resolve against the grants the directory keeps, the same set an admin edits by hand.
+priv fn enrolled(tenant: str, account: str, invite: str, seats: Vec<Seat>) -> bf_mutations.Insert {
+    let rows: Vec<Vec<bf_mutations.Value>> = []
+    for at in 0..seats.len() {
+        rows.push([.Text(tenant.clone()), .Text(account.clone()), .Text(seats[at].role.clone()),
+            .Text(seats[at].scope.clone()), .Text(seats[at].scope_id.clone()), .Text(invite.clone())])
+    }
+    bf_mutations.Insert {
+        table: grants(),
+        cols: ["tenant", "user_id", "role", "scope", "scope_id", "granted_by"],
+        rows: move rows,
+        conflict: .Some(.DoNothing(.Columns(["tenant", "user_id", "scope", "scope_id", "role"])))
+    }
+}
+
+priv fn awarded(mut db: pg.Conn, tenant: str, invite: str) -> Vec<Seat>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let seats = assigned(tenant, invite) ?? fail .Invalid
+    let held = admin.db.query(mut db, seats)?
+    let rows: Vec<Seat> = []
+    for at in 0..held.rows.len() {
+        let role = bf_pg_tx.cell(held,at,0) ?? fail .Unavailable
+        let kind = bf_pg_tx.cell(held,at,1) ?? fail .Unavailable
+        let target = bf_pg_tx.cell(held,at,2) ?? fail .Unavailable
+        rows.push(Seat { role, scope: kind, scope_id: target })
+    }
+    rows
+}
+
+pub fn accept(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if actor.admin { fail .Denied }
+    if req.header("Idempotency-Key").is_some() { fail .Invalid }
+    let schema = bloodline.QuerySchema { allowed:["token"], max_bytes:256, max_fields:1 }
+    let pairs = schema.parse(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    if pairs.len() != 1 || !token_ok(pairs[0].1) { fail .Invalid }
+    let names = redeem(req.body_bytes()) ?? fail .Invalid
+    let token = pairs[0].1.clone()
+    let statement = openable(actor.tenant, actor.subject.clone(), token) ?? fail .Invalid
+    let found = admin.db.query(mut db, statement)?
+    if found.rows.is_empty() { fail .Missing }
+    let invite = bf_pg_tx.cell(found,0,0) ?? fail .Unavailable
+    let email = bf_pg_tx.cell(found,0,1) ?? fail .Unavailable
+    let role = bf_pg_tx.cell(found,0,2) ?? fail .Unavailable
+    let seats = awarded(mut db, actor.tenant, invite.clone())?
+
+    let burn = spent(actor.tenant, invite.clone(), token) ?? fail .Invalid
+    if admin.db.exec(mut db, burn)? != 1 { fail .Missing }
+
+    let steps: Vec<bf_pg_tx.Action> = [bf_pg_tx.create(
+        joined(actor.tenant, actor.subject.clone(), email, role, names),1) ?? fail .Invalid]
+    if !seats.is_empty() {
+        let carried = seats.len()
+        steps.push(bf_pg_tx.create(
+            enrolled(actor.tenant, actor.subject.clone(), invite, seats),carried) ?? fail .Invalid)
+    }
+    let landed = bf_pg_tx.batch(mut db,steps) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    admin.users.get(mut db, actor.tenant, actor.subject)?
+}
+
+priv fn seat(move role: str, move kind: str, move placed: str) -> str {
+    if kind.is_empty() { return ("{\"role_id\":\"$role\"}") }
+    ("{\"role_id\":\"$role\",\"scopes\":[{\"type\":\"$kind\",\"id\":\"$placed\"}]}")
+}
+
+priv fn roles(items: Vec<str>) -> str {
+    let listed = std.text.join(items, ",")
+    ("{\"email\":\"a@b.co\",\"roles\":[$listed]}")
+}
+
+// One seat holding a row of stores, so a body can ask for more places than the route carries.
+priv fn scoped(mark: str, count: u64) -> str {
+    let places: Vec<str> = []
+    for at in 0..count { places.push(("{\"type\":\"store\",\"id\":\"$mark$at\"}")) }
+    let listed = std.text.join(places, ",")
+    ("{\"role_id\":\"viewer\",\"scopes\":[$listed]}")
+}
+
+test "parse reads the triple the registry stored before seats existed" {
+    let invite = parse(("{\"id\":\"ops-1\",\"email\":\"ops@example.com\",\"role\":\"admin\"}")).get()?
+    assert invite.id == "ops-1"
+    assert invite.email == "ops@example.com"
+    assert invite.role == "admin"
+    assert invite.seats.len() == 0 && invite.seats.is_empty() && invite.metadata.is_empty()
+    assert parse(("{\"id\":\"0\",\"email\":\"a@b.c\",\"role\":\"viewer\"}")).is_some()
+    assert parse(("{\"email\":\"a@b.co\",\"role\":\"admin\"}")).is_some()
+}
+
+test "parse takes the address alone and the seats beside it" {
+    let lone = parse(("{\"email\":\"invite@medusa-commerce.com\"}")).get()?
+    assert lone.id.is_empty() && lone.role.is_empty() && lone.seats.len() == 0
+    let one = parse(roles([seat("viewer", "", "")])).get()?
+    assert one.seats.len() == 1
+    assert one.seats[0].role == "viewer" && one.seats[0].scope.is_empty() && one.seats[0].scope_id.is_empty()
+    let scoped_request = parse(roles([seat("staff", "store", "west")])).get()?
+    assert scoped_request.seats[0].scope == "store" && scoped_request.seats[0].scope_id == "west"
+    let pair = parse(roles([seat("admin","",""), seat("viewer","store","east")])).get()?
+    assert pair.seats.len() == 2 && pair.seats[0].role == "admin" && pair.seats[1].scope_id == "east"
+    let exact: Vec<str> = [scoped("a", 4), scoped("b", 4)]
+    assert parse(roles(exact)).get()?.seats.len() == SEATS_MAX
+    let over: Vec<str> = [scoped("a", 5), scoped("b", 4)]
+    assert parse(roles(over)).is_none()
+    assert parse(roles([scoped("a", SEATS_MAX)])).get()?.seats.len() == SEATS_MAX
+    assert parse(roles([scoped("a", SEATS_MAX + 1)])).is_none()
+}
+
+test "parse refuses the seats the app cannot grant" {
+    for body in [roles([seat("manager","","")]), roles([seat("Admin","","")]),
+        roles([seat("non_existent_role_id","","")]), roles([seat("","store","west")]),
+        roles([seat("viewer","warehouse","west")]), roles([seat("viewer","store","West")]),
+        roles([seat("viewer","store","")]), roles([seat("viewer","store","w|1")]),
+        roles([seat("viewer","store","north wing")]),
+        roles(["{\"role_id\":\"viewer\",\"scopes\":[]}"]),
+        roles(["{\"role_id\":\"viewer\",\"scopes\":{}}"]),
+        roles(["{\"role_id\":\"viewer\",\"scopes\":[{\"type\":\"store\"}]}"]),
+        roles(["{\"role_id\":\"viewer\",\"scopes\":[{\"type\":\"store\",\"id\":\"w\",\"k\":1}]}"]),
+        roles(["{\"scopes\":[{\"type\":\"store\",\"id\":\"west\"}]}"]),
+        roles(["[]"]), r#"{"email":"a@b.co","roles":null}"#, roles(["{}"]),
+        "{\"email\":\"a@b.co\",\"role\":\"admin\",\"seats\":2}",
+        "{\"email\":\"a@b.co\",\"role\":\"admin\",\"roles\":[{\"role_id\":\"admin\"}]}",
+        "{\"email\":\"a@b.co\",\"metadata\":[1,2]}",
+        "{\"email\":\"a@b.co\",\"metadata\":\"{}\"}",
+        "{\"email\":\"a@b.co\",\"metadata\":{\"k\":\"${std.text.repeat("v", METADATA_LIMIT)}}\"}"] {
+        assert parse(body).is_none()
+    }
+    assert parse(roles([seat("viewer","","")])).is_some()
+    assert parse(roles([seat("viewer","store","west"), seat("viewer","store","west")])).is_none()
+    assert parse(roles([seat("viewer","",""), seat("viewer","store","west")])).is_some()
+    assert parse("{\"email\":\"a@b.co\",\"metadata\":{\"note\":\"welcome\"}}").is_some()
+    assert parse("{\"email\":\"a@b.co\",\"metadata\":null}").is_some()
+    assert parse("{\"email\":\"a@b.co\",\"metadata\":{}}").is_some()
+}
+
+test "parse holds the address and identifier to the widths the columns store" {
+    for id in ["", "ops 1", "ops/1", "ops.1", "Ops", "-ops", "_ops", "a%", "øps", "-", "_"] {
+        assert parse("{\"id\":\"$id\",\"email\":\"a@b.co\",\"role\":\"admin\"}").is_none()
+    }
+    assert parse("{\"id\":\"ops_1-a9\",\"email\":\"a@b.co\",\"role\":\"admin\"}").is_some()
+    assert parse("{\"id\":\"${std.text.repeat("a", ID_LIMIT)}\",\"email\":\"a@b.co\"}").is_some()
+    assert parse("{\"id\":\"${std.text.repeat("a", ID_LIMIT + 1)}\",\"email\":\"a@b.co\"}").is_none()
+    for email in ["", "a", "a@", "@b.co", "a@@b.co", "a@b", "a@.co", "a@co.", "a@b..co",
+        "a b@co.uk", "a@co.uk ", "ø@b.co", "a\\n@b.co"] {
+        assert parse("{\"id\":\"ops\",\"email\":\"$email\",\"role\":\"admin\"}").is_none()
+    }
+    assert parse("{\"email\":\"a.b+c@sub.example.co.uk\",\"role\":\"admin\"}").is_some()
+    let edge = std.text.repeat("c", EMAIL_LIMIT - 5)
+    assert parse("{\"email\":\"a@${edge}.io\"}").is_some()
+    assert parse("{\"email\":\"a@${edge}c.io\"}").is_none()
+    assert parse("{\"email\":\"a@b.io\",\"role\":\"manager\"}").is_none()
+    assert parse("{\"email\":\"a@b.io\",\"role\":\"Admin\"}").is_none()
+    assert parse("{\"email\":\"a@b.io\",\"id\":\"ops\"}").is_some()
+}
+
+test "redeem carries the two names an accepting profile states" {
+    let quiet = redeem("").get()?
+    assert quiet.first_name.is_empty() && quiet.last_name.is_empty()
+    let blank = redeem("{}").get()?
+    assert blank.first_name.is_empty()
+    let named = redeem(("{\"first_name\":\"Test\",\"last_name\":\"User\"}")).get()?
+    assert named.first_name == "Test" && named.last_name == "User"
+    for body in ["[]", "null", "\"ops\"", "{\"email\":\"new@b.co\"}", "{\"first_name\":\"\"}",
+        "{\"first_name\":\" \"}", "{\"first_name\":null}", "{\"role\":\"admin\"}",
+        "{\"token\":\"x\"}", "{\"metadata\":{}}",
+        "{\"first_name\":\"${std.text.repeat("A", NAME_LIMIT + 1)}\"}"] {
+        assert redeem(body).is_none()
+    }
+    assert redeem("{\"first_name\":\"${std.text.repeat("A", NAME_LIMIT)}\"}").is_some()
+}
+
+test "token_ok keeps one generated token and refuses the shapes around it" {
+    assert token_ok("8f14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d21")
+    assert token_ok("8F14E46F-EA6A-4A3F-9B3F-2F7A5F1C0D21")
+    for token in ["", "8f14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d2", "8f14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d211",
+        "8f14e46f ea6a 4a3f 9b3f 2f7a5f1c0d2", "8g14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d21",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVH0"] {
+        assert !token_ok(token)
+    }
+}
+
+test "rejection names the roles a create cannot offer and stays silent otherwise" {
+    assert rejection("{\"email\":\"a@b.co\"}").is_empty()
+    assert rejection(roles([seat("viewer","","")])).is_empty()
+    assert rejection("{\"email\":\"a@b.co\",\"roles\":\"viewer\"}").is_empty()
+    assert rejection("{\"email\":\"a@b.co\",\"roles\":[]}").is_empty()
+    assert rejection("not json").is_empty()
+    assert rejection("[{\"role_id\":\"keeper\"}]").is_empty()
+    let once = rejection(roles([seat("keeper","","")]))
+    assert once.contains("role") && once.contains("keeper")
+    assert once == "The following role IDs do not exist: keeper"
+    let both = rejection(roles([seat("keeper","",""), seat("warden","","")]))
+    assert both.contains("keeper") && both.contains("warden") && both.contains(", ")
+    assert rejection(roles([seat("keeper","",""), seat("keeper","","")])) == once
+}
+
+test "one document spells an invitation for every read and send" {
+    let plain = shaped("")
+    let sent = shaped("'token',f.token")
+    for document in [plain.clone(), sent.clone()] {
+        for field in ["'id',i.id", "'object','invite'", "'email',i.email", "'role',i.role",
+            "'expires_at',i.expires_at", "'metadata',i.metadata", "'roles'",
+            "market.invite_roles"] {
+            assert document.contains(field)
+        }
+        assert !document.contains("shop") && document.ends_with(")")
+    }
+    assert sent.contains("'token',f.token") && !plain.contains("f.token")
+}
+
+test "the reads and writes bind the tenant, never name it" {
+    let listing = browse("shop-a").get()?
+    assert listing.params.len() == 1 && listing.sql.contains("count(*) OVER ()")
+    assert listing.sql.contains("LIMIT 50") && !listing.sql.contains("shop-a")
+    assert listing.sql.contains(r#"ORDER BY "i"."created_at" ASC, "i"."id" ASC"#)
+    assert listing.sql.contains("'invites',") && listing.sql.contains("'count',")
+    let one = single("shop-a", "invite_1").get()?
+    assert one.params.len() == 2 && one.sql.contains(r#""i"."id" = $1"#) && !one.sql.contains("invite_1")
+    assert one.sql.contains("json_build_object('invite', json_build_object(")
+    let rotated = send("shop-a", "invite_1", "{\"k\":1}").get()?
+    assert rotated.params.len() == 3 && rotated.sql.contains("WITH fresh AS MATERIALIZED")
+    assert rotated.sql.contains("token_digest=sha256(convert_to(f.token,'UTF8'))")
+    assert rotated.sql.contains("expires_at=CURRENT_TIMESTAMP+interval '7 days'")
+    assert rotated.sql.contains("nullif($3,'')::jsonb")
+    assert !rotated.sql.contains("shop-a") && !rotated.sql.contains("invite_1")
+    let opened = openable("shop-a", "alice", "8f14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d21").get()?
+    assert opened.params.len() == 3 && opened.sql.contains(r#""market"."customers" AS "c""#)
+    assert opened.sql.contains("expires_at > CURRENT_TIMESTAMP")
+    assert opened.sql.contains("LOWER(i.email) = LOWER(c.email)")
+    assert !opened.sql.contains("alice") && !opened.sql.contains("8f14e46f")
+    let burned = spent("shop-a", "invite_1", "8f14e46f-ea6a-4a3f-9b3f-2f7a5f1c0d21").get()?
+    assert burned.params.len() == 3 && burned.sql.starts_with("DELETE FROM market.invites")
+    assert burned.sql.contains("id=$2") && burned.sql.contains("expires_at>CURRENT_TIMESTAMP")
+    assert !burned.sql.contains("invite_1") && !burned.sql.contains("8f14e46f")
+    let moved = bf_pg_tx.insert(enrolled("shop-a", "alice", "invite_1", [Seat { role:"viewer", scope:"store", scope_id:"west" }])).get()?
+    assert moved.params.len() == 6 && !moved.sql.contains("west")
+    assert moved.sql.contains("granted_by") && !moved.sql.contains("shop-a")
+    let batch = filing("shop-a", "invite_1", [Seat { role:"viewer", scope:"store", scope_id:"west" }])
+    let offered = bf_pg_tx.insert(batch.seats).get()?
+    assert offered.params.len() == 5 && offered.sql.contains(r#""market"."invite_roles""#)
+    assert offered.sql.contains(r#"ON CONFLICT ("tenant", "invite_id", "scope", "scope_id", "role") DO NOTHING"#)
+    let asked = shelved("shop-a", ["west"]).get()?
+    assert asked.params.len() == 2 && asked.sql.contains(r#""market"."stores""#)
+    assert !asked.sql.contains("shop-a")
+    let claimed = taken("shop-a", "alice@example.test").get()?
+    assert claimed.params.len() == 2 && claimed.sql.contains("market.invites i")
+    assert claimed.sql.contains("market.users u") && claimed.sql.contains("lower($2)")
+    assert !claimed.sql.contains("shop-a") && !claimed.sql.contains("alice@example.test")
+}
+
+test "the seats an acceptance moves arrive as the rows the grant writes" {
+    let held = assigned("shop-a", "invite_1").get()?
+    assert held.params.len() == 2 && held.sql.contains(r#""market"."invite_roles""#)
+    assert held.sql.contains(r#""tenant" = $1"#) && held.sql.contains(r#""invite_id" = $2"#)
+    assert held.sql.contains(r#"ORDER BY "role" ASC, "scope" ASC, "scope_id" ASC"#)
+    assert !held.sql.contains("shop-a") && !held.sql.contains("invite_1")
+    let pair: Vec<Seat> = [Seat { role: "admin", scope: "", scope_id: "" },
+        Seat { role: "viewer", scope: "store", scope_id: "west" }]
+    let moved = bf_pg_tx.insert(enrolled("shop-a", "alice", "invite_1", pair)).get()?
+    assert moved.params.len() == 12 && moved.sql.contains(r#""market"."user_roles""#)
+    assert moved.sql.contains(r#""granted_by""#) && moved.sql.contains("VALUES")
+    assert !moved.sql.contains("jsonb_array_elements")
+    assert !moved.sql.contains("alice") && !moved.sql.contains("west")
+}
+
+// The point of spelling the columns once: a write that names a column the table does not hold, leaves
+// one the table cannot default, or hands a value the column cannot store is refused here, in the
+// statement builder, rather than as a server error in front of a caller.
+test "the schema these writes reuse refuses what the columns cannot hold" {
+    let forged = bf_mutations.Insert {
+        table: invitations(),
+        cols: ["tenant", "id", "email", "token_digest"],
+        rows: [[.Text("shop-a"), .Text("invite_1"), .Text("a@b.co"), .Text("8f14e46f")]]
+    }
+    assert bf_pg_tx.insert(forged).is_none()
+    let extra = bf_mutations.Insert {
+        table: seating(),
+        cols: ["tenant", "invite_id", "role", "granted_by"],
+        rows: [[.Text("shop-a"), .Text("invite_1"), .Text("viewer"), .Text("alice")]]
+    }
+    assert bf_pg_tx.insert(extra).is_none()
+    let bare = bf_mutations.Insert {
+        table: invitations(),
+        cols: ["tenant", "id"],
+        rows: [[.Text("shop-a"), .Text("invite_1")]]
+    }
+    assert bf_pg_tx.insert(bare).is_none()
+    assert critical.tenant_delete("shop-a", bf_mutations.Delete {
+        table: invitations(),
+        filters: [bf_mutations.Predicate.cmp(.Eq, "token", .Text("8f14e46f"))]
+    }, 1).is_none()
+    let stated = bf_mutations.Delete {
+        table: bf_mutations.Table { schema: .Some("market"), name: "invites" },
+        filters: [bf_mutations.Predicate.cmp(.Eq, "token", .Text("8f14e46f"))]
+    }
+    assert critical.tenant_delete("shop-a", stated, 1).is_some()
+}
+
+test "the directory row an acceptance writes carries the names the body stated" {
+    let bare = joined("shop-a", "alice", "alice@example.test", "viewer",
+        Names { first_name: "", last_name: "" })
+    assert bare.cols.len() == 4 && bare.rows[0].len() == 4
+    let full = joined("shop-a", "alice", "alice@example.test", "admin",
+        Names { first_name: "Test", last_name: "User" })
+    assert full.cols.len() == 6 && full.rows[0].len() == 6
+    assert full.cols[4] == "first_name" && full.cols[5] == "last_name"
+    let half = joined("shop-a", "alice", "alice@example.test", "admin",
+        Names { first_name: "", last_name: "User" })
+    assert half.cols.len() == 5 && half.cols[4] == "last_name" && half.rows[0].len() == 5
+}
+
+test "the delete and the seat set say only what the route owes" {
+    assert REMOVED.starts_with("json_build_object(")
+    assert REMOVED.contains("'object', 'invite'") && REMOVED.contains("'deleted', true")
+    assert !REMOVED.contains("email") && !REMOVED.contains("token")
+    assert STORE_SCOPE == "store" && ID_PREFIX == "invite_"
+}

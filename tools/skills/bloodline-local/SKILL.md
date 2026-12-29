@@ -24,7 +24,7 @@ Run root Blood commands serially. Start with `blood test bloodline` for library 
 
 - Run `sh tests/verify.sh` for API, sample or transport changes. Review route inventory and public allowlist differences before editing expected files.
 - Run `sh tests/tools.sh` for CLI and starter behavior. Run `sh tests/native_only.sh` for scripts, dependencies and CI.
-- Follow extensions/borm/README.md for Borm and Critical starters. Run `sh extensions/borm/verify.sh --borm` for starter contracts. Use the disposable database wrappers for live checks.
+- Follow extensions/borm/README.md for the Borm starters and Critical example. Run `sh extensions/borm/verify.sh --borm` for starter contracts. Use the disposable database wrappers for live checks.
 - For guides, edit the Markdown source listed in guides/site/build.blood. Run `blood run guides/site/build.blood && blood run guides/site/check.blood` and review generated changes.
 - For performance work, follow bench/README.md and use fresh output directories.
 

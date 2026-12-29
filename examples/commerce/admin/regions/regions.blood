@@ -1,0 +1,142 @@
+namespace admin.regions
+
+priv const REGION_PREFIX: str = "reg_"
+
+priv const PARAM_SLOT: str = "$"
+
+priv const MAX_QUERY_BYTES: u64 = 512
+
+pub fn region_id(country: str) -> str {
+    "${REGION_PREFIX}${country}"
+}
+
+priv fn render(country: str) -> str {
+    "{\"id\":${std.json.encode(region_id(country))},\"country_code\":${std.json.encode(country)}}"
+}
+
+pub fn list(store: admin.Store) -> str {
+    "{\"regions\":[${render(store.delivery.country)}]}"
+}
+
+pub fn get(store: admin.Store, id: str) -> str fails { admin.db.Error } {
+    if id != region_id(store.delivery.country) { fail .Missing }
+    "{\"region\":${render(store.delivery.country)}}"
+}
+
+priv fn reaches(country: str) -> admin.Store {
+    admin.Store {
+        identify: nobody,
+        discount: nothing,
+        payment: admin.payment.offline,
+        delivery: admin.shipping.Rate { id: "ground", country: country.clone(), fee: 300, free_at: 3_000 },
+        currency: "usd",
+        tax_bps: 500,
+    }
+}
+
+priv fn nobody(token: str) -> Option<admin.identity.Actor> { .None }
+
+priv fn nothing(code: str, amount: u64) -> Option<u64> { .None }
+
+priv fn missing(country: str, id: str) -> bool {
+    (get(reaches(country), id) ?? "").is_empty()
+}
+
+test "the page carries the one region the store delivers into" {
+    assert list(reaches("us")) == r#"{"regions":[{"id":"reg_us","country_code":"us"}]}"#
+    assert list(reaches("my")) == r#"{"regions":[{"id":"reg_my","country_code":"my"}]}"#
+    assert list(reaches("sg")) != list(reaches("us"))
+}
+
+test "the identifier the page reports is the one the lookup answers to" {
+    for country in ["us", "my", "nz", "jp"] {
+        let item = render(country)
+        assert list(reaches(country)) == "{\"regions\":[${item}]}"
+        assert (get(reaches(country), "reg_${country}") ?? "") == "{\"region\":${item}}"
+    }
+}
+
+test "an identifier that is not the store's region is missing" {
+    assert !missing("us", "reg_us")
+    for id in ["", "us", "reg_", "reg", "regus", "reg_us ", "reg_US", "reg_usd", "reg_us_us",
+        "region_us", "reg_us/", "cart_00000000000000000000000000000000"] {
+        assert missing("us", id)
+    }
+    assert (get(reaches("us"), "reg_us") ?? "").contains(r#""country_code":"us""#)
+}
+
+test "an absent handle leaves the tenant the only condition on the registry" {
+    let every = critical.scoped_documents("market.store_regions","shop-a",narrowed("")).get()?
+    assert every.params.len() == 1 && every.sql.contains(r#"WHERE "tenant" = $1"#)
+    assert !every.sql.contains("shop-a") && !every.sql.contains("$2")
+    let one = critical.scoped_documents("market.store_regions","shop-a",narrowed("reg_us")).get()?
+    assert one.params.len() == 2 && one.sql.contains(r#""id" = $2"#)
+    assert !one.sql.contains("reg_us") && !one.sql.contains("shop-a")
+    assert critical.scoped_documents("market.store_regions","",narrowed("reg_us")).is_none()
+}
+
+test "the synthesized row binds after the statement's own parameters" {
+    let open = critical.scoped_documents("market.store_regions","shop-a",narrowed("")).get()?
+    let open_params = open.params.clone()
+    open_params.push(pg.Param.text(render("us")))
+    assert "${PARAM_SLOT}${open_params.len()}" == "$2"
+    let held = critical.scoped_documents("market.store_regions","shop-a",narrowed("reg_us")).get()?
+    let held_params = held.params.clone()
+    held_params.push(pg.Param.text(render("us")))
+    assert "${PARAM_SLOT}${held_params.len()}" == "$3"
+}
+
+test "text needing json quoting stays inside one region object" {
+    assert list(reaches(r#"u"s"#)) == r#"{"regions":[{"id":"reg_u\"s","country_code":"u\"s"}]}"#
+    assert !missing(r#"u"s"#, r#"reg_u"s"#)
+    assert list(reaches("u/s")) == r#"{"regions":[{"id":"reg_u/s","country_code":"u/s"}]}"#
+    assert list(reaches("日本")) == r#"{"regions":[{"id":"reg_日本","country_code":"日本"}]}"#
+    assert !missing("日本", "reg_日本")
+}
+
+// The handle narrows the read only when the route carries one; an absent handle contributes no
+// condition, so the listing stays the tenant's whole registry.
+priv fn narrowed(id: str) -> Vec<bf_select.Fragment> {
+    [bf_select.only_if(!id.is_empty(),
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))]
+}
+
+pub fn registry(mut db: pg.Conn, tenant: str, store: admin.Store, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let expand = !raw.is_empty()
+    if expand {
+        let schema = bloodline.QuerySchema { allowed: ["fields"], repeated: [],
+            max_bytes: MAX_QUERY_BYTES, max_fields: 1 }
+        let pairs = schema.parse(raw) ?? fail .Invalid
+        if pairs.len() != 1 || !critical.field_selection(pairs[0].1,["*payment_providers"]) { fail .Invalid }
+    }
+    let stmt = critical.scoped_documents("market.store_regions",tenant,narrowed(id.clone())) ?? fail .Invalid
+    let params = stmt.params.clone()
+    params.push(pg.Param.text(render(store.delivery.country)))
+    // The synthesized row binds last, so its placeholder is the bound vector's own position.
+    let fallback = "${PARAM_SLOT}${params.len()}"
+    let include = if id.is_empty() || id == region_id(store.delivery.country) { "true" } else { "false" }
+    let projection = if expand { "doc" } else { "doc - 'payment_providers'" }
+    let response = if id.is_empty() {
+        "jsonb_build_object('regions',jsonb_agg($projection ORDER BY doc->>'id'),'count',count(*))"
+    } else { "jsonb_build_object('region',$projection)" }
+    let listing = bf_pg_tx.compose(bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage { name:"registered", body:bf_pg_tx.Body {
+                operation:.Select("document"), clauses:[.From("(${stmt.sql}) scoped")]
+            } },
+            bf_pg_tx.Stage { name:"entries", body:bf_pg_tx.Body {
+                operation:.Select("document AS doc"),
+                clauses:[.From("registered"),.Union("ALL"),
+                    .Source("${fallback}::jsonb || '{\"payment_providers\":[{\"id\":\"offline\"}]}'::jsonb"),
+                    .Filter("""
+                        $include AND NOT EXISTS (
+                            SELECT FROM registered WHERE document->>'id'=${fallback}::jsonb->>'id')
+                        """)]
+            } }
+        ],
+        body:bf_pg_tx.Body { operation:.Select(response), clauses:[.From("entries")] }
+    }, move params) ?? fail .Unavailable
+    admin.db.query_row(mut db, listing)?
+}

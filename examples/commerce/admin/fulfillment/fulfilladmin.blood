@@ -1,0 +1,491 @@
+namespace admin.fulfilladmin
+
+
+priv const KEY_PREFIX: str = "fulfil_"
+priv const SHIP_PREFIX: str = "ship_"
+
+priv const ID_LIMIT: u64 = 64
+
+priv const MAX_LINES: u64 = 20
+priv const MAX_LABELS: u64 = 8
+
+priv const TRACK_LIMIT: u64 = 256
+priv const LINK_LIMIT: u64 = 512
+
+priv struct Filing {
+    order: str,
+    location: str,
+    provider: str,
+    items: str,
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+priv fn kept(text: str, max: u64) -> bool { !text.trim().is_empty() && text.len() <= max }
+
+priv fn unwritten(body: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(body) ?? return false
+    text.trim().is_empty()
+}
+
+priv fn link(value: str) -> bool {
+    if value.is_empty() || value.len() > LINK_LIMIT { return false }
+    if !value.starts_with("https://") && !value.starts_with("http://") { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b <= ' ' || b == 127 { return false }
+    }
+    true
+}
+
+priv fn word(doc: std.json.Value, key: str) -> str fails { admin.db.Error } {
+    (doc.get(key) ?? fail .Unavailable).as_str() ?? fail .Unavailable
+}
+
+priv fn count(doc: std.json.Value, key: str) -> u64 fails { admin.db.Error } {
+    (doc.get(key) ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+}
+
+priv fn lines(items: std.json.Value) -> Option<str> {
+    if !items.is_array() || items.len() < 1 || items.len() > MAX_LINES { return .None }
+    for at in 0..items.len() {
+        let line = items.at(at) ?? return .None
+        if !line.is_object() || line.len() != 2 { return .None }
+        let id = bloodline.json_member_text(line, "id") ?? return .None
+        let units = bloodline.json_uint(line, "quantity") ?? return .None
+        if !valid_id(id) || units < 1 || units > admin.lines.MAX_QUANTITY { return .None }
+        for later in at + 1..items.len() {
+            let other = items.at(later) ?? return .None
+            let again = bloodline.json_member_text(other, "id") ?? return .None
+            if again == id { return .None }
+        }
+    }
+    .Some(items.encode())
+}
+
+priv fn filing(body: [u8], path: str) -> Option<Filing> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    let members: u64 = if path.is_empty() { 4 } else { 3 }
+    if !doc.is_object() || doc.len() != members { return .None }
+    let location = bloodline.json_member_text(doc, "location_id") ?? return .None
+    let provider = bloodline.json_member_text(doc, "provider_id") ?? return .None
+    let listed = lines(doc.get("items") ?? return .None) ?? return .None
+    let order = if path.is_empty() {
+        bloodline.json_member_text(doc, "order_id") ?? return .None
+    } else { path }
+    if !valid_id(order) || !valid_id(location) || !valid_id(provider) { return .None }
+    .Some(Filing { order, location, provider, items: listed })
+}
+
+priv fn parcel(body: [u8]) -> Option<str> {
+    let doc = bloodline.exact_object(body, 1) ?? return .None
+    let labels = doc.get("labels") ?? return .None
+    if !labels.is_array() || labels.len() > MAX_LABELS { return .None }
+    for at in 0..labels.len() {
+        let one = labels.at(at) ?? return .None
+        if !one.is_object() || one.len() != 3 { return .None }
+        let number = bloodline.json_member_text(one, "tracking_number") ?? return .None
+        let track = bloodline.json_member_text(one, "tracking_url") ?? return .None
+        let paper = bloodline.json_member_text(one, "label_url") ?? return .None
+        if !kept(number, TRACK_LIMIT) || !link(track) || !link(paper) { return .None }
+    }
+    .Some(labels.encode())
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("fulfillments",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('fulfillment', json_build_object(
+                'id', id, 'order_id', order_id, 'status', status, 'location_id', location_id,
+                'provider_id', provider_id, 'items', items, 'shipments', shipments, 'version', version,
+                'created_by', created_by, 'shipped_by', shipped_by, 'delivered_by', delivered_by,
+                'canceled_by', canceled_by, 'created_at', created_at, 'shipped_at', shipped_at,
+                'delivered_at', delivered_at, 'canceled_at', canceled_at))
+            """)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+// The order and every fulfillment that hangs off it, as one typed read of `market.orders`. The
+// fulfillment graph is correlated on `o.tenant`, so the guard the read carries reaches the rows the
+// document embeds, and the handle it was given is a bind rather than text.
+priv fn tracked(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('order', json_build_object(
+        'id', o.id, 'status', o.status, 'payment', o.payment, 'currency', o.currency,
+        'quote', o.quote, 'items', o.items,
+        'fulfillments', COALESCE((SELECT json_agg(f.doc ORDER BY f.created_at, f.id) FROM (
+            SELECT created_at, id, json_build_object('id', id, 'order_id', order_id, 'status', status,
+                'location_id', location_id, 'provider_id', provider_id, 'items', items,
+                'shipments', shipments, 'version', version, 'created_by', created_by,
+                'shipped_by', shipped_by, 'delivered_by', delivered_by, 'canceled_by', canceled_by,
+                'created_at', created_at, 'shipped_at', shipped_at, 'delivered_at', delivered_at,
+                'canceled_at', canceled_at) AS doc
+            FROM market.fulfillments WHERE tenant = o.tenant AND order_id = o.id) f), '[]'::json)))
+        """))))
+        .from_aliased("market.orders", "o")
+        .r#where(bf_select.compare(bf_select.column<str>("o.id"), .Eq, .Text(id.clone())))
+    critical.tenant_read(tenant, "o", move query)
+}
+
+pub fn order(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, tracked(tenant, id) ?? fail admin.db.Error.Unavailable)?
+}
+
+priv fn held(mut db: pg.Conn, tenant: str, id: str, order: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project("fulfillments",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('status', status, 'order_id', order_id, 'version', version)")), [
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())),
+            bf_select.Fragment.from_sql("(? = '' OR order_id = ?)",[.Text(order.clone()), .Text(order.clone())]) ?? fail .Invalid])?
+    admin.db.row(admin.db.locked(mut db, selection, .Update)?)?
+}
+
+// The leg `admin.states` carries between the state a row was locked in and the one the command leaves
+// it in, written under the version that read returned. No leg is the command arriving too early or too
+// late for the record; a step the store refused answers with the class the store named. The state the
+// record landed on is returned so the stamping write beside it guards on the same word, not a copy.
+priv fn advance(mut db: pg.Conn, from: str, to: str, tenant: str, id: str, revision: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let machine = admin.states.Machine.Fulfillments
+    let leg = admin.states.Machine.path(machine,from,to) ?? fail .Conflict
+    let landed = leg.to.clone()
+    let change = leg.change("market",machine.table(),tenant,id) ?? fail .Unavailable
+    let step = critical.transition(mut db,change,revision.to_i64())?
+    admin.db.applied(step)?
+    landed
+}
+
+priv fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8], path: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let filing = filing(body, path) ?? fail .Invalid
+    let id = critical.prefixed_id(KEY_PREFIX) ?? fail .Unavailable
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"lines",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        jsonb_agg(jsonb_build_object('item_id', i->>'id',
+                        'quantity', (i->>'quantity')::int) ORDER BY i->>'id') AS doc
+                    """),
+                    clauses:[
+                        .From("jsonb_array_elements($3::jsonb) i")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"gate",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("market.fulfillment_options($1,$2,(SELECT doc FROM lines),$4,$5) AS answer")
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"filed",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.fulfillments(tenant,id,order_id,location_id,provider_id,items,created_by)"),
+                    clauses:[
+                        .Source("$1,$6,$2,$4,$5,doc,$7"),
+                        .From("gate, lines"),
+                        .Filter("answer='ok'"),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("CASE WHEN EXISTS (SELECT FROM filed) THEN $6 ELSE (SELECT answer FROM gate) END")
+        }
+    }, [pg.Param.text(filing.order), pg.Param.text(filing.items),
+                  pg.Param.text(filing.location), pg.Param.text(filing.provider), pg.Param.text(id),
+                  pg.Param.text(actor.subject)]) ?? fail admin.db.Error.Unavailable
+    let answer = admin.db.command_row(mut db, statement)?
+    if answer != id { fail .Unavailable }
+    let reply = if path.is_empty() {
+        get(mut db, actor.tenant, id)?
+    } else {
+        order(mut db, actor.tenant, filing.order)?
+    }
+    reply
+}
+
+// `market.fulfillments` as the two status writes see it, declared from 82_fulfilladmin.sql so an
+// unknown column, a wrong kind or a null in a NOT NULL field is refused before a driver is reached.
+// The stamp and the actor a cancel or a delivery records are the only columns it names, and the
+// status a transition already moved on is a bind, not text.
+priv fn fulfillments() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"fulfillments", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"order_id", kind:.Text },
+        bf_mutations.Column { name:"location_id", kind:.Text },
+        bf_mutations.Column { name:"provider_id", kind:.Text },
+        bf_mutations.Column { name:"status", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"items", kind:.Json },
+        bf_mutations.Column { name:"shipments", kind:.Json, has_default:true },
+        bf_mutations.Column { name:"created_by", kind:.Text },
+        bf_mutations.Column { name:"shipped_by", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"delivered_by", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"canceled_by", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"version", kind:.Int, has_default:true },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"shipped_at", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"delivered_at", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"canceled_at", kind:.Text, nullable:true }
+    ] }
+}
+
+priv fn cancel(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, KEY_PREFIX) { fail .Missing }
+    if !unwritten(body) { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
+    let standing = word(doc, "status")?
+    let landed = advance(mut db, standing, "cancelled", actor.tenant, id, count(doc, "version")?)?
+    let action = critical.tenant_update(actor.tenant,bf_mutations.Update {
+        table:fulfillments(),
+        sets:[bf_mutations.Assignment.raw("canceled_at","CURRENT_TIMESTAMP"),
+              bf_mutations.Assignment.set("canceled_by",.Text(actor.subject.clone()))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text(landed))]
+    },1) ?? fail .Unavailable
+    if admin.db.exec(mut db, action.stmt)? != action.expect.to_i64() { fail .Conflict }
+    get(mut db, actor.tenant, id)?
+}
+
+priv fn ship(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, KEY_PREFIX) { fail .Missing }
+    let labels = parcel(body) ?? fail .Invalid
+    let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
+    let owner = word(doc, "order_id")?
+    let current = word(doc, "status")?
+    let landed = advance(mut db, current, "shipped", actor.tenant, id, count(doc, "version")?)?
+    let shipment = critical.prefixed_id(SHIP_PREFIX) ?? fail .Unavailable
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.fulfillments"),
+            clauses:[
+                .Set("""
+                    shipped_at=COALESCE(shipped_at,CURRENT_TIMESTAMP), shipped_by=$4,
+                    shipments=shipments||jsonb_build_object('id',$3::text,'labels',$5::jsonb,'created_by',$4::text,
+                        'created_at',CURRENT_TIMESTAMP)
+                """),
+                .Filter("tenant=$1 AND id=$2 AND status=$6")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(shipment),
+                  pg.Param.text(actor.subject), pg.Param.text(labels),
+                  pg.Param.text(landed)]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != 1 { fail .Conflict }
+    let card = admin.db.lookup(mut db, "orders", "status", actor.tenant, "id", owner, .Update)?
+    let where = admin.db.row(card)?
+    // The order takes another parcel only while the machine still moves it on, and it reaches
+    // "shipped" on its own single leg, so an order already shipped keeps its status here.
+    if !admin.states.Machine.open(.Orders, where) { fail .Conflict }
+    admin.reserve.shippable(mut db,actor.tenant,owner)?
+    if admin.states.Machine.path(.Orders,where,"shipped") is .Some(leg) {
+        let change = leg.change("market",admin.states.Machine.table(.Orders),actor.tenant,owner) ?? fail .Unavailable
+        let shipped = bf_pg_tx.update(critical.status_change(change)) ?? fail .Unavailable
+        let _ = admin.db.exec(mut db, shipped)?
+    }
+    get(mut db, actor.tenant, id)?
+}
+
+priv fn deliver(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, KEY_PREFIX) { fail .Missing }
+    if !unwritten(body) { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
+    let owner = word(doc, "order_id")?
+    let standing = word(doc, "status")?
+    let landed = advance(mut db, standing, "delivered", actor.tenant, id, count(doc, "version")?)?
+    let change_row = critical.tenant_update(actor.tenant,bf_mutations.Update {
+        table:fulfillments(),
+        sets:[bf_mutations.Assignment.raw("delivered_at","CURRENT_TIMESTAMP"),
+              bf_mutations.Assignment.set("delivered_by",.Text(actor.subject.clone()))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text(landed))]
+    },1) ?? fail .Unavailable
+    let written = admin.db.exec(mut db, change_row.stmt)?
+    if written != 1 { fail .Conflict }
+    let card = admin.db.lookup(mut db, "orders", "status", actor.tenant, "id", owner, .Update)?
+    let leg = admin.states.Machine.path(.Orders, admin.db.row(card)?, "delivered") ?? fail .Conflict
+    // Both order states the delivery write binds are the leg's own ends. The parcels it waits on stay a
+    // data condition, kept level with the fulfillment machine's open states by the test beside them.
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.orders"),
+            clauses:[
+                .Set("status=$3"),
+                .Filter("""
+                    tenant=$1 AND id=$2 AND status=$4
+                    AND NOT EXISTS (SELECT FROM market.fulfillments WHERE tenant=$1 AND order_id=$2
+                                    AND status IN ('pending','shipped'))
+                """)
+            ]
+        }
+    }, [pg.Param.text(owner), pg.Param.text(leg.to.clone()), pg.Param.text(leg.from.clone())]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    get(mut db, actor.tenant, id)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.FULFILLADMIN_CREATE => create(mut db, actor, body, "")?,
+        admin.routes.FULFILLADMIN_ORDER_CREATE => create(mut db, actor, body, req.param(0) ?? "")?,
+        admin.routes.FULFILLADMIN_CANCEL => cancel(mut db, actor, req.param(0) ?? "", "", body)?,
+        admin.routes.FULFILLADMIN_ORDER_CANCEL =>
+            cancel(mut db, actor, req.param(1) ?? "", req.param(0) ?? "", body)?,
+        admin.routes.FULFILLADMIN_SHIPMENT => ship(mut db, actor, req.param(0) ?? "", "", body)?,
+        admin.routes.FULFILLADMIN_ORDER_SHIPMENT =>
+            ship(mut db, actor, req.param(1) ?? "", req.param(0) ?? "", body)?,
+        admin.routes.FULFILLADMIN_ORDER_DELIVER =>
+            deliver(mut db, actor, req.param(1) ?? "", req.param(0) ?? "", body)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv const ORDER: str = "order_0123456789abcdef0123456789abcdef"
+priv const KEY: str = "fulfil_0123456789abcdef0123456789abcdef"
+priv const FILED: str = "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":[{\"id\":\"tea\",\"quantity\":2}]}"
+
+priv fn refused(body: str, path: str) -> bool { filing(body, path).is_none() }
+
+test "a dispatch names the order, the shelf, the carrier and its lines, and nothing beside them" {
+    let scoped = "{\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":[{\"id\":\"tea\",\"quantity\":2}]}"
+    assert !refused(FILED, "")
+    assert !refused(scoped, ORDER)
+    assert refused(scoped, "")
+    assert refused(FILED, ORDER)
+    for body in ["{}", "[]", "null", "",
+        "{\"location_id\":\"west\",\"provider_id\":\"dispatch\"}",
+        "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"dispatch\"}",
+        "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":[]}",
+        "{\"order_id\":\"\",\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":[{\"id\":\"tea\",\"quantity\":1}]}",
+        "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"\",\"items\":[{\"id\":\"tea\",\"quantity\":1}]}",
+        "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":[{\"id\":\"tea\",\"quantity\":1}],\"data\":{}}"] {
+        assert refused(body, "")
+    }
+}
+
+test "a line is one handle and one bounded quantity, and no line is stated twice" {
+    let head = "{\"order_id\":\"${ORDER}\",\"location_id\":\"west\",\"provider_id\":\"dispatch\",\"items\":"
+    for items in ["[{\"id\":\"tea\",\"quantity\":0}]", "[{\"id\":\"tea\",\"quantity\":-1}]",
+        "[{\"id\":\"tea\",\"quantity\":1.5}]", "[{\"id\":\"tea\",\"quantity\":100}]",
+        "[{\"id\":\"tea\",\"quantity\":\"2\"}]", "[{\"id\":\"tea\",\"quantity\":null}]",
+        "[{\"id\":\"tea\"}]", "[{\"id\":\"tea\",\"quantity\":1,\"sku\":\"tea-1\"}]",
+        "[{\"sku\":\"tea\",\"quantity\":1}]", "[{\"id\":\"\",\"quantity\":1}]",
+        "[{\"id\":\"tea\",\"quantity\":1},{\"id\":\"tea\",\"quantity\":1}]",
+        "[{\"id\":\"tea\",\"quantity\":1},{\"id\":\"tea\",\"quantity\":1},{\"id\":\"mug\",\"quantity\":1}]",
+        "[]", "{}", "null", "[\"tea\"]"] {
+        assert refused("${head}${items}}", "")
+    }
+    let wide: Vec<str> = []
+    for each in 0..20 { wide.push("{\"id\":\"item${each}\",\"quantity\":1}") }
+    assert !refused("${head}[${std.text.join(wide, ",")}]}", "")
+    wide.push("{\"id\":\"over\",\"quantity\":1}")
+    assert refused("${head}[${std.text.join(wide, ",")}]}", "")
+}
+
+test "a shipment records labels, or says the parcel left without them" {
+    assert parcel("{\"labels\":[]}").is_some()
+    assert parcel("{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"https://track.test/t/1\",\"label_url\":\"http://label.test/l/1.png\"}]}").is_some()
+    for body in ["{}", "[]", "null", "", "{\"labels\":{}}", "{\"labels\":null}", "{\"labels\":[[]]}",
+        "{\"labels\":[\"TN-1\"]}", "{\"tracking_number\":\"TN-1\"}",
+        "{\"labels\":[{\"tracking_number\":\"TN-1\"}]}",
+        "{\"labels\":[{\"tracking_number\":\"\",\"tracking_url\":\"https://track.test/t\",\"label_url\":\"https://l.test/a\"}]}",
+        "{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"track.test/t\",\"label_url\":\"https://l.test/a\"}]}",
+        "{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"https://track.test/a b\",\"label_url\":\"https://l.test/a\"}]}",
+        "{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"https://track.test/t\",\"label_url\":\"ftp://l.test/a\"}]}",
+        "{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"https://track.test/t\",\"label_url\":\"https://l.test/a\",\"extra\":1}]}"] {
+        assert parcel(body).is_none()
+    }
+}
+
+test "only a handle this module minted names a fulfillment" {
+    assert critical.minted(KEY, KEY_PREFIX)
+    assert critical.minted("ship_0123456789abcdef0123456789abcdef", SHIP_PREFIX)
+    for id in ["", "fulfil_", KEY_PREFIX, "fulfil_0123456789abcdef0123456789abcdef0",
+        "fulfil_0123456789abcdef0123456789abcde", "fulfil_0123456789ABCDEF0123456789ABCDEF",
+        "fulfil 0123456789abcdef0123456789abcdef", ORDER,
+        "return_0123456789abcdef0123456789abcdef"] {
+        assert !critical.minted(id, KEY_PREFIX)
+    }
+    assert !critical.minted(KEY, SHIP_PREFIX)
+}
+
+test "the order document binds the tenant and the handle it reads" {
+    let found = tracked("shop-a",ORDER).get()?
+    assert found.params.len() == 2
+    assert found.sql.contains(r#""o"."id""#) && found.sql.contains(r#""o"."tenant""#)
+    assert !found.sql.contains("shop-a") && !found.sql.contains(ORDER)
+}
+
+test "the status writes name columns the table declares" {
+    let table = fulfillments()
+    for name in ["tenant","id","status","canceled_at","canceled_by","delivered_at","delivered_by"] {
+        assert !table.lookup(name).is_none()
+    }
+    assert table.lookup("updated_at").is_none()
+}
+
+priv struct Landing { from: str, to: str, action: str }
+
+// One entry per `advance` this module makes: the state a command accepts a record in, and the one
+// it lands it on, which is the state the stamping write beside it then guards on.
+priv const LANDINGS: [Landing; 4] = [
+    Landing { from: "pending", to: "shipped", action: "ship" },
+    Landing { from: "shipped", to: "shipped", action: "reship" },
+    Landing { from: "shipped", to: "delivered", action: "deliver" },
+    Landing { from: "pending", to: "cancelled", action: "cancel" },
+]
+
+test "each command lands on a leg the fulfillment machine carries, and on no other" {
+    for case in LANDINGS {
+        let leg = admin.states.Machine.path(.Fulfillments,case.from,case.to).get()?
+        assert leg.action == case.action && leg.from == case.from && leg.to == case.to
+        let change = leg.change("market",admin.states.Machine.table(.Fulfillments),"tenant-value",KEY).get()?
+        assert change.name == "fulfillments" && change.previous == case.from && change.next == case.to
+        assert admin.states.Machine.open(.Fulfillments,case.from)
+    }
+    for resting in ["delivered","cancelled"] {
+        assert !admin.states.Machine.open(.Fulfillments,resting)
+        for to in ["pending","shipped","delivered","cancelled"] {
+            assert admin.states.Machine.path(.Fulfillments,resting,to).is_none()
+        }
+    }
+    assert admin.states.Machine.path(.Fulfillments,"pending","delivered").is_none()
+    assert admin.states.Machine.path(.Fulfillments,"","shipped").is_none()
+}
+
+test "an order is open to a parcel until its own machine closes it" {
+    assert admin.states.Machine.open(.Orders,"placed") && admin.states.Machine.open(.Orders,"shipped")
+    assert !admin.states.Machine.open(.Orders,"delivered") && !admin.states.Machine.open(.Orders,"cancelled")
+    assert !admin.states.Machine.open(.Orders,"") && !admin.states.Machine.open(.Orders,"placed ")
+    let ship = admin.states.Machine.path(.Orders,"placed","shipped").get()?
+    assert ship.action == "ship" && ship.change("market",admin.states.Machine.table(.Orders),"tenant-value",ORDER).get()?.previous == "placed"
+    assert admin.states.Machine.path(.Orders,"shipped","shipped").is_none()
+    let arrive = admin.states.Machine.path(.Orders,"shipped","delivered").get()?
+    assert arrive.action == "deliver" && arrive.from == "shipped" && arrive.to == "delivered"
+    assert admin.states.Machine.path(.Orders,"placed","delivered").is_none()
+    assert admin.states.Machine.path(.Orders,"shipped","cancelled").is_none()
+}
+
+// The delivery write holds an order at its end state only while no parcel it carries is still
+// moving. The guard names those states in its own clause, so they are pinned to the machine here.
+test "the parcels a delivery waits on are the states the fulfillment machine leaves open" {
+    let moving: Vec<str> = []
+    for name in admin.states.Machine.states(.Fulfillments) {
+        if admin.states.Machine.open(.Fulfillments,name) { moving.push(name.clone()) }
+    }
+    assert moving.len() == 2 && moving.contains("pending") && moving.contains("shipped")
+    assert !moving.contains("delivered") && !moving.contains("cancelled")
+    // The repeat parcel is the fulfillment's own rule; the order beside it never ships twice.
+    assert admin.states.Machine.path(.Fulfillments,"shipped","shipped").is_some() && !admin.fulfillment.allows("shipped","shipped")
+}

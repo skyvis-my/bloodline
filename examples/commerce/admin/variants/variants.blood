@@ -1,0 +1,157 @@
+namespace admin.variants
+
+pub const MAX_ID_BYTES: u64 = 64
+
+pub const MAX_SKU_BYTES: u64 = 64
+
+pub const MAX_TITLE_BYTES: u64 = 512
+
+pub const MAX_PRICE: u64 = 100_000_000
+
+pub const MAX_OPTIONS: u64 = 16
+
+pub const MAX_OPTIONS_BYTES: u64 = 1024
+
+pub struct Variant {
+    pub id: str,
+    pub sku: str,
+    pub title: str,
+    pub unit_price: u64,
+    pub options: str,
+}
+
+pub fn segment(name: str) -> bool {
+    bloodline.identifier_token(name, MAX_ID_BYTES)
+}
+
+pub fn label(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > MAX_SKU_BYTES { return false }
+    for at in 0..name.len() {
+        let b = name.byte(at)
+        if b < ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+pub fn parse(body: [u8]) -> Option<Variant> {
+    let value = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(value, "id") ?? return .None
+    let sku = bloodline.json_member_text(value, "sku") ?? return .None
+    let title = bloodline.json_member_text(value, "title") ?? return .None
+    let price = bloodline.json_uint(value, "unit_price") ?? return .None
+    let options = value.get("options") ?? return .None
+    if !segment(id) || !label(sku) || title.trim().is_empty() || title.len() > MAX_TITLE_BYTES ||
+        price > MAX_PRICE { return .None }
+    let rule = bloodline.JsonMap.new().count(1, MAX_OPTIONS).bytes(MAX_OPTIONS_BYTES)
+    let .Ok(encoded) = rule.check(options) else { return .None }
+    .Some(Variant { id, sku, title, unit_price: price, options: encoded })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let q = bf_select.builder()
+    let picked = q.qualified<str>("p", "id")
+    let document = q.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('product_id', p.id, 'variants', COALESCE((
+            SELECT json_agg(v ORDER BY v.id)
+            FROM (SELECT vr.id, vr.sku, vr.title, vr.unit_price, vr.options
+                  FROM market.variants vr
+                  WHERE vr.tenant = p.tenant AND vr.product_id = p.id) v), '[]'::json))
+        """))
+    let guarded = q.select1(document).from_aliased("market.store_products", "p")
+        .r#where(q.compare(picked, .Eq, .Text(id.clone())))
+    let statement = critical.tenant_read(tenant, "p", move guarded) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let variant = parse(body) ?? fail .Invalid
+    let listed = admin.db.lookup(mut db, "products", "id", tenant, "id", id, .Update)?
+    if listed.rows.is_empty() { fail .Missing }
+    let q = bf_select.builder()
+    let selection = admin.db.project("variants",tenant,
+        q.expr<str>(bf_select.Fragment.sql("1")), [
+            q.compare(q.column<str>("product_id"),.Eq,.Text(id.clone())),
+            // The option map is compared as JSON, and the typed surface has no cast helper.
+            bf_select.Fragment.from_sql("options = ?::jsonb",[.Text(variant.options.clone())]) ?? fail .Invalid])?
+    let offered = admin.db.query(mut db, selection)?
+    if !offered.rows.is_empty() { fail .Conflict }
+    let filing = bf_pg_tx.create(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("market"), name: "products" },
+        cols: ["tenant","id","title","unit_price","stock"],
+        rows: [[.Text(tenant.clone()), .Text(variant.id.clone()), .Text(variant.title.clone()),
+                .Int(variant.unit_price.to_i64()), .Int(0)]],
+        conflict: .Some(.DoNothing(.Any))
+    }, 1) ?? fail .Unavailable
+    let made = admin.db.exec(mut db, filing.stmt)?
+    if made != 1 { fail .Conflict }
+    let columns: Vec<str> = ["tenant", "product_id", "id", "sku", "title", "unit_price", "options"]
+    let fields: Vec<bf_mutations.Value> = [
+        .Text(tenant.clone()), .Text(id.clone()), .Text(variant.id.clone()),
+        .Text(variant.sku.clone()), .Text(variant.title.clone()), .Int(variant.unit_price.to_i64()),
+        .Text(variant.options.clone())]
+    let new_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"variants" },
+        cols:move columns,rows:[move fields],
+        conflict:.Some(.DoNothing(.Any))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.returning(mut db, new_row, """
+        json_build_object('variant', json_build_object(
+            'id', id, 'sku', sku, 'title', title, 'unit_price', unit_price, 'options', options))
+        """)?
+    if inserted.rows.is_empty() { fail .Conflict }
+    admin.db.row(inserted)?
+}
+
+test "a variant is an SKU, a price, and what sets it apart" {
+    let .Some(read) = parse((
+        r#"{"id":"tea-s","sku":"TEA-S","title":"Small tea","unit_price":1500,"options":{"size":"s"}}"#)) else {
+        assert false
+        return
+    }
+    assert read.id == "tea-s"
+    assert read.sku == "TEA-S"
+    assert read.unit_price == 1_500
+    assert read.options == "{\"size\":\"s\"}"
+}
+
+test "an option map is what makes a variant a variant" {
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{}}"#)).is_none()
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":[]}"#)).is_none()
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":"s"}"#)).is_none()
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{"s":"1","s":"2"}}"#)).is_none()
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{"size":{"l":1}}}"#)).is_some()
+    assert parse((r#"{"id":"a","sku":"A","title":"T","unit_price":1}"#)).is_none()
+}
+
+test "an SKU links one row, priced in whole minor units" {
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{"s":"1"},"stock":9}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"  ","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"A","sku":"A","title":"T","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    assert parse((
+        r#"{"id":"a","sku":"A","title":"T","unit_price":1.5,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a","sku":"A","title":"T","unit_price":-1,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a","sku":"A","title":"T","stock":9,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a","sku":"A","title":"T","unit_price":100000001,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a","sku":" ","title":"T","unit_price":1,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a/b","sku":"A","title":"T","unit_price":1,"options":{"s":"1"}}"#)).is_none()
+    assert parse((
+        r#"{"id":"a","sku":"TEA-2X L","title":"T","unit_price":1,"options":{"s":"1"}}"#)).is_some()
+}
+
+test "an address is only the segments a path can name" {
+    assert segment("tea-s") && segment("tea_2") && segment("9")
+    assert !segment("") && !segment("Tea") && !segment("tea/s") && !segment("tea ")
+    assert segment("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !segment("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert label("TEA-S") && label("Tea 2X L") && label("9")
+    assert !label("") && !label("  ") && !label("tea\ts") && !label("日本")
+    assert label(std.text.repeat("s", MAX_SKU_BYTES))
+    assert !label(std.text.repeat("s", MAX_SKU_BYTES + 1))
+}

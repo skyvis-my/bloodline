@@ -46,7 +46,7 @@ Median throughput fell on every core workload for all three servers versus v0.1.
 
 The mutable writer halved application allocations and allocated bytes at both sizes. The 64 KiB median trial p99 fell from 1.41 ms to 1.23 ms, while throughput differed by −0.3%. The 1 KiB throughput difference was +0.6%. Both pairs had overlapping throughput ranges and equal sampled RSS at the displayed precision. Use the writer to avoid a known copy. This run does not establish a throughput gain.
 
-The [allocation probe](../../sample/allocations.blood) counts per-thread heap allocations and allocated bytes around the application handler, excluding HTTP parsing, routing, probe headers and serialization. Each path had one discarded sample followed by ten observations. A separate uninstrumented process handled the timed requests with 64 connections. The harness compared exact payloads against 1,024 or 65,536 copies of the ASCII byte x, including checks before and after each trial.
+The [allocation probe](../../examples/sample/benchmarks/allocations.blood) counts per-thread heap allocations and allocated bytes around the application handler, excluding HTTP parsing, routing, probe headers and serialization. Each path had one discarded sample followed by ten observations. A separate uninstrumented process handled the timed requests with 64 connections. The harness compared exact payloads against 1,024 or 65,536 copies of the ASCII byte x, including checks before and after each trial.
 
 [Probe observations](../rerun/payload/allocations.jsonl) · [Raw payload trials](../rerun/payload/wrk.jsonl)
 
@@ -73,7 +73,7 @@ Bloodline reached its highest median throughput at 16 connections, where its pro
 
 Across 84 measured trials, wrk recorded **58,405,017 requests** with no reported socket errors, timeouts or unexpected status counts. The 84 warmups were excluded from that total.
 
-The [scale fixture](../../sample/scale.blood) adds 256 fixed GET paths to the original four. The load hits `/catalog/255`, a hot static lookup with a two-byte response. All three servers passed 15 cases each, including the catalog entry. This exercise varies concurrency within a larger table. It cannot isolate route-count overhead because the core workload is different. There is no database, TLS, real identity lookup or external network.
+The [scale fixture](../../examples/sample/benchmarks/scale.blood) adds 256 fixed GET paths to the original four. The load hits `/catalog/255`, a hot static lookup with a two-byte response. All three servers passed 15 cases each, including the catalog entry. This exercise varies concurrency within a larger table. It cannot isolate route-count overhead because the core workload is different. There is no database, TLS, real identity lookup or external network.
 
 [Raw scale trials](../rerun/scale/wrk.jsonl) · [Scale parity](../rerun/scale/parity.jsonl)
 
@@ -88,12 +88,12 @@ The harness checks actual response bodies outside the timed loop. During load it
 | Original priority | Implementation and verification |
 |---:|---|
 | 1 | [Feature registration](../../bloodline/main.blood) binds prefix, guard and hooks once. Two protected siblings and an unguarded sibling exercise isolation. |
-| 2 | [Member](../../sample/orders.blood) replaces a default actor. The [negative build](../../tests/no_guard.blood.invalid) rejects registering its handler on a public group. |
-| 3 | [JSON helper](../../bloodline/input.blood) checks media type, decodes a typed body and applies a domain validator. Tests cover malformed JSON, bounds, extra keys and Unicode. |
-| 4 | [Inventory](../../sample/inventory.blood) prints actual registrations. [CI](../../.github/workflows/verify.yml) runs the snapshot, duplicate registration and negative type checks. |
-| 5 | [Named captures](../../bloodline/input.blood) support string and unsigned integer extraction. Tests reverse two captures and reject missing and overflowing values. |
-| 6 | [Mapper tests](../../sample/tests.blood) check field details, generic codes and 405 Allow. The default code hides submitted data. |
+| 2 | [Member](../../examples/sample/features/orders.blood) replaces a default actor. The [negative build](../../tests/invalid/no_guard.blood.invalid) rejects registering its handler on a public group. |
+| 3 | [JSON helper](../../bloodline/validation/input.blood) checks media type, decodes a typed body and applies a domain validator. Tests cover malformed JSON, bounds, extra keys and Unicode. |
+| 4 | [Inventory](../../examples/sample/inventory.blood) prints actual registrations. [CI](../../.github/workflows/verify.yml) runs the snapshot, duplicate registration and negative type checks. |
+| 5 | [Named captures](../../bloodline/validation/input.blood) support string and unsigned integer extraction. Tests reverse two captures and reject missing and overflowing values. |
+| 6 | [Mapper tests](../../examples/sample/tests.blood) check field details, generic codes and 405 Allow. The default code hides submitted data. |
 | 7 | Ordered hooks and a header helper handle success, guard denial and handler errors in the same tests. |
 | 8 | [Service adapter tests](../../bloodline/tests.blood) inject state and a failing implementation into the same handler. |
-| 9 | [Payload fixture](../../sample/payload.blood) compares the return and direct-write APIs with identical bytes. |
-| 10 | [Driver](../harness/run_http.blood) records seeded sweeps and resource samples. [Analysis](../harness/report_http.blood) checks completeness before summarizing. |
+| 9 | [Payload fixture](../../examples/sample/payload.blood) compares the return and direct-write APIs with identical bytes. |
+| 10 | [Driver](../harness/run_http.blood) records seeded sweeps and resource samples. [Analysis](../harness/reports/report_http.blood) checks completeness before summarizing. |

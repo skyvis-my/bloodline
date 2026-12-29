@@ -1,0 +1,165 @@
+namespace storefront.verify
+
+
+priv struct OpsOrder { id: str, total: u64, stage: str }
+
+priv fn ops_listed(rows: std.json.Value, want: str, spare: str) -> OpsOrder fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "order list shape" }
+        let status = (row.get("status") ?? fail Failure { detail: "order status" }).as_str() ?? fail Failure { detail: "order status" }
+        if status != want && status != spare { continue }
+        let id = (row.get("id") ?? fail Failure { detail: "order id" }).as_str() ?? fail Failure { detail: "order id" }
+        let quote = row.get("quote") ?? fail Failure { detail: "order quote" }
+        let total = (quote.get("total") ?? fail Failure { detail: "quoted total" }).as_u64() ?? fail Failure { detail: "quoted total" }
+        return OpsOrder { id, total, stage: status }
+    }
+    fail Failure { detail: "no order listed as $want" }
+}
+
+priv fn shown_order(doc: std.json.Value) -> std.json.Value fails { Failure } { field(doc, "order")? }
+
+priv fn check_text(order: std.json.Value, key: str, want: str) fails { Failure } {
+    if !bloodline.expect_text(order, key, want.clone()) { fail Failure { detail: "$key is not $want in ${order.encode()}" } }
+}
+
+priv fn ops_stamped(order: std.json.Value, key: str) fails { Failure } {
+    let member = order.get(key) ?? fail Failure { detail: "no $key in ${order.encode()}" }
+    if member.as_str() == .None { fail Failure { detail: "$key was never set in ${order.encode()}" } }
+}
+
+priv fn ops_lines(order: std.json.Value) -> std.json.Value fails { Failure } { field(order, "credit_lines")? }
+
+priv fn ops_owed(order: std.json.Value) -> u64 fails { Failure } {
+    let held = ops_lines(order)?
+    let total = 0u64
+    for at in 0..held.len() {
+        let line = held.at(at) ?? fail Failure { detail: "credit line shape" }
+        let amount = (line.get("amount") ?? fail Failure { detail: "credit amount" }).as_u64() ?? fail Failure { detail: "credit amount" }
+        total += amount
+    }
+    total
+}
+
+priv fn orderops() needs { http.Client } fails { Failure } {
+    let rows = field(call("admin", .Get, "/admin/orders", 200)?, "orders")?
+    let open = ops_listed(rows, "placed", "shipped")?
+    let sent = ops_listed(rows, "delivered", "")?
+    let dropped = ops_listed(rows, "cancelled", "")?
+    if open.total < 2 { fail Failure { detail: "cannot split an order quoted at ${open.total}" } }
+    let half = open.total / 2
+    let rest = open.total - half
+    let here = "/admin/orders/${open.id}"
+    let there = "/admin/orders/${sent.id}"
+    let gone = "/admin/orders/${dropped.id}"
+    let absent = "/admin/orders/order_not_here"
+    let contact = r#"{"email":"ops@example.test","locale":"en-US"}"#
+    let claim = "{\"amount\":${half},\"reference\":\"claim\",\"reference_id\":\"orderops-claim\"}"
+
+    let _ = call("alice", .Post, here, 403, contact, "orderops-buyer", 1)?
+    let _ = call("second-admin", .Post, here, 404, contact, "orderops-foreign", 1)?
+    let _ = call("admin", .Post, absent, 404, contact, "orderops-absent", 1)?
+    let _ = call("alice", .Post, "$there/archive", 403, "", "orderops-buyer-arch", 1)?
+    let _ = call("second-admin", .Post, "$there/archive", 404, "", "orderops-foreign-arch", 1)?
+    let _ = call("admin", .Post, "$absent/archive", 404, "", "orderops-absent-arch", 1)?
+    let _ = call("alice", .Post, "$there/complete", 403, "", "orderops-buyer-done", 1)?
+    let _ = call("second-admin", .Post, "$there/complete", 404, "", "orderops-foreign-done", 1)?
+    let _ = call("admin", .Post, "$absent/complete", 404, "", "orderops-absent-done", 1)?
+    let _ = call("alice", .Post, "$here/credit-lines", 403, claim, "orderops-buyer-line", 1)?
+    let _ = call("second-admin", .Post, "$here/credit-lines", 404, claim, "orderops-foreign-line", 1)?
+    let _ = call("admin", .Post, "$absent/credit-lines", 404, claim, "orderops-absent-line", 1)?
+
+    let _ = call("admin", .Post, here, 400, contact)?
+    let _ = call("admin", .Post, "$there/archive", 400)?
+    let _ = call("admin", .Post, "$there/complete", 400)?
+    let _ = call("admin", .Post, "$here/credit-lines", 400, claim)?
+    let refused = 0u64
+    for bad in [r#"{"status":"cancelled"}"#, "{}", r#"{"note":"left open"}"#, r#"{"email":""}"#,
+        r#"{"shipping_address":"1 Main St"}"#, r#"{"metadata":[]}"#, r#"{"locale":"en_US"}"#,
+        r#"{"shipping_address":{"country":"US"}}"#, r#"{"locale":"fr-FR"}"#] {
+        refused += 1
+        let _ = call("admin", .Post, here, 400, bad, "orderops-reject-${refused}", 1)?
+    }
+
+    let filed_contact = call("admin", .Post, here, 200, contact, "orderops-contact", 1)?
+    let contact_order = shown_order(filed_contact)?
+    check_text(contact_order, "email", "ops@example.test")?
+    check_text(contact_order, "locale", "en-US")?
+    let ticket_edit = call("admin", .Post, here, 200, r#"{"metadata":{"ticket":7}}"#, "orderops-ticket", 1)?
+    let ticket = shown_order(ticket_edit)?
+    check_text(ticket, "email", "ops@example.test")?
+    check_text(ticket, "locale", "en-US")?
+    ops_stamped(ticket, "updated_at")?
+    let ticketed = field(field(ticket, "metadata")?, "ticket")?.as_u64() ?? fail Failure { detail: "no ticket" }
+    if ticketed != 7 { fail Failure { detail: "the metadata did not land: ${ticket.encode()}" } }
+    let echoed_contact = call("admin", .Post, here, 200, contact, "orderops-contact", 1)?
+    if field(echoed_contact, "decision")?.as_str() != .Some("replayed") { fail Failure { detail: echoed_contact.encode() } }
+    let _ = call("admin", .Post, here, 409, r#"{"email":"other@example.test"}"#, "orderops-contact", 1)?
+
+    let heading = call("admin", .Post, here, 200, r#"{"shipping_address":{"country":"de","address":"1 Tor Str"}}"#, "orderops-dest", 1)?
+    let addressed = shown_order(heading)?
+    if field(addressed, "items")?.encode() != field(ticket, "items")?.encode() { fail Failure { detail: "the snapshot moved" } }
+    if field(addressed, "quote")?.encode() != field(ticket, "quote")?.encode() { fail Failure { detail: "the quote moved" } }
+    let billed = field(addressed, "billing_address")?
+    if billed.as_str() != .None { fail Failure { detail: "a member nobody sent was written: ${billed.encode()}" } }
+
+    let _ = call("admin", .Post, "$there/complete", 400, r#"{"additional_data":[{"id":"ful_ops"}]}"#, "orderops-data", 1)?
+    let _ = call("admin", .Post, "$there/complete", 400, r#"{"no_notification":true}"#, "orderops-notify", 1)?
+
+    let first_line = call("admin", .Post, "$here/credit-lines", 200, claim, "orderops-line-1", 1)?
+    let credited = shown_order(first_line)?
+    if ops_lines(credited)?.len() != 1 { fail Failure { detail: "one line expected" } }
+    if ops_owed(credited)? != half { fail Failure { detail: "the line was not the amount filed" } }
+    let again_line = call("admin", .Post, "$here/credit-lines", 200, claim, "orderops-line-1", 1)?
+    if field(again_line, "decision")?.as_str() != .Some("replayed") { fail Failure { detail: again_line.encode() } }
+    let _ = call("admin", .Post, "$here/credit-lines", 409, "{\"amount\":${rest},\"reference\":\"claim\",\"reference_id\":\"orderops-claim\"}", "orderops-line-1", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 409, r#"{"amount":1,"reference":"claim","reference_id":"orderops-claim"}"#, "orderops-line-dup", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 409, "{\"amount\":${half},\"reference\":\"claim\",\"reference_id\":\"orderops-claim\",\"metadata\":{\"note\":\"corrected\"}}", "orderops-claim-2", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 409, "{\"amount\":${open.total},\"reference\":\"goodwill\",\"reference_id\":\"orderops-over\"}", "orderops-line-over", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 400, r#"{"amount":0,"reference":"claim","reference_id":"orderops-zero"}"#, "orderops-line-zero", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 400, r#"{"amount":1,"reference":"claim"}"#, "orderops-line-part", 1)?
+    let second_line = call("admin", .Post, "$here/credit-lines", 200, "{\"amount\":${rest},\"reference\":\"exchange\",\"reference_id\":\"orderops-swap\",\"metadata\":{\"note\":\"size\"}}", "orderops-line-2", 1)?
+    let both = shown_order(second_line)?
+    let paired = ops_lines(both)?
+    if paired.len() != 2 { fail Failure { detail: "two lines expected" } }
+    if ops_owed(both)? != open.total { fail Failure { detail: "credited past the total" } }
+    let swap = paired.at(1) ?? fail Failure { detail: "second line" }
+    if field(swap, "reference")?.as_str() != .Some("exchange") { fail Failure { detail: "lines are not oldest first" } }
+    let handle = field(swap, "id")?.as_str() ?? fail Failure { detail: "credit line id" }
+    if !handle.starts_with("ordercl_") { fail Failure { detail: "a line outside this collection: $handle" } }
+    if field(swap, "created_at")?.as_str() == .None { fail Failure { detail: "an undated credit line" } }
+    let _ = call("admin", .Post, "$here/credit-lines", 409, r#"{"amount":1,"reference":"goodwill","reference_id":"orderops-full"}"#, "orderops-line-full", 1)?
+
+    let _ = call("admin", .Post, "$here/complete", 409, "", "orderops-early", 1)?
+    let archived = call("admin", .Post, "$here/archive", 200, "", "orderops-archive", 1)?
+    let put_away = shown_order(archived)?
+    check_text(put_away, "status", "archived")?
+    check_text(put_away, "fulfillment_status", open.stage)?
+    ops_stamped(put_away, "archived_at")?
+    if ops_owed(put_away)? != open.total { fail Failure { detail: "archiving moved the credit lines" } }
+    let _ = call("admin", .Post, "$here/archive", 409, "", "orderops-archive-2", 1)?
+    let _ = call("admin", .Post, here, 409, r#"{"email":"late@example.test"}"#, "orderops-late", 1)?
+    let _ = call("admin", .Post, "$here/credit-lines", 409, r#"{"amount":1,"reference":"goodwill","reference_id":"orderops-after"}"#, "orderops-after", 1)?
+    let _ = call("admin", .Post, "$here/complete", 409, "", "orderops-archived", 1)?
+
+    let settled = call("admin", .Post, "$there/complete", 200, r#"{"additional_data":[]}"#, "orderops-complete", 1)?
+    let closed = shown_order(settled)?
+    check_text(closed, "status", "completed")?
+    check_text(closed, "fulfillment_status", "delivered")?
+    ops_stamped(closed, "completed_at")?
+    let _ = call("admin", .Post, "$there/complete", 409, "", "orderops-complete-2", 1)?
+    let _ = call("admin", .Post, there, 409, r#"{"metadata":{"late":1}}"#, "orderops-settled", 1)?
+    let _ = call("admin", .Post, "$there/credit-lines", 409, r#"{"amount":1,"reference":"claim","reference_id":"orderops-settled"}"#, "orderops-settled-line", 1)?
+    let kept = call("admin", .Post, "$there/archive", 200, "", "orderops-archive-done", 1)?
+    let kept_order = shown_order(kept)?
+    check_text(kept_order, "status", "archived")?
+    check_text(kept_order, "fulfillment_status", "delivered")?
+
+    let _ = call("admin", .Post, gone, 409, r#"{"email":"ops@example.test"}"#, "orderops-void-edit", 1)?
+    let _ = call("admin", .Post, "$gone/credit-lines", 409, r#"{"amount":1,"reference":"claim","reference_id":"orderops-void"}"#, "orderops-void-line", 1)?
+    let _ = call("admin", .Post, "$gone/complete", 409, "", "orderops-void-done", 1)?
+    let voided = call("admin", .Post, "$gone/archive", 200, "", "orderops-void-arch", 1)?
+    let void_order = shown_order(voided)?
+    check_text(void_order, "status", "archived")?
+    check_text(void_order, "fulfillment_status", "cancelled")?
+    let _ = call("admin", .Post, "$gone/archive", 409, "", "orderops-void-twice", 1)?
+}

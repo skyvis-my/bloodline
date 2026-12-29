@@ -1,0 +1,664 @@
+namespace admin.reservationquery
+
+// A reservation is a filing, not a ledger this console owns: the writer decides what a hold means and
+// this read only shapes what was filed. The listing and the detail therefore run one statement so a row
+// cannot read one way in a table and another by handle. The view unions the two places a hold lives, so
+// the flat members come from the filed document while the stock beside it comes from the level rows.
+
+priv const QUERY_MAX: u64 = 2048
+
+priv const DEFAULT_TAKE: u64 = 20
+
+priv const TAKE_CAP: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+priv const VALUES_MAX: u64 = 32
+
+priv const FIELD_MAX: u64 = VALUES_MAX * 4 + 16
+
+priv const ID_LIMIT: u64 = 64
+
+priv const NOTE_LIMIT: u64 = 512
+
+priv const TERM_LIMIT: u64 = 64
+
+// The members a reservation answers with, in the order a client sees them when it names none.
+priv fn flat() -> Vec<str> {
+    ["id", "line_item_id", "inventory_item_id", "location_id", "description", "quantity",
+        "created_at", "updated_at", "metadata"]
+}
+
+// An expansion is spelled with and without the leading star because the console sends both: a star on
+// the relation takes the object, a star on the suffix takes every member of it.
+priv fn deep() -> Vec<str> {
+    ["inventory_item", "*inventory_item", "inventory_item.*", "*inventory_item.*",
+        "inventory_item.location_levels", "*inventory_item.location_levels",
+        "location", "*location", "location.*", "*location.*"]
+}
+
+priv fn exposed() -> Vec<str> {
+    let out: Vec<str> = flat()
+    for path in deep() { out.push(path.clone()) }
+    out
+}
+
+priv struct Shape {
+    depth: str,
+    levels: str,
+    site: str,
+    keep: str,
+}
+
+// The handle travels with the row: a listing that narrowed itself to one member still has to say which
+// reservation it is answering for.
+priv fn shaped(raw: str) -> Option<Shape> {
+    let picked = critical.projection(raw, flat(), exposed()) ?? return .None
+    let additive = raw.is_empty() || raw.starts_with("+") || raw.starts_with(" ")
+    let depth = additive
+    let levels = false
+    let site = false
+    let kept: Vec<str> = ["id"]
+    for path in picked {
+        let stem = if path.starts_with("*") { path[1..path.len()].clone() } else { path.clone() }
+        if stem == "inventory_item" || stem.starts_with("inventory_item.") {
+            depth = true
+            if stem.ends_with("location_levels") { levels = true }
+            continue
+        }
+        if stem == "location" || stem.starts_with("location.") {
+            site = true
+            continue
+        }
+        if !flat().contains(stem) { return .None }
+        if !kept.contains(stem) { kept.push(stem.clone()) }
+    }
+    .Some(Shape { depth: bools(depth), levels: bools(levels), site: bools(site),
+        keep: std.json.encode(kept) })
+}
+
+priv fn bools(flag: bool) -> str { if flag { "true" } else { "false" } }
+
+priv struct Asking {
+    ids: str,
+    places: str,
+    items: str,
+    low: str,
+    low_open: str,
+    high: str,
+    high_open: str,
+    since: str,
+    since_open: str,
+    until: str,
+    until_open: str,
+    note_mode: str,
+    note: str,
+    term: str,
+    depth: str,
+    levels: str,
+    site: str,
+    keep: str,
+    limit: u64,
+    offset: u64,
+}
+
+// A wildcard is typed with bare percent signs, which are text for the console and malformed for
+// a strict percent decoder, so the window writes a sign that opens no escape as `%25` before the
+// query is parsed. The rewrite is bounded by the same ceiling as the query it came from.
+priv fn gate(single: bool) -> bloodline.QuerySchema {
+    if single {
+        return bloodline.QuerySchema { allowed: ["fields"], max_bytes: QUERY_MAX, max_fields: 1,
+            normalize: true }
+    }
+    bloodline.QuerySchema {
+        allowed: ["fields", "limit", "offset", "q", "description", "description[$$ilike]",
+            "quantity[$$gt]", "quantity[$$gte]", "quantity[$$lt]", "quantity[$$lte]",
+            "created_at[$$gt]", "created_at[$$gte]", "created_at[$$lt]", "created_at[$$lte]"],
+        repeated: ["id", "location_id", "inventory_item_id"],
+        index_limit: VALUES_MAX,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX,
+        normalize: true
+    }
+}
+
+// The window reads its own bounds out of the pairs, so the filter loop skips the names it just used.
+priv fn paging(pairs: Vec<(str, str)>) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules {
+        default_limit: DEFAULT_TAKE,
+        min_limit: 0,
+        max_limit: TAKE_CAP,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX,
+    }.window(pairs)
+}
+
+priv fn asked(pairs: Vec<(str, str)>) -> Option<Asking> {
+    let page = paging(pairs) ?? return .None
+    let view = shaped("") ?? return .None
+    let ids: Vec<str> = []
+    let places: Vec<str> = []
+    let items: Vec<str> = []
+    let low = ""
+    let low_open = ""
+    let high = ""
+    let high_open = ""
+    let since = ""
+    let since_open = ""
+    let until = ""
+    let until_open = ""
+    let note_mode = ""
+    let note = ""
+    let term = ""
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "fields" {
+            view = shaped(pair.1) ?? return .None
+            continue
+        }
+        if pair.0 == "id" {
+            if !admin.filters.held(mut ids, pair.1, VALUES_MAX, ID_LIMIT) { return .None }
+        }
+        else if pair.0 == "location_id" {
+            if !admin.filters.held(mut places, pair.1, VALUES_MAX, ID_LIMIT) { return .None }
+        }
+        else if pair.0 == "inventory_item_id" {
+            if !admin.filters.held(mut items, pair.1, VALUES_MAX, ID_LIMIT) { return .None }
+        }
+        else if pair.0 == "q" {
+            if !phrased(pair.1, TERM_LIMIT) { return .None }
+            term = pair.1.clone()
+        }
+        else if pair.0 == "description" {
+            if !note_mode.is_empty() || !phrased(pair.1, NOTE_LIMIT) { return .None }
+            note_mode = "eq"
+            note = pair.1.clone()
+        }
+        else if pair.0 == "description[$$ilike]" {
+            if !note_mode.is_empty() { return .None }
+            note_mode = "like"
+            note = matched(pair.1, NOTE_LIMIT) ?? return .None
+        }
+        else if pair.0 == "quantity[$$gt]" || pair.0 == "quantity[$$gte]" {
+            if !low_open.is_empty() { return .None }
+            low = amount(pair.1) ?? return .None
+            low_open = bools(pair.0 == "quantity[$$gt]")
+        }
+        else if pair.0 == "quantity[$$lt]" || pair.0 == "quantity[$$lte]" {
+            if !high_open.is_empty() { return .None }
+            high = amount(pair.1) ?? return .None
+            high_open = bools(pair.0 == "quantity[$$lt]")
+        }
+        else if pair.0 == "created_at[$$gt]" || pair.0 == "created_at[$$gte]" {
+            if !since_open.is_empty() || !critical.valid_instant(pair.1) { return .None }
+            since = pair.1.clone()
+            since_open = bools(pair.0 == "created_at[$$gt]")
+        }
+        else if pair.0 == "created_at[$$lt]" || pair.0 == "created_at[$$lte]" {
+            if !until_open.is_empty() || !critical.valid_instant(pair.1) { return .None }
+            until = pair.1.clone()
+            until_open = bools(pair.0 == "created_at[$$lt]")
+        }
+        else { return .None }
+    }
+    .Some(Asking { ids: std.json.encode(ids), places: std.json.encode(places),
+        items: std.json.encode(items), low: low, low_open: low_open, high: high,
+        high_open: high_open, since: since, since_open: since_open, until: until,
+        until_open: until_open, note_mode: note_mode, note: note, term: term,
+        depth: view.depth.clone(), levels: view.levels.clone(), site: view.site.clone(),
+        keep: view.keep.clone(),
+        limit: page.limit, offset: page.offset })
+}
+
+priv fn carried(ask: Asking) -> Vec<str> {
+    [ask.ids.clone(), ask.places.clone(), ask.items.clone(), ask.low.clone(), ask.low_open.clone(), ask.high.clone(), ask.high_open.clone(), ask.since.clone(),
+        ask.since_open.clone(), ask.until.clone(), ask.until_open.clone(), ask.note_mode.clone(), ask.note.clone(), ask.term.clone(), ask.depth.clone(),
+        ask.levels.clone(), ask.site.clone(), ask.keep.clone()]
+}
+
+// A read by handle has no filters to carry, so every slot the shared statement names is bound to the
+// reading that leaves the row whole.
+priv fn hushed(view: Shape) -> Vec<str> {
+    ["[]", "[]", "[]", "", "false", "", "false", "", "false", "", "false", "", "", "",
+        view.depth.clone(), view.levels.clone(), view.site.clone(), view.keep.clone()]
+}
+
+priv fn phrased(value: str, span: u64) -> bool {
+    if value.is_empty() || value.len() > span { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b < ' ' || b == 127 { return false }
+    }
+    true
+}
+
+// `!` is the escape character the pattern is matched with, so one that means itself is doubled. The
+// wildcards a caller typed stay wildcards, which is the whole point of the operator.
+priv fn matched(value: str, span: u64) -> Option<str> {
+    if !phrased(value, span) { return .None }
+    let out = std.bytes.Bytes.with_capacity(value.len() + 4)
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b == '!' { out.push_byte('!') }
+        out.push_byte(b)
+    }
+    .Some(out.to_str() ?? return .None)
+}
+
+// A quantity bound is compared against a fixed-point column, so only a plain reading is handed over: an
+// exponent, a separator or a blank would abort the cast or come to mean something else.
+priv fn amount(value: str) -> Option<str> {
+    let wide = value.len()
+    if wide == 0 || wide > 24 { return .None }
+    let at = if value.byte(0) == '-' { 1u64 } else { 0u64 }
+    let head = at
+    while at < wide && digit(value, at) { at = at + 1 }
+    let units = at - head
+    if units == 0 || units > 12 { return .None }
+    if at < wide && value.byte(at) == '.' {
+        at = at + 1
+        let first = at
+        while at < wide && digit(value, at) { at = at + 1 }
+        let scale = at - first
+        if scale == 0 || scale > 9 { return .None }
+    }
+    if at != wide { return .None }
+    .Some(value.clone())
+}
+
+priv fn digit(value: str, at: u64) -> bool {
+    if at >= value.len() { return false }
+    let b = value.byte(at)
+    b >= '0' && b <= '9'
+}
+
+// The document carries the filing and the level rows carry the stock, so the derived row keeps the two
+// apart: `base` is what was filed and everything beside it is what the ledger holds today. An item is
+// its product handle in this ledger, so the sku is the handle the hold filed and the customs and
+// dimension members come from `market.inventory_items`, the surface the item routes file. A filed
+// instant that does not read as a whole one is left out of the ordering rather than aborting the read
+// on a date the calendar does not hold.
+priv const SOURCE: str = """
+    (SELECT d.tenant AS tenant,d.id AS id,
+        COALESCE(d.document->>'inventory_item_id',d.document->>'product_id') AS inventory_item_id,
+        NULLIF(d.document->>'line_item_id','') AS line_item_id,
+        NULLIF(d.document->>'location_id','') AS location_id,
+        NULLIF(d.document->>'description','') AS description,
+        market.stock_count(d.document->>'quantity') AS quantity,
+        CASE WHEN d.document->>'created_at' ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$'
+            THEN (d.document->>'created_at')::timestamptz END AS moment,
+        jsonb_build_object('id',d.id,'line_item_id',NULLIF(d.document->>'line_item_id',''),
+            'inventory_item_id',COALESCE(d.document->>'inventory_item_id',d.document->>'product_id'),
+            'location_id',NULLIF(d.document->>'location_id',''),
+            'description',NULLIF(d.document->>'description',''),
+            'quantity',market.stock_count(d.document->>'quantity'),
+            'created_at',NULLIF(d.document->>'created_at',''),
+            'updated_at',NULLIF(d.document->>'updated_at',''),
+            'metadata',d.document->'metadata') AS base
+    FROM market.reservation_documents d
+    WHERE d.tenant = $1) h
+    LEFT JOIN market.products item ON item.tenant = h.tenant AND item.id = h.inventory_item_id
+    LEFT JOIN market.inventory_items attrs ON attrs.tenant = h.tenant AND attrs.id = h.inventory_item_id
+    LEFT JOIN LATERAL (SELECT sum(s.available) AS available,sum(s.reserved) AS reserved,
+        sum(s.available + s.reserved) AS stocked FROM market.stock_levels s
+        WHERE s.tenant = h.tenant AND s.product = h.inventory_item_id) totals ON true
+    LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('id',s.id,'location_id',s.location,
+            'location_name',place.name,'available_quantity',s.available,
+            'reserved_quantity',s.reserved,'stocked_quantity',s.available + s.reserved)
+        ORDER BY s.location) AS levels
+        FROM (SELECT * FROM market.stock_levels
+            WHERE tenant = h.tenant AND product = h.inventory_item_id AND $17 = 'true'
+            ORDER BY location LIMIT 32) s
+        LEFT JOIN market.locations place ON place.tenant = s.tenant AND place.id = s.location)
+        shelves ON true
+    LEFT JOIN market.locations site ON site.tenant = h.tenant AND site.id = h.location_id
+    """
+
+// The filed members are dropped by subtraction, so a narrowed projection costs no extra branch and the
+// values that stay keep the spelling the writer gave them.
+priv const PICKS: str = """
+    COALESCE((SELECT jsonb_object_agg(f.key, f.value)
+        FROM jsonb_each(h.base) f WHERE jsonb_exists($19::jsonb, f.key)), '{}'::jsonb)
+    || CASE WHEN $16 = 'true' THEN jsonb_build_object('inventory_item',
+            CASE WHEN h.inventory_item_id IS NULL THEN NULL ELSE
+                jsonb_build_object('id',h.inventory_item_id,
+                    'sku',h.inventory_item_id,
+                    'title',attrs.title,
+                    'description',attrs.description,
+                    'hs_code',attrs.hs_code,
+                    'mid_code',attrs.mid_code,
+                    'material',attrs.material,
+                    'weight',attrs.weight,
+                    'length',attrs.length,
+                    'height',attrs.height,
+                    'width',attrs.width,
+                    'thumbnail',NULL,
+                    'origin_country',attrs.origin_country,
+                    'requires_shipping',COALESCE(attrs.requires_shipping,true),
+                    'unit_of_measure',item.unit_of_measure,
+                    'metadata',attrs.metadata,
+                    'created_at',attrs.created_at,'updated_at',attrs.updated_at,
+                    'reserved_quantity',COALESCE(totals.reserved,0),
+                    'stocked_quantity',COALESCE(totals.stocked,0))
+                || CASE WHEN $17 = 'true' THEN jsonb_build_object('location_levels',
+                    COALESCE(shelves.levels,'[]'::jsonb)) ELSE '{}'::jsonb END
+            END)
+        ELSE '{}'::jsonb END
+    || CASE WHEN $18 = 'true' THEN jsonb_build_object('location',
+            CASE WHEN h.location_id IS NULL THEN NULL ELSE jsonb_build_object('id',h.location_id,
+                'name',site.name,'country',site.country) END)
+        ELSE '{}'::jsonb END
+    """
+
+// An unset bound is an empty text and every comparison is written so that the empty text resolves to
+// NULL instead of a cast: one predicate per bound, whatever order the planner reads them in. A filed
+// quantity goes through the same bounded conversion the level writer uses, so a document that filed
+// anything else compares as unknown and drops out.
+priv const NARROW: str = """
+    h.tenant = $1
+        AND ($2::jsonb = '[]'::jsonb OR h.id IN
+            (SELECT a.id FROM jsonb_array_elements_text($2::jsonb) AS a (id)))
+        AND ($3::jsonb = '[]'::jsonb OR h.location_id IN
+            (SELECT b.id FROM jsonb_array_elements_text($3::jsonb) AS b (id)))
+        AND ($4::jsonb = '[]'::jsonb OR h.inventory_item_id IN
+            (SELECT c.id FROM jsonb_array_elements_text($4::jsonb) AS c (id)))
+        AND (NULLIF($5,'')::numeric IS NULL OR CASE WHEN $6 = 'true'
+            THEN h.quantity > NULLIF($5,'')::numeric
+            ELSE h.quantity >= NULLIF($5,'')::numeric END)
+        AND (NULLIF($7,'')::numeric IS NULL OR CASE WHEN $8 = 'true'
+            THEN h.quantity < NULLIF($7,'')::numeric
+            ELSE h.quantity <= NULLIF($7,'')::numeric END)
+        AND (NULLIF($9,'')::timestamptz IS NULL OR CASE WHEN $10 = 'true'
+            THEN h.moment > NULLIF($9,'')::timestamptz
+            ELSE h.moment >= NULLIF($9,'')::timestamptz END)
+        AND (NULLIF($11,'')::timestamptz IS NULL OR CASE WHEN $12 = 'true'
+            THEN h.moment < NULLIF($11,'')::timestamptz
+            ELSE h.moment <= NULLIF($11,'')::timestamptz END)
+        AND ($13 = '' OR ($13 = 'eq' AND h.description = $14)
+            OR ($13 = 'like' AND h.description ILIKE $14 ESCAPE '!'))
+        AND ($15 = '' OR strpos(lower(concat_ws(' ',h.description,h.line_item_id,
+            h.inventory_item_id,attrs.title)),lower($15)) > 0)
+    """
+
+// Newest first, with the handle breaking a tie: rows filed together share an instant and a page that
+// reordered between reads would repeat or drop one. A caller's own order is not taken because every
+// table joined here carries a bare `id`, so the name would reach the driver as an ambiguous column.
+priv fn windowed() -> str {
+    """
+        SELECT h.tenant,h.id,row_number() OVER (ORDER BY h.moment DESC NULLS LAST,h.id) AS position,
+            ${PICKS} AS doc
+        FROM ${SOURCE}
+        WHERE ${NARROW}
+    """
+}
+
+priv fn listed(tenant: str, ask: Asking) -> Option<bf_pg_tx.Bound> {
+    let take = ask.limit
+    let skip = ask.offset
+    let binds = carried(ask)
+    critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "reservations", order: "position",
+        body: windowed(), binds: binds, limit: take, offset: skip
+    })
+}
+
+priv fn singled(tenant: str, id: str, view: Shape) -> Option<bf_pg_tx.Bound> {
+    if !critical.identity_shape_ok(tenant, 96) || !critical.identity_shape_ok(id, ID_LIMIT) {
+        return .None
+    }
+    let params: Vec<pg.Param> = []
+    for bind in hushed(view) { params.push(pg.Param.text(bind)) }
+    params.push(pg.Param.text(id))
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("jsonb_build_object('reservation', ${PICKS})"),
+            clauses: [.From(SOURCE), .Filter("${NARROW} AND h.id = $20"),
+                .Order("h.moment DESC NULLS LAST,h.id"), .Limit("1")]
+        }
+    }, move params)
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let pairs = gate(false).parse(raw) ?? fail .Invalid
+    let ask = asked(pairs) ?? fail .Invalid
+    let stmt = listed(tenant, ask) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn one(mut db: pg.Conn, tenant: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if id.is_empty() || !critical.identity_shape_ok(id, ID_LIMIT) { fail .Missing }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let pairs = gate(true).parse(raw) ?? fail .Invalid
+    let view = filed(pairs) ?? fail .Invalid
+    let stmt = singled(tenant, id, view) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+// A read by handle still answers a projection, and a route that named none keeps the whole filing.
+priv fn filed(pairs: Vec<(str, str)>) -> Option<Shape> {
+    if pairs.len() > 1 { return .None }
+    let view = shaped("") ?? return .None
+    for pair in pairs {
+        if pair.0 != "fields" || pair.1.is_empty() { return .None }
+        view = shaped(pair.1) ?? return .None
+    }
+    .Some(view)
+}
+
+priv fn probe() -> str {
+    "id[]=res_1&location_id[]=sloc_1&inventory_item_id[]=inventory_1&quantity[$$gt]=1&description=private-needle"
+}
+
+priv fn over_scaled() -> str { "1.9999999999" }
+
+test "the window admits the filter names the console sends" {
+    let listed = gate(false)
+    assert listed.parse("limit=2&offset=0&fields=id,description") is .Some(_)
+    assert listed.parse("id[]=res_1&id[2]=res_2") is .Some(_)
+    assert listed.parse("location_id[]=sloc_1&inventory_item_id[]=inventory_1") is .Some(_)
+    assert listed.parse("quantity[$$gt]=1&created_at[$$gte]=2026-12-29T00:00:00Z") is .Some(_)
+    assert listed.parse("description=test%20description") is .Some(_)
+    assert listed.parse("q=second&fields=%2binventory_item.*") is .Some(_)
+    assert listed.parse("") is .Some(_)
+    for refused in ["order=-created_at", "created_at=2026-12-29T00:00:00Z", "quantity=2",
+        "fields=id&fields=description", "id[32]=res_1", "location=near",
+        "description[$$like]=x", "tenant=x"] {
+        assert listed.parse(refused).is_none()
+    }
+    let blank: Vec<(str, str)> = [("q", "")]
+    assert asked(blank).is_none()
+    assert gate(true).parse("fields=id,description") is .Some(_)
+    assert gate(true).parse("fields=id&limit=1").is_none()
+    assert gate(true).parse("q=second").is_none()
+    assert gate(true).parse("").is_some()
+}
+
+// The operator rides in the name, so a reading under test differs only in the wildcard text.
+priv fn ilike(spell: str) -> str {
+    let text: str = "description[$$ilike]="
+    text.push(spell)
+    move text
+}
+
+test "a stray percent sign reaches the filter as the wildcard it was typed as" {
+    let listed = gate(false)
+    for spell in ["%descri%", "test%", "description%", "%test", "%description", "100%", "a%zzb"] {
+        let pair = listed.parse(ilike(spell)).get()?
+        assert asked(pair).get()?.note == spell
+    }
+    let wild = listed.parse(ilike("%descri%")).get()?
+    let holds = asked(wild).get()?
+    assert holds.note_mode == "like" && holds.note == "%descri%"
+    let typed = listed.parse(ilike("test%25")).get()?
+    assert asked(typed).get()?.note == "test%"
+    let kept = listed.parse(ilike("a%20b")).get()?
+    assert asked(kept).get()?.note == "a b"
+    let exact = listed.parse("description=test%20description").get()?
+    let whole = asked(exact).get()?
+    assert whole.note_mode == "eq" && whole.note == "test description"
+    let doubled: Vec<(str, str)> = [("description[$$ilike]", "a!b")]
+    assert asked(doubled).get()?.note == "a!!b"
+    // The rewrite is bounded by the same ceiling as the query it came from, so a wall of signs
+    // that would carry the query past it refuses the reading instead of building one.
+    let near = std.text.repeat("%", 100)
+    assert asked(listed.parse(ilike(near)).get()?).get()?.note == near
+    let wide = std.text.repeat("%", 2000)
+    assert listed.parse(ilike(wide)).is_none()
+}
+
+test "the projection splits an expansion from the members it names" {
+    let whole = shaped("").get()?
+    assert whole.depth == "true" && whole.levels == "false" && whole.site == "false"
+    assert whole.keep == std.json.encode(flat())
+    let cut = shaped("description").get()?
+    assert cut.depth == "false" && cut.keep == r#"["id","description"]"#
+    let added = shaped("+inventory_item.*").get()?
+    assert added.depth == "true" && added.levels == "false"
+    assert added.keep == std.json.encode(flat())
+    let levels = shaped("*inventory_item.location_levels").get()?
+    assert levels.depth == "true" && levels.levels == "true" && levels.keep == r#"["id"]"#
+    let placed = shaped("id,location").get()?
+    assert placed.site == "true" && placed.depth == "false"
+    let item = shaped("id,inventory_item").get()?
+    assert item.depth == "true" && item.keep == r#"["id"]"#
+    assert shaped("id,id").is_none()
+    assert shaped("internal").is_none()
+    assert shaped("inventory_item.nope").is_none()
+    assert shaped("id,metadata,*orders").is_none()
+    assert shaped("id,order").is_none()
+}
+
+test "an untrue bound is refused before it reaches the driver" {
+    for open in ["2026-12-29", "2026-12-29T00:00:00", "2026-12-29T00:00:00.Z",
+        "2026-12-29T00:00:00+0100", "2026-12-29 00:00:00Z", "20261229T000000Z",
+        "2026-13-01T00:00:00Z", "2026-12-32T00:00:00Z", "2026-02-30T00:00:00Z",
+        "2026-02-29T00:00:00Z", "2026-04-31T00:00:00Z", "2026-12-29T24:00:00Z",
+        "2026-12-29T23:60:00Z", "2026-12-29T23:59:61Z", "2026-12-29T23:59:60+24:00",
+        "2026-12-29T00:00:00Z "] {
+        assert !critical.valid_instant(open)
+        let pair: Vec<(str, str)> = [("created_at[$$gte]", open.clone())]
+        assert asked(pair).is_none()
+    }
+    for whole in ["2026-12-29T00:00:00Z", "2026-12-29T00:00:00.5Z", "2026-12-29T00:00:00.000Z",
+        "2026-12-29T10:15:30.123456+00:00", "2026-12-29T00:00:00.000+01:00",
+        "2026-12-29T00:00:00-05:30", "2024-02-29T12:00:00Z", "2000-02-29T00:00:00Z",
+        "2026-12-29T23:59:60Z", "2026-04-30T00:00:00Z"] {
+        assert critical.valid_instant(whole)
+        let pair: Vec<(str, str)> = [("created_at[$$lte]", whole.clone())]
+        assert asked(pair).is_some()
+    }
+    for foul in ["", "x", "1.", ".5", "1e3", "+1", "0x1", "-0-", "1.1.1", " 1", "1 ",
+        std.text.repeat("9", 13), over_scaled()] {
+        assert amount(foul).is_none()
+    }
+    for plain in ["0", "1", "1.5", "100000000000", "0.000000001", "-2.25"] {
+        assert amount(plain).get()? == plain
+    }
+    assert amount(std.text.repeat("9", 12)).is_some()
+    let wide: Vec<(str, str)> = [("quantity[$$gte]", "1e3")]
+    assert asked(wide).is_none()
+    let bound: Vec<(str, str)> = [("quantity[$$lt]", "0.5")]
+    let kept = asked(bound).get()?
+    assert kept.high == "0.5" && kept.high_open == "true" && kept.low_open == ""
+}
+
+test "a repeated filter keeps its order and stops at the bound" {
+    let pair: Vec<(str, str)> = [("location_id", "sloc_1"), ("location_id", "sloc_2")]
+    let twice = asked(pair).get()?
+    assert twice.places == r#"["sloc_1","sloc_2"]"# && twice.ids == "[]"
+    let exact: u64 = VALUES_MAX
+    let full: Vec<(str, str)> = []
+    for at in 0..exact { full.push(("id", "res_${at}")) }
+    assert asked(full).is_some()
+    let past: u64 = VALUES_MAX + 1
+    let wide: Vec<(str, str)> = []
+    for at in 0..past { wide.push(("id", "res_${at}")) }
+    assert asked(wide).is_none()
+    for foul in ["res 1", "res;", r#"res""#, "res!", std.text.repeat("r", ID_LIMIT + 1)] {
+        let pair: Vec<(str, str)> = [("inventory_item_id", foul.clone())]
+        assert asked(pair).is_none()
+    }
+    let both: Vec<(str, str)> = [("description", "one"), ("description[$$ilike]", "two")]
+    assert asked(both).is_none()
+    let stray: Vec<(str, str)> = [("q", std.text.repeat("s", TERM_LIMIT + 1))]
+    assert asked(stray).is_none()
+    let control: Vec<(str, str)> = [("description", "a b")]
+    assert asked(control).is_some()
+    let twice_low: Vec<(str, str)> = [("quantity[$$gte]", "1"), ("quantity[$$gt]", "2")]
+    assert asked(twice_low).is_none()
+}
+
+test "the paging stays inside the caps the console is given" {
+    let none: Vec<(str, str)> = []
+    let quiet = paging(none).get()?
+    assert quiet.limit == DEFAULT_TAKE && quiet.offset == 0
+    let read = paging(gate(false).parse("limit=2&offset=4&q=second").get()?).get()?
+    assert read.limit == 2 && read.offset == 4
+    assert paging(gate(false).parse("limit=100").get()?).get()?.limit == TAKE_CAP
+    assert paging(gate(false).parse("offset=1000000").get()?).get()?.offset == SKIP_CAP
+    for bad in ["limit=101", "offset=1000001", "limit=", "limit=x", "limit=-1", "limit=1.0"] {
+        assert paging(gate(false).parse(bad).get()?).is_none()
+    }
+}
+
+test "the listing carries every filter as a bind and none as text" {
+    let pairs = gate(false).parse(probe()).get()?
+    let taken = asked(pairs).get()?
+    let stmt = listed("shop-a", taken).get()?
+    assert stmt.params.len() == 21
+    assert stmt.sql.contains("WITH filtered AS (") && stmt.sql.contains("LIMIT $20::bigint")
+    assert stmt.sql.contains("OFFSET $21::bigint") && !stmt.sql.contains("$22")
+    assert stmt.sql.contains("row_number() OVER (ORDER BY h.moment DESC NULLS LAST,h.id)")
+    assert stmt.sql.contains("jsonb_array_elements_text($2::jsonb)")
+    assert stmt.sql.contains("ILIKE $14 ESCAPE '!'") && stmt.sql.contains("lower($15)")
+    assert stmt.sql.contains("jsonb_agg(") && stmt.sql.contains("market.stock_levels")
+    assert stmt.sql.contains("market.locations site") && stmt.sql.contains("market.products item")
+    assert stmt.sql.contains("market.inventory_items attrs")
+    for value in ["shop-a", "res_1", "sloc_1", "inventory_1", "2026-12-29", "private-needle"] {
+        assert !stmt.sql.contains(value)
+    }
+}
+
+test "the detail runs the shared statement and answers by handle" {
+    let stmt = singled("shop-a", "res_1", shaped("").get()?).get()?
+    assert stmt.params.len() == 20 && stmt.sql.contains("h.id = $20")
+    assert stmt.sql.contains("$19::jsonb") && !stmt.sql.contains("$21")
+    assert stmt.sql.contains("ORDER BY h.moment DESC NULLS LAST,h.id LIMIT 1")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("res_1")
+    assert hushed(shaped("").get()?).len() == 18
+    assert singled("", "res_1", shaped("").get()?).is_none()
+    assert singled("shop a", "res_1", shaped("").get()?).is_none()
+    assert singled("shop-a", "", shaped("").get()?).is_none()
+    assert singled("shop-a", "res 1", shaped("").get()?).is_none()
+    let narrow: Vec<(str, str)> = [("fields", "id")]
+    let cut = filed(narrow).get()?
+    assert cut.keep == r#"["id"]"# && cut.depth == "false"
+    let twice: Vec<(str, str)> = [("fields", "id"), ("fields", "description")]
+    assert filed(twice).is_none()
+    let extra: Vec<(str, str)> = [("limit", "2")]
+    assert filed(extra).is_none()
+    let none: Vec<(str, str)> = []
+    assert filed(none).get()?.keep == std.json.encode(flat())
+}
+
+test "the statement names each member it can drop and fills each bound it opens" {
+    let body = windowed()
+    for name in flat() { assert body.contains("'$name'") }
+    assert body.contains("$2::jsonb") && body.contains("$19::jsonb")
+    assert body.contains("h.tenant = $1") && body.contains("d.tenant = $1")
+    assert body.contains("FROM market.reservation_documents d")
+    assert body.contains("attrs.id = h.inventory_item_id") && body.contains("'sku',h.inventory_item_id")
+    assert body.contains("COALESCE(totals.stocked,0)") && body.contains("'thumbnail',NULL")
+    assert body.contains("market.stock_count(d.document->>'quantity')")
+    assert body.contains("ORDER BY location LIMIT 32")
+    assert !body.contains("$20") && !body.contains(";") && !body.contains("--")
+    assert !body.contains("UPDATE") && !body.contains("INSERT") && !body.contains("DELETE")
+}

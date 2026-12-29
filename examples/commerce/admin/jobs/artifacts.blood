@@ -1,0 +1,445 @@
+namespace admin.artifacts
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 256
+priv const MEDIA_LIMIT: u64 = 128
+priv const CONTENT_LIMIT: u64 = 65_536
+
+pub const WINDOW: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+priv const QUERY_MAX: u64 = 256
+
+priv const FIELDS: u64 = 2
+
+// The listing keeps its two-key tie-break inside the row number so Critical can order, window and
+// count one projected document instead of a whole row.
+priv const SHELL: str = """
+    SELECT a.tenant, row_number() OVER (ORDER BY a.created_at DESC, a.id DESC) AS position,
+        json_build_object('id',a.id,'name',a.name,'media_type',a.media_type,'size',a.size,
+            'created_at',a.created_at) AS doc
+    FROM market.artifacts a WHERE a.tenant = $1
+    """
+
+priv struct Artifact {
+    id: str,
+    name: str,
+    media_type: str,
+    content: str,
+}
+
+priv fn digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+priv fn token(byte: u8) -> bool {
+    if bloodline.lower_ascii(byte) || digit(byte) { return true }
+    if byte == '!' || byte == '#' || byte == '$' || byte == '%' || byte == '&' || byte == '\'' ||
+        byte == '*' || byte == '+' || byte == '-' || byte == '.' || byte == '^' || byte == '_' ||
+        byte == '|' || byte == '~' { return true }
+    false
+}
+
+priv fn token_end(text: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < text.len() && token(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    at
+}
+
+priv fn value_end(text: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if !token(b) && !(b >= 'A' && b <= 'Z') && b != '=' && b != ':' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn valid_media(media: str) -> bool {
+    if media.is_empty() || media.len() > MEDIA_LIMIT { return false }
+    let slash = media.find("/") ?? return false
+    if slash == 0 || token_end(media, 0) != slash { return false }
+    let subtype = token_end(media, slash + 1)
+    if subtype == slash + 1 { return false }
+    let at: u64 = subtype
+    while at < media.len() {
+        if media.byte(at) != ';' { return false }
+        let name = token_end(media, skip_space(media, at + 1))
+        if name <= at + 1 || name >= media.len() || media.byte(name) != '=' { return false }
+        let value = value_end(media, name + 1)
+        if value == name + 1 { return false }
+        at = value
+    }
+    true
+}
+
+// The bounded text carries the width and the control-byte rules; the name keeps its own
+// refusal of anything that would name a path rather than a file.
+priv fn valid_name(name: str) -> bool {
+    let shown = bloodline.bounded_text(name, NAME_LIMIT) ?? return false
+    shown != "." && shown != ".." && !shown.contains("/") && !shown.contains("\\")
+}
+
+pub fn valid_content(content: str) -> bool {
+    if content.len() > CONTENT_LIMIT { return false }
+    for at in 0..content.len() {
+        let b = content.byte(at)
+        if (b < ' ' && b != '\t' && b != '\n' && b != '\r') || b == 127 { return false }
+    }
+    true
+}
+
+priv fn parse(body: [u8]) -> Option<Artifact> {
+    let doc = bloodline.exact_object(body, 4) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let media_type = bloodline.json_member_text(doc, "media_type") ?? return .None
+    let content = bloodline.json_member_text(doc, "content") ?? return .None
+    if !valid_id(id) || !valid_name(name) || !valid_media(media_type) || !valid_content(content) {
+        return .None
+    }
+    .Some(Artifact { id, name: name.trim(), media_type, content })
+}
+
+// The width the handler has always answered with is both the default page and the ceiling, so a
+// caller may narrow the listing and step into it but never widen it past one window.
+priv fn rules() -> bloodline.PageRules {
+    bloodline.PageRules {
+        default_limit: WINDOW,
+        min_limit: 0,
+        max_limit: WINDOW,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELDS,
+    }
+}
+
+priv fn paged(raw: str) -> Option<bloodline.PageWindow> { rules().parse(raw) }
+
+priv fn listed(tenant: str, window: bloodline.PageWindow) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing { tenant: tenant.clone(), key: "artifacts", order: "position",
+        limit: window.limit, offset: window.offset, binds: [], body: SHELL })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let window = paged(raw) ?? fail .Invalid
+    admin.db.query_row(mut db, listed(tenant, window) ?? fail .Invalid)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("artifacts",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('artifact', json_build_object(
+                'id', id, 'name', name, 'media_type', media_type, 'size', size, 'content', content,
+                'created_at', created_at))
+            """)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let artifact = parse(body) ?? fail .Invalid
+    let filed = bf_pg_tx.create(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"artifacts" },
+        cols:["tenant", "id", "name", "media_type", "content", "size"],
+        rows:[[.Text(tenant.clone()), .Text(artifact.id.clone()),
+               .Text(artifact.name.clone()), .Text(artifact.media_type.clone()),
+               .Text(artifact.content.clone()), .Int(artifact.content.len().to_i64())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    },1) ?? fail .Unavailable
+    let landed = bf_pg_tx.batch(mut db,[filed]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Conflict => fail .Conflict,
+        _ => fail .Unavailable,
+    }
+    get(mut db, tenant, artifact.id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let gone = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.artifacts"),
+            clauses:[
+                .Filter("tenant = $1 AND id = $2"),
+                .Returning("json_build_object('artifact', json_build_object( 'id', id, 'name', name, 'media_type', media_type, 'size', size, 'created_at', created_at))")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail .Unavailable
+    admin.db.query_row(mut db, gone)?
+}
+
+priv fn request(id: str, name: str, media_type: str, content: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"media_type\":\"$media_type\",\"content\":\"$content\"}")
+}
+
+priv fn content_body(content: str) -> str {
+    request("a", "x.txt", "text/plain", content)
+}
+
+priv fn kept(body: str) -> bool { parse(body).is_some() }
+
+priv fn padded_media(width: u64) -> str {
+    let pad = std.text.repeat("c", width - 20)
+    ("text/plain; charset=$pad")
+}
+
+test "parse reads an artifact whole and needs no size of its own" {
+    let artifact = parse(request("readme", "README.md", "text/markdown", "# Title")).get()?
+    assert artifact.id == "readme"
+    assert artifact.name == "README.md"
+    assert artifact.media_type == "text/markdown"
+    assert artifact.content == "# Title"
+    assert kept(request("a_1", "notes.txt", "text/plain", ""))
+    assert kept(request("z9", "data.json", "application/json;charset=utf-8", "{}"))
+}
+
+test "parse keeps an identifier inside one path segment and a name out of one path" {
+    for id in ["", "a b", "a/b", "Read", "ré", "-", "_", "%"] {
+        assert !kept(request(id, "x.txt", "text/plain", "x"))
+    }
+    assert kept(request(std.text.repeat("a", ID_LIMIT), "x.txt", "text/plain", "x"))
+    assert !kept(request(std.text.repeat("a", ID_LIMIT + 1), "x.txt", "text/plain", "x"))
+    for name in ["", "  ", ".", "..", "a/b.txt", "a\\\\b.txt", "tab\\there", "del\\u007f", "new\\nline"] {
+        assert !kept(request("a", name, "text/plain", "x"))
+    }
+    assert kept(request("a", "  Invoice 7.pdf ", "application/pdf", "x"))
+    assert !kept(request("a", std.text.repeat("W", NAME_LIMIT + 1), "text/plain", "x"))
+}
+
+test "parse takes a media type in one shape" {
+    for media in ["", "text", "text/", "/plain", "text//plain", "Text/Plain", "text/plain ",
+        "text/plain;", "text/plain;charset=", "text/plain; =", "text/plain; x",
+        "text/plain; charset =utf-8", "text/plain; charset= utf-8", "text/plain , charset=utf-8"] {
+        assert !kept(request("a", "x.txt", media, "x"))
+    }
+    for media in ["text/plain", "application/json", "image/svg+xml", "application/problem+json",
+        "text/plain;charset=utf-8", "text/plain; charset=UTF-8", "text/plain;  charset=utf-8",
+        "multipart/form-data; boundary=x-1"] {
+        assert kept(request("a", "x.txt", media, "x"))
+    }
+    assert kept(request("a", "x.txt", padded_media(MEDIA_LIMIT), "x"))
+    assert !kept(request("a", "x.txt", padded_media(MEDIA_LIMIT + 1), "x"))
+}
+
+test "parse holds content to its width and to text" {
+    assert kept(content_body("a\\nb\\tc\\rd"))
+    for escaped in ["nul\\u0000", "bell\\u0007", "esc\\u001b", "del\\u{007f}"] {
+        assert !kept(content_body(escaped))
+    }
+    assert kept(request("a", "x.txt", "text/plain", std.text.repeat("x", CONTENT_LIMIT)))
+    assert !kept(request("a", "x.txt", "text/plain", std.text.repeat("x", CONTENT_LIMIT + 1)))
+    assert kept(request("a", "x.txt", "text/plain", std.text.repeat("é", CONTENT_LIMIT / 2)))
+    assert !kept(request("a", "x.txt", "text/plain", std.text.repeat("é", CONTENT_LIMIT / 2 + 1)))
+}
+
+test "parse needs exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"a\"}", "{\"id\":\"a\",\"name\":\"x.txt\"}",
+        "{\"id\":\"a\",\"name\":\"x.txt\",\"media_type\":\"text/plain\"}",
+        "{\"id\":\"a\",\"name\":\"x.txt\",\"media_type\":\"text/plain\",\"content\":\"x\",\"size\":1}",
+        "{\"id\":\"a\",\"name\":\"x.txt\",\"media_type\":\"text/plain\",\"content\":\"x\",\"id\":\"b\"}",
+        "[]", "\"a\"", "null", "",
+        "{\"id\":\"a\",\"name\":\"x.txt\",\"media_type\":\"text/plain\",\"content\":1}",
+        "{\"id\":\"a\",\"name\":\"x.txt\",\"media_type\":\"text/plain\",\"content\":null}"] {
+        assert !kept((body))
+    }
+    assert kept(("{\"content\":\"x\",\"media_type\":\"text/plain\",\"name\":\"x.txt\",\"id\":\"a\"}"))
+}
+
+pub fn issue(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.len() != 3 && doc.len() != 4 { fail .Invalid }
+    if doc.len() == 4 && (doc.get("access") ?? fail .Invalid).as_str() != .Some("private") { fail .Invalid }
+    let name = bloodline.json_member_text(doc, "originalname") ?? fail .Invalid
+    let media = bloodline.json_member_text(doc, "mime_type") ?? fail .Invalid
+    let size = bloodline.json_uint(doc, "size") ?? fail .Invalid
+    if !valid_name(name) || size > 2048 { fail .Invalid }
+    let extension = match media {
+        "text/plain" => "plain",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        _ => fail admin.db.Error.Invalid,
+    }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"expired",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.upload_grants"),
+                    clauses:[
+                        .Filter("expires_at<=CURRENT_TIMESTAMP")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"ticket",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("gen_random_uuid()::text token")
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"saved",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.upload_grants(digest,tenant,subject,file_id,originalname,mime_type,size)"),
+                    clauses:[
+                        .Source("sha256(convert_to(token,'UTF8')),$1,$2,'file_'||replace(gen_random_uuid()::text,'-',''),$3,$4,$5"),
+                        .From("ticket"),
+                        .Returning("file_id,mime_type,size,originalname")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('url','/file-upload?token='||token,'filename',file_id,
+                'originalname',originalname,'mime_type',mime_type,'extension',$6::text,'size',size)
+            """),
+            clauses:[
+                .From("ticket,saved")
+            ]
+        }
+    }, [pg.Param.text(actor.subject),pg.Param.text(name),
+                 pg.Param.text(media),pg.Param.text("$size"),pg.Param.text(extension)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn upload(mut db: pg.Conn, req: http.Request, started: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, admin.db.Error, critical.InputError } {
+    let schema = bloodline.QuerySchema {
+        allowed: ["token"],
+        repeated: [],
+        max_bytes: http.MAX_HEAD,
+        max_fields: 1
+    }
+    let pairs = schema.read(req) ?? fail admin.db.Error.Invalid
+    if pairs.len() != 1 || pairs[0].1.len() != 36 { fail admin.db.Error.Invalid }
+    let media = admin.headers.single(req,"Content-Type") ?? fail admin.db.Error.Invalid
+    let content = std.text.from_utf8_slice(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    if !valid_content(content) || req.head.chunked || req.header("Cookie").is_some() { fail admin.db.Error.Invalid }
+    let grant = bf_select.Fragment.from_sql("digest = sha256(convert_to(?, 'UTF8'))",
+        [.Text(pairs[0].1.clone())]) ?? fail admin.db.Error.Unavailable
+    let q = bf_select.builder()
+    let statement = bf_pg_tx.read(q.select1(q.expr<str>(
+        bf_select.Fragment.sql("json_build_object('tenant',tenant,'subject',subject)")))
+        .from_table("market.upload_grants")
+        .r#where(grant)
+        .r#where(bf_select.Fragment.sql("expires_at > CURRENT_TIMESTAMP"))) ?? fail admin.db.Error.Unavailable
+    let row = admin.db.query_row(mut db, statement)?
+    let doc = std.json.Value.parse_bytes(row) ?? fail admin.db.Error.Unavailable
+    let tenant = (doc.get("tenant") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    let subject = (doc.get("subject") ?? fail admin.db.Error.Unavailable).as_str() ?? fail admin.db.Error.Unavailable
+    let cmd = critical.Intent { tenant,subject,operation: "PUT",resource: "/file-upload",key: "",expected: 0,semantic: "" }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    if critical.begin_with_budget(mut db,cmd,.Write,admin.receipts.remaining(started)?)? != .Applied { fail admin.db.Error.Unavailable }
+    let statement = critical.tenant_plan(cmd.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"used",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.upload_grants"),
+                    clauses:[
+                        .Filter("""
+                            digest=sha256(convert_to($2,'UTF8')) AND tenant=$1 AND subject=$3
+                            AND expires_at>CURRENT_TIMESTAMP AND size=octet_length($4::text) AND mime_type=$5
+                        """),
+                        .Returning("*")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.artifacts(tenant,id,name,media_type,content,size)"),
+            clauses:[
+                .Source("tenant,file_id,originalname,mime_type,$4,size"),
+                .From("used"),
+                .Returning("json_build_object('id',id,'size',size)")
+            ]
+        }
+    }, [pg.Param.text(pairs[0].1),pg.Param.text(cmd.subject),
+                  pg.Param.text(content),pg.Param.text(media)]) ?? fail admin.db.Error.Unavailable
+    let reply = admin.db.query_row(mut db, statement)?
+    let _ = admin.receipts.remaining(started)?
+    let outcome = critical.finish(mut db,cmd,.Write)?
+    if outcome == .Unknown { fail admin.db.Error.Unknown }
+    if outcome != .Applied { fail admin.db.Error.Unavailable }
+    reply
+}
+
+test "the uploads listing answers its whole window when the request line names nothing" {
+    let quiet = paged("").get()?
+    assert quiet.limit == WINDOW && quiet.offset == 0
+    assert paged("limit=20").get()?.limit == 20
+    assert paged("offset=40").get()?.offset == 40
+    let both = paged("offset=40&limit=5").get()?
+    assert both.limit == 5 && both.offset == 40
+    assert paged("limit=0").get()?.limit == 0
+    assert paged("limit=007").get()?.limit == 7
+}
+
+test "an uploads page narrows and steps the window without widening past the handler's width" {
+    assert paged("limit=100").get()?.limit == WINDOW
+    assert paged("offset=1000000").get()?.offset == SKIP_CAP
+    for wide in ["limit=101", "limit=1000", "limit=9999999", "offset=1000001", "offset=99999999",
+        "limit=101&offset=0", "offset=0&limit=101"] {
+        assert paged(wide).is_none()
+    }
+}
+
+test "an uploads window is digits and no other name opens the query" {
+    for bad in ["limit=", "offset=", "limit=x", "limit=-1", "limit=+1", "limit=1.0", "limit=0x1",
+        "limit= 1", "offset=-1", "limit=%z1", "LIMIT=1", "fields=id", "expand=content", "tenant=x",
+        "id=file_1", "name=x.txt", "order=id", "since=1", "=2", "?limit=1", "limit[0]=1",
+        "limit=1&limit=2", "offset=1&offset=2"] {
+        assert paged(bad).is_none()
+    }
+    assert paged("limit=%35").get()?.limit == 5
+}
+
+test "the uploads query holds its two names and closes on a third" {
+    assert paged("limit=5&offset=1").is_some()
+    assert paged("limit=5&offset=1&fields=id").is_none()
+    assert paged(std.text.repeat("offset=1&", 40)).is_none()
+}
+
+test "the uploads window binds its edges and counts before the cut" {
+    let first = listed("demo", bloodline.PageWindow { offset: 0, limit: WINDOW }).get()?
+    assert first.sql.contains("WITH filtered AS (")
+    assert first.sql.contains(r#"'count', (SELECT count(*) FROM filtered WHERE tenant = $1)"#)
+    assert first.sql.contains(r#"'artifacts', COALESCE((SELECT json_agg(doc ORDER BY "position") FROM"#)
+    assert first.sql.contains(r#"ORDER BY "position" LIMIT $2::bigint OFFSET $3::bigint) kept"#)
+    assert first.sql.contains(r#"'limit', $2::bigint, 'offset', $3::bigint"#)
+    assert first.params.len() == 3
+    let stepped = listed("demo", bloodline.PageWindow { offset: 4_000, limit: 5 }).get()?
+    assert stepped.sql == first.sql && stepped.params.len() == 3
+    assert !stepped.sql.contains("4000")
+    assert !first.sql.contains("count(*) FROM kept") && !first.sql.contains("$4")
+    assert !first.sql.contains("demo") && !first.sql.contains(";")
+}
+
+test "the uploads page keeps its own order and never reads a stored body" {
+    let read = listed("demo", bloodline.PageWindow { offset: 0, limit: 1 }).get()?
+    assert read.sql.contains("row_number() OVER (ORDER BY a.created_at DESC, a.id DESC) AS position")
+    assert read.sql.contains("FROM market.artifacts a WHERE a.tenant = $1")
+    assert read.sql.contains("json_build_object('id',a.id,'name',a.name,'media_type',a.media_type,'size',a.size,")
+    assert !read.sql.contains("content")
+    assert listed("", bloodline.PageWindow { offset: 0, limit: 1 }).is_none()
+}

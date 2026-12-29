@@ -42,6 +42,7 @@ priv enum Action<C> {
     Render(fn(http.Request, C, mut http.Response) -> Result<(), Fault>),
     Write(fn(http.Request, C, mut http.Response) -> Result<(), Fault>),
     Service(fn(http.Request, C) -> Result<str, Fault>),
+    ServiceId(u32, fn(http.Request, C) -> Result<str, Fault>),
 }
 
 pub fn public_group(owner: str, prefix: str) -> Feature<Public> {
@@ -67,6 +68,20 @@ pub fn Feature.service_route<C>(mut feature: Feature<C>, method: http.Method, pa
     feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Service(prepare) })
 }
 
+pub fn Feature.service_operation<C>(mut feature: Feature<C>, method: http.Method, path: str,
+    operation: u32, prepare: fn(http.Request, C) -> Result<str, Fault>, max_body: u64 = std.u64.MAX) {
+    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .ServiceId(operation, prepare),
+        policy: Policy<C> { cap: max_body } })
+}
+
+pub fn Feature.service_operations<C>(feature: Feature<C>) -> Vec<u32> {
+    let operations: Vec<u32> = []
+    for route in feature.routes {
+        if route.action is .ServiceId(operation, _) { operations.push(operation) }
+    }
+    move operations
+}
+
 pub fn Feature.after<C>(mut feature: Feature<C>, hook: fn(mut http.Response) -> ()) {
     feature.hooks.push(hook)
 }
@@ -82,6 +97,7 @@ pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
 }
 
 priv struct Entry {
+    operation: Option<u32> = .None,
     stages: Vec<str> = [],
     timeout_ms: Option<u64> = .None,
     requires_clock: bool = false,
@@ -91,6 +107,7 @@ priv struct Entry {
     feature_checks: u64, route_checks: u64, route_hooks: u64,
     field: Option<UIntField>, max_body: u64, method: http.Method,
     path: str, owner: str, guarded: bool, verified: bool, hooks: u64,
+    is_alias: bool = false,
     name: Option<str> = .None,
 }
 @derive(Copy)
@@ -142,7 +159,9 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
         feature.routes[i].plan = plan_route(feature.routes[i])
         let r = feature.routes[i]
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
-        app.entries.push(Entry { stages: endpoint_stages(feature, r), timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
+        let operation: Option<u32> = .None
+        if r.action is .ServiceId(id, _) { operation = .Some(id) }
+        app.entries.push(Entry { operation, is_alias: r.policy.is_alias, stages: endpoint_stages(feature, r), timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
             invalid_access: !access_ready(feature, r.policy), actions: operation_specs(r.policy), commands: r.action is .Commands,
             versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len() + feature.access.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
@@ -151,14 +170,62 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
     Mounted<C> { start, feature: move feature }
 }
 
+pub struct RouteInfo {
+    pub method: http.Method, pub path: str, pub owner: str,
+    pub operation: Option<u32>, pub max_body: u64, pub guarded: bool,
+    pub contract: Contract,
+    pub app_checks: u64, pub feature_checks: u64, pub route_checks: u64,
+    pub app_hooks: u64, pub feature_hooks: u64, pub route_hooks: u64,
+}
+
+pub fn App.route_inventory(app: App) -> Vec<RouteInfo> {
+    let app_checks = app.checks.len()
+    let app_hooks = app.hooks.len()
+    let rows: Vec<RouteInfo> = []
+    for r in app.entries {
+        rows.push(RouteInfo { method: r.method, path: r.path.clone(), owner: r.owner.clone(),
+            operation: r.operation, max_body: r.max_body, guarded: r.verified, contract: r.contract.clone(),
+            app_checks, feature_checks: r.feature_checks, route_checks: r.route_checks,
+            app_hooks, feature_hooks: r.hooks, route_hooks: r.route_hooks })
+    }
+    move rows
+}
+
+pub fn App.fits_body_limit(app: App, maximum: u64) -> bool {
+    for r in app.entries {
+        if r.max_body > maximum { return false }
+    }
+    true
+}
+
+priv fn route_head(method: http.Method, path: str, owner: str, guarded: bool, feature_hooks: u64) -> str {
+    let policy = if guarded { "guarded" } else { "public" }
+    "${http.method_name(method)} ${path} ${owner} $policy hooks=${feature_hooks}"
+}
+
+priv fn route_counts(app_checks: u64, feature_checks: u64, route_checks: u64, route_hooks: u64, app_hooks: u64) -> str {
+    " app_checks=${app_checks} feature_checks=${feature_checks} route_checks=${route_checks} route_hooks=${route_hooks} app_hooks=${app_hooks}"
+}
+
+// Structured metadata for one registration: identity columns followed by every hook and check
+// count at each level. Snapshots compare against this, so a stage cannot drop out of the record
+// when its count reaches zero.
+pub fn RouteInfo.metadata(row: RouteInfo) -> str {
+    let line = route_head(row.method, row.path, row.owner, row.guarded, row.feature_hooks)
+    line.push(route_counts(row.app_checks, row.feature_checks, row.route_checks, row.route_hooks, row.app_hooks))
+    move line
+}
+
 pub fn App.inventory(app: App) -> str {
+    let app_checks = app.checks.len()
+    let app_hooks = app.hooks.len()
     let text = ""
     for r in app.entries {
-        let policy = if r.verified { "guarded" } else { "public" }
-        text.push("${http.method_name(r.method)} ${r.path} ${r.owner} $policy hooks=${r.hooks}")
-        if r.feature_checks + r.route_checks + r.route_hooks + app.checks.len() + app.hooks.len() > 0 {
-            text.push(" app_checks=${app.checks.len()} feature_checks=${r.feature_checks} route_checks=${r.route_checks} route_hooks=${r.route_hooks} app_hooks=${app.hooks.len()}")
+        let line = route_head(r.method, r.path, r.owner, r.verified, r.hooks)
+        if r.feature_checks + r.route_checks + r.route_hooks + app_checks + app_hooks > 0 {
+            line.push(route_counts(app_checks, r.feature_checks, r.route_checks, r.route_hooks, app_hooks))
         }
+        text.push(line)
         text.push("\n")
     }
     move text
@@ -210,6 +277,17 @@ priv fn protect(move response: http.Response, guarded: bool) -> http.Response {
     move response
 }
 
+// Early refusals outside a mounted feature still use the application's error
+// mapper, response hooks and private response headers.
+pub fn App.reject(app: App, fault: Fault) -> http.Response {
+    finish_refusal(app, answer(app, fault))
+}
+
+priv fn finish_refusal(app: App, move response: http.Response) -> http.Response {
+    for hook in app.hooks { hook(mut response) }
+    protect(move response, true)
+}
+
 pub fn App.fallback(app: App, req: http.Request) -> http.Response {
     let response = if req.match_status == 405 {
         answer(app, .Method).with_header("Allow", req.allow)
@@ -218,8 +296,7 @@ pub fn App.fallback(app: App, req: http.Request) -> http.Response {
     } else {
         answer(app, .Missing)
     }
-    for hook in app.hooks { hook(mut response) }
-    protect(move response, true)
+    finish_refusal(app, move response)
 }
 
 pub fn Mounted.matches<C>(m: Mounted<C>, req: http.Request) -> bool {
@@ -383,6 +460,12 @@ priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: 
             let key = prepare(req, ctx).clone()?
             Backend.execute(key, req)
         },
+        .ServiceId(operation, prepare) => {
+            let key = prepare(req, ctx).clone()?
+            let wire = req.clone()
+            wire.route_id = operation
+            Backend.execute(key, wire)
+        },
     }
 }
 
@@ -429,6 +512,7 @@ priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req
 }
 
 pub struct Single {
+    priv direct: Vec<Option<fn(http.Request, Public, mut http.Response) -> Result<(), Fault>>>,
     priv app: App,
     priv routes: Mounted<Public>,
 }
@@ -436,12 +520,46 @@ pub struct Single {
 pub fn single(move feature: Feature<Public>) -> Single {
     let app = App.new()
     let routes = app.mount(move feature)
-    Single { app: move app, routes: move routes }
+    let direct: Vec<Option<fn(http.Request, Public, mut http.Response) -> Result<(), Fault>>> = []
+    if routes.feature.access.is_empty() && routes.feature.checks.is_empty() && routes.feature.hooks.is_empty() {
+        for route in routes.feature.routes {
+            if route.plan.simple && !route.plan.input && !route.plan.output && route.policy.access.is_empty() &&
+                route.policy.hooks.is_empty() && route.action is .Write(write) {
+                direct.push(.Some(write))
+            } else { direct.push(.None) }
+        }
+    }
+    Single { app: move app, routes: move routes, direct: move direct }
+}
+
+// Single owns its app and mount together. The route id indexes both tables from zero.
+// App checks and hooks can still be added after mounting.
+priv fn Single.respond(site: Single, req: http.Request) -> http.Response needs { Backend } {
+    let id = req.route_id.to_u64()
+    if req.match_status == 200 && id < site.direct.len() && site.app.checks.is_empty() &&
+        site.app.hooks.is_empty() && site.direct[id] is .Some(write) {
+        let entry = site.app.entries[id]
+        if req.pattern != entry.path { return site.app.fallback(req) }
+        let reply = http.Response.empty(500)
+        if req.body_bytes().len > entry.max_body {
+            reply = answer(site.app, .TooLarge)
+        } else {
+            let guard = site.routes.feature.guard
+            match guard(req) {
+                .Err(fault) => { reply = answer(site.app, fault) },
+                .Ok(ctx) => {
+                    if write(req, ctx, mut reply) is .Err(fault) { reply = answer(site.app, fault) }
+                },
+            }
+        }
+        return protect(move reply, entry.guarded)
+    }
+    site.routes.run(site.app, req)
 }
 
 pub layer Serve(move site: Single): http.App needs { Backend } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.app.register(mut b)? }
-    fn handle(mut req: http.Request) -> http.Response { site.routes.run(site.app, req) }
+    fn handle(mut req: http.Request) -> http.Response { site.respond(req) }
 }
 
 pub fn permit(allowed: bool) -> Result<Public, Fault> {

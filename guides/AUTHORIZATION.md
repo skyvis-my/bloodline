@@ -1,6 +1,6 @@
 # Native authorization for Bloodline
 
-Bloodline 0.0.25 supports typed requirements on features, routes, command sets and individual actions. See the [working approval example](../examples/sample/features/business.blood) and [local and stored grant test](../bloodline/security/access/access_policy_tests.blood).
+Bloodline supports typed requirements on features, routes, command sets and individual actions. See the [working approval example](../examples/sample/features/business.blood) and [local and stored grant test](../bloodline/security/access/access_policy_tests.blood).
 
 ## Permission tree and access levels
 

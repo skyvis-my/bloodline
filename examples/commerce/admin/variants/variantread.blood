@@ -1,0 +1,298 @@
+namespace admin.variantread
+
+priv const PAGE_WIDTH: u64 = 50
+
+priv const MAX_LIMIT: u64 = 200
+
+priv const MAX_OFFSET: u64 = 1_000_000
+
+priv const MAX_DIGITS: u64 = 7
+
+priv const MAX_ENTRIES: u64 = 8
+
+priv const MAX_QUERY_BYTES: u64 = 512
+
+priv const MAX_TERM_BYTES: u64 = 64
+
+priv const MAX_PATH_BYTES: u64 = 32
+
+priv const QUERY_KEYS: Vec<str> = ["q", "order", "limit", "offset", "fields"]
+
+priv const SORT_KEYS: Vec<str> = ["id", "sku", "title", "unit_price", "created_at", "updated_at"]
+
+pub const VARIANT_KEYS: Vec<str> = ["id", "product_id", "sku", "title", "unit_price", "options",
+    "allow_backorder", "manage_inventory", "inventory_items", "prices", "created_at", "updated_at"]
+
+priv const PRODUCT_KEYS: Vec<str> = ["id", "title", "status", "options", "variants",
+    "shipping_profile_id", "manage_inventory", "requires_shipping"]
+
+// Every name either document can be cut to. One query shapes both the variant documents and the
+// product that carries them, and each read then keeps the names its own document actually holds.
+priv const KNOWN_KEYS: Vec<str> = ["id", "product_id", "title", "status", "sku", "unit_price",
+    "options", "variants", "allow_backorder", "manage_inventory", "inventory_items", "prices",
+    "created_at", "updated_at", "shipping_profile_id", "requires_shipping"]
+
+priv struct Query {
+    term: str,
+    sort: str,
+    limit: u64,
+    offset: u64,
+    fields: str,
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let product = req.param(0) ?? ""
+    let asked = window(req)?
+    match req.route_id {
+        admin.routes.GET_PRODUCTS_ID_VARIANTS => list(mut db, actor.tenant, product, asked)?,
+        admin.routes.GET_PRODUCTS_ID_VARIANTS_VARIANT =>
+            one(mut db, actor.tenant, product, req.param(1) ?? "", asked)?,
+        admin.routes.GET_PRODUCT_VARIANTS => all(mut db, actor.tenant, asked)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+pub fn window(req: http.Request) -> Query fails { admin.db.Error } {
+    let pairs = query_window().read(req) ?? fail .Invalid
+    spread(pairs) ?? fail .Invalid
+}
+
+priv fn query_window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema { allowed: QUERY_KEYS, repeated: [],
+        max_bytes: MAX_QUERY_BYTES, max_fields: MAX_ENTRIES }
+}
+
+// The query is refused whole before anything is read. An unknown name, a repeated name, an order
+// outside the sortable columns or a column no document holds is a caller mistake, and a list built on
+// a misread predicate answers from a window nobody asked for.
+priv fn rule(raw: str) -> Option<Query> {
+    let pairs = query_window().parse(raw) ?? return .None
+    spread(pairs)
+}
+
+// The split owns the paging pair and hands back the rest as filters, so the loop below reads only the
+// names it validates. An empty query arrives as no pairs and answers the default window.
+priv fn spread(pairs: Vec<(str, str)>) -> Option<Query> {
+    let split = bloodline.PageRules { default_limit: PAGE_WIDTH, min_limit: 0, max_limit: MAX_LIMIT,
+        max_offset: MAX_OFFSET, max_digits: MAX_DIGITS, max_fields: MAX_ENTRIES }.split(pairs) ?? return .None
+    let page = split.page
+    let term = ""
+    let order = ""
+    let fields = ""
+    for pair in split.filters {
+        if pair.1.trim().is_empty() { return .None }
+        if pair.0 == "q" { term = pair.1.trim() }
+        else if pair.0 == "order" { order = pair.1.clone() }
+        else if pair.0 == "fields" { fields = pair.1.clone() }
+        else { return .None }
+    }
+    if term.len() > MAX_TERM_BYTES { return .None }
+    let sort = critical.stable_order(order, SORT_KEYS, "id") ?? return .None
+    cut(fields, KNOWN_KEYS) ?? return .None
+    .Some(Query { term: term, sort: sort, limit: page.limit, offset: page.offset, fields: fields })
+}
+
+priv fn list(mut db: pg.Conn, tenant: str, product: str, asked: Query) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.variants.segment(product) { fail .Invalid }
+    let held = admin.db.lookup(mut db, "products", "id", tenant, "id", product, .Read)?
+    if held.rows.is_empty() { fail .Missing }
+    let kept = std.json.encode(cut(asked.fields, VARIANT_KEYS) ?? fail .Invalid)
+    let stmt = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "variants", order: "position",
+        limit: asked.limit, offset: asked.offset,
+        binds: [product.clone(), asked.term.clone(), kept],
+        body: """
+            SELECT v.tenant, row_number() OVER (ORDER BY ${asked.sort}) position,
+                (SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each(market.variant_document(v)) f
+                    WHERE f.key = 'id' OR $4::jsonb ? f.key) doc
+            FROM market.variants v
+            WHERE v.tenant = $1 AND v.product_id = $2
+                AND ($3::text = '' OR strpos(lower(v.title), lower($3)) > 0
+                    OR strpos(lower(v.sku), lower($3)) > 0)
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn all(mut db: pg.Conn, tenant: str, asked: Query) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let kept = std.json.encode(cut(asked.fields, VARIANT_KEYS) ?? fail .Invalid)
+    let stmt = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "variants", order: "position",
+        limit: asked.limit, offset: asked.offset,
+        binds: [asked.term.clone(), kept],
+        body: """
+            SELECT v.tenant, row_number() OVER (ORDER BY ${asked.sort}) position,
+                (SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each(market.variant_document(v)) f
+                    WHERE f.key = 'id' OR $3::jsonb ? f.key) doc
+            FROM market.variants v
+            WHERE v.tenant = $1
+                AND ($2::text = '' OR strpos(lower(v.title), lower($2)) > 0
+                    OR strpos(lower(v.sku), lower($2)) > 0)
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn one(mut db: pg.Conn, tenant: str, product: str, variant: str, asked: Query) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.variants.segment(product) || !admin.variants.segment(variant) { fail .Invalid }
+    let kept = std.json.encode(cut(asked.fields, VARIANT_KEYS) ?? fail .Invalid)
+    let document = bf_select.Fragment.from_sql("""
+        (SELECT jsonb_build_object('variant', jsonb_object_agg(f.key, f.value))
+         FROM jsonb_each(market.variant_document(v)) f
+         WHERE f.key = 'id' OR ?::jsonb ?? f.key)
+        """, [.Text(kept)]) ?? fail .Unavailable
+    let q = bf_select.builder()
+    let guarded = q.select1(q.expr<str>(move document))
+        .from_aliased("market.variants", "v")
+        .r#where(q.all_of([
+            q.compare(q.column<str>("id"), .Eq, .Text(variant.clone())),
+            q.compare(q.column<str>("product_id"), .Eq, .Text(product.clone()))]))
+    let statement = critical.tenant_read(tenant, "v", move guarded) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The variant write answers with the product the variant sits in, because the Admin client reads the
+// variant back as a member of its product rather than on its own.
+pub fn product(mut db: pg.Conn, tenant: str, product: str, fields: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.variants.segment(product) { fail .Invalid }
+    let kept = std.json.encode(cut(fields, PRODUCT_KEYS) ?? fail .Invalid)
+    let document = bf_select.Fragment.from_sql("""
+        (SELECT jsonb_build_object('product', jsonb_object_agg(f.key, f.value))
+         FROM jsonb_each(jsonb_build_object('id', p.id, 'title', p.title, 'status', p.publication,
+             'options', p.draft_options, 'shipping_profile_id', p.shipping_profile_id,
+             'manage_inventory', p.manage_inventory, 'requires_shipping', p.requires_shipping)
+             || jsonb_build_object('variants', COALESCE((
+                 SELECT jsonb_agg(market.variant_document(v) ORDER BY v.id)
+                 FROM market.variants v
+                 WHERE v.tenant = p.tenant AND v.product_id = p.id), '[]'::jsonb))) f
+         WHERE f.key = 'id' OR f.key = 'variants' OR ?::jsonb ?? f.key)
+        """, [.Text(kept)]) ?? fail .Unavailable
+    let q = bf_select.builder()
+    let guarded = q.select1(q.expr<str>(move document))
+        .from_aliased("market.products", "p")
+        .r#where(q.compare(q.column<str>("id"), .Eq, .Text(product.clone())))
+    let statement = critical.tenant_read(tenant, "p", move guarded) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// An additive name never cuts: the documents already carry everything a caller can add, including the
+// nested paths written as variants.inventory_items.*. A plain name or path cuts to its first segment,
+// which is the only level these documents narrow to. A name this document does not hold is skipped
+// rather than refused, because one query shapes both the variants and the product carrying them, and a
+// list cut to nothing would answer every member the caller left out.
+priv fn cut(fields: str, allowed: Vec<str>) -> Option<Vec<str>> {
+    if fields.is_empty() { return .Some(allowed.clone()) }
+    let kept: Vec<str> = []
+    let seen: Vec<str> = []
+    for entry in fields.split(",") {
+        if seen.contains(entry) { return .None }
+        seen.push(entry.clone())
+        let plain = if entry.starts_with("+") { entry[1..entry.len()].clone() } else { entry.clone() }
+        let head = stem(plain)
+        if !KNOWN_KEYS.contains(head) { return .None }
+        if entry.starts_with("+") || !allowed.contains(head) { continue }
+        if !kept.contains(head) { kept.push(head.clone()) }
+    }
+    if kept.is_empty() { return .Some(allowed.clone()) }
+    .Some(kept)
+}
+
+// One to three lower-case names, optionally ending in a wildcard: enough to write a field path and
+// nothing that can be read as anything else.
+priv fn stem(path: str) -> str {
+    let parts: Vec<str> = []
+    let names = if path.ends_with(".*") { path[0..path.len()-2].clone() } else { path.clone() }
+    for part in names.split(".") {
+        if parts.len() >= 3 || !word(part) { return "" }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { return "" }
+    parts[0].clone()
+}
+
+priv fn word(part: str) -> bool {
+    if part.is_empty() || part.len() > MAX_PATH_BYTES { return false }
+    for at in 0..part.len() {
+        let b = part.byte(at)
+        let held = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !held { return false }
+    }
+    true
+}
+
+test "one window carries the term, the order, the page and the columns" {
+    let .Some(asked) = rule("q=first&order=-title&limit=3&offset=6&fields=id,sku") else {
+        assert false
+        return
+    }
+    assert asked.term == "first"
+    assert asked.limit == 3 && asked.offset == 6
+    assert asked.sort == "\"title\" DESC, \"id\" ASC"
+    assert std.text.join(cut(asked.fields, VARIANT_KEYS).get()?, ",") == "id,sku"
+}
+
+test "an empty query answers the default window" {
+    let .Some(plain) = rule("") else {
+        assert false
+        return
+    }
+    assert plain.term.is_empty() && plain.fields.is_empty()
+    assert plain.limit == PAGE_WIDTH && plain.offset == 0
+    assert plain.sort == "\"id\" ASC"
+    assert std.text.join(cut(plain.fields, VARIANT_KEYS).get()?, ",") ==
+        std.text.join(VARIANT_KEYS, ",")
+}
+
+test "a window refuses a name, an order or a page it does not serve" {
+    let wide = "q=${std.text.repeat("t", 65)}"
+    for bad in ["junk=1", "q=first&q=second", "q=", "limit=x", "limit=201", "limit=09999999",
+        "offset=1000001", "order=inventory_items", "order=id desc", "fields=secret", "fields=",
+        "fields=id,id", "fields=id,junk", "fields=id;drop", wide] {
+        assert rule(bad).is_none()
+    }
+}
+
+test "a term is one trimmed phrase" {
+    assert rule("q=first").get()?.term == "first"
+    assert rule("q=first-variant").get()?.term == "first-variant"
+    assert rule("q=${std.text.repeat("t", 64)}").is_some()
+}
+
+test "an additive field list keeps the whole document and a plain list cuts it" {
+    assert cut("+variants.inventory_items.*,+variants.inventory_items.inventory.*",
+        PRODUCT_KEYS).get()?.len() == PRODUCT_KEYS.len()
+    assert std.text.join(cut("+prices", VARIANT_KEYS).get()?, ",") ==
+        std.text.join(VARIANT_KEYS, ",")
+    assert cut("+missing", VARIANT_KEYS).is_none()
+    assert std.text.join(cut("id,manage_inventory", VARIANT_KEYS).get()?, ",") == "id,manage_inventory"
+    assert std.text.join(cut("id,variants", PRODUCT_KEYS).get()?, ",") == "id,variants"
+    assert std.text.join(cut("variants.inventory_items.*", PRODUCT_KEYS).get()?, ",") == "variants"
+    assert std.text.join(cut("status", PRODUCT_KEYS).get()?, ",") == "status"
+    assert std.text.join(cut("status", VARIANT_KEYS).get()?, ",") == std.text.join(VARIANT_KEYS, ",")
+    assert std.text.join(cut("id,variants", VARIANT_KEYS).get()?, ",") == "id"
+    assert std.text.join(cut("inventory_items", VARIANT_KEYS).get()?, ",") == "inventory_items"
+    assert std.text.join(cut("manage_inventory", PRODUCT_KEYS).get()?, ",") == "manage_inventory"
+    assert cut("secret", PRODUCT_KEYS).is_none()
+    assert cut("id,", VARIANT_KEYS).is_none()
+    assert cut(",id", VARIANT_KEYS).is_none()
+    assert cut("id,,sku", VARIANT_KEYS).is_none()
+    assert cut("+", VARIANT_KEYS).is_none()
+    assert cut("Id", VARIANT_KEYS).is_none()
+    assert cut("id.sku.title.unit_price", VARIANT_KEYS).is_none()
+}
+
+test "sortable columns stay sortable and computed members never order a page" {
+    for name in SORT_KEYS {
+        assert rule("order=${name}").is_some()
+        assert rule("order=-${name}").is_some()
+    }
+    for name in ["prices", "inventory_items", "options", "allow_backorder", "id;drop", "Id",
+        "id ASC", "*"] {
+        assert rule("order=${name}").is_none()
+    }
+}

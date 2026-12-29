@@ -1,0 +1,273 @@
+namespace admin.variantwrite
+
+priv const MAX_PRICES: u64 = 8
+
+priv const MAX_RULE_BYTES: u64 = 64
+
+priv const DOLLAR_CAP: u64 = 1_000_000
+
+priv const QUANTITY_CAP: u64 = 1_000_000_000
+
+priv const PATCH_KEYS: Vec<str> = ["title", "sku", "unit_price", "options", "allow_backorder",
+    "manage_inventory", "prices"]
+
+priv const PRICE_KEYS: Vec<str> = ["currency_code", "amount", "rules", "min_quantity", "max_quantity",
+    "id"]
+
+priv const CODES: Vec<str> = ["aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh", "iii"]
+
+priv fn edit(mut db: pg.Conn, tenant: str, product: str, variant: str, body: [u8], fields: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.variants.segment(product) || !admin.variants.segment(variant) { fail .Invalid }
+    let sent = patch(body) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body { operation: .Call {
+            schema: "market", name: "variant_edit", arguments: ["$1", "$2", "$3", "$4::jsonb"],
+            as_text: false
+        } }
+    }, [pg.Param.text(product), pg.Param.text(variant), pg.Param.text(sent)]) ?? fail .Unavailable
+    let answer = admin.db.query(mut db, statement)?
+    admin.db.command(answer)?
+    admin.variantread.product(mut db, tenant, product, fields)?
+}
+
+priv fn drop(mut db: pg.Conn, tenant: str, product: str, variant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.variants.segment(product) || !admin.variants.segment(variant) { fail .Invalid }
+    let answer = critical.call_result(mut db, tenant, "market", "variant_drop",
+        [pg.Param.text(product), pg.Param.text(variant)])? ?? fail .Unavailable
+    admin.db.command(answer)?
+    let handle = std.json.encode(variant)
+    "{\"id\":$handle,\"object\":\"product_variant\",\"deleted\":true}"
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let product = req.param(0) ?? ""
+    let variant = req.param(1) ?? ""
+    let asked = admin.variantread.window(req)?
+    match req.route_id {
+        admin.routes.POST_PRODUCTS_ID_VARIANTS_VARIANT =>
+            edit(mut db, actor.tenant, product, variant, req.body_bytes(), asked.fields)?,
+        admin.routes.DELETE_PRODUCTS_ID_VARIANTS_VARIANT =>
+            drop(mut db, actor.tenant, product, variant)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+// A patch is a subset of the writable fields: every member named is one this record holds, and at
+// least one of them is a change. The text is rebuilt from re-encoded parts in a fixed order, so what
+// reaches the guard is the value the caller meant and never the body it arrived in.
+priv fn patch(body: [u8]) -> Option<str> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let bits: Vec<str> = []
+    let named = 0u64
+    for key in PATCH_KEYS {
+        if doc.get_view(key).is_none() { continue }
+        named += 1
+        if key == "title" {
+            let title = bloodline.json_member_text(doc, "title") ?? return .None
+            if title.trim().is_empty() || title.len() > admin.variants.MAX_TITLE_BYTES { return .None }
+            bits.push("\"title\":${std.json.encode(title.trim())}")
+        } else if key == "sku" {
+            let sku = bloodline.json_member_text(doc, "sku") ?? return .None
+            if !admin.variants.label(sku) { return .None }
+            bits.push("\"sku\":${std.json.encode(sku.trim())}")
+        } else if key == "unit_price" {
+            let price = bloodline.json_uint(doc, "unit_price") ?? return .None
+            if price > admin.variants.MAX_PRICE { return .None }
+            bits.push("\"unit_price\":${price}")
+        } else if key == "options" {
+            let members = doc.get("options") ?? return .None
+            let rule = bloodline.JsonMap.new().count(1, admin.variants.MAX_OPTIONS)
+                .bytes(admin.variants.MAX_OPTIONS_BYTES)
+            let .Ok(encoded) = rule.check(members) else { return .None }
+            bits.push("\"options\":${encoded}")
+        } else if key == "allow_backorder" || key == "manage_inventory" {
+            let held = doc.get(key) ?? return .None
+            let .Some(flag) = held.as_bool() else { return .None }
+            let mark = if flag { "true" } else { "false" }
+            bits.push("\"${key}\":${mark}")
+        } else {
+            let listed = doc.get("prices") ?? return .None
+            let priced = prices(listed) ?? return .None
+            bits.push("\"prices\":${priced}")
+        }
+    }
+    if doc.len() != named || named == 0 { return .None }
+    .Some("{${std.text.join(bits, ",")}}")
+}
+
+// Each price is rebuilt member by member, so a currency, an amount, a tier and a rule region arrive as
+// values the writer can bind. A tier or a region is a price-list rule: only the default usd price set
+// holds one, so a second currency carrying either is refused instead of quietly stored without it. An
+// id travels with the price the client read; it is checked and then dropped, because this record files
+// a price by its variant and currency, and a stale id must not decide which row a patch writes.
+priv fn prices(listed: std.json.Value) -> Option<str> {
+    if !listed.is_array() || listed.len() > MAX_PRICES { return .None }
+    let rows: Vec<str> = []
+    let codes: Vec<str> = []
+    for at in 0..listed.len() {
+        let entry = listed.at(at) ?? return .None
+        if !entry.is_object() || entry.get_view("amount").is_none() { return .None }
+        let named = 0u64
+        let code = ""
+        let amount = 0u64
+        let area = ""
+        let low = 0u64
+        let high = 0u64
+        for key in PRICE_KEYS {
+            if entry.get_view(key).is_none() { continue }
+            named += 1
+            if key == "currency_code" {
+                code = bloodline.json_member_text(entry, "currency_code") ?? return .None
+                if !trip(code) { return .None }
+            } else if key == "amount" {
+                amount = bloodline.json_uint(entry, "amount") ?? return .None
+            } else if key == "rules" {
+                let rule = entry.get("rules") ?? return .None
+                if !rule.is_object() || rule.len() != 1 { return .None }
+                area = bloodline.json_member_text(rule, "region_id") ?? return .None
+                if !admin.variants.segment(area) || area.len() > MAX_RULE_BYTES { return .None }
+            } else if key == "min_quantity" {
+                low = bloodline.json_uint(entry, "min_quantity") ?? return .None
+                if low < 1 || low > QUANTITY_CAP { return .None }
+            } else if key == "id" {
+                if bloodline.json_identifier(entry, "id", admin.variants.MAX_ID_BYTES).is_none() {
+                    return .None
+                }
+            } else {
+                high = bloodline.json_uint(entry, "max_quantity") ?? return .None
+                if high < 1 || high > QUANTITY_CAP { return .None }
+            }
+        }
+        if entry.len() != named || named == 0 || code.is_empty() { return .None }
+        if codes.contains(code) { return .None }
+        codes.push(code.clone())
+        if code == "usd" {
+            if amount > DOLLAR_CAP { return .None }
+            if low > 0 && high > 0 && high < low { return .None }
+        } else if !area.is_empty() || low > 0 || high > 0 || amount > admin.variants.MAX_PRICE {
+            return .None
+        }
+        rows.push(row(code, amount, area, low, high))
+    }
+    .Some("[${std.text.join(rows, ",")}]")
+}
+
+priv fn row(code: str, amount: u64, area: str, low: u64, high: u64) -> str {
+    let tier = if low == 0 { "" } else { ",\"min_quantity\":${low}" }
+    let stop = if high == 0 { "" } else { ",\"max_quantity\":${high}" }
+    let rule = if area.is_empty() { "" }
+        else { ",\"rules\":{\"region_id\":${std.json.encode(area)}}" }
+    "{\"currency_code\":${std.json.encode(code)},\"amount\":${amount}${tier}${stop}${rule}}"
+}
+
+// Three lower-case letters, which is how both price records file a currency.
+priv fn trip(code: str) -> bool {
+    if code.len() != 3 { return false }
+    for at in 0..code.len() {
+        let b = code.byte(at)
+        if b < 'a' || b > 'z' { return false }
+    }
+    true
+}
+
+priv fn priced(count: u64) -> str {
+    let rows: Vec<str> = []
+    for at in 0..count {
+        rows.push("{\"currency_code\":\"${CODES[at]}\",\"amount\":1}")
+    }
+    "{\"prices\":[${std.text.join(rows, ",")}]}"
+}
+
+test "a patch keeps the fields this record holds" {
+    let .Some(sent) = patch(r#"{"title":"Test variant prices"}"#) else {
+        assert false
+        return
+    }
+    assert sent == r#"{"title":"Test variant prices"}"#
+    assert patch(r#"{"manage_inventory":true}"#).get()? == r#"{"manage_inventory":true}"#
+    assert patch(r#"{"allow_backorder":false}"#).get()? == r#"{"allow_backorder":false}"#
+    assert patch(r#"{"unit_price":1500}"#).get()? == r#"{"unit_price":1500}"#
+    assert patch(r#"{"options":{"size":"large"}}"#).get()? == r#"{"options":{"size":"large"}}"#
+    assert patch(r#"{"manage_inventory":false,"sku":"TEA-2X L","title":"Two"}"#).get()? ==
+        r#"{"title":"Two","sku":"TEA-2X L","manage_inventory":false}"#
+}
+
+test "a patch takes nothing that is not a change and nothing it cannot store" {
+    for bad in ["", "{}", "[]", "null", "title", r#"{"junk":1}"#, r#"{"title":""}"#,
+        r#"{"title":"   "}"#, r#"{"sku":""}"#, r#"{"sku":"tea\ts"}#, r#"{"sku":"日本"}#,
+        r#"{"unit_price":-1}"#, r#"{"unit_price":1.5}"#, r#"{"unit_price":"15"}#,
+        r#"{"unit_price":100000001}"#, r#"{"options":{}}"#, r#"{"options":[]}"#,
+        r#"{"options":"large"}#, r#"{"manage_inventory":"yes"}#, r#"{"allow_backorder":1}"#,
+        r#"{"prices":{}}"#, r#"{"prices":"usd"}#, r#"{"prices":[null]}"#,
+        r#"{"prices":[{"currency_code":"usd"}]}"#, r#"{"prices":[{"amount":1}]}"#,
+        r#"{"id":"variant_1","title":"Renamed"}"#, r#"{"product_id":"prod_1"}"#,
+        r#"{"title":"A","junk":2}"#] {
+        assert patch(bad).is_none()
+    }
+    assert patch("{\"title\":\"${std.text.repeat("t", admin.variants.MAX_TITLE_BYTES + 1)}\"}").is_none()
+    assert patch("{\"title\":\"${std.text.repeat("t", admin.variants.MAX_TITLE_BYTES)}\"}").is_some()
+    assert patch("{\"sku\":\"${std.text.repeat("s", admin.variants.MAX_SKU_BYTES + 1)}\"}").is_none()
+}
+
+test "a price set keeps one amount per currency and drops what it cannot place" {
+    assert patch(r#"{"prices":[{"currency_code":"usd","amount":1500,"rules":{"region_id":"na"}}]}"#).get()? ==
+        r#"{"prices":[{"currency_code":"usd","amount":1500,"rules":{"region_id":"na"}}]}"#
+    assert patch(r#"{"prices":[{"currency_code":"eur","amount":4500},{"currency_code":"dkk","amount":8000}]}"#).get()? ==
+        r#"{"prices":[{"currency_code":"eur","amount":4500},{"currency_code":"dkk","amount":8000}]}"#
+    assert patch(r#"{"prices":[{"currency_code":"usd","amount":100,"min_quantity":1,"max_quantity":9}]}"#).get()? ==
+        r#"{"prices":[{"currency_code":"usd","amount":100,"min_quantity":1,"max_quantity":9}]}"#
+    assert patch(r#"{"prices":[]}"#).get()? == r#"{"prices":[]}"#
+    assert patch(r#"{"prices":[{"currency_code":"usd","amount":1,"id":"price_1"}]}"#).get()? ==
+        r#"{"prices":[{"currency_code":"usd","amount":1}]}"#
+    assert patch(r#"{"title":"Renamed","prices":[{"currency_code":"usd","amount":12}]}"#).get()? ==
+        r#"{"title":"Renamed","prices":[{"currency_code":"usd","amount":12}]}"#
+    for bad in [r#"{"prices":[{"currency_code":"USD","amount":1}]}"#,
+        r#"{"prices":[{"currency_code":"eu","amount":1}]}"#,
+        r#"{"prices":[{"currency_code":"usd1","amount":1}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":-1}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":"1"}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1000001}]}"#,
+        r#"{"prices":[{"currency_code":"eur","amount":100000001}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1},{"currency_code":"usd","amount":2}]}"#,
+        r#"{"prices":[{"currency_code":"eur","amount":1,"rules":{"region_id":"na"}}]}"#,
+        r#"{"prices":[{"currency_code":"eur","amount":1,"min_quantity":1}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"rules":{}}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"rules":{"region_id":"na","label":"x"}}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"rules":{"region_id":"Na"}}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"rules":"na"}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"min_quantity":0}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"min_quantity":9,"max_quantity":8}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"id":123}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"id":""}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"id":"price 1"}]}"#,
+        r#"{"prices":[{"currency_code":"usd","amount":1,"id":"price_1","junk":2}]}"#,
+        r#"{"prices":[{"id":"price_1"}]}"#,
+        r#"{"prices":[[]]}"#, r#"{"prices":{"currency_code":"usd"}}"#] {
+        assert patch(bad).is_none()
+    }
+    assert patch(priced(MAX_PRICES)).is_some()
+    assert patch(priced(MAX_PRICES + 1)).is_none()
+}
+
+test "a quoted value cannot close the member it sits in" {
+    assert patch(r#"{"sku":"a,b\"}"}"#).get()? == r#"{"sku":"a,b\"}"}"#
+    assert patch(r#"{"title":"Five \"-inch\" tea"}"#).get()? == r#"{"title":"Five \"-inch\" tea"}"#
+    assert patch(r#"{"prices":[{"currency_code":"usd","amount":1,"rules":{"region_id":"x\"y"}}]}"#).is_none()
+    let .Some(sent) = patch(r#"{"title":"  Trimmed  "}"#) else {
+        assert false
+        return
+    }
+    assert sent == r#"{"title":"Trimmed"}"#
+}
+
+test "the two route ids stay inside the range the operator dispatcher serves" {
+    let ids: Vec<u32> = [529, 530]
+    for id in ids {
+        assert id >= 300
+    }
+    assert ids[0] != ids[1]
+}

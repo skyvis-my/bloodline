@@ -1,0 +1,154 @@
+namespace storefront.verify
+
+priv fn shipping_key_card(reply: std.json.Value) -> std.json.Value fails { Failure } {
+    let card = field(reply, "api_key")?
+    if card.get_view("token").is_some() || card.get_view("salt").is_some() ||
+        card.get_view("secret").is_some() || card.get_view("redacted").is_some() ||
+        card.get_view("last_used_at").is_some() {
+        fail Failure { detail: "key card disclosed private fields" }
+    }
+    card
+}
+
+priv fn shipping_keys() needs { http.Client } fails { Failure } {
+    let keys = "/admin/api-keys"
+    let channels = "/admin/sales-channels"
+    let create = r#"{"title":"Dispatch storefront","type":"publishable"}"#
+    let rename = r#"{"title":"Dispatch web"}"#
+    let grace = r#"{"revoke_in":3600}"#
+    let attach = r#"{"add":["dispatch-web"]}"#
+    let detach = r#"{"add":[],"remove":["dispatch-web"]}"#
+    let _ = call("alice", .Get, keys, 403)?
+    let _ = call("alice", .Post, keys, 403, create)?
+    let _ = call("admin", .Post, keys, 400, r#"{"title":"Secret","type":"secret"}"#)?
+    let _ = call("admin", .Get, "$keys/pk_short", 400)?
+    let _ = call("admin", .Get, "$keys?fields=id", 404)?
+
+    let _ = call("admin", .Post, channels, 200,
+        r#"{"id":"dispatch-web","name":"Dispatch Web","kind":"online","currency":"usd"}"#)?
+    let _ = call("second-admin", .Post, channels, 200,
+        r#"{"id":"dispatch-pos","name":"Dispatch POS","kind":"retail","currency":"usd"}"#)?
+    let created = shipping_key_card(call("admin", .Post, keys, 200, create, "dispatch-key-open")?)?
+    let id = field(created, "id")?.as_str() ?? fail Failure { detail: "created key has no ID" }
+    let path = "$keys/$id"
+    if !id.starts_with("pk_") || id.len() != 35 ||
+        !bloodline.expect_text(created, "type", "publishable") ||
+        !bloodline.expect_text(created, "title", "Dispatch storefront") ||
+        !bloodline.expect_text(created, "created_by", "admin") ||
+        !field(created, "revoked_at")?.is_null() ||
+        array_field(created, "sales_channels")?.len() != 0 {
+        fail Failure { detail: "created key did not match the submitted fields" }
+    }
+    let replay = call("admin", .Post, keys, 200, create, "dispatch-key-open")?
+    if !bloodline.expect_text(replay, "decision", "replayed") {
+        fail Failure { detail: "key creation did not replay" }
+    }
+    let _ = call("admin", .Post, keys, 409,
+        r#"{"title":"Duplicate","type":"publishable"}"#, "dispatch-key-open")?
+
+    let demo = call("admin", .Get, keys, 200)?
+    let rows = array_field(demo, "api_keys")?
+    let first = rows.at(0) ?? fail Failure { detail: "key absent from its tenant list" }
+    if !bloodline.expect_uint(demo, "count", 1) || rows.len() != 1 || first.encode() != created.encode() {
+        fail Failure { detail: "tenant list did not contain the issued key exactly once" }
+    }
+    let second = call("second-admin", .Get, keys, 200)?
+    if !bloodline.expect_uint(second, "count", 0) || array_field(second, "api_keys")?.len() != 0 {
+        fail Failure { detail: "key leaked through the other tenant list" }
+    }
+    let _ = call("second-admin", .Get, path, 404)?
+    let _ = call("second-admin", .Post, path, 404, rename)?
+    let _ = call("second-admin", .Post, "$path/revoke", 404, grace)?
+    let _ = call("second-admin", .Post, "$path/sales-channels", 404, attach)?
+    let _ = call("second-admin", .Delete, path, 404)?
+    let _ = call("alice", .Delete, path, 403)?
+    if shipping_key_card(call("admin", .Get, path, 200)?)?.encode() != created.encode() {
+        fail Failure { detail: "denied request changed the key" }
+    }
+
+    let updated = shipping_key_card(call("admin", .Post, path, 200, rename)?)?
+    if !bloodline.expect_text(updated, "id", id) || !bloodline.expect_text(updated, "title", "Dispatch web") {
+        fail Failure { detail: "key title did not change" }
+    }
+    let membership = "$path/sales-channels"
+    let _ = call("admin", .Post, membership, 404, r#"{"add":["dispatch-web","dispatch-pos"]}"#)?
+    if array_field(shipping_key_card(call("admin", .Get, path, 200)?)?, "sales_channels")?.len() != 0 {
+        fail Failure { detail: "a failed association left a partial change" }
+    }
+    let scoped = shipping_key_card(call("admin", .Post, membership, 200, attach)?)?
+    let linked = array_field(scoped, "sales_channels")?
+    let channel = linked.at(0) ?? fail Failure { detail: "expected a linked channel" }
+    if linked.len() != 1 || !bloodline.expect_text(channel, "id", "dispatch-web") ||
+        !bloodline.expect_text(channel, "name", "Dispatch Web") {
+        fail Failure { detail: "key association returned the wrong channel" }
+    }
+    let filtered = call("admin", .Get, "$channels?publishable_key_id=$id", 200)?
+    let visible = array_field(filtered, "sales_channels")?
+    let visible_channel = visible.at(0) ?? fail Failure { detail: "key filter omitted the linked channel" }
+    if !bloodline.expect_uint(filtered, "count", 1) || visible.len() != 1 ||
+        !bloodline.expect_text(visible_channel, "id", "dispatch-web") {
+        fail Failure { detail: "key filter did not return the linked channel exclusively" }
+    }
+    let denied_filter = call("second-admin", .Get, "$channels?publishable_key_id=$id", 200)?
+    if !bloodline.expect_uint(denied_filter, "count", 0) {
+        fail Failure { detail: "channel key filter crossed the tenant boundary" }
+    }
+    let _ = call("admin", .Post, membership, 400, r#"{"add":["dispatch-web"],"remove":["dispatch-web"]}"#)?
+    let _ = call("admin", .Post, "$channels/dispatch-web/products", 200, r#"{"products":["tea"]}"#)?
+    let products = array_field(shipping_scoped(id, .Get, "/store/products", 200)?, "products")?
+    let tea = products.at(0) ?? fail Failure { detail: "channel catalog empty" }
+    if products.len() != 1 || !bloodline.expect_text(tea, "id", "tea") {
+        fail Failure { detail: "catalog did not respect the publishable key" }
+    }
+    let _ = shipping_scoped(id, .Get, "/store/products/mug", 404)?
+    let card = field(shipping_scoped(id, .Post, "/store/carts", 200)?, "cart")?
+    let scoped_id = field(card, "id")?.as_str() ?? fail Failure { detail: "scoped cart id" }
+    let scoped_cart = "/store/carts/$scoped_id"
+    let _ = call("alice", .Get, scoped_cart, 404)?
+    let _ = shipping_scoped(id, .Post, "$scoped_cart/line-items", 404, MUG)?
+    let _ = call("admin", .Post, "/admin/stock-locations/loc_demo/sales-channels", 200, attach)?
+    let _ = shipping_scoped(id, .Post, "$scoped_cart/line-items", 200, TEA)?
+    let unlinked = shipping_key_card(call("admin", .Post, membership, 200, detach)?)?
+    if array_field(unlinked, "sales_channels")?.len() != 0 {
+        fail Failure { detail: "key association removal left a channel" }
+    }
+    let _ = shipping_scoped(id, .Get, scoped_cart, 404)?
+    let relinked = shipping_key_card(call("admin", .Post, membership, 200, attach)?)?
+    if array_field(relinked, "sales_channels")?.len() != 1 {
+        fail Failure { detail: "previously removed channel could not be linked again" }
+    }
+
+    let revoked = shipping_key_card(call("admin", .Post, "$path/revoke", 200, grace)?)?
+    let until = field(revoked, "revoked_at")?.as_str() ?? fail Failure { detail: "revocation has no timestamp" }
+    if until.is_empty() || !bloodline.expect_text(revoked, "revoked_by", "admin") {
+        fail Failure { detail: "key revocation did not identify the actor" }
+    }
+    let _ = call("admin", .Post, "$path/revoke", 409)?
+    let _ = call("admin", .Delete, "$channels/dispatch-web", 200)?
+    let after = shipping_key_card(call("admin", .Get, path, 200)?)?
+    if !bloodline.expect_text(after, "revoked_at", until) ||
+        array_field(after, "sales_channels")?.len() != 0 {
+        fail Failure { detail: "key detail did not preserve revocation or unlink the retired channel" }
+    }
+    let deleted = call("admin", .Delete, path, 200)?
+    if !bloodline.expect_text(deleted, "id", id) || !bloodline.expect_text(deleted, "object", "api_key") ||
+        field(deleted, "deleted")?.as_bool() != .Some(true) {
+        fail Failure { detail: "key deletion did not confirm the removed key" }
+    }
+    let _ = call("admin", .Get, path, 404)?
+    let _ = call("admin", .Delete, path, 404)?
+    let _ = shipping_scoped(id, .Get, "/store/products", 403)?
+    let _ = call("second-admin", .Delete, "$channels/dispatch-pos", 200)?
+}
+
+priv fn shipping_scoped(handle: str, method: http.Method, path: str, status: u16, data: str = "", key: str = "", version: u64 = 0)
+    -> std.json.Value needs { http.Client } fails { Failure } {
+    let req = request("alice", method, path, data, key, version)?
+    let _ = req.headers.set("x-publishable-api-key",handle) ?? fail Failure { detail: "publishable key" }
+    let res = http.Client.execute(req) ?? fail Failure { detail: "scoped request transport" }
+    let gap = protective_gap(res)
+    require_guarded(gap,status,path,"sales channel")?
+    bloodline.Reply.from_live(move res).checked_case(status,path,"sales channel") catch {
+        bloodline.ReplyFailure { detail } => fail Failure { detail }
+    }
+}

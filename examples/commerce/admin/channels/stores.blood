@@ -1,0 +1,758 @@
+namespace admin.stores
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 256
+// admin.region keeps its currency width to itself, so the folds below name the width they check.
+priv const CURRENCY_WIDTH: u64 = 3
+priv const COIN_LIMIT: u64 = 100
+priv const ID_PREFIX: str = "store_"
+priv const QUERY_LIMIT: u64 = 8192
+priv const PAGE_LIMIT: u64 = 50
+priv const LIMIT_MAX: u64 = 1000
+priv const OFFSET_MAX: u64 = 1_000_000
+priv const PAGE_DIGITS: u64 = 7
+
+priv const COIN_KEYS: [str; 3] = ["currency_code", "is_default", "is_tax_inclusive"]
+priv const PATCH_KEYS: [str; 4] = ["name", "supported_currencies", "supported_locales",
+    "default_sales_channel_id"]
+priv const CREATE_KEYS: [str; 8] = ["id", "name", "country", "currency", "active",
+    "default_sales_channel_id", "supported_currencies", "supported_locales"]
+priv const SEARCH: Vec<str> = ["q", "order", "limit", "offset"]
+priv const SORTS: Vec<str> = ["id", "name", "created_at", "updated_at", "active", "currency",
+    "default_sales_channel_id"]
+
+// The five-member body the registry has always posted.
+priv struct Store {
+    id: str,
+    name: str,
+    country: str,
+    currency: str,
+    active: bool,
+}
+
+// One supported currency, kept in the order it arrived and folded to the stored code. The tax
+// flags travel as a pair because a body may name none and the stored flag has to survive that.
+@derive(std.Json)
+priv struct Coin {
+    code: str,
+    is_default: bool,
+    tax_set: bool,
+    tax_inclusive: bool,
+}
+
+// A store document. Each member is written only when it was sent, so a patch keeps the rest.
+priv struct Shaped {
+    id: str,
+    named: bool,
+    name: str,
+    country: str,
+    currency: str,
+    active: bool,
+    housed: bool,
+    channel: str,
+    listed: bool,
+    count: u64,
+    stamp: str,
+    payload: str,
+    spoken: bool,
+}
+
+priv struct Query {
+    needle: str,
+    order: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn parse(body: [u8]) -> Option<Store> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_identifier(doc, "id", ID_LIMIT) ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let active = (doc.get("active") ?? return .None).as_bool() ?? return .None
+    let kept = name.trim()
+    // The five-member body carries the codes as the registry stores them, so admin.region's byte check
+    // stands in for a fold here.
+    if kept.is_empty() || kept.len() > NAME_LIMIT || !admin.region.valid(country, currency) {
+        return .None
+    }
+    .Some(Store { id, name: kept, country, currency, active })
+}
+
+// A supported currency list, deduplicated and folded the way the store module normalizes it.
+priv fn wallet(list: std.json.Value) -> Option<Vec<Coin>> {
+    if !list.is_array() || list.len() > COIN_LIMIT { return .None }
+    let kept: Vec<Coin> = []
+    let codes: Vec<str> = []
+    for at in 0..list.len() {
+        let item = list.at(at) ?? return .None
+        if item.len() < 1 || !bloodline.json_keys_only(item, COIN_KEYS) { return .None }
+        let given = bloodline.json_member_text(item, "currency_code") ?? return .None
+        let .Some(code) = critical.alpha_key(given, CURRENCY_WIDTH) else { return .None }
+        if codes.contains(code) { return .None }
+        codes.push(code.clone())
+        let marked = bloodline.optional_bool(item, "is_default") ?? return .None
+        let priced = bloodline.optional_bool(item, "is_tax_inclusive") ?? return .None
+        kept.push(Coin { code, is_default: marked ?? false, tax_set: !priced.is_none(),
+            tax_inclusive: priced ?? false })
+    }
+    .Some(kept)
+}
+
+priv fn cited(list: std.json.Value) -> str {
+    if !list.is_array() || list.len() < 1 { return "" }
+    let codes: Vec<str> = []
+    let dupes: Vec<str> = []
+    let defaults: u64 = 0
+    for at in 0..list.len() {
+        let item = list.at(at) ?? return ""
+        if !item.is_object() { return "" }
+        let given = bloodline.json_member_text(item, "currency_code") ?? return ""
+        let .Some(code) = critical.alpha_key(given, CURRENCY_WIDTH) else { return "" }
+        if codes.contains(code) {
+            if !dupes.contains(code) { dupes.push(code.clone()) }
+        } else {
+            codes.push(code.clone())
+        }
+        let marked = bloodline.optional_bool(item, "is_default") ?? return ""
+        if marked ?? false { defaults += 1 }
+    }
+    if !dupes.is_empty() {
+        let names = std.text.join(dupes, ", ")
+        return "Duplicate currency codes: $names"
+    }
+    if defaults > 1 { return "Only one default currency is allowed" }
+    if defaults == 0 { return "There should be a default currency set for the store" }
+    ""
+}
+
+priv fn echoed(list: std.json.Value) -> str {
+    if !list.is_array() || list.len() < 1 { return "" }
+    let tags: Vec<str> = []
+    let dupes: Vec<str> = []
+    for at in 0..list.len() {
+        let item = list.at(at) ?? return ""
+        if !item.is_object() { return "" }
+        let tag = bloodline.json_member_text(item, "locale_code") ?? return ""
+        if tags.contains(tag) {
+            if !dupes.contains(tag) { dupes.push(tag.clone()) }
+        } else {
+            tags.push(tag.clone())
+        }
+    }
+    if dupes.is_empty() { return "" }
+    let names = std.text.join(dupes, ", ")
+    "Duplicate locale codes: $names"
+}
+
+// The message a refused body earns, or "" when the generic refusal already reads right.
+pub fn rejection(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    if !doc.is_object() { return "" }
+    if doc.get_view("supported_currencies").is_some() {
+        let words = cited(doc.get("supported_currencies") ?? return "")
+        if !words.is_empty() { return words }
+    }
+    if doc.get_view("supported_locales").is_some() {
+        let words = echoed(doc.get("supported_locales") ?? return "")
+        if !words.is_empty() { return words }
+    }
+    ""
+}
+
+priv fn shaped(doc: std.json.Value, allowed: [str]) -> Option<Shaped> {
+    if doc.len() < 1 || !bloodline.json_keys_only(doc, allowed) { return .None }
+    let id = ""
+    if doc.get_view("id").is_some() {
+        id = bloodline.json_identifier(doc, "id", ID_LIMIT) ?? return .None
+    }
+    let named = doc.get_view("name").is_some()
+    let name = ""
+    if named {
+        let given = bloodline.json_member_text(doc, "name") ?? return .None
+        let kept = given.trim()
+        if kept.is_empty() || kept.len() > NAME_LIMIT { return .None }
+        name = kept
+    }
+    let country = ""
+    if doc.get_view("country").is_some() {
+        // A country is not folded on this path either: only the currency has a stored-code fold.
+        let given = bloodline.json_member_text(doc, "country") ?? return .None
+        if !admin.region.valid_country(given) { return .None }
+        country = given
+    }
+    let currency = ""
+    if doc.get_view("currency").is_some() {
+        // Capitals name a currency here rather than refusing it, and the folded code is what is stored,
+        // so this stays the fold instead of admin.region.valid_currency.
+        let given = bloodline.json_member_text(doc, "currency") ?? return .None
+        currency = critical.alpha_key(given, CURRENCY_WIDTH) ?? return .None
+    }
+    let stated = bloodline.optional_bool(doc, "active") ?? return .None
+    let active = stated ?? true
+    let housed = doc.get_view("default_sales_channel_id").is_some()
+    let channel = ""
+    if housed {
+        let given = doc.get("default_sales_channel_id") ?? return .None
+        if !given.is_null() {
+            let text = given.as_str() ?? return .None
+            if !bloodline.identifier(text, ID_LIMIT) { return .None }
+            channel = text
+        }
+    }
+    let listed = doc.get_view("supported_currencies").is_some()
+    let coins: Vec<Coin> = []
+    if listed { coins = wallet(doc.get("supported_currencies") ?? return .None) ?? return .None }
+    let count = coins.len()
+    let stamp: str = ""
+    for at in 0..count {
+        if coins[at].is_default {
+            if !stamp.is_empty() { return .None }
+            stamp = coins[at].code.clone()
+        }
+    }
+    if !coins.is_empty() && stamp.is_empty() { return .None }
+    if !id.is_empty() && currency.is_empty() && stamp.is_empty() { return .None }
+    if doc.get_view("supported_locales").is_some() {
+        let entries = doc.get("supported_locales") ?? return .None
+        if admin.locales.store_tags(entries).is_none() { return .None }
+    }
+    let payload = if listed { std.json.encode(coins) } else { "" }
+    .Some(Shaped { id, named, name, country, currency, active, housed, channel, listed, count,
+        stamp, payload, spoken: doc.get_view("supported_locales").is_some() })
+}
+
+priv fn issue() -> Option<str> needs { std.sys.Random } {
+    critical.prefixed_id(ID_PREFIX)
+}
+
+priv fn parse_query(raw: str) -> Option<Query> {
+    let schema = bloodline.QuerySchema { allowed: SEARCH, repeated: [], max_bytes: QUERY_LIMIT,
+        max_fields: SEARCH.len() }
+    let pairs = schema.parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: PAGE_LIMIT,
+        min_limit: 1,
+        max_limit: LIMIT_MAX,
+        max_offset: OFFSET_MAX,
+        max_digits: PAGE_DIGITS,
+        max_fields: SEARCH.len(),
+    }.window(pairs) ?? return .None
+    let needle = ""
+    let order = "created_at"
+    for at in 0..pairs.len() {
+        let key = pairs[at].0.clone()
+        let value = pairs[at].1.clone()
+        if key == "limit" || key == "offset" { continue }
+        if key == "q" {
+            needle = value.clone()
+        } else if value.is_empty() {
+            return .None
+        } else if key == "order" {
+            order = value.clone()
+        } else {
+            return .None
+        }
+    }
+    order = critical.stable_order(order, SORTS, "id") ?? return .None
+    .Some(Query { needle, order, limit: page.limit, offset: page.offset })
+}
+
+priv fn window(req: http.Request) -> Query fails { admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    parse_query(raw) ?? fail .Invalid
+}
+
+// The store row as 35_stores.sql and 99_store_currencies.sql declare it. Naming the columns is what
+// puts a write on bf_mutations' checked path: an empty list renders names, kinds and nullability as
+// written. country is nullable because a store keeps its currencies from 99 onward.
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table {
+        schema: .Some("market"), name: "stores", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "name", kind: .Text },
+            bf_mutations.Column { name: "country", kind: .Text, nullable: true },
+            bf_mutations.Column { name: "currency", kind: .Text },
+            bf_mutations.Column { name: "active", kind: .Bool, has_default: true },
+            bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+            bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true },
+            bf_mutations.Column { name: "default_sales_channel_id", kind: .Text, nullable: true }
+        ]
+    }
+}
+
+// The store document, built where the rows are so one read carries every member. The scoped row stays a
+// typed subquery, which keeps the tenant and the handle in the renderer's own bind space.
+priv fn held(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let filters: Vec<bf_select.Fragment> = [
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))]
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("market.store_document(tenant,id)"))
+        .aliased("document")
+    let rows = bf_select.Select.new(bf_select.row2(bf_select.column<str>("id"),document))
+        .from_table("market.stores").r#where(critical.tenant_filter(tenant,filters) ?? return .None)
+        .into_query()
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("json_build_object('store', document)"))
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope)).from_query(rows,"s"))
+}
+
+// The list route searches by name and pages, so it reads the query the plain list ignores.
+pub fn browse(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = window(req)?
+    let sort = query.order.clone()
+    let stmt = critical.page(critical.Listing {
+        tenant:tenant.clone(),key:"stores",order:"position",limit:query.limit,offset:query.offset,
+        binds:[query.needle.clone()],
+        body:"""
+            SELECT s.tenant AS tenant,row_number() OVER (ORDER BY ${sort}) position,
+            market.store_document(s.tenant,s.id) doc
+            FROM market.stores s WHERE s.tenant=$1
+                AND ($2::text='' OR strpos(lower(s.name),lower($2))>0)
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = held(tenant,id) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The scalar members, written in one statement whose count also proves the store is ours.
+// An empty money means leave the column alone, which is how a patch keeps its default currency.
+priv fn carried(mut db: pg.Conn, tenant: str, id: str, named: bool, name: str, housed: bool,
+    channel: str, money: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let sets: Vec<bf_mutations.Assignment> = []
+    if named { sets.push(bf_mutations.Assignment.set("name",.Text(name.clone()))) }
+    if housed { sets.push(admin.db.optional_name("default_sales_channel_id",channel.clone())) }
+    if !money.is_empty() { sets.push(bf_mutations.Assignment.set("currency",.Text(money.clone()))) }
+    sets.push(bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP"))
+    let moved = critical.tenant_update(tenant,bf_mutations.Update {
+        table: registry(),
+        sets: sets,
+        filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    if admin.db.exec(mut db, moved.stmt)? != 1 { fail .Missing }
+}
+
+// Supported currencies replace whole, in the submitted order, and carry their tax flags along.
+priv fn filed(mut db: pg.Conn, tenant: str, id: str, payload: str, wanted: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.clear_links(mut db,"store_currencies",tenant,"store_id",id)?
+    if wanted == 0 { return }
+    let statement = critical.tenant_plan(tenant,bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation:.Insert("market.store_currencies(tenant,store_id,currency_code,is_default,position)"),
+            clauses:[
+                .Source("$1,$2,c.code,COALESCE((e->>'is_default')::boolean,false),ord"),
+                .From("""
+                    jsonb_array_elements($3::jsonb) WITH ORDINALITY AS x(e,ord)
+                    JOIN market.currency_catalog c ON c.code=lower(e->>'code')
+                """)
+            ]
+        }
+    },[pg.Param.text(id),pg.Param.text(payload)]) ?? fail admin.db.Error.Unavailable
+    let placed = admin.db.exec(mut db, statement)?
+    if placed != wanted.to_i64() { fail .Invalid }
+    preferred(mut db,tenant,payload)?
+}
+
+// One price preference per currency, kept at its stored flag when the body names none.
+priv fn preferred(mut db: pg.Conn, tenant: str, payload: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant,bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation:.Insert("market.tax_preferences(tenant,attribute,value,is_tax_inclusive)"),
+            clauses:[
+                .Source("""
+                    $1,'currency_code',c.code,COALESCE(CASE WHEN (e->>'tax_set')::boolean
+                    THEN (e->>'tax_inclusive')::boolean ELSE p.is_tax_inclusive END,false)
+                """),
+                .From("""
+                    jsonb_array_elements($2::jsonb) AS x(e)
+                    JOIN market.currency_catalog c ON c.code=lower(e->>'code')
+                    LEFT JOIN market.tax_preferences p ON p.tenant=$1
+                    AND p.attribute='currency_code' AND p.value=c.code
+                """),
+                .Conflict("(tenant,attribute,value) DO UPDATE SET is_tax_inclusive=excluded.is_tax_inclusive")
+            ]
+        }
+    },[pg.Param.text(payload)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let data = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let fresh = shaped(data,CREATE_KEYS) ?? fail .Invalid
+    let id = if fresh.id.is_empty() { issue() ?? fail .Unavailable } else { fresh.id.clone() }
+    let money = if !fresh.currency.is_empty() { fresh.currency.clone() } else { fresh.stamp.clone() }
+    if fresh.name.is_empty() || money.is_empty() { fail .Invalid }
+    let cols: Vec<str> = ["tenant","id","name","currency","active"]
+    let row: Vec<bf_mutations.Value> = [.Text(tenant.clone()),.Text(id.clone()),
+        .Text(fresh.name.clone()),.Text(money.clone()),.Bool(fresh.active)]
+    if !fresh.country.is_empty() {
+        cols.push("country")
+        row.push(.Text(fresh.country.clone()))
+    }
+    if fresh.housed && !fresh.channel.is_empty() {
+        cols.push("default_sales_channel_id")
+        row.push(.Text(fresh.channel.clone()))
+    }
+    let placed = bf_pg_tx.insert(bf_mutations.Insert {
+        table: registry(),
+        cols: cols,
+        rows: [row],
+        conflict: .Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    if admin.db.exec(mut db, placed)? != 1 { fail .Conflict }
+    let listed = fresh.listed
+    let spoken = fresh.spoken
+    let payload = fresh.payload.clone()
+    let count = fresh.count
+    if listed { filed(mut db,tenant,id.clone(),payload,count)? }
+    if spoken {
+        admin.locales.configure(mut db,tenant,id.clone(),
+            data.get("supported_locales") ?? fail .Invalid)?
+    }
+    get(mut db,tenant,id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let data = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if data.is_object() && data.len()==1 && data.get_view("supported_locales").is_some() {
+        admin.locales.configure(mut db,tenant,id,data.get("supported_locales") ?? fail .Invalid)?
+        return get(mut db,tenant,id)?
+    }
+    if data.is_object() && bloodline.json_keys_only(data,PATCH_KEYS) {
+        let kept = shaped(data,PATCH_KEYS) ?? fail .Invalid
+        let money = ""
+        if kept.listed && !kept.stamp.is_empty() { money = kept.stamp.clone() }
+        carried(mut db,tenant,id.clone(),kept.named,kept.name.clone(),kept.housed,
+            kept.channel.clone(),money)?
+        let payload = kept.payload.clone()
+        if kept.listed { filed(mut db,tenant,id.clone(),payload,kept.count)? }
+        if kept.spoken {
+            admin.locales.configure(mut db,tenant,id.clone(),
+                data.get("supported_locales") ?? fail .Invalid)?
+        }
+        return get(mut db,tenant,id)?
+    }
+    let store = parse(body) ?? fail .Invalid
+    if store.id != id { fail .Invalid }
+    let moved = critical.tenant_update(tenant,bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("name",.Text(store.name.clone())),
+            bf_mutations.Assignment.set("country",.Text(store.country.clone())),
+            bf_mutations.Assignment.set("currency",.Text(store.currency.clone())),
+            bf_mutations.Assignment.set("active",.Bool(store.active)),
+            bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    if admin.db.exec(mut db, moved.stmt)? != 1 { fail .Missing }
+    get(mut db,tenant,id)?
+}
+
+priv fn sent(id: str, name: str, country: str, currency: str, active: bool) -> str {
+    let flag = if active { "true" } else { "false" }
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"active\":$flag}")
+}
+
+priv fn read(body: str) -> Option<Shaped> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    shaped(doc,CREATE_KEYS)
+}
+
+priv fn patch(body: str) -> Option<Shaped> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    shaped(doc,PATCH_KEYS)
+}
+
+priv fn held_coins(body: str) -> Option<Vec<Coin>> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    wallet(doc.get("supported_currencies") ?? return .None)
+}
+
+priv fn coin(code: str, marked: str, priced: str) -> str {
+    ("{\"currency_code\":\"$code\",\"is_default\":$marked,\"is_tax_inclusive\":$priced}")
+}
+
+priv fn sheet(items: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for at in 0..items.len() { kept.push(items[at].clone()) }
+    ("{\"supported_currencies\":[${std.text.join(kept, ",")}]}")
+}
+
+test "parse reads a store at the widths the registry stores" {
+    let store = parse(sent("flagship", "Flagship", "my", "myr", true)).get()?
+    assert store.id == "flagship"
+    assert store.name == "Flagship"
+    assert store.country == "my"
+    assert store.currency == "myr"
+    assert store.active
+    assert parse(sent("a_1", "Counter", "nz", "nzd", false)).is_some()
+    let closed = parse(sent("hub", "Hub", "my", "myr", false)).get()?
+    assert !closed.active
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "north store", "north/store", "North", "hub!", "húb", "-", "_", "-hub", "_hub", "a%",
+        "hub\n"] {
+        assert parse(sent(id, "Flagship", "my", "myr", true)).is_none()
+    }
+    assert parse(sent(std.text.repeat("a", ID_LIMIT), "Flagship", "my", "myr", true)).is_some()
+    assert parse(sent(std.text.repeat("a", ID_LIMIT + 1), "Flagship", "my", "myr", true)).is_none()
+}
+
+test "parse needs a destination and a currency in the spelling the rate tables use" {
+    for country in ["", "m", "myi", "MY", "My", "1y", " m", "é", "日本"] {
+        assert parse(sent("hub", "Hub", country, "myr", true)).is_none()
+    }
+    for currency in ["", "my", "myra", "MYR", "1yr", "m r", "myr "] {
+        assert parse(sent("hub", "Hub", "my", currency, true)).is_none()
+    }
+    assert parse(sent("hub", "Hub", "zz", "usd", true)).is_some()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\",\"active\":\"yes\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\",\"active\":null}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\",\"active\":1}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\",\"active\":true,\"kind\":\"online\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"currency\":\"myr\",\"active\":true,\"id\":\"alt\"}",
+        "[]", "\"hub\"", "null", "",
+        "{\"id\":\"hub\",\"name\":\"\",\"country\":\"my\",\"currency\":\"myr\",\"active\":true}",
+        "{\"id\":\"hub\",\"name\":\"  \",\"country\":\"my\",\"currency\":\"myr\",\"active\":true}"] {
+        assert parse((body)).is_none()
+    }
+    assert parse(sent("hub", std.text.repeat("W", NAME_LIMIT), "my", "myr", true)).is_some()
+    assert parse(sent("hub", std.text.repeat("W", NAME_LIMIT + 1), "my", "myr", true)).is_none()
+    assert parse((r#"{"active":false,"currency":"myr","country":"my","name":"Hub","id":"hub"}"#)).is_some()
+}
+
+test "parse stores a name cleared of the padding it arrives in" {
+    let padded = parse((r#"{"id":"hub","name":"  Flagship  ","country":"my","currency":"myr","active":true}"#)).get()?
+    assert padded.name == "Flagship"
+    let inner = parse((r#"{"id":"hub","name":"  Flagship Store ","country":"my","currency":"myr","active":true}"#)).get()?
+    assert inner.name == "Flagship Store"
+    let widest = std.text.repeat("W", NAME_LIMIT)
+    assert parse(sent("hub", "  $widest", "my", "myr", true)).get()?.name == widest
+    let beyond = std.text.repeat("W", NAME_LIMIT + 1)
+    assert parse(sent("hub", "  $beyond", "my", "myr", true)).is_none()
+}
+
+test "read takes a document without the members the store module never carried" {
+    let fresh = read(r#"{"name":"New store","supported_currencies":[{"currency_code":"usd","is_default":true},{"currency_code":"dkk"}],"default_sales_channel_id":"sc_12345"}"#).get()?
+    assert fresh.name == "New store"
+    assert fresh.named
+    assert fresh.listed
+    assert fresh.count == 2
+    assert fresh.stamp == "usd"
+    assert fresh.payload.contains("\"code\":\"usd\"")
+    assert fresh.payload.contains("\"is_default\":true")
+    assert fresh.payload.contains("\"code\":\"dkk\"")
+    assert fresh.channel == "sc_12345"
+    assert fresh.id.is_empty()
+    assert !fresh.spoken
+    assert read(r#"{"name":"New store","supported_currencies":[],"default_sales_channel_id":"sc_12345"}"#).is_some()
+    assert read("{}").is_none()
+    assert read("[]").is_none()
+    assert read("null").is_none()
+    for body in [r#"{"name":"New store","metadata":{}}"#,
+        r#"{"name":"New store","default_region_id":"reg_1"}"#,
+        r#"{"name":"New store","default_location_id":"loc_1"}"#,
+        r#"{"name":"New store","modules":[]}"#,
+        r#"{"supported_currencies":[{"currency_code":"usd","is_default":true}],"kind":"online"}"#] {
+        assert read(body).is_none()
+    }
+}
+
+test "read keeps the currencies in the order they were submitted" {
+    let listed = held_coins(sheet([coin("jpy","true","false"), r#"{"currency_code":"usd"}"#])).get()?
+    assert listed.len() == 2
+    assert listed[0].code == "jpy"
+    assert listed[1].code == "usd"
+    assert listed[0].is_default
+    assert !listed[1].is_default
+    assert listed[0].tax_set
+    assert !listed[0].tax_inclusive
+    assert !listed[1].tax_set
+    let fresh = read(sheet([coin("jpy","true","false"), coin("usd","false","false")])).get()?
+    assert fresh.count == 2
+    assert fresh.stamp == "jpy"
+}
+
+test "read folds a currency to the code the catalog stores" {
+    let listed = held_coins(sheet([coin("UsD","true","true"), coin("eur","false","false")])).get()?
+    assert listed[0].code == "usd"
+    assert listed[0].tax_inclusive
+    assert read(sheet([coin("UsD","true","true"), coin("eur","false","false")])).get()?.stamp == "usd"
+    for body in [sheet([coin("USDD","true","false")]), sheet([coin("us","true","false")]),
+        sheet([coin("1us","true","false")]), sheet([coin("úsd","true","false")]),
+        sheet([coin("usd","true","false"), coin("USD","false","false")]),
+        "{\"supported_currencies\":{}}", sheet(["{}"]), sheet(["\"usd\""]),
+        r#"{"supported_currencies":[{"currency_code":"usd","is_default":true,"tax_inclusive":false}]}"#,
+        r#"{"supported_currencies":[{"currency_code":"usd","is_default":"yes"}]}"#,
+        r#"{"supported_currencies":[{"currency_code":"usd","is_default":null}]}"#,
+        r#"{"supported_currencies":[{"currency_code":"usd","is_tax_inclusive":null}]}"#] {
+        assert read(body).is_none()
+    }
+}
+
+test "read folds a currency member to the code the catalog stores" {
+    let caps = read(r#"{"name":"Hub","currency":"UsD","country":"my","supported_currencies":[{"currency_code":"eur","is_default":true}]}"#).get()?
+    assert caps.currency == "usd" && caps.stamp == "eur" && caps.country == "my"
+    assert admin.region.valid(caps.country, caps.currency)
+    for money in ["usdd", "us", "u d", " us", "us ", "1us", "úsd"] {
+        assert read("{\"name\":\"Hub\",\"currency\":\"$money\"}").is_none()
+    }
+}
+
+test "read needs one default once a store lists any currency" {
+    assert read(sheet([coin("usd","false","false"), coin("eur","false","false")])).is_none()
+    assert read(sheet([coin("usd","true","false"), coin("eur","true","false")])).is_none()
+    assert read(sheet([coin("usd","true","false"), coin("eur","false","false")])).is_some()
+    assert read(sheet([coin("usd","false","false")])).is_none()
+    assert read(sheet([])).is_some()
+    let letters = ["a","b","c","d","e","f","g","h","i","j","k"]
+    let wide: Vec<str> = []
+    for at in 0..COIN_LIMIT {
+        let head = letters[at / 11]
+        let tail = letters[at % 11]
+        let code = "a${head}${tail}"
+        let mark = if at == 0 { "true" } else { "false" }
+        wide.push(coin(code,mark,"false"))
+    }
+    let full = read(sheet(wide)).get()?
+    assert full.count == COIN_LIMIT
+    assert full.stamp == "aaa"
+    wide.push(coin("usd","false","false"))
+    assert read(sheet(wide)).is_none()
+}
+
+test "read keeps a store without a country and a currency drawn from its default" {
+    let bare = read(sheet([coin("dkk","true","false")])).get()?
+    assert bare.country.is_empty()
+    assert bare.currency.is_empty()
+    assert bare.stamp == "dkk"
+    assert bare.active
+    let set = read(r#"{"name":"Hub","country":"my","currency":"myr","active":false,"supported_currencies":[{"currency_code":"usd","is_default":true}]}"#).get()?
+    assert set.country == "my"
+    assert set.currency == "myr"
+    assert !set.active
+    let beyond = std.text.repeat("W", NAME_LIMIT + 1)
+    for body in [r#"{"name":"Hub","country":"MY","currency":"usd"}"#,
+        r#"{"name":"Hub","currency":"usdd"}"#, r#"{"name":"Hub","active":"yes"}"#,
+        r#"{"name":"Hub","active":null}"#,
+        r#"{"name":"Hub","default_sales_channel_id":"Sc 1"}"#,
+        r#"{"name":"Hub","default_sales_channel_id":12}"#,
+        r#"{"name":"Hub","supported_locales":[{"locale":"en"}]}"#,
+        r#"{"id":"Hub","name":"Hub"}"#, "{\"name\":\"$beyond\"}"] {
+        assert read(body).is_none()
+    }
+    let widest = std.text.repeat("W", NAME_LIMIT)
+    assert read("{\"name\":\"$widest\"}").is_some()
+    let legacy = read(r#"{"id":"primary","name":"Primary","country":"us","currency":"usd","active":true}"#).get()?
+    assert legacy.id == "primary"
+    assert legacy.stamp.is_empty()
+    assert !legacy.listed
+}
+
+test "patch writes only what arrived and clears a channel handed null" {
+    let renamed = patch(r#"{"name":"Updated store"}"#).get()?
+    assert renamed.named
+    assert renamed.name == "Updated store"
+    assert !renamed.housed
+    assert !renamed.listed
+    assert !renamed.spoken
+    assert renamed.payload.is_empty()
+    let housed = patch(r#"{"default_sales_channel_id":"sc_12345"}"#).get()?
+    assert housed.channel == "sc_12345"
+    assert !housed.named
+    let wiped = patch(r#"{"default_sales_channel_id":null,"name":"Hub"}"#).get()?
+    assert wiped.housed
+    assert wiped.channel.is_empty()
+    let spoken = patch(r#"{"supported_locales":[{"locale_code":"en-US"}]}"#).get()?
+    assert spoken.spoken
+    assert !spoken.listed
+    let listed = patch(sheet([coin("eur","true","false")])).get()?
+    assert listed.listed
+    assert listed.stamp == "eur"
+    assert patch("{}").is_none()
+    assert patch(r#"{"id":"hub"}"#).is_none()
+    assert patch(r#"{"currency":"usd"}"#).is_none()
+    assert patch(r#"{"name":"  "}"#).is_none()
+    assert patch(r#"{"active":false}"#).is_none()
+    assert patch(r#"{"name":"Hub","country":"us"}"#).is_none()
+    assert patch(r#"{"name":"Hub","supported_currencies":[{"currency_code":"eur"}]}"#).is_none()
+}
+
+test "rejection names the rule the store module checks first" {
+    assert rejection(sheet([coin("eur","false","false")])) ==
+        "There should be a default currency set for the store"
+    assert rejection(sheet([coin("dkk","false","false")])) ==
+        "There should be a default currency set for the store"
+    assert rejection(sheet([coin("usd","true","false"), coin("eur","true","false")])) ==
+        "Only one default currency is allowed"
+    assert rejection(sheet([coin("usd","true","false"), coin("USD","true","false")])) ==
+        "Duplicate currency codes: usd"
+    assert rejection(sheet([coin("usd","true","false"), coin("eur","false","false")])).is_empty()
+    assert rejection(sheet([])).is_empty()
+    assert rejection("{\"supported_currencies\":\"usd\"}").is_empty()
+    assert rejection("{}").is_empty()
+    assert rejection("[]").is_empty()
+    assert rejection("").is_empty()
+    assert rejection(r#"{"supported_locales":[{"locale_code":"en"},{"locale_code":"en"}]}"#) ==
+        "Duplicate locale codes: en"
+    assert rejection(r#"{"supported_locales":[{"locale_code":"en"},{"locale_code":"fr"}]}"#).is_empty()
+    assert rejection(r#"{"supported_currencies":[{"currency_code":"usd","is_default":true},"x"]}"#).is_empty()
+    assert rejection(r#"{"supported_currencies":[{"code":"usd"}]}"#).is_empty()
+    assert rejection(r#"{"name":"Hub","supported_currencies":[{"currency_code":"dkk"}]}"#) ==
+        "There should be a default currency set for the store"
+}
+
+test "parse_query reads the search terms the list route takes" {
+    let plain = parse_query("").get()?
+    assert plain.needle.is_empty()
+    assert plain.order == r#""created_at" ASC, "id" ASC"#
+    assert plain.limit == PAGE_LIMIT
+    assert plain.offset == 0
+    let sought = parse_query("q=store&order=-name&limit=10&offset=20").get()?
+    assert sought.needle == "store"
+    assert sought.order == r#""name" DESC, "id" ASC"#
+    assert sought.limit == 10
+    assert sought.offset == 20
+    assert parse_query("q=").get()?.needle.is_empty()
+    assert parse_query("limit=1000").get()?.limit == 1000
+    assert parse_query("offset=1000000").get()?.offset == 1000000
+    for raw in ["order=id desc", "order=secret", "limit=", "limit=0x10", "limit=1001",
+        "limit=0", "limit=00", "offset=10000001", "fields=name", "id=store_1", "name=New store",
+        "q=store&q=other", "q=${std.text.repeat("s", QUERY_LIMIT + 1)}",
+        "q=a&order=id&limit=2&offset=3&name=x"] {
+        assert parse_query(raw).is_none()
+    }
+}
+
+test "the declared table checks a write against the schema and keeps the values bound" {
+    let kept = critical.tenant_update("shop-a", bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("currency", .Text("usd"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text("store_1"))]
+    }, 1).get()?
+    assert kept.stmt.sql.contains(r#""currency""#) && kept.stmt.params.len() == 3
+    assert !kept.stmt.sql.contains("usd") && !kept.stmt.sql.contains("store_1")
+        && !kept.stmt.sql.contains("shop-a")
+    let stray = critical.tenant_update("shop-a", bf_mutations.Update {
+        table: registry(),
+        sets: [bf_mutations.Assignment.set("metadata", .Text("{}"))],
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text("store_1"))]
+    }, 1)
+    assert stray.is_none()
+}

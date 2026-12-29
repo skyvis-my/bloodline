@@ -1,0 +1,417 @@
+namespace admin.keyadmin
+
+
+priv const ID_PREFIX: str = "pk_"
+
+pub const ID_HEX: u64 = 32
+
+pub const TITLE_LIMIT: u64 = 256
+
+pub const KEYS_LIMIT: u64 = 32
+
+pub const CHANNELS_LIMIT: u64 = 32
+
+priv const CHANNEL_LIMIT: u64 = 64
+
+pub const GRACE_MAX: u64 = 2_592_000
+
+priv struct Change {
+    add: Vec<str>,
+    remove: Vec<str>,
+}
+
+priv fn valid_channel(id: str) -> bool {
+    if id.is_empty() || id.len() > CHANNEL_LIMIT { return false }
+    let head = id.byte(0)
+    let lower = head >= 'a' && head <= 'z'
+    if !lower && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn minted(id: str) -> bool {
+    if id.len() != ID_PREFIX.len() + ID_HEX { return false }
+    if !id.starts_with(ID_PREFIX) { return false }
+    std.enc.is_lower_hex(id[ID_PREFIX.len()..id.len()])
+}
+
+priv fn parse_create(body: str) -> Option<str> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let title = bloodline.json_member_text(doc, "title") ?? return .None
+    let kind = bloodline.json_member_text(doc, "type") ?? return .None
+    if kind != "publishable" || !titled(title) { return .None }
+    .Some(title)
+}
+
+priv fn parse_title(body: str) -> Option<str> {
+    let doc = bloodline.exact_object(body, 1) ?? return .None
+    let title = bloodline.json_member_text(doc, "title") ?? return .None
+    if !titled(title) { return .None }
+    .Some(title)
+}
+
+priv fn parse_grace(body: str) -> Option<u64> {
+    if body.is_empty() { return .Some(0) }
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    if doc.len() == 0 { return .Some(0) }
+    if doc.len() != 1 { return .None }
+    let grace = bloodline.json_uint(doc, "revoke_in") ?? return .None
+    if grace > GRACE_MAX { return .None }
+    .Some(grace)
+}
+
+priv fn parse_batch(body: str) -> Option<Change> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len()>2 { return .None }
+    let adding = doc.get("add") ?? return .None
+    let taking = if doc.len()==1 { std.json.Value.parse_bytes("[]") ?? return .None } else { doc.get("remove") ?? return .None }
+    if !adding.is_array() || !taking.is_array() { return .None }
+    if adding.len() > CHANNELS_LIMIT || taking.len() > CHANNELS_LIMIT { return .None }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    for at in 0..adding.len() {
+        let id = (adding.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_channel(id) || add.contains(id) { return .None }
+        add.push(move id)
+    }
+    for at in 0..taking.len() {
+        let id = (taking.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_channel(id) || remove.contains(id) || add.contains(id) { return .None }
+        remove.push(move id)
+    }
+    if add.is_empty() && remove.is_empty() { return .None }
+    .Some(Change { add, remove })
+}
+
+priv fn titled(title: str) -> bool {
+    !title.is_empty() && title.len() <= TITLE_LIMIT && !title.trim().is_empty()
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('api_keys',
+                COALESCE((SELECT json_agg(k ORDER BY k.created_at DESC, k.id DESC) FROM (
+                    SELECT a.id, a.title, a.type, a.created_at, a.updated_at, a.created_by,
+                           a.revoked_at, a.revoked_by,
+                           COALESCE((SELECT json_agg(c ORDER BY c.id) FROM (
+                                 SELECT ch.id, ch.name
+                                 FROM market.api_key_channels m
+                                 JOIN market.channels ch ON ch.tenant = m.tenant AND ch.id = m.channel_id
+                                 WHERE m.tenant = a.tenant AND m.key_id = a.id) c), '[]'::json)
+                               AS sales_channels
+                    FROM market.api_keys a WHERE a.tenant = $1) k), '[]'::json),
+                'count', (SELECT count(*) FROM market.api_keys WHERE tenant = $1))
+            """)
+        }
+    }, []) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('api_key', json_build_object(
+            'id', a.id, 'title', a.title, 'type', a.type,
+            'created_at', a.created_at, 'updated_at', a.updated_at, 'created_by', a.created_by,
+            'revoked_at', a.revoked_at, 'revoked_by', a.revoked_by,
+            'sales_channels', COALESCE((SELECT json_agg(c ORDER BY c.id) FROM (
+                    SELECT ch.id, ch.name
+                    FROM market.api_key_channels m
+                    JOIN market.channels ch ON ch.tenant = m.tenant AND ch.id = m.channel_id
+                    WHERE m.tenant = a.tenant AND m.key_id = a.id) c), '[]'::json)))
+        """))
+    let query = bf_select.Select.new(bf_select.row1(document))
+        .from_aliased("market.api_keys", "a")
+        .r#where(bf_select.compare(bf_select.qualified<str>("a", "id"), .Eq, .Text(id.clone())))
+    let stmt = critical.tenant_read(tenant, "a", move query) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, issuer: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let title = parse_create(body) ?? fail .Invalid
+    let id = critical.prefixed_id(ID_PREFIX) ?? fail .Unavailable
+    if !minted(id) { fail .Unavailable }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"held",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("count(*) AS room"),
+                    clauses:[
+                        .From("(SELECT 1 FROM market.api_keys WHERE tenant = $1 FOR UPDATE) rows")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"made",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.api_keys (tenant, id, title, type, created_by)"),
+                    clauses:[
+                        .Source("$1, $2, $3, 'publishable', $4"),
+                        .From("held"),
+                        .Filter("held.room < $5::bigint"),
+                        .Conflict("DO NOTHING"),
+                        .Returning("1")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("(SELECT count(*) FROM made)::text"),
+            clauses:[
+                .From("held")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(title), pg.Param.text(issuer),
+                  pg.Param.text("${KEYS_LIMIT}")]) ?? fail admin.db.Error.Unavailable
+    let landed = admin.db.query(mut db, statement)?
+    if admin.db.number(landed)? != 1 { fail .Invalid }
+    get(mut db, tenant, id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let title = parse_title(body) ?? fail .Invalid
+    let stamped = critical.tenant_update(tenant,bf_mutations.Update {
+        table: bf_mutations.Table { schema: .Some("market"), name: "api_keys", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "title", kind: .Text },
+            bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true }
+        ] },
+        sets: [bf_mutations.Assignment.set("title",.Text(title.clone())),
+               bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    let landed = bf_pg_tx.batch(mut db,[stamped]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Stale => fail admin.db.Error.Missing,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    get(mut db, tenant, id)?
+}
+
+pub fn revoke(mut db: pg.Conn, tenant: str, id: str, issuer: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let grace = parse_grace(body) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"held",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("revoked_at IS NOT NULL AS gone"),
+                    clauses:[
+                        .From("market.api_keys"),
+                        .Filter("tenant = $1 AND id = $2"),
+                        .Lock("UPDATE")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"done",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.api_keys"),
+                    clauses:[
+                        .Set("""
+                            revoked_at = CURRENT_TIMESTAMP + ($3::double precision
+                                * interval '1 second'),
+                            revoked_by = $4, updated_at = CURRENT_TIMESTAMP
+                        """),
+                        .From("held"),
+                        .Filter("tenant = $1 AND id = $2 AND NOT held.gone"),
+                        .Returning("1")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN (SELECT count(*) FROM held) = 0 THEN 'missing'
+                WHEN (SELECT count(*) FROM done) = 1 THEN 'ok' ELSE 'conflict' END::text
+            """),
+            clauses:[
+                .From("held")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text("${grace}"),
+                  pg.Param.text(issuer)]) ?? fail admin.db.Error.Unavailable
+    let settled = admin.db.query(mut db, statement)?
+    if admin.db.command(settled)? != "ok" { fail .Conflict }
+    get(mut db, tenant, id)?
+}
+
+pub fn channels(mut db: pg.Conn, tenant: str, id: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let batch = parse_batch(body) ?? fail .Invalid
+    let union: Vec<str> = []
+    for at in 0..batch.add.len() { union.push(batch.add[at].clone()) }
+    for at in 0..batch.remove.len() { union.push(batch.remove[at].clone()) }
+    union.sort()
+    let held = admin.db.lookup(mut db,"api_keys","type",tenant,"id",id,.Update)?
+    if held.rows.is_empty() { fail .Missing }
+    let kind = bf_pg_tx.cell(held,0,0) ?? fail .Unavailable
+    if kind != "publishable" { fail .Missing }
+    admin.db.lock_required_ids(mut db,"channels",tenant,union)?
+    let links = bf_pg_tx.Membership { schema:"market", table:"api_key_channels",
+        owner:"key_id", member:"channel_id" }
+    let delta = critical.MemberDelta { tenant:tenant.clone(), parent:id.clone(),
+        add:batch.add, remove:batch.remove, cap:CHANNELS_LIMIT }
+    match critical.membership_delta(mut db,links,delta)? {
+        .Applied => {},
+        .Invalid | .Over => fail admin.db.Error.Invalid,
+        .Internal => fail admin.db.Error.Unavailable,
+    }
+    get(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("api_keys",tenant,id)?
+    let gone = admin.db.returning(mut db, removal,
+        "json_build_object('id', id, 'object', 'api_key', 'deleted', true)")?
+    admin.db.row(gone)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    if req.route_id == admin.routes.KEYADMIN_LIST { return list(mut db, actor.tenant)? }
+    if req.route_id == admin.routes.KEYADMIN_CREATE {
+        return create(mut db, actor.tenant, actor.subject, body)?
+    }
+    let id = req.param(0) ?? ""
+    if !minted(id) { fail .Invalid }
+    match req.route_id {
+        admin.routes.KEYADMIN_GET => get(mut db, actor.tenant, id)?,
+        admin.routes.KEYADMIN_UPDATE => update(mut db, actor.tenant, id, body)?,
+        admin.routes.KEYADMIN_REVOKE => revoke(mut db, actor.tenant, id, actor.subject, body)?,
+        admin.routes.KEYADMIN_CHANNELS => channels(mut db, actor.tenant, id, body)?,
+        admin.routes.KEYADMIN_DELETE => remove(mut db, actor.tenant, id)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn batch(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn listing(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"$prefix$at\"") }
+    "[${std.text.join(items, ",")}]"
+}
+
+test "a create carries a title and the one type this surface issues" {
+    assert parse_create(r#"{"title":"Storefront","type":"publishable"}"#) == .Some("Storefront")
+    assert parse_create(r#"{"title":"日","type":"publishable"}"#) == .Some("日")
+    assert parse_create(r#"{"type":"publishable","title":"Counter"}"#) == .Some("Counter")
+    for body in [r#"{"title":"Storefront","type":"secret"}"#, r#"{"title":"Storefront"}"#,
+        r#"{"title":"Storefront","type":"Publishable"}"#, r#"{"type":"publishable"}"#,
+        r#"{"title":"Storefront","type":"publishable","id":"pk_forced"}"#,
+        r#"{"title":"Storefront","type":"publishable","metadata":{}}"#,
+        r#"{"title":"Storefront","title":"Other","type":"publishable"}"#,
+        r#"{"title":5,"type":"publishable"}"#, r#"{"title":null,"type":"publishable"}"#,
+        r#"{"title":"","type":"publishable"}"#, r#"{"title":"   ","type":"publishable"}"#,
+        "{}", "[]", "null", "", r#""Storefront""#,
+        r#"{"title":"Storefront","type":true}"#] {
+        assert parse_create(body).is_none()
+    }
+    let widest = std.text.repeat("T", TITLE_LIMIT)
+    assert parse_create("{\"title\":\"$widest\",\"type\":\"publishable\"}") == .Some(widest)
+    let longer = std.text.repeat("T", TITLE_LIMIT + 1)
+    assert parse_create("{\"title\":\"$longer\",\"type\":\"publishable\"}").is_none()
+}
+
+test "an update carries a title and nothing else" {
+    assert parse_title(r#"{"title":"Web storefront"}"#) == .Some("Web storefront")
+    for body in [r#"{"title":"Web","type":"secret"}"#, r#"{"title":"Web","id":"pk_x"}"#,
+        r#"{"title":""}"#, r#"{"title":" "}"#, r#"{"title":1}"#, r#"{"title":["Web"]}"#, "{}", "[]",
+        r#"{"titles":"Web"}"#, "", "null"] {
+        assert parse_title(body).is_none()
+    }
+}
+
+test "a revocation may ask for a grace, and only for a grace" {
+    assert parse_grace("") == .Some(0)
+    assert parse_grace("{}") == .Some(0)
+    assert parse_grace(r#"{"revoke_in":0}"#) == .Some(0)
+    assert parse_grace(r#"{"revoke_in":3600}"#) == .Some(3600)
+    assert parse_grace(r#"{"revoke_in":2592000}"#) == .Some(GRACE_MAX)
+    for body in [r#"{"revoke_in":2592001}"#, r#"{"revoke_in":-1}"#, r#"{"revoke_in":1.5}"#,
+        r#"{"revoke_in":"60"}"#, r#"{"revoke_in":null}"#, r#"{"revoke_in":true}"#,
+        r#"{"revoke_in":60,"revoke_at":"2030-01-01"}"#, r#"{"note":"done"}"#, r#"{"revoke_in":60,"note":""}"#,
+        "[]", "60", r#"{"revoke_in":{}}"#] {
+        assert parse_grace(body).is_none()
+    }
+}
+
+test "an association batch names each side once and never the same handle on both" {
+    let .Some(change) = parse_batch(batch(r#"["web","pos"]"#, r#"["kiosk"]"#)) else {
+        assert false
+        return
+    }
+    assert change.add.len() == 2 && change.add[0] == "web" && change.remove[0] == "kiosk"
+    assert parse_batch(batch(r#"["web"]"#, "[]")).get()?.remove.is_empty()
+    assert parse_batch(batch("[]", r#"["web"]"#)).get()?.add.is_empty()
+    assert parse_batch(batch("[]", "[]")).is_none()
+    assert parse_batch(batch(r#"["web","web"]"#, "[]")).is_none()
+    assert parse_batch(batch("[]", r#"["web","web"]"#)).is_none()
+    assert parse_batch(batch(r#"["web"]"#, r#"["web"]"#)).is_none()
+    assert parse_batch(batch(r#"["a","b"]"#, r#"["b"]"#)).is_none()
+}
+
+test "an association batch accepts add alone and validates both lanes" {
+    assert parse_batch(r#"{"add":["web"]}"#).is_some()
+    for body in ["{}", "[]", "null", "", r#"{"add":[]}"#, r#"{"remove":["web"]}"#,
+        r#"{"joins":["web"],"remove":[]}"#, r#"{"add":["web"],"unlink":[]}"#,
+        r#"{"add":["web"],"remove":[],"mode":"replace"}"#, r#"{"add":"web","remove":[]}"#,
+        r#"{"add":null,"remove":[]}"#, r#"{"add":{},"remove":[]}"#, r#"{"add":["web"],"remove":3}"#,
+        r#"{"add":[1],"remove":[]}"#, r#"{"add":[{"id":"web"}],"remove":[]}"#,
+        r#"{"add":["web",null],"remove":[]}"#] {
+        assert parse_batch(body).is_none()
+    }
+    assert parse_batch(r#"{"remove":["pos"],"add":["web"]}"#).is_some()
+}
+
+test "a channel handle is one path segment in the grammar the registry files" {
+    for id in ["web", "keyadmin-pos", "0", "a_1-b", std.text.repeat("c", CHANNEL_LIMIT)] {
+        assert parse_batch(batch("[\"$id\"]", "[]")).is_some()
+    }
+    for id in ["", "web store", "web/store", "web.store", "web%", "Web", "wéb", "北", "-", "_web",
+        std.text.repeat("c", CHANNEL_LIMIT + 1)] {
+        assert parse_batch(batch("[\"$id\"]", "[]")).is_none()
+        assert parse_batch(batch("[]", "[\"$id\"]")).is_none()
+    }
+}
+
+test "each side of a batch takes the ceiling and no further" {
+    assert parse_batch(batch(listing("a", CHANNELS_LIMIT), "[]")).is_some()
+    assert parse_batch(batch("[]", listing("b", CHANNELS_LIMIT))).is_some()
+    assert parse_batch(batch(listing("a", CHANNELS_LIMIT + 1), "[]")).is_none()
+    assert parse_batch(batch("[]", listing("b", CHANNELS_LIMIT + 1))).is_none()
+    assert parse_batch(batch(listing("a", CHANNELS_LIMIT), listing("b", CHANNELS_LIMIT))).is_some()
+}
+
+test "an issued identifier is the only one a path can address" {
+    assert minted("pk_0123456789abcdef0123456789abcdef")
+    let hex = std.text.repeat("a", ID_HEX)
+    assert minted("$ID_PREFIX$hex")
+    for id in ["", "pk_", "pk_0123456789abcdef0123456789abcde",
+        "pk_0123456789abcdef0123456789abcdef0", "pk_0123456789ABCDEF0123456789abcdef",
+        "pk_0123456789abcdef0123456789abcde-", "keyadmin-web", "notif_0123456789abcdef0123456789abcdef",
+        "PK_0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123"] {
+        assert !minted(id)
+    }
+}

@@ -1,0 +1,216 @@
+namespace admin.edits
+
+
+priv const ID_LIMIT: u64 = 64
+
+priv const ORDER_LIMIT: u64 = 64
+
+priv const NOTE_LIMIT: u64 = 512
+
+priv const STATUSES: [str; 4] = ["placed", "shipped", "delivered", "cancelled"]
+
+priv struct Edit {
+    id: str,
+    order_id: str,
+    requested: str,
+    note: str,
+}
+
+priv fn segment(id: str, limit: u64) -> bool {
+    if id.is_empty() || id.len() > limit { return false }
+    let head = id.byte(0)
+    if !bloodline.lower_ascii(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !bloodline.lower_ascii(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_status(requested: str) -> bool {
+    for one in STATUSES {
+        if one == requested { return true }
+    }
+    false
+}
+
+priv fn parse(body: [u8]) -> Option<Edit> {
+    let doc = bloodline.exact_object(body, 4) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let order_id = bloodline.json_member_text(doc, "order_id") ?? return .None
+    let requested = bloodline.json_member_text(doc, "requested") ?? return .None
+    let note = bloodline.json_member_text(doc, "note") ?? return .None
+    if !segment(id, ID_LIMIT) || !segment(order_id, ORDER_LIMIT) || !valid_status(requested)
+        || note.len() > NOTE_LIMIT {
+        return .None
+    }
+    .Some(Edit { id, order_id, requested, note })
+}
+
+// Declared so bf_mutations checks column names and bind kinds instead of rendering what the handler asked for.
+priv fn proposals() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "edits", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "order_id", kind: .Text },
+        bf_mutations.Column { name: "status", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "requested", kind: .Text },
+        bf_mutations.Column { name: "note", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "applied_at", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "version", kind: .Int, has_default: true },
+        bf_mutations.Column { name: "actions", kind: .Json, has_default: true }
+    ] }
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant, 96) { fail .Invalid }
+    let q = bf_select.builder()
+    let scope = critical.tenant_filter(tenant, []) ?? fail .Invalid
+    let edits = q.select9(
+        q.column<str>("id"), q.column<str>("order_id"), q.column<str>("status"),
+        q.column<str>("requested"), q.column<str>("note"),
+        q.column<str>("version"), q.column<str>("actions"),
+        q.column<str>("created_at"), q.column<str>("applied_at"))
+        .from_table("market.edits").r#where(scope)
+    let envelope = bf_select.Fragment.sql(
+        "json_build_object('edits', COALESCE(json_agg(e ORDER BY e.id), '[]'::json))")
+    let statement = bf_pg_tx.read(q.select1(q.expr<str>(envelope))
+        .from_query(edits.into_query(), "e")) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant, 96) { fail .Invalid }
+    let envelope = bf_select.Fragment.sql("""
+        json_build_object('edit', json_build_object(
+            'id', id, 'order_id', order_id, 'status', status, 'requested', requested, 'note', note,
+            'created_at', created_at, 'applied_at', applied_at, 'version',version,'actions',actions))
+        """)
+    let statement = admin.db.by_id("edits", tenant, id, bf_select.expr<str>(envelope))?
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let edit = parse(body) ?? fail .Invalid
+    let placed = admin.db.lookup(mut db, "orders", "id", tenant, "id", edit.order_id, .Read)?
+    if placed.rows.is_empty() { fail .Missing }
+    let proposal = bf_pg_tx.insert(bf_mutations.Insert {
+        table: proposals(),
+        cols: ["tenant", "id", "order_id", "requested", "note"],
+        rows: [[.Text(tenant.clone()), .Text(edit.id.clone()), .Text(edit.order_id.clone()),
+                .Text(edit.requested.clone()), .Text(edit.note.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant", "id"])))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, proposal)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, edit.id)?
+}
+
+pub fn confirm(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"claim",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.edits"),
+                    clauses:[
+                        .Set("status = 'applied', applied_at = CURRENT_TIMESTAMP"),
+                        .Filter("tenant = $1 AND id = $2 AND status = 'proposed' AND actions = '[]'::jsonb"),
+                        .Returning("order_id, requested")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Update("market.orders o"),
+            clauses:[
+                .Set("status = c.requested"),
+                .From("claim c"),
+                .Filter("o.tenant = $1 AND o.id = c.order_id")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let applied = admin.db.exec(mut db, statement)?
+    if applied != 1 { fail .Conflict }
+    get(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let mutation = critical.tenant_delete(tenant,bf_mutations.Delete {
+        table:proposals(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text("proposed"))]
+    },1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt,
+        "json_build_object('edit', json_build_object('id', id, 'deleted', true))")?
+    admin.db.row(result)?
+}
+
+priv fn sent(id: str, order_id: str, requested: str, note: str) -> str {
+    "{\"id\":\"$id\",\"order_id\":\"$order_id\",\"requested\":\"$requested\",\"note\":\"$note\"}"
+}
+
+priv fn kept(id: str, order_id: str, requested: str, note: str) -> bool {
+    match parse(sent(id, order_id, requested, note)) {
+        .Some(read) => read.id == id && read.order_id == order_id && read.requested == requested
+            && read.note == note,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, order_id: str, requested: str, note: str) -> bool {
+    parse(sent(id, order_id, requested, note)).is_none()
+}
+
+test "keeps a proposal with the four members it was given" {
+    assert kept("ship-late", "cart_0123456789abcdef0123456789abcdef", "shipped", "carrier slipped")
+    assert kept("0", "a", "cancelled", "")
+    assert kept("a_1", "order-1", "delivered", "  ")
+    assert kept(std.text.repeat("a", ID_LIMIT), std.text.repeat("b", ORDER_LIMIT), "placed", "x")
+}
+
+test "refuses an id or an order id that is not one path segment" {
+    assert refused("", "cart_a", "shipped", "")
+    assert refused("edit", "", "shipped", "")
+    assert refused("edit 1", "cart_a", "shipped", "")
+    assert refused("edit/1", "cart_a", "shipped", "")
+    assert refused("_edit", "cart_a", "shipped", "")
+    assert refused("Edit", "cart_a", "shipped", "")
+    assert refused("edít", "cart_a", "shipped", "")
+    assert refused("edit", std.text.repeat("b", ORDER_LIMIT + 1), "shipped", "")
+    assert kept("edit", std.text.repeat("b", ORDER_LIMIT), "shipped", "")
+}
+
+test "refuses a state the orders table cannot hold" {
+    for requested in STATUSES {
+        assert kept("edit", "cart_a", requested, "")
+    }
+    for requested in ["", "Shipped", " shipped", "shipped ", "refund", "open", "applied", "日本"] {
+        assert refused("edit", "cart_a", requested, "")
+    }
+}
+
+test "holds a note to the width the column restates" {
+    assert kept("edit", "cart_a", "placed", std.text.repeat("n", NOTE_LIMIT))
+    assert refused("edit", "cart_a", "placed", std.text.repeat("n", NOTE_LIMIT + 1))
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"edit\"}",
+        "{\"id\":\"edit\",\"order_id\":\"cart_a\",\"requested\":\"shipped\"}",
+        "{\"id\":\"edit\",\"order_id\":\"cart_a\",\"requested\":\"shipped\",\"note\":\"\",\"code\":\"X\"}",
+        "{\"id\":\"edit\",\"order_id\":\"cart_a\",\"requested\":\"shipped\",\"note\":\"n\",\"id\":\"alt\"}",
+        "{\"id\":\"edit\",\"order_id\":\"cart_a\",\"requested\":\"shipped\",\"note\":null}",
+        "{\"id\":\"edit\",\"order_id\":\"cart_a\",\"requested\":\"shipped\",\"note\":1}",
+        "[]", "\"edit\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"note\":\"n\",\"requested\":\"shipped\",\"order_id\":\"cart_a\",\"id\":\"edit\"}"))
+        .is_some()
+}

@@ -1,0 +1,260 @@
+namespace admin.paymentadmin
+
+priv const SESSION_PREFIX: str = admin.paykeys.SESSION_PREFIX
+
+priv const CAPTURE_PREFIX: str = admin.paykeys.CAPTURE_PREFIX
+
+pub const WINDOW: u64 = 100
+
+priv const ATTRIBUTION_LIMIT: u64 = 64
+
+// The capture author is a name the caller hands over, and the column only
+// accepts the identifier alphabet, so a wider or stranger value is refused
+// rather than aborting the capture with a constraint violation.
+priv fn attributable(by: str) -> bool {
+    if by.is_empty() { return true }
+    if by.len() > ATTRIBUTION_LIMIT { return false }
+    for at in 0..by.len() {
+        let b = by.byte(at)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        if !letter && !digit && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = page(tenant) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, SESSION_PREFIX) { fail .Missing }
+    let statement = detail(tenant, id) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn page(tenant: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('payment_sessions',
+                COALESCE(json_agg(r ORDER BY r.created_at DESC, r.id DESC), '[]'::json))
+            """),
+            clauses:[
+                .From("""
+                    (SELECT s.id, s.collection_id, s.provider, s.status, s.created_at,
+                          p.version, p.currency, p.amount,
+                          CASE WHEN k.amount >= p.amount THEN k.created_at END AS captured_at,
+                          CASE WHEN k.id IS NULL THEN NULL
+                               ELSE json_build_object('id', k.id, 'amount', k.amount,
+                                   'currency', k.currency, 'created_at', k.created_at,
+                                   'created_by', k.created_by) END AS capture,
+                          CASE WHEN k.id IS NULL THEN '[]'::json ELSE json_build_array(
+                               json_build_object('id', k.id, 'amount', k.amount,
+                                   'currency', k.currency, 'created_at', k.created_at,
+                                   'created_by', k.created_by)) END AS captures,
+                          COALESCE((SELECT json_agg(json_build_object('id', r.id, 'amount', r.amount,
+                                  'currency', r.currency, 'reason', r.reason, 'note', r.reason,
+                                  'created_at', r.created_at) ORDER BY r.created_at, r.id)
+                              FROM market.refunds r
+                              WHERE r.tenant = s.tenant AND r.session_id = s.id),
+                              '[]'::json) AS refunds
+                    FROM market.payment_sessions s
+                    JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+                    LEFT JOIN market.payment_captures k ON k.tenant = s.tenant AND k.session_id = s.id
+                    WHERE s.tenant = $1
+                    ORDER BY s.created_at DESC, s.id DESC LIMIT $2) r
+                """)
+            ]
+        }
+    }, [pg.Param.text("${WINDOW}")])
+}
+
+priv fn detail(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let collected = critical.tenant_join("s","p",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("s.collection_id"))) ?? return .None
+    let charged = critical.tenant_join("s","k",bf_select.equal(bf_select.column<str>("k.session_id"),
+        bf_select.column<str>("s.id"))) ?? return .None
+    let shown = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('payment_session', json_build_object(
+                'id', s.id, 'collection_id', s.collection_id, 'provider', s.provider,
+                'status', s.status, 'created_at', s.created_at,
+                'version', p.version, 'currency', p.currency, 'currency_code', p.currency,
+                'amount', p.amount,
+                'captured_at', CASE WHEN k.amount >= p.amount THEN k.created_at END,
+                'capture', CASE WHEN k.id IS NULL THEN NULL ELSE json_build_object(
+                    'id', k.id, 'amount', k.amount, 'currency', k.currency,
+                    'created_at', k.created_at, 'created_by', k.created_by) END,
+                'captures', CASE WHEN k.id IS NULL THEN '[]'::json ELSE json_build_array(
+                    json_build_object('id', k.id, 'amount', k.amount, 'currency', k.currency,
+                    'created_at', k.created_at, 'created_by', k.created_by)) END,
+                'refunds', COALESCE((SELECT json_agg(json_build_object(
+                    'id', r.id, 'amount', r.amount, 'currency', r.currency,
+                    'reason', r.reason, 'note', r.reason, 'created_at', r.created_at)
+                    ORDER BY r.created_at, r.id) FROM market.refunds r
+                    WHERE r.tenant = s.tenant AND r.session_id = s.id), '[]'::json)))
+            """))))
+        .from_aliased("market.payment_sessions","s")
+        .join(.Inner,bf_select.Source.aliased("market.payment_collections","p"),.Some(collected))
+        .join(.Left,bf_select.Source.aliased("market.payment_captures","k"),.Some(charged))
+        .r#where(bf_select.compare(bf_select.column<str>("s.id"),.Eq,.Text(id.clone())))
+    critical.tenant_read(tenant,"s",move shown)
+}
+
+pub fn capture(mut db: pg.Conn, tenant: str, id: str, by: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, SESSION_PREFIX) { fail .Missing }
+    if !attributable(by) { fail .Invalid }
+    let collected = critical.tenant_join("s","p",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("s.collection_id"))) ?? fail admin.db.Error.Unavailable
+    let priced = critical.tenant_join("p","c",bf_select.equal(bf_select.column<str>("c.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let placed = critical.tenant_join("p","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                CASE WHEN (s.provider='pp_pending-auth_pending-auth' AND s.status <> 'authorized') OR (s.provider<>'pp_pending-auth_pending-auth' AND s.status NOT IN ('pending','authorized')) THEN 'settled'
+                WHEN EXISTS (SELECT 1 FROM market.net_captures k
+                             WHERE k.tenant = s.tenant AND k.session_id = s.id) THEN 'recorded'
+                WHEN NOT c.completed AND c.version <> p.version THEN 'moved'
+                WHEN o.id IS NOT NULL AND (o.status = 'cancelled' OR o.currency <> p.currency)
+                    THEN 'void'
+                WHEN EXISTS (SELECT 1 FROM market.net_captures k
+                             WHERE k.tenant = p.tenant AND k.collection_id = p.id) THEN 'attested'
+                WHEN p.amount > COALESCE(CASE WHEN o.id IS NULL THEN (c.quote->>'total')::bigint
+                                             ELSE (o.quote->>'total')::bigint END, -1)
+                    - COALESCE((SELECT sum(k.amount)
+                                FROM market.net_captures k
+                                JOIN market.payment_collections q
+                                    ON q.tenant = k.tenant AND q.id = k.collection_id
+                                WHERE q.tenant = p.tenant AND q.cart_id = p.cart_id
+                                    AND k.currency = p.currency), 0)
+                THEN 'over'
+                ELSE 'open' END
+            """))))
+        .from_aliased("market.current_sessions","s")
+        .join(.Inner,bf_select.Source.aliased("market.payment_collections","p"),.Some(collected))
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(priced))
+        .join(.Left,bf_select.Source.aliased("market.orders","o"),.Some(placed))
+        .r#where(bf_select.compare(bf_select.column<str>("s.id"),.Eq,.Text(id.clone())))
+    let probe = critical.tenant_read(tenant,"s",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdatePaymentCart)?
+    let state = admin.db.row(held)?
+    finish_capture(mut db, tenant, id, by, state)?
+}
+
+priv fn capture_plan(tenant: str, id: str, capture_id: str, by: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.payment_captures (tenant, id, session_id, collection_id, amount, currency, created_by)"),
+            clauses:[
+                .Source("s.tenant, $3, s.id, s.collection_id, p.amount, p.currency, NULLIF($4,'')"),
+                .From("""
+                    market.current_sessions s
+                    JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+                    JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id
+                    LEFT JOIN market.orders o ON o.tenant = p.tenant AND o.id = p.cart_id
+                """),
+                .Filter("""
+                    s.tenant = $1 AND s.id = $2
+                    AND (c.completed OR c.version = p.version)
+                    AND (o.id IS NULL OR (o.status <> 'cancelled' AND o.currency = p.currency))
+                    AND NOT EXISTS (SELECT 1 FROM market.net_captures k
+                                    WHERE k.tenant = p.tenant AND k.collection_id = p.id)
+                    AND p.amount <= COALESCE(CASE WHEN o.id IS NULL THEN (c.quote->>'total')::bigint
+                                                 ELSE (o.quote->>'total')::bigint END, -1)
+                              - COALESCE((SELECT sum(k.amount)
+                                          FROM market.net_captures k
+                                          JOIN market.payment_collections q
+                                              ON q.tenant = k.tenant AND q.id = k.collection_id
+                                          WHERE q.tenant = p.tenant AND q.cart_id = p.cart_id
+                                              AND k.currency = p.currency), 0)
+                """),
+                .Conflict("(tenant, session_id) DO NOTHING")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(capture_id), pg.Param.text(by)])
+}
+
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const CAPTURED: str = "paycap_0123456789abcdef0123456789abcdef"
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+
+test "an administered session is named by a session id and nothing else" {
+    assert critical.minted(SESSIONED, SESSION_PREFIX)
+    assert !critical.minted(COLLECTED, SESSION_PREFIX)
+    assert !critical.minted(CAPTURED, SESSION_PREFIX)
+    assert !critical.minted(CART, SESSION_PREFIX)
+    let long = "${SESSIONED}0"
+    let upper = "paysess_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paysess 0123456789abcdef0123456789abcdef"
+    let short = "paysess_0123456789abcdef0123456789abcde"
+    for bad in ["", "paysess_", SESSION_PREFIX, long, upper, spaced, short] {
+        assert !critical.minted(bad, SESSION_PREFIX)
+    }
+}
+
+test "a capture identifier is its own width and its own prefix" {
+    assert critical.minted(CAPTURED, CAPTURE_PREFIX)
+    assert !critical.minted(CAPTURED, SESSION_PREFIX)
+    assert !critical.minted(SESSIONED, CAPTURE_PREFIX)
+    assert CAPTURE_PREFIX != SESSION_PREFIX
+}
+
+test "a capture is attributed to a name the column can hold, or to nothing at all" {
+    assert attributable("")
+    assert attributable("usr_admin")
+    assert attributable("Admin-1")
+    assert attributable("a_9")
+    let full = std.text.repeat("u", ATTRIBUTION_LIMIT)
+    assert attributable(full)
+    let wide = std.text.repeat("u", ATTRIBUTION_LIMIT + 1)
+    for bad in [wide, "admin@example.test", "admin.user", "a b", "admin:", "~admin", "\nadmin",
+        "admin/token", "admin'"] {
+        assert !attributable(bad)
+    }
+    assert attributable("-x") && attributable("_x9")
+}
+
+test "the session detail lists the money that left it" {
+    let shown = detail("scope-value", SESSIONED).get()?
+    assert shown.params.len() == 2
+    for key in ["'id'", "'collection_id'", "'provider'", "'status'", "'version'", "'currency'",
+        "'currency_code'", "'amount'", "'captured_at'", "'capture'", "'captures'", "'refunds'",
+        "'created_by'", "'note'"] { assert shown.sql.contains(key) }
+    assert shown.sql.contains("market.refunds") && shown.sql.contains("r.session_id = s.id")
+    assert shown.sql.contains("k.amount >= p.amount")
+    for value in ["scope-value", SESSIONED] { assert !shown.sql.contains(value) }
+    for tenant in ["", " ", "  "] { assert detail(tenant, SESSIONED).is_none() }
+}
+
+test "the session page lists each session with its own captures and refunds" {
+    let listing = page("scope-value").get()?
+    assert listing.params.len() == 2
+    assert listing.sql.contains("'payment_sessions'")
+    for column in ["captured_at", "captures", "refunds"] { assert listing.sql.contains("AS $column") }
+    assert listing.sql.contains("LIMIT $2") && listing.sql.contains("s.tenant = $1")
+    for value in ["scope-value", SESSIONED] { assert !listing.sql.contains(value) }
+    assert page("").is_none()
+}
+
+test "the capture write binds attribution and rechecks the tenant and balance guards" {
+    let statement = capture_plan("scope-value", SESSIONED, CAPTURED, "usr_admin").get()?
+    assert statement.params.len() == 4
+    let sql = statement.sql
+    assert sql.contains("s.tenant = $1 AND s.id = $2")
+    assert sql.contains("s.tenant, $3, s.id, s.collection_id, p.amount, p.currency, NULLIF($4,'')")
+    assert sql.contains("c.completed OR c.version = p.version")
+    assert sql.contains("o.status <> 'cancelled' AND o.currency = p.currency")
+    assert sql.contains("k.tenant = p.tenant AND k.collection_id = p.id")
+    assert sql.contains("q.tenant = p.tenant AND q.cart_id = p.cart_id")
+    assert sql.contains("p.amount <= COALESCE(") && sql.contains("k.currency = p.currency")
+    assert sql.contains("ON CONFLICT (tenant, session_id) DO NOTHING")
+    for value in ["scope-value", SESSIONED, CAPTURED, "usr_admin"] { assert !sql.contains(value) }
+    assert capture_plan("", SESSIONED, CAPTURED, "usr_admin").is_none()
+}

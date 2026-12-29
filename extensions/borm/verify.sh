@@ -8,7 +8,7 @@ fi
 cd "$(dirname "$0")"
 base=$PWD
 if [ "$#" = 0 ] || [ "$1" = --borm ]; then
-    set -- hp/*.blood starter/*.in starter/projects/*.in ../critical/*.in ../critical/starter/*.in ../critical/starter/*/*.in \
+    set -- hp/*.blood starter/*.in starter/projects/*.in ../../examples/critical/*.in ../../examples/critical/enforcement.blood ../critical/service/*.in ../critical/service/*/*.in \
         ../critical/runtime/core.blood ../critical/runtime/key.blood ../critical/runtime/decision.blood
     if grep -nE '(^|[^"a-zA-Z_])(pg\.|sql\.(pg|tx|query|exec|Db\.)|sql")|name: "(pg|sql.pg)"' "$@"; then
         echo "use the Borm runtime for application persistence" >&2

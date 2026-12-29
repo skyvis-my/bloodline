@@ -1,0 +1,94 @@
+namespace bloodline
+
+priv const SO_ORDER: u32 = 70_001
+priv const SO_DRAFT: u32 = 90_002
+
+priv fn so_orders(req: http.Request, ctx: Public) -> Result<str, Fault> { .Ok("orders") }
+priv fn so_keyed(req: http.Request, ctx: Public) -> Result<str, Fault> { param(req, "key") }
+priv fn so_absent(req: http.Request, ctx: Public) -> Result<str, Fault> { .Err(.Missing) }
+priv fn so_marker(mut res: http.Response) { header(mut res, "X-Served", "backend") }
+
+priv fn so_signed(req: http.Request) -> Result<Public, Fault> {
+    permit(req.header("x-token") == .Some("keep"))
+}
+
+priv fn so_open(req: http.Request) -> Result<Public, Fault> { .Ok(Public {}) }
+
+priv fn so_scoped(req: http.Request, ctx: Public) -> Result<(), Fault> {
+    if req.header("x-scope") == .Some("read") { return .Ok(()) }
+    .Err(.Denied)
+}
+
+priv layer Sighted: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        let slot = req.route_id.to_u64()
+        let pattern = req.pattern.clone()
+        .Ok(http.Response.text(200, "$key $slot $pattern"))
+    }
+}
+
+test "a service operation id reaches the backend while the slot keeps dispatch" {
+    let g = public_group("steady", "")
+    g.service_route(.Get, "/plain/{key}", so_keyed)
+    g.service_operation(.Get, "/orders", SO_ORDER, so_orders)
+    g.service_operation(.Get, "/gone", SO_DRAFT, so_absent)
+    g.after(so_marker)
+    let ids = g.service_operations()
+    assert ids.len() == 2
+    assert ids[0] == SO_ORDER
+    assert ids[1] == SO_DRAFT
+    provide { Sighted, Serve(single(move g)) } {
+        let plain = http.call_req(http.TestReq.get("/plain/a"))
+        assert plain.status == 200
+        assert plain.body_text()? == "a 0 /plain/{key}"
+        let orders = http.call_req(http.TestReq.get("/orders"))
+        assert orders.status == 200
+        assert orders.body_text()? == "orders 70001 /orders"
+        assert orders.header("X-Served") == .Some("backend")
+        let gone = http.call_req(http.TestReq.get("/gone"))
+        assert gone.status == 404
+        assert gone.body_text()? == r#"{"error":"missing"}"#
+        assert http.call_req(http.TestReq.post("/orders")).status == 405
+        assert http.call_req(http.TestReq.get("/nowhere")).status == 404
+    }
+}
+
+test "a denied caller never reaches the service behind a stable id" {
+    let g = guard("/vault", so_signed)
+    g.before(so_scoped)
+    g.service_operation(.Get, "/orders", SO_ORDER, so_orders)
+    provide { Sighted, Serve(single(move g)) } {
+        let unsigned = http.call_req(http.TestReq.get("/vault/orders"))
+        assert unsigned.status == 403
+        assert unsigned.body_text()? == r#"{"error":"denied"}"#
+        let unscoped = http.call_req(http.TestReq.get("/vault/orders").header("x-token", "keep"))
+        assert unscoped.status == 403
+        assert unscoped.body_text()? == r#"{"error":"denied"}"#
+        let allowed = http.call_req(http.TestReq.get("/vault/orders")
+            .header("x-token", "keep").header("x-scope", "read"))
+        assert allowed.status == 200
+        assert allowed.body_text()? == "orders 70001 /vault/orders"
+        assert allowed.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+priv fn so_drafts(g: Feature<Public>) -> Feature<Public> {
+    let set = g.clone()
+    set.service_operation(.Post, "/draft", SO_DRAFT, so_orders)
+    move set
+}
+
+test "a nested group keeps the stable id and its registered slot" {
+    let api = public_group("api", "/api").group("/v1", so_open, so_drafts)
+    let ids = api.service_operations()
+    assert ids.len() == 1
+    assert ids[0] == SO_DRAFT
+    let site = single(move api)
+    assert site.app.inventory().contains("POST /api/v1/draft api guarded")
+    provide { Sighted, Serve(move site) } {
+        let draft = http.call_req(http.TestReq.post("/api/v1/draft"))
+        assert draft.status == 200
+        assert draft.body_text()? == "orders 90002 /api/v1/draft"
+        assert http.call_req(http.TestReq.get("/api/v1/draft")).status == 405
+    }
+}

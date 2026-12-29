@@ -1,0 +1,1144 @@
+namespace admin.fulfillmentcfg
+
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 512
+priv const SIDE_LIMIT: u64 = 64
+priv const CARRIED_LIMIT: u64 = 64
+priv const SETS_LIMIT: u64 = 32
+priv const PAGE_DEFAULT: u64 = 50
+priv const PAGE_MAX: u64 = 100
+priv const OFFSET_MAX: u64 = 1_000
+priv const FILTER_LIMIT: u64 = 16
+priv const TERM_LIMIT: u64 = 64
+priv const QUERY_LIMIT: u64 = 512
+priv const FIELD_LIMIT: u64 = 36
+priv const OPTION_LIMIT: u64 = 64
+
+priv const ZONE_PREFIX: str = "fzone_"
+priv const GEO_PREFIX: str = "geo_"
+priv const ZONE_LIMIT: u64 = 32
+priv const GEO_LIMIT: u64 = 64
+priv const CODE_LIMIT: u64 = 64
+priv const PROVINCE_LIMIT: u64 = 64
+priv const CITY_LIMIT: u64 = 256
+priv const POSTAL_LIMIT: u64 = 2_048
+priv const META_LIMIT: u64 = 4_096
+
+priv const ZONE_KEYS: [str; 2] = ["name", "geo_zones"]
+priv const KINDS: [str; 4] = ["country", "province", "city", "zip"]
+
+
+priv fn typed(kind: str) -> bool { kind == "shipping" || kind == "return" }
+
+priv fn lettered(code: str) -> bool {
+    if code.len() != 2 { return false }
+    code.byte(0) >= 'a' && code.byte(0) <= 'z' && code.byte(1) >= 'a' && code.byte(1) <= 'z'
+}
+
+priv fn kinded(kind: str) -> bool {
+    for want in KINDS { if kind == want { return true } }
+    false
+}
+
+priv fn handle(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+priv fn segment(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+priv fn term(value: str) -> bool {
+    if value.is_empty() || value.len() > TERM_LIMIT || value.trim() != value { return false }
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if b < ' ' || b == 127 { return false }
+    }
+    true
+}
+
+
+priv struct Page {
+    ids: str,
+    places: str,
+    state: str,
+    pattern: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn filter(raw: str) -> Option<Page> {
+    let schema = bloodline.QuerySchema {
+        allowed: ["id", "stock_location_id", "is_enabled", "q", "limit", "offset"],
+        repeated: ["id", "stock_location_id"],
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    let paging = bloodline.PageRules {
+        default_limit: PAGE_DEFAULT,
+        min_limit: 0,
+        max_limit: PAGE_MAX,
+        max_offset: OFFSET_MAX,
+        max_digits: 7,
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }.window(pairs) ?? return .None
+    let ids: Vec<str> = []
+    let places: Vec<str> = []
+    let state: str = ""
+    let search: str = ""
+    for pair in pairs {
+        let key = pair.0
+        let value = pair.1
+        if value.is_empty() { return .None }
+        // The page rules above own limit and offset.
+        if key == "limit" || key == "offset" { continue }
+        if key == "id" {
+            if !handle(value) || ids.len() >= FILTER_LIMIT || ids.contains(value) { return .None }
+            ids.push(value.clone())
+        } else if key == "stock_location_id" {
+            if !segment(value) || places.len() >= FILTER_LIMIT || places.contains(value) { return .None }
+            places.push(value.clone())
+        } else if key == "is_enabled" {
+            if value != "true" && value != "false" { return .None }
+            state = value.clone()
+        } else if key == "q" {
+            if !term(value) { return .None }
+            search = value.clone()
+        } else { return .None }
+    }
+    let pattern = if search.is_empty() { "" } else { critical.literal_pattern(search) ?? return .None }
+    .Some(Page { ids: std.json.encode(ids), places: std.json.encode(places), state, pattern,
+        limit: paging.limit, offset: paging.offset })
+}
+
+priv struct Change {
+    adding: Vec<str>,
+    gone: Vec<str>,
+}
+
+priv fn parse(body: [u8]) -> Option<Change> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let single = doc.len()==1 && (doc.get_view("add").is_some() || doc.get_view("remove").is_some())
+    if !single && doc.len()!=2 { return .None }
+    let empty = std.json.Value.parse("[]") ?? return .None
+    let adding = doc.get("add") ?? if single { empty.clone() } else { return .None }
+    let taking = doc.get("remove") ?? if single { empty.clone() } else { return .None }
+    if !adding.is_array() || !taking.is_array() { return .None }
+    if adding.len() > SIDE_LIMIT || taking.len() > SIDE_LIMIT { return .None }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    for at in 0..adding.len() {
+        let id = (adding.at(at) ?? return .None).as_str() ?? return .None
+        if !handle(id) || add.contains(id) { return .None }
+        add.push(move id)
+    }
+    for at in 0..taking.len() {
+        let id = (taking.at(at) ?? return .None).as_str() ?? return .None
+        if !handle(id) || remove.contains(id) || add.contains(id) { return .None }
+        remove.push(move id)
+    }
+    if add.is_empty() && remove.is_empty() { return .None }
+    .Some(Change { adding: add, gone: remove })
+}
+
+priv fn union(change: Change) -> Vec<str> {
+    let named: Vec<str> = []
+    for at in 0..change.adding.len() { named.push(change.adding[at].clone()) }
+    for at in 0..change.gone.len() { named.push(change.gone[at].clone()) }
+    named.sort()
+    named
+}
+
+priv struct Setting {
+    name: str,
+    kind: str,
+}
+
+priv fn stated(body: [u8]) -> Option<Setting> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let kind = bloodline.json_member_text(doc, "type") ?? return .None
+    if name.trim().is_empty() || name.len() > NAME_LIMIT || !typed(kind) { return .None }
+    .Some(Setting { name, kind })
+}
+
+
+priv struct Ground {
+    id: str,
+    kind: str,
+    country: str,
+    province: str,
+    city: str,
+    postal: str,
+    meta: str,
+}
+
+priv struct Filing {
+    label: str,
+    rename: bool,
+    listed: Vec<Ground>,
+}
+
+priv fn word(item: std.json.Value, key: str, cap: u64) -> Option<str> {
+    let value = match bloodline.json_member(item, key) {
+        .Absent | .Null => return .None,
+        .Value(member) => member,
+    }
+    let field = value.as_str() ?? return .None
+    if field.len() > cap { return .None }
+    .Some(field)
+}
+
+priv fn named(item: std.json.Value) -> Option<str> {
+    let value = match bloodline.json_member(item, "id") {
+        .Absent => return .Some(""),
+        .Null => return .None,
+        .Value(member) => member,
+    }
+    let given = value.as_str() ?? return .None
+    if !handle(given) { return .None }
+    .Some(given)
+}
+
+// The record a kind demands: left out, null or not an object are the same refusal.
+priv fn parcel(item: std.json.Value, key: str, cap: u64) -> Option<str> {
+    let value = match bloodline.json_member(item, key) {
+        .Absent | .Null => return .None,
+        .Value(member) => member,
+    }
+    if !value.is_object() { return .None }
+    let raw = value.encode()
+    if raw.len() > cap { return .None }
+    .Some(raw)
+}
+
+// The record a kind also takes as null or left out: either one stores no record at all.
+priv fn margin(item: std.json.Value, key: str, cap: u64) -> Option<str> {
+    let value = match bloodline.json_member(item, key) {
+        .Absent | .Null => return .Some(""),
+        .Value(member) => member,
+    }
+    if !value.is_object() { return .None }
+    let raw = value.encode()
+    if raw.len() > cap { return .None }
+    .Some(raw)
+}
+
+priv fn ground(item: std.json.Value, keyed: bool) -> Option<Ground> {
+    if !item.is_object() { return .None }
+    let kind = bloodline.json_choice(item, "type", KINDS) ?? return .None
+    let country = word(item, "country_code", CODE_LIMIT) ?? return .None
+    if !lettered(country) { return .None }
+    let id = if keyed { named(item) ?? return .None } else { "" }
+    let province = if kind == "country" { "" } else { word(item, "province_code", PROVINCE_LIMIT) ?? return .None }
+    let city = if kind == "country" || kind == "province" { "" } else { word(item, "city", CITY_LIMIT) ?? return .None }
+    let postal = if kind != "zip" { "" } else { parcel(item, "postal_expression", POSTAL_LIMIT) ?? return .None }
+    let meta = margin(item, "metadata", META_LIMIT) ?? return .None
+    .Some(Ground { id, kind, country, province, city, postal, meta })
+}
+
+priv fn filling(body: [u8], keyed: bool) -> Option<Filing> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, ZONE_KEYS) { return .None }
+    let rename = doc.get_view("name").is_some()
+    if !keyed && !rename { return .None }
+    let label: str = if rename {
+        let given = (doc.get("name") ?? return .None).as_str() ?? return .None
+        if given.trim().is_empty() || given.len() > NAME_LIMIT { return .None }
+        given
+    } else { "" }
+    let listed: Vec<Ground> = []
+    let marks: Vec<str> = []
+    if doc.get_view("geo_zones").is_some() {
+        let zones = doc.get("geo_zones") ?? return .None
+        if !zones.is_array() || zones.len() > GEO_LIMIT { return .None }
+        for at in 0..zones.len() {
+            let each = ground(zones.at(at) ?? return .None, keyed) ?? return .None
+            if !each.id.is_empty() {
+                if marks.contains(each.id) { return .None }
+                marks.push(each.id.clone())
+            }
+            listed.push(each)
+        }
+    }
+    .Some(Filing { label, rename, listed })
+}
+
+priv fn install(mut db: pg.Conn, tenant: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let counted = critical.call_result(mut db, tenant, "market", "fulfillment_providers_install",
+        [])? ?? fail admin.db.Error.Unavailable
+    let held = admin.db.number(counted)?
+    if held == 0 { fail admin.db.Error.Unavailable }
+    held
+}
+
+// The location document, as one typed read of `market.locations`: the columns the row owns, the three
+// graphs that hang off it, and the members a provider-only projection leaves out. The flag is a bind,
+// so the columns it drops never reach the statement as text.
+priv fn shown(tenant: str, id: str, providers_only: bool) -> Option<bf_pg_tx.Bound> {
+    let document = bf_select.Fragment.sql("""
+        json_build_object('stock_location', jsonb_build_object(
+        'id', site.id, 'name', site.name, 'country', site.country, 'created_at', site.created_at,
+        'fulfillment_providers', COALESCE((SELECT json_agg(json_build_object(
+                'id', p.id, 'name', p.name, 'is_enabled', p.is_enabled) ORDER BY p.id)
+            FROM market.location_fulfillment_providers run
+            JOIN market.fulfillment_providers p ON p.tenant = run.tenant AND p.id = run.provider_id
+            WHERE run.tenant = site.tenant AND run.location_id = site.id), '[]'::json),
+        'fulfillment_sets', COALESCE((SELECT json_agg(json_build_object(
+                'id', s.id, 'name', s.name, 'type', s.type, 'created_at', s.created_at) ORDER BY s.id)
+            FROM market.location_fulfillment_sets s
+            WHERE s.tenant = site.tenant AND s.location_id = site.id), '[]'::json),
+        'sales_channels', COALESCE((SELECT json_agg(json_build_object(
+                'id', c.id, 'name', c.name, 'kind', c.kind, 'currency', c.currency) ORDER BY c.id)
+            FROM market.location_sales_channels sell
+            JOIN market.channels c ON c.tenant = sell.tenant AND c.id = sell.channel_id
+            WHERE sell.tenant = site.tenant AND sell.location_id = site.id), '[]'::json)) - CASE WHEN (
+    """)
+        .append(bf_select.Fragment.param(.Bool(providers_only)))
+        .append(bf_select.Fragment.sql(")::boolean THEN ARRAY['name','country','created_at','fulfillment_sets','sales_channels'] ELSE ARRAY[]::text[] END)"))
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(document)))
+        .from_aliased("market.locations", "site")
+        .r#where(bf_select.compare(bf_select.column<str>("site.id"), .Eq, .Text(id.clone())))
+    critical.tenant_read(tenant, "site", move query)
+}
+
+priv fn show(mut db: pg.Conn, tenant: str, id: str, providers_only: bool = false) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, shown(tenant, id, providers_only) ?? fail admin.db.Error.Unavailable)?
+}
+
+// The provider rows a page counts and cuts: the handle, the label, the flag and the stamp the listing
+// answers with, beside the tenant and the order column the window needs. Every filter is a bind and the
+// location graph stays inside its own tenant correlation, so a listing cannot reach another store's links.
+priv const PROVIDER_PAGE: str = """
+    SELECT p.tenant, p.id, json_build_object('id', p.id, 'name', p.name,
+      'is_enabled', p.is_enabled, 'created_at', p.created_at) AS doc
+    FROM market.fulfillment_providers p
+    WHERE p.tenant = $1
+      AND ($2::jsonb = '[]'::jsonb OR p.id IN
+          (SELECT f.id FROM jsonb_array_elements_text($2::jsonb) AS f (id)))
+      AND ($3::jsonb = '[]'::jsonb OR EXISTS (SELECT 1
+          FROM market.location_fulfillment_providers run
+          WHERE run.tenant = p.tenant AND run.provider_id = p.id
+            AND run.location_id IN
+            (SELECT g.id FROM jsonb_array_elements_text($3::jsonb) AS g (id))))
+      AND ($4 = '' OR p.is_enabled = ($4 = 'true'))
+      AND ($5 = '' OR concat_ws(' ', p.id, p.name) ILIKE $5 ESCAPE '!')
+    """
+
+priv fn provider_page(tenant: str, asked: Page) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing {
+        tenant:tenant.clone(), key:"fulfillment_providers", order:"id",
+        limit:asked.limit, offset:asked.offset,
+        binds:[asked.ids.clone(), asked.places.clone(), asked.state.clone(), asked.pattern.clone()],
+        body:PROVIDER_PAGE
+    })
+}
+
+priv fn list(mut db: pg.Conn, tenant: str, page: Page) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, provider_page(tenant, page) ?? fail admin.db.Error.Unavailable)?
+}
+
+// The options a provider declared, read under the provider's own handle and cut at the width the
+// catalog carries, so the listing answers with the same window the providers do.
+priv const OPTION_PAGE: str = """
+    SELECT o.tenant, o.id, json_build_object('id', o.id, 'label', o.label,
+      'description', o.description, 'price_type', o.price_type) AS doc
+    FROM market.fulfillment_provider_options o WHERE o.tenant = $1 AND o.provider_id = $2
+    """
+
+priv fn option_page(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    critical.page(critical.Listing {
+        tenant:tenant.clone(), key:"fulfillment_options", order:"id",
+        limit:OPTION_LIMIT, offset:0, binds:[id.clone()],
+        body:OPTION_PAGE
+    })
+}
+
+priv fn options(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let runs = admin.db.lookup(mut db, "fulfillment_providers", "id", tenant, "id", id, .Read)?
+    if runs.rows.is_empty() { fail .Missing }
+    admin.db.query_row(mut db, option_page(tenant, id) ?? fail admin.db.Error.Unavailable)?
+}
+
+priv fn update_links(mut db: pg.Conn, tenant: str, location: str, change: Change,
+    references: str, table: str, member: str, projected: bool = false) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let named = union(change)
+    let site = admin.db.lookup(mut db, "locations", "id", tenant, "id", location, .Update)?
+    if site.rows.is_empty() { fail .Missing }
+    admin.db.lock_required_ids(mut db, references, tenant, named)?
+    let links = bf_pg_tx.Membership { schema:"market", table:table.clone(), owner:"location_id", member:member.clone() }
+    let delta = critical.MemberDelta { tenant:tenant.clone(), parent:location.clone(),
+        add:change.adding.clone(), remove:change.gone.clone(), cap:CARRIED_LIMIT }
+    match critical.membership_delta(mut db, links, delta)? {
+        .Applied => show(mut db, tenant, location, projected)?,
+        .Invalid | .Over => fail admin.db.Error.Invalid,
+        .Internal => fail admin.db.Error.Unavailable,
+    }
+}
+
+priv fn sets(mut db: pg.Conn, tenant: str, location: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let wanted = stated(body) ?? fail .Invalid
+    let site = admin.db.lookup(mut db,"locations","country",tenant,"id",location,.Update)?
+    if site.rows.is_empty() { fail .Missing }
+    let country = bf_pg_tx.cell(site,0,0) ?? fail .Invalid
+    let filed = counted(mut db, tenant, "location_fulfillment_sets", "location_id", location)?
+    if filed >= SETS_LIMIT { fail .Invalid }
+    let named_selection = admin.db.project("location_fulfillment_sets",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*)::text")), [
+            bf_select.compare(bf_select.column<str>("location_id"),.Eq,.Text(location.clone())),
+            bf_select.compare(bf_select.column<str>("name"),.Eq,.Text(wanted.name.clone()))])?
+    let taken = admin.db.query(mut db, named_selection)?
+    if admin.db.number(taken)? != 0 { fail .Conflict }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"filed",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.warehouse (tenant, id, name, country)"),
+                    clauses:[
+                        .Values("($1::text, 'fset_' || replace(gen_random_uuid()::text, '-', ''), $2::text, $3::text)"),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.location_fulfillment_sets (tenant, id, location_id, name, type)"),
+            clauses:[
+                .Source("$1::text, id, $4::text, $2::text, $5::text"),
+                .From("filed")
+            ]
+        }
+    }, [pg.Param.text(wanted.name), pg.Param.text(country),
+                  pg.Param.text(location), pg.Param.text(wanted.kind)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    show(mut db, tenant, location)?
+}
+
+
+// A geo zone is read back through the columns its kind owns; the ones it does not are stored empty
+// and leave the document as null rather than as an empty label a reader would have to re-test.
+priv fn geo_documents() -> str {
+    """
+        COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'id', g.id, 'service_zone_id', g.zone_id, 'fulfillment_set_id', z.set_id,
+            'type', g.type, 'country_code', g.country_code,
+            'province_code', NULLIF(g.province_code, ''),
+            'city', NULLIF(g.city, ''),
+            'postal_expression', NULLIF(g.postal_expression, '')::jsonb,
+            'metadata', NULLIF(g.metadata, '')::jsonb) ORDER BY g.created_at, g.id)
+        FROM market.fulfillment_geo_zones g
+        WHERE g.tenant = z.tenant AND g.zone_id = z.id), '[]'::jsonb)
+        """
+}
+
+priv fn set_document(tenant: str, set: str) -> Option<bf_pg_tx.Bound> {
+    let zones = geo_documents()
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("""
+        jsonb_build_object('id', s.id, 'name', s.name, 'type', s.type,
+        'created_at', s.created_at, 'updated_at', s.created_at, 'metadata', NULL,
+        'service_zones', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id', z.id, 'name', z.name, 'fulfillment_set_id', z.set_id,
+                'created_at', z.created_at, 'updated_at', z.updated_at, 'metadata', NULL,
+                'geo_zones', ${zones}) ORDER BY z.created_at, z.id)
+            FROM market.fulfillment_service_zones z
+            WHERE z.tenant = s.tenant AND z.set_id = s.id), '[]'::jsonb))
+        """))))
+        .from_aliased("market.location_fulfillment_sets", "s")
+        .r#where(bf_select.compare(bf_select.column<str>("s.id"), .Eq, .Text(set.clone())))
+    critical.tenant_read(tenant, "s", move query)
+}
+
+priv fn filed(mut db: pg.Conn, tenant: str, set: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, set_document(tenant, set) ?? fail admin.db.Error.Unavailable)?
+}
+
+priv fn zone_document(tenant: str, zone: str) -> Option<bf_pg_tx.Bound> {
+    let zones = geo_documents()
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("""
+        jsonb_build_object('id', z.id, 'name', z.name, 'fulfillment_set_id', z.set_id,
+        'created_at', z.created_at, 'updated_at', z.updated_at, 'metadata', NULL,
+        'geo_zones', ${zones})
+        """))))
+        .from_aliased("market.fulfillment_service_zones", "z")
+        .r#where(bf_select.compare(bf_select.column<str>("z.id"), .Eq, .Text(zone.clone())))
+    critical.tenant_read(tenant, "z", move query)
+}
+
+priv fn zoning(mut db: pg.Conn, tenant: str, zone: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, zone_document(tenant, zone) ?? fail admin.db.Error.Unavailable)?
+}
+
+priv fn holder(mut db: pg.Conn, tenant: str, set: str) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "location_fulfillment_sets", "id", tenant, "id", set, .Update)?
+    if held.rows.is_empty() { fail admin.db.Error.Missing }
+}
+
+priv fn carries(mut db: pg.Conn, tenant: str, set: str, zone: str) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "fulfillment_service_zones", "set_id", tenant, "id", zone, .Update)?
+    if held.rows.is_empty() { fail admin.db.Error.Missing }
+    if (bf_pg_tx.cell(held, 0, 0) ?? fail admin.db.Error.Unavailable) != set { fail admin.db.Error.Missing }
+}
+
+priv fn counted(mut db: pg.Conn, tenant: str, table: str, column: str, value: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project(table, tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*)::text")), [
+            bf_select.compare(bf_select.column<str>(column), .Eq, .Text(value.clone()))])?
+    admin.db.number(admin.db.query(mut db, selection)?)?
+}
+
+// The two zone tables as the writes see them, declared from 99_wave60_43.sql so a name, a kind or a
+// missing NOT NULL is refused before a driver is reached. Every column the handlers send is text and
+// every one they leave out carries a default.
+priv fn geo_zones() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"fulfillment_geo_zones", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"zone_id", kind:.Text },
+        bf_mutations.Column { name:"type", kind:.Text },
+        bf_mutations.Column { name:"country_code", kind:.Text },
+        bf_mutations.Column { name:"province_code", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"city", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"postal_expression", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"metadata", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true }
+    ] }
+}
+
+priv fn service_zones() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"fulfillment_service_zones", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"set_id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true }
+    ] }
+}
+
+// The ids already filed under a zone, as one typed read. The tenant is a bind on the same alias the
+// coverage filter uses, so a zone name from another tenant answers with nothing to keep.
+priv fn gleaned(tenant: str, zone: str) -> Option<bf_pg_tx.Bound> {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("g.id")))
+        .from_aliased("market.fulfillment_geo_zones", "g")
+        .r#where(bf_select.compare(bf_select.column<str>("g.zone_id"), .Eq, .Text(zone.clone())))
+    critical.tenant_read(tenant, "g", move query)
+}
+
+priv fn harvest(mut db: pg.Conn, tenant: str, zone: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = gleaned(tenant, zone) ?? fail admin.db.Error.Unavailable
+    let found = admin.db.query(mut db, statement)?
+    let known: Vec<str> = []
+    for at in 0..found.rows.len() {
+        known.push(bf_pg_tx.cell(found, at, 0) ?? fail admin.db.Error.Unavailable)
+    }
+    known
+}
+
+// A row the filing names by id is rewritten where it stands, so only the unnamed rows are new and
+// only those need a minted handle.
+priv fn plant(mut db: pg.Conn, tenant: str, zone: str, listed: Vec<Ground>) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let rows: Vec<Vec<bf_mutations.Value>> = []
+    for at in 0..listed.len() {
+        if !listed[at].id.is_empty() { continue }
+        let id = critical.prefixed_id(GEO_PREFIX) ?? fail admin.db.Error.Unavailable
+        rows.push([.Text(tenant.clone()), .Text(id), .Text(zone.clone()), .Text(listed[at].kind.clone()),
+                   .Text(listed[at].country.clone()), .Text(listed[at].province.clone()),
+                   .Text(listed[at].city.clone()), .Text(listed[at].postal.clone()),
+                   .Text(listed[at].meta.clone())])
+    }
+    if rows.is_empty() { return }
+    let counted_rows = rows.len().to_i64()
+    let placed = bf_pg_tx.insert(bf_mutations.Insert {
+        table:geo_zones(),
+        cols:["tenant","id","zone_id","type","country_code","province_code","city",
+              "postal_expression","metadata"],
+        rows:rows
+    }) ?? fail admin.db.Error.Invalid
+    if admin.db.exec(mut db, placed)? != counted_rows { fail admin.db.Error.Conflict }
+}
+
+priv fn regrow(mut db: pg.Conn, tenant: str, listed: Vec<Ground>, at: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let change = critical.tenant_update(tenant, bf_mutations.Update {
+        table:geo_zones(),
+        sets:[
+            bf_mutations.Assignment.set("type", .Text(listed[at].kind.clone())),
+            bf_mutations.Assignment.set("country_code", .Text(listed[at].country.clone())),
+            bf_mutations.Assignment.set("province_code", .Text(listed[at].province.clone())),
+            bf_mutations.Assignment.set("city", .Text(listed[at].city.clone())),
+            bf_mutations.Assignment.set("postal_expression", .Text(listed[at].postal.clone())),
+            bf_mutations.Assignment.set("metadata", .Text(listed[at].meta.clone())),
+            bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP")
+        ],
+        filters:[bf_mutations.Predicate.cmp(.Eq, "id", .Text(listed[at].id.clone()))]
+    }, 1) ?? fail admin.db.Error.Invalid
+    if admin.db.exec(mut db, change.stmt)? != change.expect.to_i64() {
+        fail admin.db.Error.Missing
+    }
+}
+
+// The rows a filing drops, as one typed delete. An empty kept list withdraws the whole coverage, and
+// that is what a `NOT IN` over no names means, so the exclusion is only built when there is something
+// to keep; the count stays unchecked, as it was, because a filing may replace nothing.
+priv fn withdrawn(tenant: str, zone: str, kept: Vec<str>) -> Option<bf_pg_tx.Bound> {
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq, "tenant", .Text(tenant.clone())),
+        bf_mutations.Predicate.cmp(.Eq, "zone_id", .Text(zone.clone()))
+    ]
+    if !kept.is_empty() {
+        let members: Vec<bf_mutations.Value> = []
+        for at in 0..kept.len() { members.push(bf_mutations.Value.Text(kept[at].clone())) }
+        filters.push(bf_mutations.Predicate.list(.NotIn, "id", move members))
+    }
+    bf_pg_tx.delete(bf_mutations.Delete { table:geo_zones(), filters:filters })
+}
+
+// The list a filing carries is the whole coverage: a stored row it does not name is withdrawn and
+// one it names by id is rewritten in place, so a replayed filing lands the same way once.
+priv fn prune(mut db: pg.Conn, tenant: str, zone: str, listed: Vec<Ground>) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let kept: Vec<str> = []
+    for at in 0..listed.len() {
+        let given = listed[at].id.clone()
+        if !given.is_empty() && !kept.contains(given) { kept.push(given.clone()) }
+    }
+    let statement = withdrawn(tenant, zone, kept) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+}
+
+priv fn rename(mut db: pg.Conn, tenant: str, zone: str, filing: Filing) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let sets: Vec<bf_mutations.Assignment> = []
+    if filing.rename { sets.push(bf_mutations.Assignment.set("name", .Text(filing.label.clone()))) }
+    sets.push(bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP"))
+    let change = critical.tenant_update(tenant, bf_mutations.Update {
+        table:service_zones(),
+        sets:sets,
+        filters:[bf_mutations.Predicate.cmp(.Eq, "id", .Text(zone.clone()))]
+    }, 1) ?? fail admin.db.Error.Invalid
+    if admin.db.exec(mut db, change.stmt)? != change.expect.to_i64() {
+        fail admin.db.Error.Missing
+    }
+}
+
+priv fn create(mut db: pg.Conn, tenant: str, set: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let filing = filling(body, false) ?? fail admin.db.Error.Invalid
+    holder(mut db, tenant, set)?
+    if counted(mut db, tenant, "fulfillment_service_zones", "set_id", set)? >= ZONE_LIMIT {
+        fail admin.db.Error.Invalid
+    }
+    let zone = critical.prefixed_id(ZONE_PREFIX) ?? fail admin.db.Error.Unavailable
+    let placed = bf_pg_tx.insert(bf_mutations.Insert {
+        table:service_zones(),
+        cols:["tenant","id","set_id","name"],
+        rows:[[.Text(tenant.clone()), .Text(zone.clone()), .Text(set.clone()), .Text(filing.label.clone())]]
+    }) ?? fail admin.db.Error.Invalid
+    if admin.db.exec(mut db, placed)? != 1 { fail admin.db.Error.Conflict }
+    plant(mut db, tenant, zone, filing.listed)?
+    let parent = filed(mut db, tenant, set)?
+    "{\"fulfillment_set\":$parent}"
+}
+
+priv fn amend(mut db: pg.Conn, tenant: str, set: str, zone: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let filing = filling(body, true) ?? fail admin.db.Error.Invalid
+    holder(mut db, tenant, set)?
+    carries(mut db, tenant, set, zone)?
+    let known = harvest(mut db, tenant, zone)?
+    for at in 0..filing.listed.len() {
+        let given = filing.listed[at].id.clone()
+        if !given.is_empty() && !known.contains(given) { fail admin.db.Error.Missing }
+    }
+    prune(mut db, tenant, zone, filing.listed)?
+    for at in 0..filing.listed.len() {
+        if !filing.listed[at].id.is_empty() { regrow(mut db, tenant, filing.listed, at)? }
+    }
+    plant(mut db, tenant, zone, filing.listed)?
+    rename(mut db, tenant, zone, filing)?
+    let parent = filed(mut db, tenant, set)?
+    "{\"fulfillment_set\":$parent}"
+}
+
+priv fn forget(mut db: pg.Conn, tenant: str, set: str, zone: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    holder(mut db, tenant, set)?
+    carries(mut db, tenant, set, zone)?
+    let parent = filed(mut db, tenant, set)?
+    let removal = admin.db.delete_id("fulfillment_service_zones", tenant, zone)?
+    if admin.db.exec(mut db, removal)? != 1 { fail admin.db.Error.Missing }
+    ("{\"id\":${std.json.encode(zone)},\"object\":\"service_zone\",\"deleted\":true,\"parent\":$parent}")
+}
+
+priv fn erase(mut db: pg.Conn, tenant: str, set: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("location_fulfillment_sets", tenant, set)?
+    if admin.db.exec(mut db, removal)? != 1 { fail admin.db.Error.Missing }
+    let shelf = admin.db.delete_id("warehouse", tenant, set)?
+    let _ = admin.db.exec(mut db, shelf)?
+    ("{\"id\":${std.json.encode(set)},\"object\":\"fulfillment_set\",\"deleted\":true}")
+}
+
+// A union arm reports a label outside its own set as missing rather than wrong, which is what the
+// field a caller has to fix is named by, and the index is the position in the list it sent.
+pub fn geo_fault(body: [u8]) -> str {
+    let extras = critical.unexpected_fields(body, ["name", "geo_zones"])
+    if !extras.is_empty() {
+        return ("Invalid request: Unrecognized fields: '${std.text.join(extras, "', '")}'")
+    }
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    if !doc.is_object() { return "" }
+    if doc.get_view("name").is_none() { return "Invalid request: Field 'name' is required" }
+    if doc.get_view("geo_zones").is_none() { return "" }
+    let zones = doc.get("geo_zones") ?? return ""
+    if !zones.is_array() { return "" }
+    for at in 0..zones.len() {
+        let item = zones.at(at) ?? return ""
+        if !item.is_object() { return "" }
+        let kind = match bloodline.json_member(item, "type") {
+            .Absent | .Null => return ("Invalid request: Field 'geo_zones, $at, type' is required"),
+            .Value(member) => member.as_str() ?? return "",
+        }
+        if !kinded(kind) {
+            return ("Invalid request: Field 'geo_zones, $at, type' is required")
+        }
+        if word(item, "country_code", CODE_LIMIT).is_none() {
+            return ("Invalid request: Field 'geo_zones, $at, country_code' is required")
+        }
+        if kind == "country" { continue }
+        if word(item, "province_code", PROVINCE_LIMIT).is_none() {
+            return ("Invalid request: Field 'geo_zones, $at, province_code' is required")
+        }
+        if kind == "province" { continue }
+        if word(item, "city", CITY_LIMIT).is_none() {
+            return ("Invalid request: Field 'geo_zones, $at, city' is required")
+        }
+        if kind == "city" { continue }
+        if parcel(item, "postal_expression", POSTAL_LIMIT).is_none() {
+            return ("Invalid request: Field 'geo_zones, $at, postal_expression' is required")
+        }
+    }
+    ""
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let _ = install(mut db,actor.tenant)?
+    let id = req.param(0) ?? ""
+    match req.route_id {
+        admin.routes.FULFILLMENTCFG_PROVIDERS => {
+            let raw = bloodline.query_text(req) ?? fail admin.db.Error.Invalid
+            let page = filter(raw) ?? fail admin.db.Error.Invalid
+            list(mut db, actor.tenant, page)?
+        },
+        admin.routes.FULFILLMENTCFG_PROVIDER_OPTIONS => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            if !req.query().is_empty() { fail admin.db.Error.Invalid }
+            options(mut db, actor.tenant, id)?
+        },
+        admin.routes.FULFILLMENTCFG_LOCATION_PROVIDERS => {
+            if !segment(id) { fail admin.db.Error.Invalid }
+            if req.query().len>0 && (bloodline.query_text(req) ?? fail admin.db.Error.Invalid) != "fields=id,*fulfillment_providers" { fail .Missing }
+            let change = parse(req.body_bytes()) ?? fail admin.db.Error.Invalid
+            update_links(mut db, actor.tenant, id, change, "fulfillment_providers",
+                "location_fulfillment_providers", "provider_id", !req.query().is_empty())?
+        },
+        admin.routes.FULFILLMENTCFG_LOCATION_SETS => {
+            if !segment(id) { fail admin.db.Error.Invalid }
+            if req.query().len>0 && (bloodline.query_text(req) ?? fail admin.db.Error.Invalid) != "fields=id,*fulfillment_sets" { fail .Invalid }
+            sets(mut db, actor.tenant, id, req.body_bytes())?
+        },
+        admin.routes.FULFILLMENTCFG_LOCATION_CHANNELS => {
+            if !segment(id) { fail admin.db.Error.Invalid }
+            if req.query().len>0 && (bloodline.query_text(req) ?? fail admin.db.Error.Invalid) != "fields=*sales_channels" { fail .Invalid }
+            let change = parse(req.body_bytes()) ?? fail admin.db.Error.Invalid
+            update_links(mut db, actor.tenant, id, change, "channels", "location_sales_channels", "channel_id")?
+        },
+        admin.routes.ZONE_ADD => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            create(mut db, actor.tenant, id, req.body_bytes())?
+        },
+        admin.routes.ZONE_EDIT => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            let zone = req.param(1) ?? ""
+            if !handle(zone) { fail admin.db.Error.Invalid }
+            amend(mut db, actor.tenant, id, zone, req.body_bytes())?
+        },
+        admin.routes.ZONE_DROP => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            let zone = req.param(1) ?? ""
+            if !handle(zone) { fail admin.db.Error.Invalid }
+            forget(mut db, actor.tenant, id, zone)?
+        },
+        admin.routes.GET_FULFILLMENT_SETS_ID_SERVICE_ZONES_ZONE => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            let zone = req.param(1) ?? ""
+            if !handle(zone) { fail admin.db.Error.Invalid }
+            let doc = zoning(mut db, actor.tenant, zone)?
+            ("{\"service_zone\":$doc}")
+        },
+        admin.routes.DELETE_FULFILLMENT_SETS_ONE => {
+            if !handle(id) { fail admin.db.Error.Invalid }
+            erase(mut db, actor.tenant, id)?
+        },
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn request(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn listing(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"$prefix$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+priv fn fields(count: u64) -> Vec<str> {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("id=h$at") }
+    items
+}
+
+test "the catalog this module files is addressed by handles it accepts" {
+    assert handle("manual_manual")
+    assert handle("standard_manual_fulfillment")
+    assert typed("shipping") && typed("return")
+    for kind in ["", "shipping ", "Shipping", "returns", "pickup", "0"] { assert !typed(kind) }
+}
+
+test "a handle is one path segment and opens on a letter or a digit" {
+    assert handle("manual_manual")
+    assert handle("fset-1")
+    assert handle("0")
+    assert handle(std.text.repeat("a", ID_LIMIT))
+    for bad in ["", "-", "_", "-hub", "_hub", "Hub", "hub ", "hub.h", "hub/h", "hub,c", "hub%", "húb",
+        std.text.repeat("a", ID_LIMIT + 1)] {
+        assert !handle(bad)
+    }
+    assert segment("-hub") && segment("_hub")
+    assert !segment("hub hub") && !segment("") && !segment(std.text.repeat("a", ID_LIMIT + 1))
+}
+
+test "a batch names both sides and settles one delta" {
+    let .Some(change) = parse(request(r#"["manual_manual","ship_a"]"#, r#"["old_b"]"#)) else {
+        assert false
+        return
+    }
+    assert change.adding.len() == 2 && change.adding[0] == "manual_manual"
+    assert change.gone.len() == 1
+    let settled = union(change)
+    assert settled.len() == 3
+    assert settled[0] == "manual_manual" && settled[1] == "old_b"
+    assert parse(request("[]", r#"["manual_manual"]"#)).get()?.gone.len() == 1
+}
+
+test "a batch that names nothing, or names twice, is refused" {
+    assert parse(request("[]", "[]")).is_none()
+    assert parse(request(r#"["a","a"]"#, "[]")).is_none()
+    assert parse(request("[]", r#"["b","b"]"#)).is_none()
+    assert parse(request(r#"["manual_manual"]"#, r#"["manual_manual"]"#)).is_none()
+}
+
+test "a batch accepts either side and rejects unknown or malformed members" {
+    for body in ["{}", "[]", "null", "\"add\"", "", r#"{"add":[]}"#, r#"{"remove":[]}"#, r#"{"add":["a"],"extra":[]}"#,
+        r#"{"add":[],"remove":[]}"#, r#"{"add":["a"],"remove":[],"id":"loc"}"#,
+        r#"{"add":["a"],"add":["b"]}"#, r#"{"add":null,"remove":[]}"#, r#"{"add":"a","remove":[]}"#,
+        r#"{"add":{},"remove":[]}"#, r#"{"add":[1],"remove":[]}"#, r#"{"add":[null],"remove":[]}"#,
+        r#"{"add":[["a"]],"remove":[]}"#, r#"{"add":[{"id":"a"}],"remove":[]}"#, r#"{"add":["a",1],"remove":[]}"#,
+        r#"{"add":["A"],"remove":[]}"#, r#"{"add":["a b"],"remove":[]}"#] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"add":["manual_test-provider"]}"#).get()?.gone.is_empty()
+    assert parse(r#"{"remove":["manual_test-provider"]}"#).get()?.adding.is_empty()
+    assert parse(r#"{"remove":["b"],"add":["a"]}"#).is_some()
+}
+
+test "each side of a batch takes the ceiling and no further" {
+    assert parse(request(listing("l", SIDE_LIMIT), "[]")).is_some()
+    assert parse(request("[]", listing("r", SIDE_LIMIT))).is_some()
+    assert parse(request(listing("l", SIDE_LIMIT + 1), "[]")).is_none()
+    assert parse(request("[]", listing("r", SIDE_LIMIT + 1))).is_none()
+    assert parse(request(listing("l", SIDE_LIMIT), listing("r", SIDE_LIMIT))).is_some()
+}
+
+test "a set create states a label and one purpose" {
+    let .Some(setting) = stated(r#"{"name":"Standard","type":"shipping"}"#) else {
+        assert false
+        return
+    }
+    assert setting.name == "Standard" && setting.kind == "shipping"
+    assert stated(r#"{"type":"return","name":"Returns Room"}"#).is_some()
+    for body in ["{}", "[]", "null", "", r#"{"name":"Standard"}"#, r#"{"type":"shipping"}"#,
+        r#"{"name":"Standard","type":"shipping","id":"fset_1"}"#, r#"{"name":"Standard","type":1}"#,
+        r#"{"name":1,"type":"shipping"}"#, r#"{"name":"","type":"shipping"}"#,
+        r#"{"name":"   ","type":"shipping"}"#, r#"{"name":"Standard","type":"pickup"}"#,
+        r#"{"name":"Standard","type":"SHIPPING"}"#] {
+        assert stated(body).is_none()
+    }
+    let widest = std.text.repeat("W",NAME_LIMIT)
+    assert stated("{\"name\":\"$widest\",\"type\":\"shipping\"}").is_some()
+    assert stated("{\"name\":\"${widest}W\",\"type\":\"shipping\"}").is_none()
+}
+
+test "a bare query asks for the whole first window" {
+    let page = filter("").get()?
+    assert page.ids == "[]" && page.places == "[]" && page.state == "" && page.pattern == ""
+    assert page.limit == PAGE_DEFAULT && page.offset == 0
+    assert filter("limit=1").get()?.limit == 1
+    assert filter("limit=0").get()?.limit == 0
+    assert filter("limit=$PAGE_MAX").get()?.limit == PAGE_MAX
+    assert filter("offset=10").get()?.offset == 10
+    assert filter("offset=0").get()?.offset == 0
+}
+
+test "filters narrow on the handles a read was given" {
+    let page = filter("id=manual_manual&id=ship_a&stock_location_id=west&q=Stand").get()?
+    assert page.ids.starts_with("[\"") && page.ids.contains("manual_manual") && page.ids.contains("ship_a")
+    assert page.places.contains("west")
+    assert page.pattern == "%Stand%"
+    assert filter("is_enabled=false").get()?.state == "false"
+    assert filter("is_enabled=true").get()?.state == "true"
+    assert filter("").get()?.ids == "[]"
+    assert filter("").get()?.places == "[]"
+}
+
+test "a search term is matched as text, never as an instruction" {
+    assert filter("q=100%25").get()?.pattern == "%100!%%"
+    assert filter("q=a_b").get()?.pattern == "%a!_b%"
+    assert filter("q=a!b").get()?.pattern == "%a!!b%"
+    assert filter("q=%E5%95%86%E5%93%81").get()?.pattern == "%商品%"
+}
+
+test "a query that cannot name a listing is refused whole" {
+    let past = std.text.repeat("x", TERM_LIMIT + 1)
+    for raw in ["bogus=1", "id=manual_manual&bogus=1", "limit=-1", "limit=101", "limit=abc",
+        "limit=1&limit=2", "offset=1001", "offset=-1", "is_enabled=maybe", "is_enabled=true&is_enabled=false",
+        "q=", "q=%20", "q=tea%20", "q=%00", "q=%09", "q=%7f", "q=$past", "id=", "id=Hub", "id=a%20b",
+        "stock_location_id=%2f", "id=a&id=a", "limit=1.0", "%20limit=1", "q=tea&%00=1"] {
+        assert filter(raw).is_none()
+    }
+    assert filter("id=a&id=b&stock_location_id=x&stock_location_id=y&is_enabled=true&limit=5&offset=5&q=hub")
+        .is_some()
+}
+
+test "the widest term, handle and query still read" {
+    let widest = std.text.repeat("a", TERM_LIMIT)
+    assert filter("q=$widest").get()?.pattern.len() == TERM_LIMIT + 2
+    let room = std.text.repeat("h", ID_LIMIT)
+    assert filter("id=$room").get()?.ids.contains("hhh")
+    let filled = std.text.join(fields(FILTER_LIMIT), "&")
+    assert filter(filled).is_some()
+    assert filter("$filled&id=past").is_none()
+    assert filter("q=$widest&limit=$PAGE_MAX&offset=0").is_some()
+}
+
+priv fn filed_body(at: str) -> str {
+    ("{\"name\":\"Test Zone $at\",\"geo_zones\":[{\"country_code\":\"dk\",\"type\":\"country\"}]}")
+}
+
+priv fn coverage(count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("{\"country_code\":\"dk\",\"type\":\"country\"}") }
+    let inner = std.text.join(items, ",")
+    ("{\"name\":\"Wide\",\"geo_zones\":[$inner]}")
+}
+
+priv fn zone(id: str, rest: str) -> str {
+    ("{\"country_code\":\"dk\",\"type\":\"country\",\"id\":\"$id\"$rest}")
+}
+
+test "a filing carries each arm of the geo union on its own terms" {
+    let body = r#"{"name":"Test Zone","geo_zones":[{"country_code":"dk","type":"country"},
+        {"country_code":"fr","type":"province","province_code":"fr-idf"},
+        {"country_code":"it","type":"city","city":"some city","province_code":"some-province"},
+        {"country_code":"it","type":"zip","city":"some city","province_code":"some-province",
+         "postal_expression":{"type":"regex","exp":"00*"}}]}"#
+    let filing = filling(body, false).get()?
+    assert filing.label == "Test Zone" && filing.rename && filing.listed.len() == 4
+    assert filing.listed[0].kind == "country" && filing.listed[0].country == "dk"
+    assert filing.listed[1].province == "fr-idf" && filing.listed[1].city.is_empty()
+    assert filing.listed[2].city == "some city" && filing.listed[2].postal.is_empty()
+    assert filing.listed[3].postal.starts_with("{") && filing.listed[3].postal.contains("00*")
+    for at in 0..4 { assert filing.listed[at].id.is_empty() }
+}
+
+test "a kind keeps only the fields its own arm names" {
+    let filing = filling(r#"{"name":"Mixed","geo_zones":[{"country_code":"it","type":"country",
+        "province_code":"it-mi","city":"Milan","postal_expression":{"a":1},"metadata":{"note":"kept"}}]}"#,
+        false).get()?
+    assert filing.listed[0].province.is_empty() && filing.listed[0].city.is_empty()
+    assert filing.listed[0].postal.is_empty() && filing.listed[0].meta.contains("note")
+    assert filling(r#"{"name":"Mixed","geo_zones":[{"country_code":"it","type":"country","metadata":null}]}"#,
+        false).get()?.listed[0].meta.is_empty()
+    assert filling(r#"{"name":"Bare"}"#, false).get()?.listed.is_empty()
+    assert filling(r#"{"name":"Bare","geo_zones":[]}"#, false).get()?.listed.is_empty()
+}
+
+test "an edit names the coverage it means to rewrite and a create does not" {
+    let body = zone("geo_1", "")
+    assert filling("{\"name\":\"Zone\",\"geo_zones\":[$body]}", true).get()?.listed[0].id == "geo_1"
+    assert filling("{\"name\":\"Zone\",\"geo_zones\":[$body]}", false).get()?.listed[0].id.is_empty()
+    assert filling(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"country"}]}"#, true)
+        .get()?.listed[0].id.is_empty()
+    for bad in [zone("Geo", ""), zone("has space", ""), zone("", ",\"country_code\":1"),
+        "{\"name\":\"Zone\",\"geo_zones\":[{\"id\":null,\"country_code\":\"dk\",\"type\":\"country\"}]}",
+        "{\"name\":\"Zone\",\"geo_zones\":[{\"id\":5,\"country_code\":\"dk\",\"type\":\"country\"}]}"] {
+        assert filling(bad, true).is_none()
+    }
+    let twice = "{\"name\":\"Zone\",\"geo_zones\":[$body,${zone("geo_1", "")}]}"
+    assert filling(twice, true).is_none()
+}
+
+test "a filing that cannot be stored is refused whole" {
+    for body in ["{}", "[]", "null", "", "\"Zone\"", "{", r#"{"geo_zones":[]}"#,
+        r#"{"name":"Zone","id":"fzone_1"}"#, r#"{"name":"Zone","operator":"eq"}"#,
+        r#"{"name":"Zone","geo_zones":null}"#, r#"{"name":"Zone","geo_zones":{}}"#,
+        r#"{"name":"Zone","geo_zones":"dk"}"#, r#"{"name":"Zone","geo_zones":[[]]}"#,
+        r#"{"name":"Zone","geo_zones":["dk"]}"#, r#"{"name":"","geo_zones":[]}"#,
+        r#"{"name":"   ","geo_zones":[]}"#, r#"{"name":5,"geo_zones":[]}"#,
+        r#"{"name":"Zone","geo_zones":[{"type":"country"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"DK","type":"country"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"d","type":"country"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dnk","type":"country"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"region"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"pickup"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":5}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"province"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"city","province_code":"dk-1"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"zip","province_code":"dk-1","city":"a"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"zip","province_code":"dk-1","city":"a",
+            "postal_expression":null}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"zip","province_code":"dk-1","city":"a",
+            "postal_expression":"[]"}]}"#,
+        r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"country","metadata":"x"}]}"#] {
+        assert filling(body, false).is_none()
+    }
+    assert filling(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"zip",
+        "province_code":"dk-1","city":"a","postal_expression":{}}]}"#, false).is_some()
+}
+
+test "the widest filing a set can carry still reads" {
+    assert filling(coverage(GEO_LIMIT), false).get()?.listed.len() == GEO_LIMIT
+    assert filling(coverage(GEO_LIMIT + 1), false).is_none()
+    let widest = std.text.repeat("Z", NAME_LIMIT)
+    assert filling("{\"name\":\"$widest\"}", false).get()?.label.len() == NAME_LIMIT
+    assert filling("{\"name\":\"${widest}Z\"}", false).is_none()
+    assert filling(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"province",
+        "province_code":"p"}]}"#, false).is_some()
+    assert filling(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"country","metadata":{"a":5,
+        "b":[1,null,{"c":"d"}],"e":""}}]}"#, false).is_some()
+    assert ZONE_PREFIX.len() + 32 <= ID_LIMIT && GEO_PREFIX.len() + 32 <= ID_LIMIT
+}
+
+test "the field a union arm cannot supply is the one the fault names" {
+    assert geo_fault(filed_body("a")).is_empty()
+    assert geo_fault(r#"{"name":"Bare"}"#).is_empty()
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[]}"#).is_empty()
+    assert geo_fault("[]").is_empty()
+    assert geo_fault("").is_empty()
+    assert geo_fault("{").is_empty()
+    let mixed = r#"{"name":"Test Zone","geo_zones":[{"country_code":"dk","type":"country"},
+        {"country_code":"fr","type":"province","province_code":"fr-idf"},
+        {"country_code":"it","type":"region","city":"some region","province_code":"some-province"},
+        {"country_code":"it","type":"zip","city":"some city","province_code":"some-province",
+         "postal_expression":{}}]}"#
+    assert geo_fault(mixed) == "Invalid request: Field 'geo_zones, 2, type' is required"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"country"},
+        {"country_code":"dk","type":"province"}]}"#) ==
+        "Invalid request: Field 'geo_zones, 1, province_code' is required"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"city"}]}"#) ==
+        "Invalid request: Field 'geo_zones, 0, province_code' is required"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":"zip",
+        "province_code":"dk-1","city":"a"}]}"#) ==
+        "Invalid request: Field 'geo_zones, 0, postal_expression' is required"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"type":"country"}]}"#) ==
+        "Invalid request: Field 'geo_zones, 0, country_code' is required"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"country_code":"dk"}]}"#) ==
+        "Invalid request: Field 'geo_zones, 0, type' is required"
+    assert geo_fault(r#"{"geo_zones":[]}"#) == "Invalid request: Field 'name' is required"
+    assert geo_fault(r#"{"name":"Zone","operator":"eq","extra":1}"#) ==
+        "Invalid request: Unrecognized fields: 'operator', 'extra'"
+    assert geo_fault(r#"{"name":"Zone","geo_zones":[{"country_code":"dk","type":5}]}"#).is_empty()
+    assert geo_fault(r#"{"name":5,"geo_zones":[]}"#).is_empty()
+}
+
+test "a zone document read binds its tenant, its handle and the flag it drops" {
+    let whole = shown("shop-a","loc_1",false).get()?
+    let cut = shown("shop-a","loc_1",true).get()?
+    assert whole.params.len() == 3 && cut.params.len() == 3
+    assert whole.sql.contains(r#""site"."id""#) && whole.sql.contains(r#""site"."tenant""#)
+    assert !whole.sql.contains("shop-a") && !cut.sql.contains("loc_1")
+    let filing = set_document("shop-a","set_1").get()?
+    let coverage = zone_document("shop-a","fzone_1").get()?
+    assert filing.params.len() == 2 && coverage.params.len() == 2
+    assert filing.sql.contains(r#""s"."id""#) && filing.sql.contains(r#""s"."tenant""#)
+    assert coverage.sql.contains(r#""z"."id""#) && coverage.sql.contains(r#""z"."tenant""#)
+    assert !filing.sql.contains("set_1") && !coverage.sql.contains("fzone_1")
+}
+
+test "the coverage read and the withdrawal name the zone they address" {
+    let glean = gleaned("shop-a","fzone_1").get()?
+    assert glean.params.len() == 2
+    assert glean.sql.contains(r#""g"."zone_id""#) && glean.sql.contains(r#""g"."tenant""#)
+    assert !glean.sql.contains("shop-a") && !glean.sql.contains("fzone_1")
+    let none: Vec<str> = []
+    let whole = withdrawn("shop-a","fzone_1",none).get()?
+    let kept: Vec<str> = ["geo_1","geo_2"]
+    let part = withdrawn("shop-a","fzone_1",kept).get()?
+    assert whole.params.len() == 2 && part.params.len() == 4
+    assert !whole.sql.contains("NOT IN") && part.sql.contains("NOT IN")
+    assert whole.sql.contains(r#""zone_id""#) && whole.sql.contains(r#""tenant""#)
+    assert !part.sql.contains("shop-a") && !part.sql.contains("geo_1")
+}
+
+test "the zone tables declare every column their filings write" {
+    let geo = geo_zones()
+    for name in ["tenant","id","zone_id","type","country_code","province_code","city",
+        "postal_expression","metadata","updated_at"] {
+        assert !geo.lookup(name).is_none()
+    }
+    let zone = service_zones()
+    for name in ["tenant","id","set_id","name","updated_at"] {
+        assert !zone.lookup(name).is_none()
+    }
+}
+
+test "the provider listing binds its filters past the window it cuts" {
+    let asked = Page { ids:"[\"dpd\"]", places:"[\"loc_1\"]", state:"true",
+        pattern:"%express%", limit:20, offset:40 }
+    let stmt = provider_page("shop-a", asked).get()?
+    assert stmt.params.len() == 7
+    assert stmt.sql.contains("LIMIT $6::bigint OFFSET $7::bigint")
+    assert stmt.sql.contains(r#"ORDER BY "id""#)
+    assert stmt.sql.contains("'fulfillment_providers', COALESCE")
+    assert stmt.sql.contains("run.tenant = p.tenant")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("dpd")
+    assert !stmt.sql.contains("loc_1") && !stmt.sql.contains("express")
+    assert !stmt.sql.contains("40") && !stmt.sql.contains("20")
+}
+
+test "the option listing binds the provider and reads at the catalog width" {
+    let stmt = option_page("shop-a", "dpd").get()?
+    assert stmt.params.len() == 4
+    assert stmt.sql.contains("o.provider_id = $2")
+    assert stmt.sql.contains("LIMIT $3::bigint OFFSET $4::bigint")
+    assert stmt.sql.contains("'fulfillment_options', COALESCE")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("dpd") && !stmt.sql.contains("64")
+}

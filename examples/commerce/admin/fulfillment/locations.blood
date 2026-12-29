@@ -1,0 +1,421 @@
+namespace admin.locations
+pub const BATCH_LIMIT: u64 = 100
+
+priv const ID_LIMIT: u64 = 64
+priv const NAME_LIMIT: u64 = 512
+priv const COUNTRY_WIDTH: u64 = 2
+priv const QUERY_LIMIT: u64 = 512
+priv const FIELD_LIMIT: u64 = 5
+
+priv struct Location {
+    id: str,
+    name: str,
+    country: str,
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+priv fn valid_country(country: str) -> bool {
+    if country.len() != COUNTRY_WIDTH { return false }
+    for at in 0..COUNTRY_WIDTH {
+        if !bloodline.lower_ascii(country.byte(at)) { return false }
+    }
+    true
+}
+
+priv fn parse(body: [u8]) -> Option<Location> {
+    let doc = bloodline.exact_object(body, 3) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || !valid_country(country) {
+        return .None
+    }
+    .Some(Location { id, name, country })
+}
+
+priv const PROVIDERS: str = """
+    COALESCE((SELECT json_agg(json_build_object(
+        'id', p.id, 'name', p.name, 'is_enabled', p.is_enabled) ORDER BY p.id)
+        FROM market.location_fulfillment_providers run
+        JOIN market.fulfillment_providers p ON p.tenant = run.tenant AND p.id = run.provider_id
+        WHERE run.tenant = site.tenant AND run.location_id = site.id), '[]'::json)
+    """
+
+// The location rows as a write sees them, declared from 13_locations.sql with the address, metadata and
+// the country 99_location_addresses.sql made optional. A filing sends the four text columns it parsed and
+// leaves the rest to the server: the stamp has a default and the two documents can be absent.
+priv fn stored() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"locations", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"country", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"address", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"metadata", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true }
+    ] }
+}
+
+// The filings of one location, read under its tenant: the address, the metadata and the country a
+// filing never derived can come back absent, so those three are read as optional and the handle, the
+// label, the stamp and the aggregated providers as values that are always there.
+priv fn sites(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    let filters: Vec<bf_select.Fragment> = []
+    if !id.is_empty() {
+        filters.push(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())))
+    }
+    let query = bf_select.Select.new(bf_select.row7(bf_select.column<str>("metadata").nulled(),
+        bf_select.column<str>("id"),bf_select.column<str>("name"),
+        bf_select.column<str>("country").nulled(),
+        bf_select.column<str>("address").nulled(),bf_select.column<str>("created_at"),
+        bf_select.expr<str>(bf_select.Fragment.sql(PROVIDERS)).aliased("fulfillment_providers")))
+        .from_aliased("market.locations","site").r#where(critical.tenant_filter(tenant,filters) ?? return .None)
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+        bf_select.Fragment.sql("json_build_object('location',l,'stock_location',l)"))))
+        .from_query(query.query,"l"))
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let name = ""
+    let search = ""
+    let channel = ""
+    let schema = bloodline.QuerySchema {
+        allowed: ["name", "q", "sales_channel_id", "limit", "offset"],
+        repeated: [],
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }
+    let pairs = schema.read(req) ?? fail .Invalid
+    let paging = bloodline.PageRules {
+        default_limit: 20,
+        min_limit: 0,
+        max_limit: 1_000,
+        max_offset: 1_000_000,
+        max_digits: 7,
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }.window(pairs) ?? fail .Invalid
+    for pair in pairs {
+        if pair.1.is_empty() { fail .Invalid }
+        // The page rules above own limit and offset.
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        match pair.0 {
+            "name" => name=pair.1.clone(),
+            "q" => search=pair.1.clone(),
+            "sales_channel_id" => channel=pair.1.clone(),
+            _ => fail .Invalid,
+        }
+    }
+    let stmt = critical.page(critical.Listing {
+        tenant:tenant.clone(),key:"stock_locations",order:"position",
+        limit:paging.limit,offset:paging.offset,
+        binds:[name,search,channel],
+        body:"""
+          SELECT l.tenant,row_number() OVER (ORDER BY l.created_at,l.id) AS position,to_jsonb(l)-'tenant' AS doc
+          FROM market.locations l WHERE l.tenant=$1 AND ($2='' OR l.name=$2)
+            AND strpos(lower(l.name),lower($3))>0
+            AND ($4='' OR EXISTS (SELECT FROM market.location_sales_channels s
+              WHERE s.tenant=l.tenant AND s.location_id=l.id AND s.channel_id=$4))
+          """
+    }) ?? fail .Invalid
+    let page = bf_pg_tx.compose(bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("p::jsonb || jsonb_build_object('locations',p::jsonb->'stock_locations')"),
+            clauses:[.From("(${stmt.sql}) page(p)")]
+        }
+    }, move stmt.params) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, page)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if id.is_empty() { fail .Missing }
+    let stmt = sites(tenant,id) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// The filing of a batch of locations, from the jsonb the body carried. This one stays a plan: the rows
+// come from `jsonb_array_elements` over a bind and the server mints the handle and the address id, so
+// there is no typed row for a statement builder to name.
+priv fn register(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = std.text.from_utf8_slice(body) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"input",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("n,j,'sloc_'||replace(gen_random_uuid()::text,'-','') id"),
+                    clauses:[
+                        .From("""
+                            jsonb_array_elements(CASE WHEN jsonb_typeof($2::jsonb)='array'
+                            THEN $2::jsonb ELSE jsonb_build_array($2::jsonb) END) WITH ORDINALITY a(j,n)
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"valid",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        bool_and(CASE WHEN jsonb_typeof(j)='object' THEN
+                        j ? 'name' AND j-ARRAY['name','address','metadata']='{}'::jsonb AND (NOT j?'metadata' OR jsonb_typeof(j->'metadata')='object')
+                        AND jsonb_typeof(j->'name')='string' AND btrim(j->>'name')<>''
+                        AND octet_length(j->>'name')<=512
+                        AND (NOT j?'address' OR market.valid_site_address(j->'address'))
+                        ELSE false END) ok
+                    """),
+                    clauses:[
+                        .From("input")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"saved",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.locations(tenant,id,name,country,address,metadata)"),
+                    clauses:[
+                        .Source("""
+                            $1,id,j->>'name',
+                            CASE WHEN j#>>'{address,country_code}' ~ '^[a-zA-Z]{2}$' THEN lower(j#>>'{address,country_code}') END,
+                            (j->'address') || jsonb_build_object('id','laddr_'||gen_random_uuid()::text),j->'metadata'
+                        """),
+                        .From("input"),
+                        .Filter("(SELECT ok FROM valid)"),
+                        .Returning("id,name,country,address,created_at,metadata")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN jsonb_typeof($2::jsonb)='array'
+                THEN json_build_object('stock_locations',json_agg(s ORDER BY i.n))
+                ELSE json_build_object('stock_location',json_agg(s)->0) END
+            """),
+            clauses:[
+                .From("saved s JOIN input i"),
+                .Using("(id)"),
+                .Having("count(*)>0")
+            ]
+        }
+    }, [pg.Param.text(raw)]) ?? fail admin.db.Error.Unavailable
+    let result = admin.db.query(mut db, statement)?
+    if result.rows.is_empty() { fail .Invalid }
+    admin.db.row(result)?
+}
+
+// The rename of one location by handle. This stays a plan because the new country is folded into the
+// stored address and back out again, and an assignment cannot carry a bind inside its expression.
+priv fn patch(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = std.text.from_utf8_slice(body) ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"locked",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("id,address,$3::jsonb j"),
+                    clauses:[
+                        .From("market.locations"),
+                        .Filter("tenant=$1 AND id=$2"),
+                        .Lock("UPDATE")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"proposed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        id,j,CASE WHEN j?'address' THEN
+                        coalesce(address,jsonb_build_object('id','laddr_'||gen_random_uuid()::text)) || (j->'address')
+                        ELSE address END a
+                    """),
+                    clauses:[
+                        .From("locked")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Update("market.locations l"),
+            clauses:[
+                .Set("""
+                    name=coalesce(j->>'name',l.name),address=a,
+                    metadata=CASE WHEN j?'metadata' THEN coalesce(l.metadata,'{}'::jsonb) || (j->'metadata') ELSE l.metadata END,
+                    country=CASE WHEN NOT (j->'address' ? 'country_code') OR NOT j?'address' THEN l.country
+                      WHEN a->>'country_code' ~ '^[a-zA-Z]{2}$' THEN lower(a->>'country_code') END
+                """),
+                .From("proposed p"),
+                .Filter("""
+                    l.tenant=$1 AND l.id=p.id
+                    AND j-ARRAY['name','address','metadata']='{}'::jsonb AND (NOT j?'metadata' OR jsonb_typeof(j->'metadata')='object') AND j<>'{}'::jsonb
+                    AND (NOT j?'name' OR (jsonb_typeof(j->'name')='string' AND btrim(j->>'name')<>''
+                      AND octet_length(j->>'name')<=512))
+                    AND (NOT j?'address' OR (jsonb_typeof(j->'address')='object'
+                      AND NOT (j->'address' ? 'id') AND market.valid_site_address(a-'id')))
+                """),
+                .Returning("l.id")
+            ]
+        }
+    }, [pg.Param.text(id),pg.Param.text(raw)]) ?? fail admin.db.Error.Unavailable
+    let result = admin.db.query(mut db, statement)?
+    if result.rows.is_empty() {
+        let _ = get(mut db,tenant,id)?
+        fail .Invalid
+    }
+    get(mut db,tenant,id)?
+}
+
+// The filing of one parsed location, as a typed insert. The tenant is a bind like every other statement
+// here and the pair the primary key guards is named as the conflict target, so a location already filed
+// under this tenant moves no rows and the handler answers with a conflict.
+priv fn filed(tenant: str, location: Location) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table:stored(),
+        cols:["tenant", "id", "name", "country"],
+        rows:[[.Text(tenant.clone()), .Text(location.id.clone()),
+               .Text(location.name.clone()), .Text(location.country.clone())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    })
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.is_array() {
+        if doc.len()==0 || doc.len()>BATCH_LIMIT { fail .Invalid }
+        return register(mut db,tenant,body)?
+    }
+    if doc.is_object() && !doc.get_view("id").is_some() { return register(mut db,tenant,body)? }
+    let location = parse(body) ?? fail .Invalid
+    let handle = location.id.clone()
+    let create_row = filed(tenant.clone(), location) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, create_row)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, handle)?
+}
+
+// The whole replacement of one location, answered with the stored document. Like `patch` this stays a
+// plan: the address follows the country only when the country moved, which is an expression around a bind.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if !doc.is_object() { fail .Invalid }
+    if !doc.get_view("id").is_some() { return patch(mut db,tenant,id,body)? }
+    let location = parse(body) ?? fail .Invalid
+    if location.id != id { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.locations"),
+            clauses:[
+                .Set("""
+                    name = $3, country = $4,
+                    address=CASE WHEN country IS DISTINCT FROM $4 THEN jsonb_set(address,'{country_code}',to_jsonb($4::text)) ELSE address END
+                """),
+                .Filter("tenant = $1 AND id = $2"),
+                .Returning("""
+                    json_build_object('location', json_build_object(
+                    'id', id, 'name', name, 'country', country, 'created_at', created_at))
+                """)
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(location.name),
+                  pg.Param.text(location.country)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let locked = admin.db.lookup(mut db, "locations", "id", tenant, "id", id, .Update)?
+    if locked.rows.is_empty() { fail .Missing }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.warehouse w"),
+            clauses:[
+                .Using("market.location_fulfillment_sets s"),
+                .Filter("w.tenant=$1 AND s.tenant=w.tenant AND s.location_id=$2 AND w.id=s.id")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    let removal = admin.db.delete_id("locations",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('id',id,'object','stock_location','deleted',true)")?
+    admin.db.row(result)?
+}
+
+priv fn request(id: str, name: str, country: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\"}")
+}
+
+test "parse reads a location at the widths the registry stores" {
+    let location = parse(request("north-hub", "North Hub", "my")).get()?
+    assert location.id == "north-hub"
+    assert location.name == "North Hub"
+    assert location.country == "my"
+    assert parse(request("a_1", "Counter", "nz")).is_some()
+    assert parse(request("z9", "Z", "zz")).is_some()
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "north hub", "north/hub", "north.hub", "North", "hub!", "húb", "-", "_", "a%"] {
+        assert parse(request(id, "Hub", "my")).is_none()
+    }
+    assert parse(request(std.text.repeat("a", ID_LIMIT), "Hub", "my")).is_some()
+    assert parse(request(std.text.repeat("a", ID_LIMIT + 1), "Hub", "my")).is_none()
+}
+
+test "parse refuses a country that is not two lowercase letters" {
+    for country in ["", "m", "myi", "MY", "My", "1y", "m ", " m", "é", "日本", "mm ", "--"] {
+        assert parse(request("hub", "Hub", country)).is_none()
+    }
+    assert parse(request("hub", "Hub", "zz")).is_some()
+}
+
+test "parse needs a label that reads as something" {
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(request("hub", name, "my")).is_none()
+    }
+    assert parse(request("hub", "  Flagship  ", "my")).is_some()
+    assert parse(request("hub", std.text.repeat("W", NAME_LIMIT), "my")).is_some()
+    assert parse(request("hub", std.text.repeat("W", NAME_LIMIT + 1), "my")).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}", "{\"id\":\"hub\",\"name\":\"Hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"active\":true}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"my\",\"id\":\"alt\"}",
+        "[]", "\"hub\"", "null", "",
+        "{\"id\":1,\"name\":\"Hub\",\"country\":\"my\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":1}"] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"country\":\"my\",\"name\":\"Hub\",\"id\":\"hub\"}")).is_some()
+}
+
+test "the location read keeps providers inside the tenant bind" {
+    let read = sites("shop-a","north-hub").get()?
+    assert read.params.len() == 2 && !read.sql.contains("shop-a")
+    assert read.sql.contains("fulfillment_providers") && read.sql.contains("run.tenant = site.tenant")
+    assert sites("shop-a","").get()?.params.len() == 1
+}
+
+test "a filing binds the tenant and the location it parsed" {
+    let placed = filed("shop-a", parse(request("north-hub","North Hub","my")).get()?).get()?
+    assert placed.params.len() == 4
+    assert placed.sql.contains(r#""market"."locations""#)
+    assert placed.sql.contains("ON CONFLICT") && placed.sql.contains("DO NOTHING")
+    assert !placed.sql.contains("shop-a") && !placed.sql.contains("north-hub")
+}
+
+test "the location table knows the columns a filing may leave out" {
+    let table = stored()
+    assert table.lookup("updated_at").is_none()
+    for name in ["country","address","metadata"] {
+        assert table.columns[table.lookup(name).get()?].nullable
+    }
+    assert table.columns[table.lookup("created_at").get()?].has_default
+}

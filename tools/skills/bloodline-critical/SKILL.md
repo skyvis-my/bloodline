@@ -9,10 +9,10 @@ Use Critical for a versioned write whose caller may lose the response after comm
 
 ## Generate and verify
 
-Use Blood 0.0.26. The generated starter fetches Borm v0.3.0 through its lockfile. Run the following from the Bloodline checkout.
+Use Blood 0.0.26. The example fetches the pinned Borm packages through its lockfile. Run the following from the Bloodline checkout.
 
 ```sh
-./bloodline-cli new commands --with critical --with-archive --db postgres
+sh examples/critical/setup.sh commands archive
 cd commands
 blood pkg fetch
 blood test hp
@@ -21,7 +21,7 @@ blood build hp.main --release -o server
 ../bloodline-cli policy check
 ```
 
-The recorder exercises transaction ordering. For database evidence follow the [starter runbook](https://skyvis-my.github.io/bloodline/starter.html), apply the matching migrations with the owner role and run the server with restricted application grants.
+The recorder exercises transaction ordering. For database evidence follow the [example runbook](https://skyvis-my.github.io/bloodline/critical-example.html), apply the matching migrations with the owner role and run the server with restricted application grants.
 
 ## Authorize each attempt
 

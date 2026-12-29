@@ -27,7 +27,6 @@ function upload(ctx) {
 
     const busboy = Busboy({
       headers: ctx.headers,
-      // busboy fires 'limit' at exactly fileSize, so +1 admits the full cap.
       limits: { fileSize: MAX + 1 },
     })
 

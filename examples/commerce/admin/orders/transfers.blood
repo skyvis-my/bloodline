@@ -1,0 +1,172 @@
+namespace admin.transferflow
+
+// admin.orderowner is the live transfer flow: it files one pending row per order in market.transfers
+// and answers the order beside it. This module carries only what that flow cannot answer for: a change
+// step in market.transfer_changes that the holder settles with a presented token, and the trail that
+// prints those steps. The order lock comes from the live flow, so both paths read the same row.
+
+priv const TOKEN_LEN: u64 = 36
+
+priv const TOKEN_KEYS: [str; 1] = ["token"]
+
+priv fn digit(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')
+}
+
+priv fn token_ok(presented: str) -> bool {
+    if presented.len() != TOKEN_LEN { return false }
+    let dashes: u64 = 0
+    for at in 0..presented.len() {
+        let byte = presented.byte(at)
+        if byte == '-' {
+            dashes += 1
+            continue
+        }
+        if !digit(byte) { return false }
+    }
+    dashes == 4
+}
+
+priv fn sealed(body: [u8]) -> Option<str> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, TOKEN_KEYS) { return .None }
+    let presented = bloodline.json_member_text(doc, "token") ?? return .None
+    if !token_ok(presented) { return .None }
+    .Some(presented)
+}
+
+priv fn settled(mut db: pg.Conn, actor: admin.identity.Actor, order: str, presented: str,
+                keeping: bool) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stamp = if keeping { "true" } else { "false" }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages: [
+            bf_pg_tx.Stage { name: "offered", materialized: true, body: bf_pg_tx.Body {
+                operation: .Select("""
+                    ch.id, ac.reference_id, ac.details->>'new_email' AS address,
+                    ch.update_order_email AS stamp, o.subject AS owner
+                    """),
+                clauses: [
+                    .From("""
+                        market.transfer_changes ch
+                        JOIN market.transfer_actions ac
+                            ON ac.tenant = ch.tenant AND ac.change_id = ch.id
+                        JOIN market.orders o ON o.tenant = ch.tenant AND o.id = ch.order_id
+                        """),
+                    .Filter("""
+                        ch.tenant = $1 AND ch.order_id = $2 AND ch.change_type = 'transfer'
+                        AND ch.status = 'requested' AND ac.action = 'TRANSFER_CUSTOMER'
+                        AND ac.token_digest = sha256(convert_to($3,'UTF8'))
+                        """),
+                    .Limit("1")
+                ] } },
+            bf_pg_tx.Stage { name: "marked", materialized: true, body: bf_pg_tx.Body {
+                operation: .Update("market.transfer_changes c"),
+                clauses: [
+                    .Set("""
+                        status = CASE WHEN $4::boolean THEN 'confirmed' ELSE 'declined' END,
+                        confirmed_by = CASE WHEN $4::boolean THEN s.reference_id ELSE NULL END,
+                        confirmed_at = CASE WHEN $4::boolean THEN CURRENT_TIMESTAMP ELSE NULL END,
+                        declined_by = CASE WHEN $4::boolean THEN NULL ELSE s.owner END,
+                        declined_at = CASE WHEN $4::boolean THEN NULL ELSE CURRENT_TIMESTAMP END
+                        """),
+                    .From("offered s"),
+                    .Filter("c.tenant = $1 AND c.id = s.id AND c.status = 'requested'"),
+                    .Returning("c.id, s.reference_id, s.address, s.stamp")
+                ] } },
+            bf_pg_tx.Stage { name: "recorded", body: bf_pg_tx.Body {
+                operation: .Update("market.transfer_actions ac"),
+                clauses: [
+                    .Set("applied_at = CURRENT_TIMESTAMP"),
+                    .From("marked m"),
+                    .Filter("ac.tenant = $1 AND ac.change_id = m.id AND $4::boolean")
+                ] } },
+            bf_pg_tx.Stage { name: "applied", body: bf_pg_tx.Body {
+                operation: .Update("market.orders o"),
+                clauses: [
+                    .Set("""
+                        subject = m.reference_id,
+                        email = CASE WHEN m.stamp THEN m.address ELSE o.email END,
+                        details = CASE WHEN m.stamp
+                            THEN jsonb_set(o.details,'{email}',to_jsonb(m.address))
+                            ELSE o.details END,
+                        updated_at = CURRENT_TIMESTAMP
+                        """),
+                    .From("marked m"),
+                    .Filter("o.tenant = $1 AND o.id = $2 AND $4::boolean")
+                ] } }
+        ],
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                CASE WHEN NOT EXISTS (SELECT FROM offered) THEN 'invalid'
+                WHEN NOT EXISTS (SELECT FROM marked) THEN 'conflict'
+                ELSE 'applied' END
+                """)
+        }
+    }, [pg.Param.text(order), pg.Param.text(presented), pg.Param.text(stamp)])
+        ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.command_row(mut db, statement)?
+}
+
+// The trail keeps the newest window of changes for one order. The cut and the printed order share
+// one key so a change never moves in or out of the answer between reads, and the window is the one
+// the order change read already caps to, bound rather than written into the statement.
+priv fn trail(tenant: str, order: str, token: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('order_id', $2::text, 'order_changes', COALESCE((
+                    SELECT json_agg(ch ORDER BY ch.created_at DESC, ch.id) FROM (
+                        SELECT c.id, c.order_id, c.change_type, c.status, c.description,
+                            c.internal_note, c.update_order_email, c.requested_by, c.created_by,
+                            c.confirmed_by, c.confirmed_at, c.declined_by, c.declined_at,
+                            c.cancelled_at, c.created_at,
+                            COALESCE((SELECT json_agg(a ORDER BY a.id) FROM (
+                                SELECT ac.id, ac.version, ac.action, ac.reference,
+                                    ac.reference_id, ac.details, ac.applied_at
+                                FROM market.transfer_actions ac
+                                WHERE ac.tenant = $1 AND ac.change_id = c.id) a),
+                                '[]'::json) AS actions
+                        FROM market.transfer_changes c
+                        WHERE c.tenant = $1 AND c.order_id = $2 AND c.status <> 'cancelled'
+                        ORDER BY c.created_at DESC, c.id LIMIT $4::bigint
+                    ) ch
+                ), '[]'::json))::jsonb
+                || jsonb_strip_nulls(json_build_object('token', NULLIF($3,'')))
+                """)
+        }
+    }, [pg.Param.text(order), pg.Param.text(token), pg.Param.text("${admin.orderread.WINDOW}")])
+}
+
+priv fn listed(mut db: pg.Conn, tenant: str, order: str, token: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = trail(tenant, order, token) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn changes(mut db: pg.Conn, tenant: str, order: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    listed(mut db, tenant, order, "")?
+}
+
+pub fn confirm(mut db: pg.Conn, actor: admin.identity.Actor, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let presented = sealed(body) ?? fail admin.db.Error.Invalid
+    let holding = admin.orderowner.hold(mut db, actor.tenant, order)?
+    if holding.status == "cancelled" { fail admin.db.Error.Conflict }
+    settled(mut db, actor, order, presented, true)?
+    admin.audit.record(mut db, actor, order, "transfer.accepted")?
+    admin.events.emit(mut db, actor.tenant, order, "transfer.accepted")?
+    listed(mut db, actor.tenant, order, "")?
+}
+
+pub fn refuse(mut db: pg.Conn, actor: admin.identity.Actor, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let presented = sealed(body) ?? fail admin.db.Error.Invalid
+    let holding = admin.orderowner.hold(mut db, actor.tenant, order)?
+    if holding.status == "cancelled" { fail admin.db.Error.Conflict }
+    settled(mut db, actor, order, presented, false)?
+    admin.audit.record(mut db, actor, order, "transfer.declined")?
+    admin.events.emit(mut db, actor.tenant, order, "transfer.declined")?
+    listed(mut db, actor.tenant, order, "")?
+}

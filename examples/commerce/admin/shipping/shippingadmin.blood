@@ -1,0 +1,1220 @@
+namespace admin.shippingadmin
+
+pub const ID_LIMIT: u64 = 64
+
+pub const NAME_LIMIT: u64 = 256
+
+pub const MAX_AMOUNT: u64 = 100_000_000
+
+// Medusa writes an option through a service zone, a shipping profile, a
+// fulfillment provider and a price set with an option type beside them. The five
+// members above belong to the legacy lane, which is still how the order side
+// prices a destination, so both lanes read and write this one table.
+priv const PRICE_LIMIT: u64 = 32
+
+priv const PRICE_RULE_LIMIT: u64 = 8
+
+priv const RULE_LIMIT: u64 = 32
+
+priv const RULE_ITEMS: u64 = 16
+
+priv const LABEL_LIMIT: u64 = 256
+
+priv const CODE_LIMIT: u64 = 256
+
+priv const NOTE_LIMIT: u64 = 4_096
+
+priv const ATTRIBUTE_LIMIT: u64 = 64
+
+priv const VALUE_LIMIT: u64 = 4_096
+
+priv const RECORD_MEMBERS: u64 = 32
+
+priv const RECORD_BYTES: u64 = 8_192
+
+priv const DEFAULT_LIMIT: u64 = 20
+
+priv const MAX_LIMIT: u64 = 100
+
+priv const OFFSET_CAP: u64 = 1_000_000
+
+priv const QUERY_LIMIT: u64 = 4_096
+
+priv const FILTER_CAP: u64 = 64
+
+priv const OPTION_PREFIX: str = "so_"
+
+priv const SET_PREFIX: str = "priceset_"
+
+priv const KIND_PREFIX: str = "sotype_"
+
+priv const PRICE_PREFIX: str = "soprice_"
+
+priv const PRICED_PREFIX: str = "soprule_"
+
+priv const RULE_PREFIX: str = "sorule_"
+
+priv const CREATE_MEMBERS: [str; 11] = ["name", "service_zone_id", "shipping_profile_id",
+    "price_type", "provider_id", "type", "type_id", "prices", "rules", "data", "metadata"]
+
+priv const REVISE_MEMBERS: [str; 10] = ["name", "data", "price_type", "provider_id",
+    "shipping_profile_id", "type", "type_id", "prices", "rules", "metadata"]
+
+priv const PRICE_MEMBERS: [str; 5] = ["currency_code", "region_id", "amount", "rules", "id"]
+
+priv const KIND_MEMBERS: [str; 3] = ["label", "description", "code"]
+
+priv const PRICED_OPERATORS: [str; 6] = ["eq", "ne", "gt", "lt", "gte", "lte"]
+
+priv const RULE_OPERATORS: [str; 8] = ["eq", "ne", "in", "nin", "gt", "lt", "gte", "lte"]
+
+// The members a documented read answers with, and the extra names a fields=
+// request may reach for.
+priv const DEFAULT_FIELDS: Vec<str> = ["id", "name", "price_type", "prices", "provider_id", "provider",
+    "rules", "service_zone_id", "service_zone", "shipping_profile_id", "shipping_profile", "type",
+    "created_at", "updated_at", "data", "metadata"]
+
+priv const READ_FIELDS: Vec<str> = ["id", "name", "price_type", "prices", "provider_id", "provider",
+    "rules", "service_zone_id", "service_zone", "shipping_profile_id", "shipping_profile", "type",
+    "created_at", "updated_at", "data", "metadata", "deleted_at", "is_return", "price_set_id",
+    "type_id", "country", "currency", "amount"]
+
+priv const LIST_KEYS: Vec<str> = ["id", "service_zone_id", "shipping_profile_id", "provider_id",
+    "shipping_option_type_id", "stock_location_id", "is_return", "q", "fields", "with_deleted",
+    "limit", "offset"]
+
+priv struct ShippingOption {
+    id: str,
+    name: str,
+    country: str,
+    currency: str,
+    amount: u64,
+}
+
+// A validated Medusa body, already given every id the writer needs.
+priv struct Draft {
+    label: str,
+    body: str,
+}
+
+// The read window: the filters the upstream query validator accepts.
+priv struct Window {
+    ids: Vec<str>,
+    zones: Vec<str>,
+    profiles: Vec<str>,
+    providers: Vec<str>,
+    types: Vec<str>,
+    places: Vec<str>,
+    term: str,
+    fields: Vec<str>,
+    keeping: bool,
+    rated: Option<bool>,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn parse(body: [u8]) -> Option<ShippingOption> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_identifier(doc, "id", ID_LIMIT) ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let amount = bloodline.json_uint(doc, "amount") ?? return .None
+    if name.trim().is_empty() || name.len() > NAME_LIMIT ||
+        amount > MAX_AMOUNT {
+        return .None
+    }
+    if !admin.region.valid(country, currency) { return .None }
+    .Some(ShippingOption { id, name, country, currency, amount })
+}
+
+priv fn member(key: str, value: str) -> str { "\"$key\":$value" }
+
+priv fn word(key: str, value: str) -> str { member(key, std.json.encode(value)) }
+
+priv fn objected(parts: Vec<str>) -> str { "{${std.text.join(parts, ",")}}" }
+
+priv fn arrayed(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+priv fn among(held: str, names: [str]) -> bool {
+    for want in names {
+        if want == held { return true }
+    }
+    false
+}
+
+priv fn spelled(text: str) -> bool {
+    text.len() == 3 && bloodline.lower_ascii(text.byte(0)) &&
+        bloodline.lower_ascii(text.byte(1)) && bloodline.lower_ascii(text.byte(2))
+}
+
+priv fn stated(text: str, maximum: u64) -> bool {
+    !text.trim().is_empty() && text.len() <= maximum
+}
+
+// A reference the caller names: one path segment, no longer than a column.
+priv fn segment(held: std.json.Value) -> Option<str> {
+    let text = held.as_str() ?? return .None
+    if !bloodline.identifier(text, ID_LIMIT) { return .None }
+    .Some(text)
+}
+
+// A number the writer can hold exactly. Anything that is not a number, or that
+// runs past the fee ceiling, is refused before it is spelled.
+priv fn counted(held: std.json.Value, scale: u64) -> Option<str> {
+    if !held.is_number() { return .None }
+    critical.decimal_count(held.encode(), MAX_AMOUNT, scale, true)
+}
+
+// data and metadata are stored as the caller wrote them, within one record.
+priv fn record(held: std.json.Value) -> Option<str> {
+    if !held.is_object() || held.len() > RECORD_MEMBERS { return .None }
+    let text = held.encode()
+    if text.len() > RECORD_BYTES { return .None }
+    .Some(text)
+}
+
+// One price rule. Upstream strips members it does not read, so a rule is judged
+// by its three members rather than by the shape of the object around them. The
+// region rule Medusa answers beside a region price is written by the migration,
+// never asked for.
+priv fn priced(held: std.json.Value, at: u64) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_object() { return .None }
+    let attribute = bloodline.json_member_text(held, "attribute") ?? return .None
+    if attribute != "item_total" { return .None }
+    let operator = bloodline.json_member_text(held, "operator") ?? return .None
+    if !among(operator, PRICED_OPERATORS) { return .None }
+    let money = counted(held.get_view("value") ?? return .None, 6) ?? return .None
+    .Some(objected([word("id", critical.prefixed_id(PRICED_PREFIX) ?? return .None),
+        word("attribute", attribute), word("operator", operator), member("value", money),
+        member("ordinal", "${at}")]))
+}
+
+priv fn price_rules(held: std.json.Value) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_array() || held.len() > PRICE_RULE_LIMIT { return .None }
+    let listed: Vec<str> = []
+    let seen: Vec<str> = []
+    for at in 0..held.len() {
+        let item = held.at_view(at) ?? return .None
+        let operator = bloodline.json_member_text(item, "operator") ?? return .None
+        let pair = "$operator"
+        if seen.contains(pair) { return .None }
+        seen.push(pair)
+        listed.push(priced(item, at) ?? return .None)
+    }
+    .Some(arrayed(listed))
+}
+
+// One price of the set: a currency or a region, an amount, and the item totals
+// that qualify it. An update may name a price the option already holds, and may
+// name nothing but that id to leave the stored amount alone.
+priv fn priced_entry(held: std.json.Value, creating: bool, at: u64) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_object() || held.len() < 1 || !bloodline.json_keys_only(held, PRICE_MEMBERS) {
+        return .None
+    }
+    let code = held.get_view("currency_code")
+    let area = held.get_view("region_id")
+    if code.is_some() && area.is_some() && (creating || held.get_view("amount").is_none()) { return .None }
+    let money = held.get_view("amount")
+    let named: Option<str> = .None
+    if creating {
+        if held.get_view("id").is_some() || code.is_none() && area.is_none() || money.is_none() {
+            return .None
+        }
+    } else if held.get_view("id") is .Some(given) {
+        named = .Some(segment(given) ?? return .None)
+    }
+    // A price that names itself and states nothing rewrites nothing.
+    if named.is_some() && code.is_none() && area.is_none() && money.is_none() &&
+        held.get_view("rules").is_none() { return .None }
+    if named.is_none() && (money.is_none() || (code.is_none() && area.is_none())) { return .None }
+    let handle = match named {
+        .Some(held) => held,
+        .None => critical.prefixed_id(PRICE_PREFIX) ?? return .None,
+    }
+    let parts: Vec<str> = [word("id", handle), member("ordinal", "${at}")]
+    if code is .Some(text) {
+        let currency = text.as_str() ?? return .None
+        if !spelled(currency) { return .None }
+        parts.push(word("currency_code", currency))
+    }
+    if area is .Some(text) {
+        parts.push(word("region_id", segment(text) ?? return .None))
+    }
+    if money is .Some(total) {
+        parts.push(member("amount", counted(total, 0) ?? return .None))
+    }
+    let rules = match held.get_view("rules") {
+        .Some(list) => price_rules(list) ?? return .None,
+        .None => "[]",
+    }
+    parts.push(member("rules", rules))
+    .Some(objected(parts))
+}
+
+priv fn price_list(held: std.json.Value, creating: bool) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_array() || held.len() > PRICE_LIMIT { return .None }
+    let listed: Vec<str> = []
+    for at in 0..held.len() {
+        let item = held.at_view(at) ?? return .None
+        listed.push(priced_entry(item, creating, at) ?? return .None)
+    }
+    .Some(arrayed(listed))
+}
+
+// One option rule: an attribute the fulfillment engine will read, compared to a
+// string or a bounded set of them.
+priv fn ruled_entry(held: std.json.Value, creating: bool) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_object() || held.len() < 3 ||
+        !bloodline.json_keys_only(held, ["operator", "attribute", "value", "id"]) { return .None }
+    let operator = bloodline.json_member_text(held, "operator") ?? return .None
+    if !among(operator, RULE_OPERATORS) { return .None }
+    let attribute = bloodline.json_member_text(held, "attribute") ?? return .None
+    if !stated(attribute, ATTRIBUTE_LIMIT) { return .None }
+    let kept = held.get_view("value") ?? return .None
+    if kept.is_str() {
+        if (kept.as_str() ?? "").len() > VALUE_LIMIT { return .None }
+    } else if kept.is_array() {
+        if kept.len() < 1 || kept.len() > RULE_ITEMS { return .None }
+        for step in 0..kept.len() {
+            let item = kept.at_view(step) ?? return .None
+            if !item.is_str() || (item.as_str() ?? "").len() > VALUE_LIMIT { return .None }
+        }
+    } else {
+        return .None
+    }
+    if kept.is_array() && kept.encode().len() > VALUE_LIMIT { return .None }
+    let handle: str = if creating {
+        if held.get_view("id").is_some() { return .None }
+        critical.prefixed_id(RULE_PREFIX) ?? return .None
+    } else {
+        match held.get_view("id") {
+            .Some(given) => segment(given) ?? return .None,
+            .None => critical.prefixed_id(RULE_PREFIX) ?? return .None,
+        }
+    }
+    .Some(objected([word("id", handle), word("operator", operator), word("attribute", attribute),
+        member("value", kept.encode())]))
+}
+
+priv fn rule_list(held: std.json.Value, creating: bool) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_array() || held.len() > RULE_LIMIT { return .None }
+    let listed: Vec<str> = []
+    for at in 0..held.len() {
+        let item = held.at_view(at) ?? return .None
+        listed.push(ruled_entry(item, creating) ?? return .None)
+    }
+    .Some(arrayed(listed))
+}
+
+// An inline type is created beside the option; the label names it and the code
+// keeps it unique within the tenant.
+priv fn kind_body(held: std.json.Value) -> Option<str>
+    needs { std.sys.Random } {
+    if !held.is_object() || held.len() < 2 || !bloodline.json_keys_only(held, KIND_MEMBERS) {
+        return .None
+    }
+    let label = bloodline.json_member_text(held, "label") ?? return .None
+    if !stated(label, LABEL_LIMIT) { return .None }
+    let code = bloodline.json_member_text(held, "code") ?? return .None
+    if !stated(code, CODE_LIMIT) { return .None }
+    let parts: Vec<str> = [word("id", critical.prefixed_id(KIND_PREFIX) ?? return .None),
+        word("label", label), word("code", code)]
+    if held.get_view("description").is_some() {
+        let note = bloodline.json_member_text(held, "description") ?? return .None
+        if note.len() > NOTE_LIMIT { return .None }
+        parts.push(word("description", note))
+    }
+    .Some(objected(parts))
+}
+
+priv fn drafted(doc: std.json.Value, creating: bool) -> Option<Draft>
+    needs { std.sys.Random } {
+    let allowed = if creating { bloodline.json_keys_only(doc, CREATE_MEMBERS) } else { bloodline.json_keys_only(doc, REVISE_MEMBERS) }
+    if !doc.is_object() || doc.len() < 1 || !allowed { return .None }
+    let parts: Vec<str> = []
+    if bloodline.json_member_text(doc, "name") is .Some(text) {
+        if !stated(text, NAME_LIMIT) { return .None }
+        parts.push(word("name", text))
+    } else if creating { return .None }
+    if !creating && doc.get_view("service_zone_id").is_some() { return .None }
+    if doc.get_view("service_zone_id") is .Some(held) {
+        parts.push(word("service_zone_id", segment(held) ?? return .None))
+    } else if creating { return .None }
+    if doc.get_view("shipping_profile_id") is .Some(held) {
+        parts.push(word("shipping_profile_id", segment(held) ?? return .None))
+    } else if creating { return .None }
+    if doc.get_view("provider_id") is .Some(held) {
+        let handle = held.as_str() ?? return .None
+        if !stated(handle, ID_LIMIT) { return .None }
+        parts.push(word("provider_id", handle))
+    } else if creating { return .None }
+    if doc.get_view("price_type") is .Some(held) {
+        let kind = held.as_str() ?? return .None
+        if kind != "flat" && kind != "calculated" { return .None }
+        parts.push(word("price_type", kind))
+    } else if creating { return .None }
+    // Exactly one of type and type_id on the way in, at most one on the way back.
+    let inline = doc.get_view("type")
+    let stated = doc.get_view("type_id")
+    if inline.is_some() && stated.is_some() || creating && inline.is_none() && stated.is_none() {
+        return .None
+    }
+    if inline is .Some(held) {
+        parts.push(member("type", kind_body(held) ?? return .None))
+    } else if stated is .Some(held) {
+        parts.push(word("type_id", segment(held) ?? return .None))
+    }
+    if doc.get_view("prices") is .Some(held) {
+        parts.push(member("prices", price_list(held, creating) ?? return .None))
+    } else if creating { return .None }
+    if doc.get_view("rules") is .Some(held) {
+        parts.push(member("rules", rule_list(held, creating) ?? return .None))
+    }
+    if doc.get_view("data") is .Some(held) {
+        parts.push(member("data", record(held) ?? return .None))
+    }
+    if doc.get_view("metadata") is .Some(held) {
+        parts.push(member("metadata", record(held) ?? return .None))
+    }
+    let label = critical.prefixed_id(OPTION_PREFIX) ?? return .None
+    if creating && !bloodline.identifier(label, ID_LIMIT) { return .None }
+    parts.push(word("price_set_id", critical.prefixed_id(SET_PREFIX) ?? return .None))
+    .Some(Draft { label: label.clone(), body: objected(parts) })
+}
+
+// The document both lanes read. A legacy row is still the five members the order
+// side prices with; a Medusa row carries its relations and its price set.
+priv const SHAPE: str = """
+    CASE WHEN o.service_zone_id IS NULL THEN
+        jsonb_build_object('id', o.id, 'name', o.name, 'country', o.country,
+            'currency', o.currency, 'amount', o.amount,
+            'created_at', o.created_at, 'updated_at', o.updated_at)
+    ELSE
+        jsonb_build_object(
+            'id', o.id, 'name', o.name, 'price_type', o.price_type,
+            'prices', COALESCE(priced.prices, '[]'::jsonb),
+            'provider_id', o.provider_id, 'provider', bound.doc,
+            'rules', COALESCE(listed.rules, '[]'::jsonb),
+            'service_zone_id', o.service_zone_id, 'service_zone', zoned.doc,
+            'shipping_profile_id', o.shipping_profile_id, 'shipping_profile', marked.doc,
+            'type', typed.doc,
+            'created_at', o.created_at, 'updated_at', o.updated_at,
+            'data', o.data, 'metadata', o.metadata)
+    END
+"""
+
+priv const JOINED: str = """
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+                'id', p.id, 'price_set_id', p.price_set_id,
+                'amount', p.amount, 'raw_amount', jsonb_build_object(
+                    'precision', 20, 'value', p.amount::text),
+                'currency_code', p.currency_code, 'region_id', p.region_id,
+                'title', p.title, 'min_quantity', NULL, 'max_quantity', NULL,
+                'price_list', NULL, 'price_list_id', NULL,
+                'rules_count', COALESCE(jsonb_array_length(graded.rules), 0),
+                'price_rules', COALESCE(graded.rules, '[]'::jsonb),
+                'created_at', p.created_at, 'updated_at', p.updated_at,
+                'deleted_at', p.deleted_at)
+                ORDER BY p.ordinal, p.id) AS prices
+            FROM market.shipping_option_prices p
+            LEFT JOIN LATERAL (
+                SELECT jsonb_agg(jsonb_build_object(
+                        'id', q.id, 'attribute', q.attribute, 'operator', q.operator,
+                        'value', q.value, 'price_set_id', p.price_set_id, 'price_id', q.price_id,
+                        'created_at', q.created_at, 'updated_at', q.updated_at,
+                        'deleted_at', NULL)
+                        ORDER BY q.attribute, q.operator, q.id) AS rules
+                    FROM market.shipping_option_price_rules q
+                    WHERE q.tenant = p.tenant AND q.price_id = p.id
+            ) graded ON TRUE
+            WHERE p.tenant = o.tenant AND p.shipping_option_id = o.id
+                AND p.deleted_at IS NULL
+    ) priced ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+                'id', r.id, 'attribute', r.attribute, 'operator', r.operator, 'value', r.value,
+                'shipping_option_id', r.shipping_option_id,
+                'created_at', r.created_at, 'updated_at', r.updated_at, 'deleted_at', NULL)
+                ORDER BY r.created_at, r.id) AS rules
+            FROM market.shipping_option_rules r
+            WHERE r.tenant = o.tenant AND r.shipping_option_id = o.id
+    ) listed ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('id', fz.id, 'name', fz.name, 'metadata', NULL,
+                'fulfillment_set', jsonb_build_object('id', fz.set_id),
+                'fulfillment_set_id', fz.set_id,
+                'created_at', fz.created_at, 'updated_at', fz.updated_at,
+                'deleted_at', NULL) AS doc,
+            fz.set_id AS settle
+            FROM market.fulfillment_service_zones fz
+            WHERE fz.tenant = o.tenant AND fz.id = o.service_zone_id
+    ) zoned ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('id', fp.id, 'name', fp.name, 'is_enabled', fp.is_enabled,
+                'created_at', fp.created_at, 'updated_at', fp.created_at,
+                'metadata', NULL, 'deleted_at', NULL) AS doc
+            FROM market.fulfillment_providers fp
+            WHERE fp.tenant = o.tenant AND fp.id = o.provider_id
+    ) bound ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('id', sp.id, 'name', sp.name, 'type', sp.type,
+                'metadata', sp.metadata, 'created_at', sp.created_at,
+                'updated_at', sp.updated_at, 'deleted_at', sp.deleted_at) AS doc
+            FROM market.shipping_profiles sp
+            WHERE sp.tenant = o.tenant AND sp.id = o.shipping_profile_id
+    ) marked ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('id', st.id, 'label', st.name, 'code', st.code,
+                'description', st.description, 'created_at', st.created_at,
+                'updated_at', st.updated_at, 'deleted_at', st.deleted_at) AS doc
+            FROM market.shippingtypes st
+            WHERE st.tenant = o.tenant AND st.id = o.type_id
+    ) typed ON TRUE
+"""
+
+// The members a fields= request can name beyond the documented ones.
+priv const WIDENED: str = """
+    jsonb_build_object('deleted_at', o.deleted_at, 'is_return', o.is_return,
+        'price_set_id', o.price_set_id, 'type_id', o.type_id,
+        'country', o.country, 'currency', o.currency, 'amount', o.amount)
+"""
+
+// Either the documented document, or the named members of it and nothing else.
+priv fn cut(at: str) -> str {
+    """
+        CASE WHEN ${at}::jsonb = '[]'::jsonb THEN ${SHAPE}
+        ELSE (SELECT jsonb_object_agg(kept.key, kept.value)
+            FROM jsonb_each(${SHAPE} || ${WIDENED}) AS kept (key, value)
+            WHERE kept.key IN (SELECT jsonb_array_elements_text(${at}::jsonb)))
+        END
+    """
+}
+
+priv fn written(mut db: pg.Conn, tenant: str, id: str, body: str, creating: bool) -> ()
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let called = if creating { "shipping_option_place" } else { "shipping_option_revise" }
+    let rows = critical.call_result(mut db, tenant, "market", called,
+        [pg.Param.text(id.clone()), pg.Param.text(body.clone())])? ?? fail admin.db.Error.Unavailable
+    let status = admin.db.row(rows)?
+    match status {
+        "ok" => (),
+        "missing" => fail admin.db.Error.Missing,
+        "duplicate" => fail admin.db.Error.Conflict,
+        "zone" => fail admin.db.Error.Missing,
+        "profile" => fail admin.db.Error.Missing,
+        "provider" => fail admin.db.Error.Missing,
+        "type" => fail admin.db.Error.Missing,
+        "region" => fail admin.db.Error.Missing,
+        _ => fail admin.db.Error.Invalid,
+    }
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    show(mut db, tenant, id, "[]", false)?
+}
+
+priv fn selected(tenant: str, id: str, fields: str, keeping: bool) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("jsonb_build_object('shipping_option', ${cut("$4")})::text AS doc"),
+            clauses:[
+                .From("market.shipping_options o ${JOINED}"),
+                .Filter("o.tenant = $1 AND o.id = $2 AND ($3::boolean OR o.deleted_at IS NULL)")
+            ]
+        }
+    }, [pg.Param.text(id.clone()), pg.Param.text(if keeping { "true" } else { "false" }),
+        pg.Param.text(fields)])
+}
+
+// The detail projection, with the members a fields= request may name and the
+// soft-deleted row an admin reads back after a delete.
+pub fn show(mut db: pg.Conn, tenant: str, id: str, fields: str, keeping: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !bloodline.identifier(id, ID_LIMIT) { fail admin.db.Error.Missing }
+    let selection = selected(tenant, id, fields, keeping) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    browse(mut db, tenant, windowed("") ?? fail admin.db.Error.Invalid)?
+}
+
+pub fn page(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail admin.db.Error.Invalid
+    let want = windowed(raw) ?? fail admin.db.Error.Invalid
+    browse(mut db, tenant, want)?
+}
+
+// The detail lane answers the projection a fields= request names and, when
+// with_deleted asks for it, the row a delete only marked. An expand or an order
+// has no read here, so it is refused the way the listing refuses what it will
+// not honour.
+pub fn detail(mut db: pg.Conn, tenant: str, id: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail admin.db.Error.Invalid
+    let gaze = focused(raw) ?? fail admin.db.Error.Invalid
+    show(mut db, tenant, id, std.json.encode(gaze.0), gaze.1)?
+}
+
+priv fn focused(raw: str) -> Option<(Vec<str>, bool)> {
+    let schema = bloodline.QuerySchema {
+        allowed: ["fields", "with_deleted"], repeated: [],
+        index_limit: 2, max_bytes: QUERY_LIMIT, max_fields: 2 }
+    let pairs = schema.parse(raw) ?? return .None
+    let asked: str = ""
+    let keeping = false
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        match pair.0 {
+            "with_deleted" => {
+                if pair.1 != "true" && pair.1 != "false" { return .None }
+                keeping = pair.1 == "true"
+            },
+            "fields" => {
+                if !asked.is_empty() || pair.1.len() > QUERY_LIMIT { return .None }
+                asked = pair.1.clone()
+            },
+            _ => return .None,
+        }
+    }
+    let drawn = critical.projection(asked, DEFAULT_FIELDS, READ_FIELDS) ?? return .None
+    .Some((drawn, keeping))
+}
+
+priv fn windowed(raw: str) -> Option<Window> {
+    let schema = bloodline.QuerySchema {
+        allowed: LIST_KEYS,
+        repeated: ["id", "service_zone_id", "shipping_profile_id", "provider_id",
+            "shipping_option_type_id", "stock_location_id"],
+        index_limit: FILTER_CAP, max_bytes: QUERY_LIMIT, max_fields: FILTER_CAP + 8 }
+    let pairs = schema.parse(raw) ?? return .None
+    let page = bloodline.PageRules {
+        default_limit: DEFAULT_LIMIT, min_limit: 1, max_limit: MAX_LIMIT, max_offset: OFFSET_CAP,
+        max_digits: 7, max_bytes: QUERY_LIMIT, max_fields: FILTER_CAP + 8,
+    }.window(pairs) ?? return .None
+    let ids: Vec<str> = []
+    let zones: Vec<str> = []
+    let profiles: Vec<str> = []
+    let providers: Vec<str> = []
+    let types: Vec<str> = []
+    let places: Vec<str> = []
+    let term: str = ""
+    let fields: str = ""
+    let keeping = false
+    let rated: Option<bool> = .None
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.0 == "id" {
+            if ids.len() >= FILTER_CAP || !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            ids.push(pair.1.clone())
+            continue
+        }
+        if pair.0 == "service_zone_id" {
+            if zones.len() >= FILTER_CAP || !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            zones.push(pair.1.clone())
+            continue
+        }
+        if pair.0 == "shipping_profile_id" {
+            if profiles.len() >= FILTER_CAP || !bloodline.identifier(pair.1, ID_LIMIT) {
+                return .None
+            }
+            profiles.push(pair.1.clone())
+            continue
+        }
+        if pair.0 == "provider_id" {
+            if providers.len() >= FILTER_CAP || !stated(pair.1, ID_LIMIT) { return .None }
+            providers.push(pair.1.clone())
+            continue
+        }
+        if pair.0 == "shipping_option_type_id" {
+            if types.len() >= FILTER_CAP || !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            types.push(pair.1.clone())
+            continue
+        }
+        if pair.0 == "stock_location_id" {
+            if places.len() >= FILTER_CAP || !bloodline.identifier(pair.1, ID_LIMIT) { return .None }
+            places.push(pair.1.clone())
+            continue
+        }
+        match pair.0 {
+            "q" => {
+                if pair.1.len() > NAME_LIMIT { return .None }
+                term = pair.1.clone()
+            },
+            "fields" => {
+                if !fields.is_empty() || pair.1.len() > QUERY_LIMIT { return .None }
+                fields = pair.1.clone()
+            },
+            "with_deleted" => {
+                if pair.1 != "true" && pair.1 != "false" { return .None }
+                keeping = pair.1 == "true"
+            },
+            "is_return" => {
+                if pair.1 != "true" && pair.1 != "false" { return .None }
+                rated = .Some(pair.1 == "true")
+            },
+            _ => return .None,
+        }
+    }
+    let drawn = critical.projection(fields, DEFAULT_FIELDS, READ_FIELDS) ?? return .None
+    .Some(Window { ids, zones, profiles, providers, types, places, term, fields: drawn, keeping,
+        rated, limit: page.limit, offset: page.offset })
+}
+
+priv fn browse(mut db: pg.Conn, tenant: str, want: Window) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rated = match want.rated {
+        .Some(held) => if held { "true" } else { "false" },
+        .None => "",
+    }
+    let listing = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "shipping_options", order: "made",
+        limit: want.limit, offset: want.offset,
+        binds: [std.json.encode(want.ids), std.json.encode(want.zones),
+            std.json.encode(want.profiles), std.json.encode(want.providers),
+            std.json.encode(want.types), std.json.encode(want.places), want.term.clone(),
+            std.json.encode(want.fields), if want.keeping { "true" } else { "false" }, rated],
+        body: """
+            SELECT o.tenant AS tenant, o.created_at AS made, ${cut("$9")} AS doc
+            FROM market.shipping_options o ${JOINED}
+            WHERE o.tenant = $1
+                AND ($10::boolean OR o.deleted_at IS NULL)
+                AND ($11::text = '' OR o.is_return = ($11::text = 'true'))
+                AND ($2::jsonb = '[]'::jsonb OR o.id IN
+                    (SELECT jsonb_array_elements_text($2::jsonb)))
+                AND ($3::jsonb = '[]'::jsonb OR o.service_zone_id IN
+                    (SELECT jsonb_array_elements_text($3::jsonb)))
+                AND ($4::jsonb = '[]'::jsonb OR o.shipping_profile_id IN
+                    (SELECT jsonb_array_elements_text($4::jsonb)))
+                AND ($5::jsonb = '[]'::jsonb OR o.provider_id IN
+                    (SELECT jsonb_array_elements_text($5::jsonb)))
+                AND ($6::jsonb = '[]'::jsonb OR o.type_id IN
+                    (SELECT jsonb_array_elements_text($6::jsonb)))
+                AND ($7::jsonb = '[]'::jsonb OR EXISTS (SELECT 1
+                    FROM market.location_fulfillment_sets lfs
+                    WHERE lfs.tenant = o.tenant AND lfs.id = zoned.settle
+                        AND lfs.location_id IN (SELECT jsonb_array_elements_text($7::jsonb))))
+                AND ($8::text = '' OR strpos(lower(o.name), lower($8)) > 0)
+            """
+    }) ?? fail admin.db.Error.Invalid
+    admin.db.query_row(mut db, listing)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if parse(body) is .Some(option) { return placed(mut db, tenant, option)? }
+    let doc = std.json.Value.parse_bytes(body) ?? fail admin.db.Error.Invalid
+    let draft = drafted(doc, true) ?? fail admin.db.Error.Invalid
+    written(mut db, tenant, draft.label, draft.body, true)?
+    get(mut db, tenant, draft.label)?
+}
+
+priv const LEGACY_SHAPE: str = """
+    json_build_object('shipping_option', json_build_object(
+        'id', id, 'name', name, 'country', country, 'currency', currency, 'amount', amount,
+        'created_at', created_at, 'updated_at', updated_at))
+    """
+
+// The legacy lane names the row it writes, so a freed id revives and a live one
+// is a conflict the caller has to spell differently.
+priv fn placed(mut db: pg.Conn, tenant: str, option: ShippingOption) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let creation = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shipping_options" },
+        cols:["tenant", "id", "name", "country", "currency", "amount"],
+        rows:[[.Text(tenant.clone()), .Text(option.id.clone()),
+               .Text(option.name.clone()), .Text(option.country.clone()),
+               .Text(option.currency.clone()), .Int(option.amount.to_i64())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail admin.db.Error.Unavailable
+    if admin.db.exec(mut db, creation)? == 1 {
+        return legacy(mut db, tenant, option.id)?
+    }
+    let revival = critical.tenant_update(tenant, bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shipping_options" },
+        sets:[bf_mutations.Assignment.set("name",.Text(option.name.clone())),
+              bf_mutations.Assignment.set("country",.Text(option.country.clone())),
+              bf_mutations.Assignment.set("currency",.Text(option.currency.clone())),
+              bf_mutations.Assignment.set("amount",.Int(option.amount.to_i64())),
+              bf_mutations.Assignment.raw("deleted_at","NULL"),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(option.id.clone())),
+                 bf_mutations.Predicate.is_not_null("deleted_at"),
+                 bf_mutations.Predicate.is_null("service_zone_id")]
+    },1) ?? fail admin.db.Error.Unavailable
+    let revived = admin.db.returning(mut db, revival.stmt, LEGACY_SHAPE)?
+    if revived.rows.is_empty() { fail admin.db.Error.Conflict }
+    admin.db.row(revived)?
+}
+
+priv fn legacy(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project("shipping_options",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("${LEGACY_SHAPE}::text")),[
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone())),
+            bf_select.is_null(bf_select.column<str>("service_zone_id")),
+            bf_select.is_null(bf_select.column<str>("deleted_at"))
+        ])?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if parse(body) is .Some(option) {
+        if option.id != id { fail admin.db.Error.Invalid }
+        let mutation = critical.tenant_update(tenant,bf_mutations.Update {
+            table:bf_mutations.Table { schema:.Some("market"),name:"shipping_options" },
+            sets:[bf_mutations.Assignment.set("name",.Text(option.name.clone())),
+                  bf_mutations.Assignment.set("country",.Text(option.country.clone())),
+                  bf_mutations.Assignment.set("currency",.Text(option.currency.clone())),
+                  bf_mutations.Assignment.set("amount",.Int(option.amount.to_i64())),
+                  bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+            filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                     bf_mutations.Predicate.is_null("deleted_at"),
+                     bf_mutations.Predicate.is_null("service_zone_id")]
+        },1) ?? fail admin.db.Error.Unavailable
+        let result = admin.db.returning(mut db, mutation.stmt, LEGACY_SHAPE)?
+        return admin.db.row(result)?
+    }
+    let doc = std.json.Value.parse_bytes(body) ?? fail admin.db.Error.Invalid
+    let draft = drafted(doc, false) ?? fail admin.db.Error.Invalid
+    written(mut db, tenant, id, draft.body, false)?
+    get(mut db, tenant, id)?
+}
+
+// A Medusa row is kept and emptied of the mirror the order side reads, so the
+// option leaves the store the way a legacy delete took it out. A legacy row has
+// never had a zone, so it goes as it always did.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let bare = r#"jsonb_build_object('id', id, 'object', 'shipping_option', 'deleted', true)::text"#
+    let severed = critical.tenant_update(tenant, bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shipping_options" },
+        sets:[bf_mutations.Assignment.raw("deleted_at","CURRENT_TIMESTAMP"),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP"),
+              bf_mutations.Assignment.raw("country","NULL"),
+              bf_mutations.Assignment.raw("currency","NULL"),
+              bf_mutations.Assignment.raw("amount","NULL")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.is_null("deleted_at"),
+                 bf_mutations.Predicate.is_not_null("service_zone_id")]
+    },1) ?? fail admin.db.Error.Unavailable
+    let gone = admin.db.returning(mut db, severed.stmt, bare)?
+    if !gone.rows.is_empty() { return admin.db.row(gone)? }
+    let removal = critical.tenant_delete(tenant,bf_mutations.Delete {
+        table:bf_mutations.Table { schema:.Some("market"),name:"shipping_options" },
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.is_null("service_zone_id")]
+    },1) ?? fail admin.db.Error.Unavailable
+    let result = admin.db.returning(mut db, removal.stmt, bare)?
+    admin.db.row(result)?
+}
+
+test "shipping option detail binds the tenant on the projected row" {
+    let selection = selected("shop-a", "shared-option", "[]", false).get()?
+    assert selection.params.len() == 4
+    assert selection.sql.contains("WHERE o.tenant = $1 AND o.id = $2")
+    assert !selection.sql.contains("shop-a") && !selection.sql.contains("shared-option")
+}
+
+priv fn sent(id: str, name: str, country: str, currency: str, amount: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"amount\":$amount}"
+}
+
+priv fn kept(id: str, name: str, country: str, currency: str, amount: str) -> bool {
+    match parse(sent(id, name, country, currency, amount)) {
+        .Some(read) => read.id == id && read.name == name && read.country == country &&
+            read.currency == currency,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, country: str, currency: str, amount: str) -> bool {
+    parse(sent(id, name, country, currency, amount)).is_none()
+}
+
+test "keeps an option with the five members it was given" {
+    assert kept("ground", "Ground", "us", "usd", "300")
+    assert kept("counter_a", "Counter", "my", "myr", "0")
+    assert kept("0", "0", "nz", "nzd", "1")
+    assert kept(std.text.repeat("a", ID_LIMIT), "Hub", "jp", "jpy", "${MAX_AMOUNT}")
+}
+
+test "refuses an id that is not one path segment" {
+    for id in ["", "north hub", "north/hub", "north.hub", "North", "hub!", "húb", "-", "-hub", "_hub",
+        " hub", "hub ", std.text.repeat("a", ID_LIMIT + 1)] {
+        assert refused(id, "Hub", "us", "usd", "300")
+    }
+    assert kept("hub-_1", "Hub", "us", "usd", "300")
+}
+
+test "refuses a destination or currency the store cannot spell" {
+    for country in ["", "us ", "USA", "US", "us1", "日本", "és"] {
+        assert refused("hub", "Hub", country, "usd", "300")
+    }
+    for currency in ["", "us", "usdx", "USD", "us1", "us_", "eur€"] {
+        assert refused("hub", "Hub", "us", currency, "300")
+    }
+    assert kept("hub", "Hub", "sg", "sgd", "300")
+}
+
+test "holds the fee ceiling and refuses a label with nothing to show" {
+    assert kept("hub", "Hub", "us", "usd", "0")
+    assert kept("hub", "Hub", "us", "usd", "${MAX_AMOUNT}")
+    for amount in ["100000001", "18446744073709551616", "-1", "1.5", "1e2", "null", "\"300\"", "true"] {
+        assert refused("hub", "Hub", "us", "usd", amount)
+    }
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert refused("hub", name, "us", "usd", "300")
+    }
+    assert kept("hub", "  Flagship  ", "us", "usd", "300")
+    assert kept("hub", std.text.repeat("W", NAME_LIMIT), "us", "usd", "300")
+    assert refused("hub", std.text.repeat("W", NAME_LIMIT + 1), "us", "usd", "300")
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1,\"free_at\":0}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1,\"id\":\"alt\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":null}",
+        "{\"id\":1,\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1}",
+        "[]", "\"hub\"", "null", "",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1}x"] {
+        assert parse((body)).is_none()
+    }
+    assert parse(r#"{"amount":1,"currency":"usd","country":"us","name":"Hub","id":"hub"}"#).is_some()
+}
+
+priv fn taken(body: str) -> bool {
+    provide { std.sys.Random.Fixed } {
+        let doc = std.json.Value.parse(body) ?? return false
+        let parsed = drafted(doc, true)
+        parsed.is_some()
+    }
+}
+
+priv fn mended(body: str) -> bool {
+    provide { std.sys.Random.Fixed } {
+        let doc = std.json.Value.parse(body) ?? return false
+        let parsed = drafted(doc, false)
+        parsed.is_some()
+    }
+}
+
+priv fn drawn(body: str) -> str {
+    provide { std.sys.Random.Fixed } {
+        let doc = std.json.Value.parse(body) ?? return ""
+        let held = drafted(doc, true) ?? return ""
+        held.body
+    }
+}
+
+priv const HEAD: str = """
+        {"name":"Test shipping option","service_zone_id":"sz_1","shipping_profile_id":"sp_1",
+        "provider_id":"manual_test-provider","price_type":"flat",
+        """
+
+priv fn priced_by(json: str) -> str { "${HEAD}\"type_id\":\"sotype_1\",\"prices\":${json}}" }
+
+test "a Medusa option needs its references, one type and its prices" {
+    assert taken("""
+        ${HEAD}"type":{"label":"Test type","code":"test-code"},
+        "prices":[{"currency_code":"usd","amount":1000}]}
+        """)
+    assert taken("""
+        ${HEAD}"type_id":"sotype_1","prices":[{"region_id":"eu_1","amount":5}]}
+        """)
+    assert taken("${HEAD}\"type_id\":\"sotype_1\",\"prices\":[]}")
+    for short in [r#"{"name":"Test","prices":[{"currency_code":"usd","amount":1}]}"#,
+        "${HEAD}\"type_id\":\"sotype_1\",\"rules\":[]}",
+        """
+        {"name":"Test","service_zone_id":"sz_1","provider_id":"p","price_type":"flat",
+        "type_id":"t","prices":[]}
+        """,
+        """
+        {"name":"Test","service_zone_id":"sz_1","shipping_profile_id":"sp",
+        "price_type":"flat","type_id":"t","prices":[]}
+        """,
+        """
+        {"service_zone_id":"sz_1","shipping_profile_id":"sp","provider_id":"p",
+        "price_type":"flat","type_id":"t","prices":[]}
+        """,
+        "${HEAD}\"type_id\":\"sotype_1\"}"] {
+        assert !taken(short)
+    }
+}
+
+test "the body the writer is given names the zone it was handed" {
+    let bare = """
+        {"name":"Ground","shipping_profile_id":"sp_1","provider_id":"manual",
+        "price_type":"flat","type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}]}
+        """
+    assert !taken(bare)
+    let held = drawn("""
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1000}],
+        "rules":[{"operator":"eq","attribute":"collection_id","value":"col_1"}]}
+        """)
+    assert held.starts_with("{") && held.ends_with("}")
+    for asked in [r#""name":"Test shipping option""#, r#""service_zone_id":"sz_1""#,
+        r#""shipping_profile_id":"sp_1""#, r#""provider_id":"manual_test-provider""#,
+        r#""price_type":"flat""#, r#""type_id":"sotype_1""#, r#""price_set_id":"priceset_"#] {
+        assert held.contains(asked)
+    }
+    assert held.contains(r#""prices":[{"id":"soprice_"#)
+    assert held.contains(r#""rules":[{"id":"sorule_"#)
+}
+
+test "the type and the type id are never both asked for" {
+    let both = """
+        ${HEAD}"type":{"label":"Test","code":"c"},"type_id":"sotype_1",
+        "prices":[{"currency_code":"usd","amount":1}]}
+        """
+    assert !taken(both)
+    assert !taken("${HEAD}\"prices\":[{\"currency_code\":\"usd\",\"amount\":1}]}")
+    assert !taken("""
+        ${HEAD}"type":{"label":" ","code":"c"},"prices":[{"currency_code":"usd","amount":1}]}
+        """)
+    assert !taken("${HEAD}\"type\":{\"label\":\"Test\"},\"prices\":[{\"currency_code\":\"usd\",\"amount\":1}]}")
+    assert taken("""
+        ${HEAD}"type":{"label":"Test","code":"c","description":"By road"},
+        "prices":[{"currency_code":"usd","amount":1}]}
+        """)
+    let shared = taken("""
+        ${HEAD}"type":{"label":"Test","code":"c"},"prices":[{"currency_code":"usd","amount":1}]}
+        """)
+    assert shared
+}
+
+test "a price names a currency or a region and always an amount" {
+    for prices in [r#"[{"currency_code":"usd","region_id":"eu_1","amount":1}]"#,
+        r#"[{"currency_code":"usd"}]"#, r#"[{"currency_code":"usd","amount":null}]"#,
+        r#"[{"currency_code":"USD","amount":1}]"#, r#"[{"currency_code":"usdx","amount":1}]"#,
+        r#"[{"currency_code":"usd","amount":"100"}]"#,
+        r#"[{"currency_code":"usd","amount":1.5}]"#,
+        "[{\"currency_code\":\"usd\",\"amount\":${MAX_AMOUNT}0}]",
+        r#"[{"currency_code":"usd","amount":-1}]"#,
+        r#"[{"currency_code":"usd","amount":1,"id":"soprice_1"}]"#,
+        r#"[{"currency_code":"usd","amount":1,"title":"Flat"}]"#,
+        r#"[{}]"#, r#"["usd"]"#, r#"[{"region_id":"eu_1"}]"#,
+        r#"[{"amount":1}]"#, r#"{}"#, r#"null"#] {
+        assert !taken(priced_by(prices))
+    }
+    assert taken(priced_by("[{\"currency_code\":\"eur\",\"amount\":${MAX_AMOUNT}}]"))
+    assert taken(priced_by(r#"[{"currency_code":"usd","amount":0}]"#))
+    assert taken(priced_by(r#"[{"region_id":"eu_1","amount":5}]"#))
+    assert taken(priced_by("""
+        [{"currency_code":"usd","amount":1},{"region_id":"eu_1",
+        "amount":2}]
+        """))
+}
+
+test "a price rule compares the item total to a number the engine can read" {
+    let good = """
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":500,
+        "rules":[{"attribute":"item_total","operator":"gte","value":100},
+                 {"attribute":"item_total","operator":"lte","value":200}]}]}
+        """
+    assert taken(good)
+    let written = drawn(good)
+    assert written.contains("\"attribute\":\"item_total\"")
+    assert written.contains("\"value\":100")
+    assert written.starts_with("{")
+    for prices in ["""
+        [{"currency_code":"usd","amount":1,"rules":[{"attribute":"region_id",
+        "operator":"eq","value":"eu_1"}]}]
+        """,
+        """
+        [{"currency_code":"usd","amount":1,"rules":[{"attribute":"item_total",
+        "operator":"eq","value":"100"}]}]
+        """,
+        """
+        [{"currency_code":"usd","amount":1,"rules":[{"attribute":"item_total",
+        "operator":"between","value":100}]}]
+        """,
+        """
+        [{"currency_code":"usd","amount":1,"rules":[{"attribute":"item_total",
+        "operator":"gt","value":100},{"attribute":"item_total","operator":"gt",
+        "value":200}]}]
+        """,
+        """
+        [{"currency_code":"usd","amount":1,"rules":[{"attribute":"item_total",
+        "operator":"gt","value":true}]}]
+        """,
+        r#"[{"currency_code":"usd","amount":1,"rules":{"attribute":"item_total"}}]"#,
+        r#"[{"currency_code":"usd","amount":1,"rules":[]}]"#] {
+        assert !taken("${HEAD}\"type_id\":\"sotype_1\",${prices}}")
+    }
+}
+
+test "an option rule holds a string or a bounded set of them" {
+    let string = """
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+        "rules":[{"operator":"eq","attribute":"old_attr","value":"old value"}]}
+        """
+    assert taken(string)
+    assert taken("""
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+        "rules":[{"operator":"in","attribute":"tags","value":["a","b"]}]}
+        """)
+    for rules in [r#"[{"operator":"eq","attribute":"a","value":1}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":[1]}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":[]}]"#,
+        r#"[{"operator":"eq","attribute":"","value":"x"}]"#,
+        r#"[{"operator":"between","attribute":"a","value":"x"}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":null}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":{"k":1}}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":"x","shipping_option_id":"so_1"}]"#,
+        r#"[{"operator":"eq","attribute":"a","value":"x","id":"sorule_1"}]"#,
+        r#"[{"operator":"eq","value":"x"}]"#, r#"{}"#, r#"null"#] {
+        assert !taken("""
+            ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+            "rules":$rules}
+            """)
+    }
+    let long = std.text.repeat("v", VALUE_LIMIT)
+    assert taken("""
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+        "rules":[{"operator":"eq","attribute":"a","value":"$long"}]}
+        """)
+    assert !taken("""
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+        "rules":[{"operator":"eq","attribute":"a","value":"${long}x"}]}
+        """)
+}
+
+test "creation refuses a member the upstream validator does not read" {
+    for extra in [r#" "id":"so_1","#, r#" "created_at":"2023-01-01","#, r#" "is_return":true,"#,
+        r#" "requirements":[],"#, r#" "amount":10,"#, r#" "region_id":"eu_1","#] {
+        assert !taken("""
+            {"name":"Test","service_zone_id":"sz_1","shipping_profile_id":"sp_1",
+            "provider_id":"manual_test-provider","price_type":"flat",$extra
+            "type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}]}
+            """)
+    }
+    for body in ["", " ", "[]", "null", "{}", "\"Test\"", "not json"] {
+        assert !taken(body)
+    }
+}
+
+test "data and metadata are records kept as they were written" {
+    let held = """
+        ${HEAD}"type_id":"sotype_1","prices":[{"currency_code":"usd","amount":1}],
+        "data":{"carrier":"express"},"metadata":{"priority":"high","specialHandling":true}}
+        """
+    assert taken(held)
+    let written = drawn(held)
+    assert written.contains("\"carrier\":\"express\"")
+    assert written.contains("\"specialHandling\":true")
+    for tail in [r#" "data":1}"#, r#" "metadata":"express"}"#, r#" "data":[]}"#,
+        r#" "data":null}"#, r#" "metadata":true}"#, r#" "data":{"a":1}x}"#] {
+        assert !taken("${HEAD}\"type_id\":\"sotype_1\",\"prices\":[{\"currency_code\":\"usd\",\"amount\":1}],${tail}")
+    }
+}
+
+test "an update rewrites any member but never the zone and never nothing" {
+    assert mended(r#"{"name":"Updated shipping option"}"#)
+    assert mended(r#"{"prices":[{"id":"soprice_1","amount":10}]}"#)
+    assert mended(r#"{"prices":[{"currency_code":"dkk","amount":5}]}"#)
+    assert mended(r#"{"prices":[{"region_id":"eu_1","amount":5,"currency_code":"eur"}]}"#)
+    assert mended(r#"{"rules":[{"operator":"eq","attribute":"new_attr","value":"true"}]}"#)
+    assert mended(r#"{"rules":[{"id":"sorule_1","operator":"eq","attribute":"a","value":"b"}]}"#)
+    assert mended(r#"{"type_id":"sotype_2"}"#)
+    assert mended(r#"{"type":{"label":"Test","code":"c"}}"#)
+    assert mended(r#"{"metadata":{}}"#)
+    assert mended(r#"{"prices":[]}"#)
+    assert mended(r#"{"rules":[]}"#)
+    assert mended(r#"{"data":{},"price_type":"calculated"}"#)
+    for body in ["{}", r#"{"service_zone_id":"sz_2"}"#, r#"{"id":"so_1"}"#,
+        r#"{"prices":[{"id":"soprice_1"}]}"#, r#"{"prices":[{"amount":10}]}"#,
+        r#"{"prices":[{"id":"soprice_1","currency_code":"usd","region_id":"eu_1"}]}"#,
+        r#"{"rules":[{"operator":"eq","attribute":"a"}]}"#,
+        r#"{"type":{"label":"Test","code":"c"},"type_id":"sotype_2"}"#,
+        r#"{"prices":[{"id":"so/1"}]}"#, r#"{"provider_id":" "}"#, r#"{"name":" "}"#,
+        r#"{"prices":[{}]}"#, r#"{"notes":"x"}"#, "[]", "null", ""] {
+        assert !mended(body)
+    }
+}
+
+priv fn read(raw: str) -> Option<Window> { windowed(raw) }
+
+test "the listing window keeps the filters the query validator names" {
+    let .Some(quiet) = read("") else { assert false; return }
+    assert quiet.limit == DEFAULT_LIMIT && quiet.offset == 0 && !quiet.keeping
+    assert quiet.fields.len() == DEFAULT_FIELDS.len()
+    let .Some(held) = read(r#"id=so_1&id=so_2&service_zone_id=sz_1&q=Test&limit=5&offset=10"#) else {
+        assert false
+        return
+    }
+    assert held.ids.len() == 2 && held.zones.len() == 1 && held.term == "Test"
+    assert held.limit == 5 && held.offset == 10
+    let .Some(kept) = read("id=so_1&with_deleted=true&fields=id,deleted_at") else {
+        assert false
+        return
+    }
+    assert kept.keeping && kept.fields.len() == 2
+    assert kept.fields.contains("deleted_at") && !kept.fields.contains("prices")
+    let .Some(wide) = read("fields=+deleted_at") else { assert false; return }
+    assert wide.fields.len() == DEFAULT_FIELDS.len() + 1
+    assert read("shipping_profile_id=sp_1&shipping_option_type_id=sotype_1").is_some()
+    assert read("provider_id=manual_test-provider&stock_location_id=loc_1&is_return=false")
+        .is_some()
+    assert read("id[]=so_1&id[1]=so_2&fields=id").is_some()
+}
+
+test "the listing window refuses what it will not honour" {
+    let endless = std.text.repeat("w", NAME_LIMIT + 1)
+    let roomy = std.text.repeat("w", NAME_LIMIT)
+    let crowded: Vec<str> = []
+    for at in 0..FILTER_CAP { crowded.push("id=so_${at + 1}") }
+    assert read(std.text.join(crowded, "&")).is_some()
+    crowded.push("id=so_past")
+    let crowded = std.text.join(crowded, "&")
+    for raw in ["order=id", "with_deleted=yes", "with_deleted=1", "is_return=1", "limit=0",
+        "limit=101", "limit=-1", "limit=abc", "limit=10000000000", "offset=abc", "offset=-2",
+        "offset=1000001", "q=", "id=", "id=so%201", "id=so/1", "id=North", "code=so_1",
+        "type_id=1", "type_id=bad/id", "tenant=1", "fields=id&fields=name", "fields=nope",
+        "fields=id,id",
+        "fields=id&id=1&expand=*prices", "prices=1", "stock_location_id=", "created_at[gt]=1",
+        "deleted_at=1", crowded] {
+        assert read(raw).is_none()
+    }
+    assert read("limit=100").is_some()
+    assert read("offset=1000000").is_some()
+    assert read("fields=id,deleted_at,is_return,price_set_id,type_id").is_some()
+    assert read("q=$roomy").is_some()
+    assert read("q=$endless").is_none()
+    let deeper: Vec<str> = []
+    for at in 0..FILTER_CAP + 1 { deeper.push("service_zone_id=sz_${at + 1}") }
+    assert read(std.text.join(deeper, "&")).is_none()
+}
+
+test "the detail projection takes the params the upstream route declares" {
+    let .Some((quiet, held)) = focused("") else { assert false; return }
+    assert quiet.len() == DEFAULT_FIELDS.len() && !held
+    let .Some((cut, kept)) = focused("fields=id,deleted_at&with_deleted=true") else {
+        assert false
+        return
+    }
+    assert cut.len() == 2 && cut.contains("deleted_at") && !cut.contains("prices") && kept
+    let .Some(wide) = focused("fields=+price_set_id") else { assert false; return }
+    assert wide.0.len() == DEFAULT_FIELDS.len() + 1 && wide.0.contains("price_set_id")
+    assert wide.1 == false
+    for raw in ["fields=id&fields=name", "fields=", "fields=nope", "fields=id,id",
+        "with_deleted=yes", "with_deleted=1", "with_deleted=", "expand=*prices", "order=id",
+        "id=so_1", "q=Ground", "limit=20", "tenant=1", "fields=id&expand=name"] {
+        assert focused(raw).is_none()
+    }
+}

@@ -1,0 +1,89 @@
+namespace critical
+
+priv const CALL_SLOT: str = "$"
+priv const CALL_WIDTH: u64 = 128
+
+priv fn call_plan(schema: str, name: str, width: u64) -> Option<bf_pg_tx.Plan> {
+    if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(name) { return .None }
+    if width < 1 || width > CALL_WIDTH { return .None }
+    let slots: Vec<str> = []
+    let at: u64 = 1
+    while at <= width { slots.push("${CALL_SLOT}${at}"); at += 1 }
+    .Some(bf_pg_tx.Plan {
+        body: bf_pg_tx.Body { operation: .Call {
+            schema: schema.clone(), name: name.clone(), arguments: move slots, as_text: false
+        } }
+    })
+}
+
+// The only assembly point for a scoped call, so the tenant always holds the first slot and the
+// width follows the argument count. Calls needing casts build an explicit tenant plan instead.
+pub fn tenant_call(tenant: str, schema: str, name: str, move params: Vec<pg.Param>) -> Option<bf_pg_tx.Bound> {
+    let plan = call_plan(schema,name,params.len() + 1) ?? return .None
+    tenant_plan(tenant,plan,move params)
+}
+
+pub fn call_result(mut db: pg.Conn, tenant: str, schema: str, name: str, move params: Vec<pg.Param>)
+    -> Option<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let bound = tenant_call(tenant,schema,name,move params) ?? return .None
+    let rows = db.query(bound.sql,bound.params,0,.None)?
+    .Some(move rows)
+}
+
+test "a scoped call keeps the tenant in the first slot and never inlines the scope" {
+    let bound = tenant_call("shop-a","market","fulfil_order",[pg.Param.text("loc-1"),pg.Param.text("4")]).get()?
+    assert bound.sql == "SELECT market.fulfil_order($1, $2, $3)"
+    assert !bound.sql.contains("::text") && !bound.sql.contains("$4")
+    assert bound.params.len() == 3
+    assert !bound.sql.contains("shop-a") && !bound.sql.contains("loc-1")
+}
+
+test "a scoped call with no arguments still reserves the tenant slot" {
+    let held: Vec<pg.Param> = []
+    let bound = tenant_call("shop-a","market","providers_install",move held).get()?
+    assert bound.sql == "SELECT market.providers_install($1)"
+    assert bound.params.len() == 1 && !bound.sql.contains("$2")
+    assert !bound.sql.contains("shop-a")
+}
+
+test "an argument shaped like a placeholder or a cast stays a value" {
+    let bound = tenant_call("shop-a","market","fulfil_order",
+        [pg.Param.text("$2"),pg.Param.text("1::text")]).get()?
+    assert bound.sql == "SELECT market.fulfil_order($1, $2, $3)"
+    assert bound.params.len() == 3
+    assert !bound.sql.contains("::text") && !bound.sql.contains("1::")
+}
+
+test "the width follows the argument count and stops at the agreed ceiling" {
+    let edge: Vec<pg.Param> = []
+    for at in 0..(CALL_WIDTH - 1) { edge.push(pg.Param.text("v${at}")) }
+    let bound = tenant_call("shop-a","market","fulfil_order",move edge).get()?
+    assert bound.params.len() == CALL_WIDTH && bound.sql.contains("${CALL_SLOT}${CALL_WIDTH}")
+    let over: Vec<pg.Param> = []
+    for at in 0..CALL_WIDTH { over.push(pg.Param.text("v${at}")) }
+    assert tenant_call("shop-a","market","fulfil_order",move over).is_none()
+    assert call_plan("market","fulfil_order",0).is_none()
+    assert call_plan("market","fulfil_order",CALL_WIDTH + 1).is_none()
+    assert tenant_plan("shop-a",call_plan("market","fulfil_order",3).get()?,[pg.Param.text("loc-1")]).is_none()
+}
+
+test "a call that cannot prove its scope or name binds nothing" {
+    let roomy = std.text.repeat("s",96)
+    let broad = std.text.repeat("s",97)
+    let deep = std.text.repeat("a",64)
+    assert tenant_call("","market","fulfil_order",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a; DROP TABLE items","market","fulfil_order",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call(broad,"market","fulfil_order",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call(roomy,"market","fulfil_order",[pg.Param.text("loc-1")]).is_some()
+    assert tenant_call("shop-a","","fulfil_order",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a","market","",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a","market","fulfil_order()",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a","market","fulfil_order; DROP TABLE items",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a","market.public","fulfil_order",[pg.Param.text("loc-1")]).is_none()
+    assert tenant_call("shop-a","market",deep,[pg.Param.text("loc-1")]).is_none()
+    assert call_plan("","fulfil_order",2).is_none()
+    assert call_plan("market","",2).is_none()
+    assert call_plan("market","fulfil_order()",2).is_none()
+    assert call_plan("market","fulfil_order; DROP TABLE items",2).is_none()
+    assert tenant_plan("",call_plan("market","fulfil_order",2).get()?,[pg.Param.text("loc-1")]).is_none()
+}

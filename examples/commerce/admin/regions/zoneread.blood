@@ -1,0 +1,90 @@
+namespace admin.warehouse
+
+// The columns a service zone stores, so the typed writes name and check them instead of trusting a body.
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"service_zones", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"set_id", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"country", kind:.Text } ] }
+}
+
+pub fn zone(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let parent = req.param(0) ?? fail .Missing
+    let create = req.route_id == admin.routes.ZONE_ADD
+    // ZONE_ADD has no {zone} capture and takes the new id from the body. The other three zone
+    // routes name it, and an empty one would edit or delete the zone nobody asked for.
+    let id = if create { "" } else { req.param(1) ?? fail .Missing }
+    if req.method() == .Post {
+        let input = parse(req.body_bytes()) ?? fail .Invalid
+        if !create && input.id != id { fail .Invalid }
+        id = input.id.clone()
+        let count = if create {
+            let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.service_zones(tenant,set_id,id,name,country)"),
+                    clauses:[.Source("tenant,id,$3,$4,$5"),.From("market.warehouse"),
+                        .Filter("tenant=$1 AND id=$2"),.Conflict("DO NOTHING")]
+                }
+            }, [pg.Param.text(parent),pg.Param.text(id),pg.Param.text(input.name),
+                pg.Param.text(input.country)]) ?? fail .Unavailable
+            admin.db.exec(mut db, statement)?
+        } else {
+            let change = critical.tenant_update(actor.tenant,bf_mutations.Update {
+                table:registry(),
+                sets:[bf_mutations.Assignment.set("name",.Text(input.name.clone())),
+                      bf_mutations.Assignment.set("country",.Text(input.country.clone()))],
+                filters:[bf_mutations.Predicate.cmp(.Eq,"set_id",.Text(parent.clone())),
+                         bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+            },1) ?? fail .Unavailable
+            admin.db.exec(mut db, change.stmt)?
+        }
+        if count == 0 {
+            if create {
+                let _ = get(mut db,actor.tenant,parent)?
+                fail .Conflict
+            }
+            fail .Missing
+        }
+    }
+    if req.method() == .Delete {
+        let mutation = critical.tenant_delete(actor.tenant,bf_mutations.Delete {
+            table:registry(),
+            filters:[bf_mutations.Predicate.cmp(.Eq,"set_id",.Text(parent.clone())),
+                     bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+        },1) ?? fail .Unavailable
+        let gone = admin.db.returning(mut db, mutation.stmt,
+        "json_build_object('id',id,'deleted',true)")?
+        return admin.db.row(gone)?
+    }
+    let selection = admin.db.project("service_zones",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('service_zone',json_build_object('fulfillment_set_id',set_id,
+                'id',id,'name',name,'country',country))
+            """)), [
+            bf_select.compare(bf_select.column<str>("set_id"),.Eq,.Text(parent.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+    admin.db.query_row(mut db, selection)?
+}
+
+// A declared registry is what turns a column the row does not carry into a refused statement
+// instead of a server error mid-transaction, so the write names only the five stored columns.
+test "the service zone registry writes the columns the zone row carries" {
+    let stray = bf_pg_tx.update(bf_mutations.Update {
+        table: registry(),
+        sets:[bf_mutations.Assignment.set("label",.Text("Hub"))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text("eu"))]
+    })
+    assert stray.is_none()
+    let change = bf_pg_tx.update(bf_mutations.Update {
+        table: registry(),
+        sets:[bf_mutations.Assignment.set("name",.Text("Hub"))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"set_id",.Text("fs_1")),
+                 bf_mutations.Predicate.cmp(.Eq,"id",.Text("eu"))]
+    }).get()?
+    assert change.sql.starts_with(r#"UPDATE "market"."service_zones" SET "name" = $1 WHERE"#)
+    assert change.sql.contains(r#""set_id" = $2 AND "id" = $3"#) && change.params.len() == 3
+    assert !change.sql.contains("Hub") && !change.sql.contains("fs_1")
+}

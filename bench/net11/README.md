@@ -1,6 +1,6 @@
 # Bloodline and ASP.NET Core 11 Minimal API
 
-This comparison uses the public [two-route fixture](../../sample/comparison.blood) and the [guarded order fixture](../../sample/dx.blood). The [Minimal API](Program.cs) runs the corresponding routes in separate modes. Each server returns plaintext at `/`, parses an unsigned ID and serializes Ada at `/users/42`, and checks a demo member header before looking up the string ID at `/orders/42`. The role header is a test fixture only.
+This comparison uses the public [two-route fixture](../../examples/sample/benchmarks/comparison.blood) and the [guarded order fixture](../../examples/sample/benchmarks/dx.blood). The [Minimal API](Program.cs) runs the corresponding routes in separate modes. Each server returns plaintext at `/`, parses an unsigned ID and serializes Ada at `/users/42`, and checks a demo member header before looking up the string ID at `/orders/42`. The role header is a test fixture only.
 
 ## Method
 
@@ -33,7 +33,7 @@ sh bench/report.sh net11 new-results
 
 ## Results
 
-[Raw warmup and measured runs](results/runs.jsonl) · [Summary source](../harness/report_http.blood)
+[Raw warmup and measured runs](results/runs.jsonl) · [Summary source](../harness/reports/report_http.blood)
 
 | GET | Server | Median req/s | Range | p99 ms | Ready ms | RSS MiB |
 |---|---|---:|---:|---:|---:|---:|

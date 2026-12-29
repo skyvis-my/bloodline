@@ -15,6 +15,14 @@ priv const INSTRUMENT_EXPOSITION: u64 = 1
 priv const INSTRUMENT_ROW: u64 = 112
 priv const INSTRUMENT_LABEL_ROW: u64 = 160
 priv const INSTRUMENT_BLOCK: u64 = 256
+// Per-line reserves that mirror, and must never fall below, the gates Metrics.expose and
+// instrument_rows apply, so an estimate that fits the budget cannot end up truncated.
+priv const INSTRUMENT_WIDEST_ROW: u64 = 176
+priv const INSTRUMENT_FAMILY: u64 = 288
+priv const INSTRUMENT_HEAD_DROPS: u64 = 4
+priv const INSTRUMENT_LEDGER_DROPS: u64 = 2
+priv const INSTRUMENT_HEAD_FAMILIES: u64 = 3
+priv const INSTRUMENT_LEDGER_FAMILIES: u64 = 4
 
 @derive(Copy, Eq, Show)
 pub enum Rejection { Denied, Invalid, Overload, Timeout, Missing, Internal }
@@ -25,6 +33,37 @@ pub enum InstrumentsError {
     TooLong { at: u64 },
     Invalid { at: u64 },
     Capacity { at: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstrumentsCapacity {
+    pub required: u64,
+    pub configured: u64,
+    pub effective: u64,
+    pub available: u64,
+    pub fits: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstrumentsLabels {
+    pub rows: u64,
+    pub distinct: u64,
+    pub longest: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InstrumentsEstimate {
+    pub rows: u64,
+    pub longest: u64,
+    pub classes: u64,
+    pub histograms: u64,
+    pub ledger: u64,
+    pub drops: u64,
+    pub head: u64,
+    pub body: u64,
+    pub total: u64,
+    pub budget: u64,
+    pub fits: bool,
 }
 
 priv fn rejection_slot(status: u16) -> u64 {
@@ -136,6 +175,124 @@ priv fn instruments_refusal(at: u64, cause: MetricsError) -> InstrumentsError {
         .Invalid => .Invalid { at },
         .Capacity => .Capacity { at },
     }
+}
+
+pub fn App.required_metric_routes(app: App) -> u64 { instruments_needed(app, false) }
+
+pub fn Locked.required_metric_routes<C>(site: Locked<C>) -> u64 { instruments_needed(site.app, false) }
+
+pub fn Modules.required_metric_routes<C>(site: Modules<C>) -> u64 { instruments_needed(site.app, site.docs.is_some()) }
+
+pub fn App.instruments_capacity(app: App, opts: MetricsOptions) -> InstrumentsCapacity {
+    instruments_preflight(app, opts, false)
+}
+
+pub fn Locked.instruments_capacity<C>(site: Locked<C>, opts: MetricsOptions) -> InstrumentsCapacity {
+    instruments_preflight(site.app, opts, false)
+}
+
+pub fn Modules.instruments_capacity<C>(site: Modules<C>, opts: MetricsOptions) -> InstrumentsCapacity {
+    instruments_preflight(site.app, opts, site.docs.is_some())
+}
+
+pub fn App.instruments_labels(app: App, opts: MetricsOptions) -> Result<InstrumentsLabels, InstrumentsError> {
+    try instruments_labels_of(app, opts, false)
+}
+
+pub fn Locked.instruments_labels<C>(site: Locked<C>, opts: MetricsOptions) -> Result<InstrumentsLabels, InstrumentsError> {
+    try instruments_labels_of(site.app, opts, false)
+}
+
+pub fn Modules.instruments_labels<C>(site: Modules<C>, opts: MetricsOptions) -> Result<InstrumentsLabels, InstrumentsError> {
+    try instruments_labels_of(site.app, opts, site.docs.is_some())
+}
+
+// Upper bound on one scrape, counted from the declared labels and never from rendered output.
+pub fn App.instruments_output_estimate(app: App, opts: MetricsOptions) -> Result<InstrumentsEstimate, InstrumentsError> {
+    try instruments_estimate_of(app, opts, false)
+}
+
+pub fn Locked.instruments_output_estimate<C>(site: Locked<C>, opts: MetricsOptions) -> Result<InstrumentsEstimate, InstrumentsError> {
+    try instruments_estimate_of(site.app, opts, false)
+}
+
+pub fn Modules.instruments_output_estimate<C>(site: Modules<C>, opts: MetricsOptions) -> Result<InstrumentsEstimate, InstrumentsError> {
+    try instruments_estimate_of(site.app, opts, site.docs.is_some())
+}
+
+pub fn InstrumentsCapacity.report(site: InstrumentsCapacity) -> str {
+    let verdict = if site.fits { "fits" } else { "short by ${site.required - site.effective}" }
+    let line = "instruments capacity required=${site.required} configured=${site.configured}"
+    line.push(" effective=${site.effective} available=${site.available} $verdict\n")
+    move line
+}
+
+priv fn instruments_needed(app: App, docs: bool) -> u64 {
+    let seen = std.Set.new<str>()
+    for at in 0..app.entries.len() {
+        let _ = seen.insert(app.entries[at].path.clone())
+    }
+    if docs { let _ = seen.insert(INSTRUMENT_DOCUMENT.clone()) }
+    seen.len()
+}
+
+priv fn instruments_preflight(app: App, opts: MetricsOptions, docs: bool) -> InstrumentsCapacity {
+    let required = instruments_needed(app, docs)
+    let effective = instruments_ceiling(opts)
+    InstrumentsCapacity { required, configured: opts.max_routes, effective,
+        available: if effective > required { effective - required } else { 0 },
+        fits: required <= effective }
+}
+
+priv fn instruments_ceiling(opts: MetricsOptions) -> u64 {
+    metrics_route_budget(opts.max_routes, metrics_normalize_buckets(opts.buckets_ms).len())
+}
+
+priv fn instruments_labels_of(app: App, opts: MetricsOptions, docs: bool) -> InstrumentsLabels fails { InstrumentsError } {
+    let builder = MetricsBuilder.new(opts)
+    let rows: u64 = 1
+    let longest: u64 = 0
+    for at in 0..app.entries.len() {
+        let path = app.entries[at].path
+        match builder.declare(path) {
+            .Err(cause) => { fail instruments_refusal(at, cause) },
+            .Ok(slot) => {
+                if slot >= rows { rows += 1 }
+                if path.len() > longest { longest = path.len() }
+            },
+        }
+    }
+    if docs {
+        match builder.declare(INSTRUMENT_DOCUMENT) {
+            .Err(cause) => { fail instruments_refusal(app.entries.len(), cause) },
+            .Ok(slot) => {
+                if slot >= rows { rows += 1 }
+                if INSTRUMENT_DOCUMENT.len() > longest { longest = INSTRUMENT_DOCUMENT.len() }
+            },
+        }
+    }
+    InstrumentsLabels { rows, distinct: rows - 1, longest }
+}
+
+priv fn instruments_estimate_of(app: App, opts: MetricsOptions, docs: bool) -> InstrumentsEstimate fails { InstrumentsError } {
+    let labels = instruments_labels_of(app, opts, docs)?
+    let prefix = metrics_prefix(opts.prefix.clone()).len()
+    let edges = metrics_normalize_buckets(opts.buckets_ms.clone()).len()
+    let budget = std.num.clamp(opts.max_output, METRICS_MIN_OUTPUT, METRICS_MAX_OUTPUT)
+    let exposed: u64 = if opts.expose_histograms { 1 } else { 0 }
+    // Any declared route may answer with any method in any status class with every edge filled.
+    let row = 2 * prefix + labels.longest + INSTRUMENT_WIDEST_ROW
+    let plain = prefix + INSTRUMENT_ROW
+    let family = INSTRUMENT_FAMILY + 2 * prefix
+    let classes = labels.rows * METRICS_METHODS * METRICS_CLASSES
+    let histograms = labels.rows * METRICS_METHODS * (edges + 3) * exposed
+    let ledger = labels.rows * (2 + INSTRUMENT_REJECTIONS)
+    let head = ((classes + histograms) * row + (1 + INSTRUMENT_HEAD_DROPS) * plain +
+        (INSTRUMENT_HEAD_FAMILIES + exposed) * family + METRICS_TAIL_BUDGET)
+    let body = ledger * row + INSTRUMENT_LEDGER_DROPS * plain + INSTRUMENT_LEDGER_FAMILIES * family
+    InstrumentsEstimate { rows: labels.rows, longest: labels.longest, classes, histograms, ledger,
+        drops: INSTRUMENT_HEAD_DROPS + INSTRUMENT_LEDGER_DROPS, head, body, total: head + body,
+        budget, fits: head + body <= budget }
 }
 
 pub fn Instruments.share(site: Instruments) -> Instruments {
@@ -376,4 +533,23 @@ pub layer Instrumented(move site: Instruments): http.App needs { http.App, std.s
         let _ = Instruments.record(site, req, res, if stop >= start { stop - start } else { 0 })
         move res
     }
+}
+
+// Dry run with one successful response per registered method and path.
+// Additional status classes and larger counter values can require more space.
+pub fn App.instruments_output_fits(app: App, opts: MetricsOptions) -> Result<bool, InstrumentsError> {
+    let meters = app.instruments(opts)?
+    defer Instruments.release(move meters)
+    let rows = app.route_inventory()
+    for at in 0..rows.len() {
+        let slot = meters.slot(at)
+        if slot == 0 { return .Ok(false) }
+        let used = std.sync.Shared.with_mutex(meters.table, { mut st =>
+            instrument_tally(mut st, slot, 200, 1)
+        })
+        if !instrument_account(meters, used, rows[at].method, 200, 1000000) { return .Ok(false) }
+    }
+    let output = meters.expose()
+    .Ok(!output.is_empty() && meters.dropped("exposition") == 0 &&
+        Metrics.dropped(meters.registry, "exposition") == 0)
 }

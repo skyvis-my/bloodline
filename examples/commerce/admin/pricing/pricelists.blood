@@ -1,0 +1,753 @@
+namespace admin.pricelists
+
+pub const ID_LIMIT: u64 = 64
+
+pub const NAME_LIMIT: u64 = 256
+
+priv const CURRENCY_WIDTH: u64 = 3
+
+pub const MAX_PRICE: u64 = 100_000_000
+
+pub const MAX_PRICES: u64 = 64
+
+pub fn catalog_prices() -> bf_select.Fragment {
+    let rows = bf_select.Select.new(bf_select.row2(bf_select.column<str>("p.product_id"),
+        bf_select.column<i64>("p.price")))
+        .from_aliased("market.prices","p")
+        .r#where(bf_select.all_of([
+            bf_select.equal(bf_select.column<str>("p.tenant"),bf_select.column<str>("l.tenant")),
+            bf_select.equal(bf_select.column<str>("p.pricelist_id"),bf_select.column<str>("l.id"))
+        ])).into_query()
+    let aggregate = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+        bf_select.Fragment.sql(r#"COALESCE(json_agg("r" ORDER BY "r"."product_id"), '[]'::json)"#))))
+        .from_query(rows,"r").into_query()
+    bf_select.Fragment.scalar(aggregate)
+}
+
+priv fn catalog_document() -> bf_select.Fragment {
+    bf_select.Fragment.sql("""
+        json_build_object('id', l.id, 'name', l.name, 'currency', l.currency,
+            'created_at', l.created_at, 'prices',
+        """).append(catalog_prices()).append(bf_select.Fragment.sql(")"))
+}
+
+@derive(std.Json)
+priv struct Price {
+    product_id: str,
+    price: u64
+}
+
+priv struct Draft {
+    id: str,
+    name: str,
+    currency: str,
+    prices: Vec<Price>
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant,96) { fail .Unavailable }
+    let rows = bf_select.Select.new(bf_select.row5(bf_select.column<str>("l.id"),
+        bf_select.column<str>("l.name"),bf_select.column<str>("l.currency"),
+        bf_select.column<str>("l.created_at"),
+        bf_select.Projection.aliased(bf_select.expr<str>(catalog_prices()),"prices")))
+        .from_aliased("market.pricelists","l")
+        .r#where(critical.tenant_filter(tenant,[]) ?? fail .Invalid).into_query()
+    let envelope = bf_select.Fragment.sql("""
+        json_build_object('pricelists', COALESCE(json_agg(p ORDER BY p.id), '[]'::json),
+            'price_lists',coalesce(jsonb_agg(sale.doc ORDER BY p.id) FILTER (WHERE sale.doc IS NOT NULL),'[]'))
+        """)
+    let sale = bf_select.Fragment.sql("LATERAL (SELECT market.sale_document(")
+        .append(bf_select.Fragment.param(.Text(tenant.clone())))
+        .append(bf_select.Fragment.sql(",p.id) AS doc) sale"))
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_query(rows,"p").join(.Cross,bf_select.Source.expr(sale),.None)
+    let statement = bf_pg_tx.read(query) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant,96) { fail .Unavailable }
+    let envelope = bf_select.Fragment.sql("""
+        CASE WHEN sale.doc IS NOT NULL THEN json_build_object('price_list',sale.doc)
+        ELSE json_build_object('pricelist',
+        """).append(catalog_document()).append(bf_select.Fragment.sql(") END"))
+    let sale = bf_select.Fragment.sql("LATERAL (SELECT market.sale_document(l.tenant,l.id) AS doc) sale")
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_aliased("market.pricelists","l")
+        .join(.Cross,bf_select.Source.expr(sale),.None)
+        .r#where(critical.tenant_filter(tenant,[
+            bf_select.compare(bf_select.column<str>("l.id"),.Eq,.Text(id.clone()))]) ?? fail .Invalid)
+    let statement = bf_pg_tx.read(query) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.get_view("type").is_some() {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body { operation:.Call {
+                schema:"market",name:"sale_list",arguments:["$1", "$2::jsonb"],as_text:false
+            } }
+        }, [pg.Param.text(doc.encode())]) ?? fail admin.db.Error.Unavailable
+        let id = admin.db.command_row(mut db, statement)?
+        return get(mut db,tenant,id)?
+    }
+    let draft = parse(body) ?? fail .Invalid
+    let keys: Vec<bf_select.Bind> = []
+    for price in draft.prices.clone() { keys.push(.Text(price.product_id.clone())) }
+    let wanted = bf_select.Select.new(bf_select.row1(bf_select.count_star()))
+        .from_table("market.products")
+        .r#where(bf_select.in_values(bf_select.column<str>("id"), keys))
+    let statement = critical.tenant_read(tenant, "products", wanted)
+        ?? fail admin.db.Error.Unavailable
+    let unlisted = admin.db.query(mut db, statement)?
+    if admin.db.number(unlisted)? != draft.prices.len() { fail .Missing }
+    let create_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"pricelists" },
+        cols:["tenant", "id", "name", "currency"],
+        rows:[[.Text(tenant.clone()), .Text(draft.id.clone()),
+               .Text(draft.name.clone()), .Text(draft.currency.clone())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    let filed = admin.db.exec(mut db, create_row)?
+    if filed != 1 { fail .Conflict }
+    let adding: Vec<Vec<bf_mutations.Value>> = []
+    for price in draft.prices.clone() {
+        adding.push([.Text(tenant.clone()), .Text(draft.id.clone()),
+            .Text(price.product_id.clone()), .Int(price.price.to_i64())])
+    }
+    let statement = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { name:"prices", schema:.Some("market"), columns: [
+            bf_mutations.Column { name:"tenant", kind:.Text },
+            bf_mutations.Column { name:"pricelist_id", kind:.Text },
+            bf_mutations.Column { name:"product_id", kind:.Text },
+            bf_mutations.Column { name:"price", kind:.Int } ] },
+        cols:["tenant","pricelist_id","product_id","price"],
+        rows: adding,
+        conflict:.Some(.DoNothing(.Columns(["tenant","pricelist_id","product_id"])))
+    }) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != draft.prices.len().to_i64() { fail .Conflict }
+    get(mut db, tenant, draft.id)?
+}
+
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let value = bloodline.exact_object(body, 4) ?? return .None
+    let id = bloodline.json_member_text(value, "id") ?? return .None
+    let name = bloodline.json_member_text(value, "name") ?? return .None
+    let currency = bloodline.json_member_text(value, "currency") ?? return .None
+    let listed = value.get("prices") ?? return .None
+    if !listed.is_array() || listed.len() < 1 || listed.len() > MAX_PRICES { return .None }
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT ||
+        !valid_currency(currency) { return .None }
+    let prices: Vec<Price> = []
+    let named: Vec<str> = []
+    for at in 0..listed.len() {
+        let entry = listed.at(at) ?? return .None
+        if !entry.is_object() || entry.len() != 2 { return .None }
+        let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
+        let price = bloodline.json_uint(entry, "price") ?? return .None
+        if !valid_product(product_id) || price > MAX_PRICE { return .None }
+        named.push(product_id.clone())
+        prices.push(Price { product_id, price })
+    }
+    named.sort()
+    for at in 1..named.len() {
+        if named[at - 1] == named[at] { return .None }
+    }
+    .Some(Draft { id, name, currency, prices })
+}
+
+pub fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+pub fn valid_product(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    for at in 0..id.len() {
+        let byte = id.byte(at)
+        if !bloodline.lower_ascii(byte) && !(byte >= '0' && byte <= '9') && byte != '-' && byte != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_currency(currency: str) -> bool {
+    if currency.len() != CURRENCY_WIDTH { return false }
+    for at in 0..CURRENCY_WIDTH {
+        if !bloodline.lower_ascii(currency.byte(at)) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Admin price lists
+//
+// A price list the Admin route files is a different record from a list the catalog writer filed: it
+// has an audience, a window, a status and quantity tiers instead of one number per product. The two
+// share a row of market.pricelists and are told apart by the stored type (see the wave60 migration),
+// because "has tiers" is not the same fact - a list may be created with no prices yet and emptied
+// again. Everything below answers the Admin contract; the three functions above stay the catalog
+// surface the running wiring uses, and detail reads share one envelope so a client can address
+// either record by the same route.
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const BODY_MAX: u64 = 65536
+
+priv const PAGE_DEFAULT: u64 = 50
+
+priv const TAKE_CAP: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+priv const VALUES_MAX: u64 = 32
+
+priv const FIELD_MAX: u64 = 8
+
+priv const TERM_LIMIT: u64 = 8
+
+priv const TERM_BYTES: u64 = 256
+
+priv const SEARCH_MAX: u64 = 512
+
+priv const PRICES: str = "prices"
+
+priv const NESTED: str = "prices."
+
+priv const RULES: str = "rules"
+
+priv const WIDE: str = "prices.*"
+
+priv const SET: str = "price_set"
+
+priv const LADDER: str = "price_rules"
+
+// The columns a page can be walked by. The names the answer carries are not all names the row
+// carries, so a sort is spelled over these ones.
+priv fn columns() -> Vec<str> {
+    ["id","name","description","status","price_type","starts_at","ends_at","created_at",
+        "updated_at","metadata"]
+}
+
+// The names a client is offered in place of the columns behind them. A price list is never read once
+// it is removed, so no sort reaches the deleted stamp.
+priv fn allowed_sorts() -> Vec<str> { ["id","title","description","status","type","starts_at",
+    "ends_at","created_at","updated_at","metadata"] }
+
+// A sort reaches the row under its own name, so the two renamed columns are translated and every name
+// has to be one a client was offered before it reaches the check on the columns.
+priv fn spelled(order: str) -> Option<str> {
+    let head = if order.starts_with("-") { order[1..order.len()].clone() } else { order.clone() }
+    if !allowed_sorts().contains(head) { return .None }
+    let sign = if order.starts_with("-") { "-" } else { "" }
+    if head == "title" { return .Some("${sign}name") }
+    if head == "type" { return .Some("${sign}price_type") }
+    .Some(order.clone())
+}
+
+// The stored column distinguishes a list that never went live from one that was switched off, and a
+// read only answers with the two a client can set.
+priv fn allowed_states() -> Vec<str> { ["active","draft"] }
+
+priv struct View {
+    pub keys: str
+    pub names: str
+    pub search: str
+    pub wanted: str
+    pub states: str
+    pub sort: str
+    pub limit: u64
+    pub offset: u64
+}
+
+pub fn heads() -> Vec<str> {
+    let out: Vec<str> = ["id","title","description","status","type","starts_at","ends_at",
+        "created_at","updated_at","deleted_at","metadata","rules","prices"]
+    out
+}
+
+// The names the query graph carries the audience under answer as one object in the API shape.
+pub fn audiences() -> Vec<str> {
+    let out: Vec<str> = [RULES,"price_list_rules","price_list_rules.attribute",
+        "price_list_rules.value"]
+    out
+}
+
+// What one price answers with inside a list. The tiers a list carries are the core reading of the set
+// and the rules the record holds them under, so the flattened names are the ones a client gets back;
+// the stamps stay named because the tier table records no timestamps of its own, and a shape is a
+// contract whether or not the value in it is null.
+pub fn priced() -> Vec<str> {
+    let out: Vec<str> = ["id","amount","currency_code","min_quantity","max_quantity","created_at",
+        "updated_at","deleted_at","variant_id",RULES]
+    out
+}
+
+priv fn deepen() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in priced() { out.push("${PRICES}.${name}") }
+    for path in [WIDE,"${PRICES}.${SET}","${PRICES}.${SET}.*","${PRICES}.${SET}.id",
+        "${PRICES}.${SET}.variant","${PRICES}.${SET}.variant.*","${PRICES}.${SET}.variant.id",
+        "${PRICES}.${LADDER}","${PRICES}.${LADDER}.*","${PRICES}.${LADDER}.attribute",
+        "${PRICES}.${LADDER}.value"] { out.push(path.clone()) }
+    out
+}
+
+pub fn catalog() -> Vec<str> {
+    let out = heads()
+    for alias in audiences() { out.push(alias.clone()) }
+    for path in deepen() { out.push(path.clone()) }
+    out
+}
+
+// A price list answers without its prices unless a client names them.
+pub fn defaults() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in heads() {
+        if name != PRICES { out.push(name.clone()) }
+    }
+    out
+}
+
+// One path under `prices` widens to the name it answers with. Every member of the price set resolves
+// to the variant the tier belongs to and every rule to the map a list flattens them into, because a
+// price read beside its list is read that way, and a scalar names itself.
+pub fn expanded(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path == PRICES || path == WIDE {
+        for name in priced() { out.push(name.clone()) }
+        return out
+    }
+    if !path.starts_with(NESTED) { return out }
+    let tail = path[NESTED.len()..path.len()].clone()
+    if tail == SET || tail == "${SET}.*" || tail.starts_with("${SET}.") {
+        out.push("variant_id"); return out
+    }
+    if tail == LADDER || tail == "${LADDER}.*" || tail.starts_with("${LADDER}.") {
+        out.push(RULES.clone()); return out
+    }
+    if priced().contains(tail) { out.push(tail) }
+    out
+}
+
+// A search is matched token by token, case folded, against either of the two names the record is
+// searched by. An empty or oversized term list refuses the request rather than answering for all.
+pub fn folded_query(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > SEARCH_MAX { return .None }
+    let terms: Vec<str> = []
+    for term in raw.split(" ") {
+        if term.is_empty() { continue }
+        if terms.len() >= TERM_LIMIT || term.len() > TERM_BYTES { return .None }
+        terms.push(term.clone())
+    }
+    if terms.is_empty() { return .None }
+    .Some(std.text.join(terms, " "))
+}
+
+// keys holds the top level names the answer carries and names the members of each price. The write
+// route answers with the retrieve projection beside whatever it was asked for, so a selection that
+// only names prices still shows the title and the status it filed.
+pub fn shaped(raw: str, additive: bool) -> Option<(Vec<str>, Vec<str>)> {
+    let picked = critical.projection(raw, defaults(), catalog()) ?? return .None
+    let keys: Vec<str> = []
+    if additive {
+        for name in defaults() { keys.push(name.clone()) }
+    }
+    let names: Vec<str> = []
+    for path in picked {
+        if path == PRICES || path.starts_with(NESTED) {
+            for name in expanded(path) {
+                if !names.contains(name) { names.push(name.clone()) }
+            }
+            if !keys.contains(PRICES) { keys.push(PRICES.clone()) }
+            continue
+        }
+        if audiences().contains(path) {
+            if !keys.contains(RULES) { keys.push(RULES.clone()) }
+            continue
+        }
+        if !heads().contains(path) { return .None }
+        if !keys.contains(path) { keys.push(path.clone()) }
+    }
+    if keys.is_empty() { return .None }
+    .Some((keys, names))
+}
+
+priv fn window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["q","fields","order","limit","offset","id","status"],
+        repeated: ["id","status"],
+        index_limit: VALUES_MAX,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX + VALUES_MAX * 2
+    }
+}
+
+priv fn single() -> bloodline.QuerySchema {
+    bloodline.QuerySchema { allowed: ["fields"], max_bytes: QUERY_MAX, max_fields: 1 }
+}
+
+// The page rules read limit and offset out of the parsed query; every other name is a filter here.
+pub fn viewed(pairs: Vec<(str, str)>, additive: bool) -> Option<View> {
+    let page = bloodline.PageRules {
+        default_limit: PAGE_DEFAULT,
+        min_limit: 1,
+        max_limit: TAKE_CAP,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX + VALUES_MAX * 2,
+    }.window(pairs) ?? return .None
+    let chosen = defaults()
+    let names: Vec<str> = []
+    let wanted: Vec<str> = []
+    let picked: Vec<str> = []
+    let search = ("")
+    let order = ("")
+    for pair in pairs {
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "fields" {
+            let shaped = shaped(pair.1, additive) ?? return .None
+            chosen = shaped.0
+            names = shaped.1
+            continue
+        }
+        if pair.0 == "order" { order = pair.1.clone(); continue }
+        if pair.0 == "q" { search = folded_query(pair.1) ?? return .None; continue }
+        if pair.0 == "id" {
+            if !admin.filters.segment(mut wanted, pair.1, VALUES_MAX, ID_LIMIT) { return .None }
+            continue
+        }
+        if pair.0 == "status" {
+            if !allowed_states().contains(pair.1) { return .None }
+            if !admin.filters.segment(mut picked, pair.1, VALUES_MAX, ID_LIMIT) { return .None }
+            continue
+        }
+        return .None
+    }
+    let newest = ("-created_at")
+    let named = if order.is_empty() { newest } else { spelled(order) ?? return .None }
+    let sort = critical.stable_order(named, columns(), "id") ?? return .None
+    .Some(View { keys: std.json.encode(chosen), names: std.json.encode(names), search,
+        wanted: std.json.encode(wanted), states: std.json.encode(picked), sort,
+        limit: page.limit, offset: page.offset })
+}
+
+pub fn asked(raw: str, additive: bool) -> Option<View> {
+    let pairs = window().parse(raw) ?? return .None
+    viewed(pairs, additive)
+}
+
+pub fn picked(raw: str) -> Option<View> {
+    let pairs = single().parse(raw) ?? return .None
+    viewed(pairs, false)
+}
+
+// $1 is the tenant the plan binds, and the projection, the filters and the window follow it.
+priv fn shelf(sort: str) -> str {
+    """
+        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,
+            market.sale_list_document(l,$2::jsonb,$3::jsonb) AS doc
+        FROM market.pricelists l
+        WHERE l.tenant = $1 AND l.price_type IS NOT NULL
+            AND ($4 = '' OR NOT EXISTS (SELECT 1 FROM unnest(string_to_array($4, ' ')) term (word)
+                WHERE strpos(lower(l.name), lower(term.word)) = 0
+                    AND strpos(lower(l.description), lower(term.word)) = 0))
+            AND ($5::jsonb = '[]'::jsonb OR l.id IN
+                (SELECT i.v FROM jsonb_array_elements_text($5::jsonb) i (v)))
+            AND ($6::jsonb = '[]'::jsonb OR EXISTS (SELECT 1
+                FROM jsonb_array_elements_text($6::jsonb) s (v)
+                WHERE (s.v = 'active' AND l.status = 'active')
+                    OR (s.v = 'draft' AND l.status <> 'active')))
+        """
+}
+
+priv fn listing(mut db: pg.Conn, tenant: str, view: View) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "price_lists", order: "position", body: shelf(view.sort.clone()),
+        binds: [view.keys.clone(), view.names.clone(), view.search.clone(),
+            view.wanted.clone(), view.states.clone()],
+        limit: view.limit, offset: view.offset }) ?? fail admin.db.Error.Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn entry(mut db: pg.Conn, tenant: str, id: str, view: View) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let envelope = (bf_select.Fragment.from_sql("""
+        json_build_object(CASE WHEN l.price_type IS NOT NULL THEN 'price_list' ELSE 'pricelist' END,
+            CASE WHEN l.price_type IS NOT NULL THEN market.sale_list_document(l,?::jsonb,?::jsonb)::json
+            ELSE (
+        """,[.Text(view.keys.clone()),.Text(view.names.clone())]) ?? fail .Unavailable)
+        .append(catalog_document()).append(bf_select.Fragment.sql(") END)"))
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_aliased("market.pricelists","l")
+        .r#where(bf_select.compare(bf_select.column<str>("l.id"),.Eq,.Text(id.clone())))
+    let stmt = critical.tenant_read(tenant,"l",move query) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn filed(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if body.len > BODY_MAX { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if !doc.is_object() { fail .Invalid }
+    let stmt = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"admin_sale_list",arguments:["$1", "$2::jsonb"],as_text:false
+        } }
+    }, [pg.Param.text(doc.encode())]) ?? fail admin.db.Error.Unavailable
+    admin.db.command_row(mut db, stmt)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    if req.route_id == admin.routes.PRICELISTS_LIST {
+        return listing(mut db, actor.tenant, asked(raw, false) ?? fail .Invalid)?
+    }
+    if req.route_id == admin.routes.PRICELISTS_GET {
+        let id = req.param(0) ?? fail .Missing
+        if !valid_id(id) { fail .Invalid }
+        return entry(mut db, actor.tenant, id, picked(raw) ?? fail .Invalid)?
+    }
+    if req.route_id == admin.routes.PRICELISTS_CREATE {
+        if raw.is_empty() && parse(req.body_bytes()).is_some() { return create(mut db, actor.tenant, req.body_bytes())? }
+        let view = asked(raw, true) ?? fail .Invalid
+        let id = filed(mut db, actor.tenant, req.body_bytes())?
+        return entry(mut db, actor.tenant, id, view)?
+    }
+    fail .Missing
+}
+
+priv fn sent(id: str, name: str, currency: str, prices: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"currency\":\"$currency\",\"prices\":$prices}"
+}
+
+priv fn kept(id: str, name: str, currency: str, prices: str) -> bool {
+    match parse(sent(id, name, currency, prices)) {
+        .Some(draft) => draft.id == id && draft.name == name && draft.currency == currency &&
+            draft.prices.len() == 1,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, currency: str, prices: str) -> bool {
+    parse(sent(id, name, currency, prices)).is_none()
+}
+
+priv fn entries(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"product_id\":\"p${at}\",\"price\":1}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv const TEA: str = r#"{"product_id":"tea","price":1200}"#
+priv const BOTH: str = r#"[{"product_id":"tea","price":1200},{"product_id":"mint","price":0}]"#
+priv const PAIR: str = r#"[{"product_id":"tea","price":1},{"product_id":"mint","price":1}]"#
+
+test "keeps a list with the prices it was given, in the order written" {
+    let .Some(draft) = parse(sent("eu-retail", "EU Retail", "eur", BOTH)) else {
+        assert false
+        return
+    }
+    assert draft.id == "eu-retail"
+    assert draft.name == "EU Retail"
+    assert draft.currency == "eur"
+    assert draft.prices.len() == 2
+    assert draft.prices[0].product_id == "tea"
+    assert draft.prices[0].price == 1200
+    assert draft.prices[1].product_id == "mint"
+    assert draft.prices[1].price == 0
+    assert kept("a_1-b", "  Flagship  ", "usd", "[${TEA}]")
+    assert parse(r#"{"prices":[{"price":1,"product_id":"tea"}],"currency":"usd","name":"W","id":"web"}"#).is_some()
+}
+
+test "refuses anything but the four members" {
+    for bad in [r#"{"name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}]}"#,
+        r#"{"id":"eu","name":"EU","currency":"eur"}"#,
+        r#"{"id":"eu","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}],"extra":1}"#,
+        r#"{"id":"eu","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}],"prices":[]}"#,
+        r#"{"id":"eu","id":"us","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}]}"#,
+        r#"[{"id":"eu","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}]}]"#,
+        r#"{"id":"eu","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}]"#,
+        r#"{"id":"eu","name":"EU","currency":"eur","prices":[{"product_id":"tea","price":1}]}x"#,
+        r#"{"id":"eu","name":"EU","currency":"eur","prices":null}"#,
+        r#"{"id":"eu","name":"EU","currency":null,"prices":[{"product_id":"tea","price":1}]}"#,
+        "{}", "", "null"] {
+        assert parse(bad).is_none()
+    }
+}
+
+test "refuses prices that are not an array of complete entries" {
+    for bad in ["[]", "{}", "null", "0", TEA, r#"[{"product_id":"tea"}]"#, r#"[{"price":1}]"#,
+        r#"[{"product_id":"tea","price":1,"note":"x"}]"#, r#"[{"product_id":"tea","price":1,"price":2}]"#,
+        r#"[{"product_id":"tea","price":true}]"#, r#"[{"product_id":"tea","price":"1"}]"#,
+        r#"[{"product_id":"tea","price":null}]"#, r#"[{"product_id":"tea","price":-1}]"#,
+        r#"[{"product_id":"tea","price":1.5}]"#, r#"[{"product_id":"tea","price":1e2}]"#,
+        r#"[["tea",1]]"#, r#"[null]"#,
+        r#"[{"product_id":"tea","price":1},{"product_id":"mint"}]"#,
+        r#"[{"product_id":"tea","price":1},{"product_id":"tea","price":2}]"#,
+        r#"[{"product_id":"tea","price":1},{"product_id":"tea","price":1}]"#] {
+        assert parse(sent("eu", "EU", "eur", bad)).is_none()
+    }
+    assert parse(sent("eu", "EU", "eur", "[${TEA}]")).is_some()
+    assert parse(sent("eu", "EU", "eur", r#"[{"product_id":"tea","price":0}]"#)).is_some()
+    assert parse(sent("eu", "EU", "eur", PAIR)).is_some()
+}
+
+test "holds the price ceiling and the entry count" {
+    assert parse(sent("eu", "EU", "eur", r#"[{"product_id":"tea","price":100000000}]"#)).is_some()
+    assert parse(sent("eu", "EU", "eur", r#"[{"product_id":"tea","price":100000001}]"#)).is_none()
+    assert parse(sent("eu", "EU", "eur", r#"[{"product_id":"tea","price":18446744073709551616}]"#)).is_none()
+    assert parse(sent("eu", "EU", "eur", r#"[{"product_id":"tea","price":-0}]"#)).is_none()
+    assert parse(sent("eu", "EU", "eur", entries(1))).is_some()
+    assert parse(sent("eu", "EU", "eur", entries(MAX_PRICES))).is_some()
+    assert parse(sent("eu", "EU", "eur", entries(MAX_PRICES + 1))).is_none()
+}
+
+test "refuses a list id that is not one path segment" {
+    assert kept("web", "W", "usd", "[${TEA}]")
+    assert kept("0", "W", "usd", "[${TEA}]")
+    assert kept("web-_1", "W", "usd", "[${TEA}]")
+    assert kept(std.text.repeat("a", ID_LIMIT), "W", "usd", "[${TEA}]")
+    assert refused(std.text.repeat("a", ID_LIMIT + 1), "W", "usd", "[${TEA}]")
+    for id in ["", "Web", "web store", "web/store", "web.store", "wéb", "web!", "-", "-web", "_web", " web",
+        "web "] {
+        assert refused(id, "W", "usd", "[${TEA}]")
+    }
+}
+
+test "refuses a product id the catalog could not have published" {
+    assert kept("eu", "EU", "eur", "[{\"product_id\":\"0\",\"price\":1}]")
+    assert kept("eu", "EU", "eur", "[{\"product_id\":\"-_\",\"price\":1}]")
+    let edge = std.text.repeat("t", ID_LIMIT)
+    let wide = std.text.repeat("t", ID_LIMIT + 1)
+    assert kept("eu", "EU", "eur", "[{\"product_id\":\"${edge}\",\"price\":1}]")
+    assert refused("eu", "EU", "eur", "[{\"product_id\":\"${wide}\",\"price\":1}]")
+    for bad in ["", "Tea", "tea/", "tea.", "é", "a#b", " tea", "tea ", "t:", "a+b", "tea!", "tea%20"] {
+        assert refused("eu", "EU", "usd", "[{\"product_id\":\"${bad}\",\"price\":1}]")
+    }
+}
+
+test "refuses a currency that is not three letters and a name with nothing to show" {
+    assert kept("eu", "W", "nzd", "[${TEA}]")
+    for code in ["", "us", "usdx", "usd ", " usd", "u d", "USD", "Usd", "us1", "us_", "日", "éur", "eu€"] {
+        assert refused("eu", "W", code, "[${TEA}]")
+    }
+    for name in ["", " ", "   ", "\t", "\n"] {
+        assert refused("eu", name, "usd", "[${TEA}]")
+    }
+    assert kept("eu", std.text.repeat("W", NAME_LIMIT), "usd", "[${TEA}]")
+    assert refused("eu", std.text.repeat("W", NAME_LIMIT + 1), "usd", "[${TEA}]")
+    assert kept("eu", "  Flagship  ", "usd", "[${TEA}]")
+}
+
+priv fn shown(names: Vec<str>) -> str { std.json.encode(names) }
+
+priv fn page_of(raw: str) -> Option<View> { asked(raw, false) }
+
+priv fn write_of(raw: str) -> Option<View> { asked(raw, true) }
+
+test "offers every name the answer carries and nothing the row does not hold" {
+    assert shown(defaults()) == "[\"id\",\"title\",\"description\",\"status\",\"type\",\"starts_at\",\"ends_at\",\"created_at\",\"updated_at\",\"deleted_at\",\"metadata\",\"rules\"]"
+    for name in defaults() { assert heads().contains(name) && catalog().contains(name) }
+    assert !heads().contains("price_list_rules") && catalog().contains("price_list_rules")
+    assert !catalog().contains("prices.price_set.variant.note")
+    assert !catalog().contains("prices.note") && !catalog().contains("note")
+    for path in priced() { assert catalog().contains("prices.${path}") }
+    for name in allowed_sorts() {
+        let .Some(view) = page_of("order=${name}") else { assert false; return }
+        assert view.sort.starts_with("\"") && view.sort.contains(" ASC")
+    }
+    assert page_of("order=-title").get()?.sort == "\"name\" DESC, \"id\" ASC"
+    assert page_of("order=status").get()?.sort == "\"status\" ASC, \"id\" ASC"
+    assert page_of("order=-type").get()?.sort == "\"price_type\" DESC, \"id\" ASC"
+    assert page_of("order=note").is_none() && page_of("order=prices").is_none()
+    assert page_of("order=created_at%20DESC").is_none() && page_of("order=;drop").is_none()
+    let .Some(first) = page_of("") else { assert false; return }
+    assert first.sort == "\"created_at\" DESC, \"id\" ASC"
+    assert first.keys == shown(defaults())
+    assert first.names == "[]" && first.search == "" && first.wanted == "[]"
+    assert first.states == "[]" && first.limit == PAGE_DEFAULT && first.offset == 0
+}
+
+test "widens a nested price selection to the name the answer carries" {
+    assert shown(expanded(PRICES)) == shown(priced()) && shown(expanded(WIDE)) == shown(priced())
+    assert !expanded(PRICES).contains("price_set") && expanded(PRICES).contains("variant_id")
+    for path in ["prices.price_set","prices.price_set.*","prices.price_set.id",
+        "prices.price_set.variant","prices.price_set.variant.*","prices.price_set.variant.id"] {
+        assert shown(expanded(path)) == "[\"variant_id\"]"
+    }
+    for path in ["prices.price_rules","prices.price_rules.*","prices.price_rules.attribute",
+        "prices.price_rules.value"] {
+        assert shown(expanded(path)) == "[\"rules\"]"
+    }
+    assert shown(expanded("prices.amount")) == "[\"amount\"]"
+    assert shown(expanded("prices.deleted_at")) == "[\"deleted_at\"]"
+    assert expanded("prices.note").is_empty() && expanded("title").is_empty()
+    assert expanded("").is_empty() && expanded("prices.").is_empty()
+    let .Some(wide) = shaped("prices.price_set.variant.*,title", false) else { assert false; return }
+    assert shown(wide.0) == "[\"prices\",\"title\"]" && shown(wide.1) == "[\"variant_id\"]"
+    let .Some(both) = shaped("prices.*,prices.price_rules", false) else { assert false; return }
+    assert shown(both.0) == "[\"prices\"]" && shown(both.1) == shown(priced())
+}
+
+test "keeps the retrieve projection beside a write and prunes a read" {
+    let .Some(plain) = shaped("", false) else { assert false; return }
+    assert shown(plain.0) == shown(defaults()) && plain.1.is_empty()
+    let .Some(named) = shaped("id,title", false) else { assert false; return }
+    assert shown(named.0) == "[\"id\",\"title\"]" && named.1.is_empty()
+    let .Some(kept) = shaped("id,prices.price_set", true) else { assert false; return }
+    for name in defaults() { assert kept.0.contains(name) }
+    assert kept.0.contains("prices") && shown(kept.1) == "[\"variant_id\"]"
+    let .Some(added) = shaped("+prices", false) else { assert false; return }
+    assert added.0.contains("prices") && added.0.contains("title")
+    assert shown(added.1) == shown(priced())
+    let .Some(rule) = shaped("price_list_rules.value", false) else { assert false; return }
+    assert shown(rule.0) == "[\"rules\"]" && rule.1.is_empty()
+    for bad in ["note","prices.note","id,id","id,,title","id,","prices.*,*","rules.note",
+        "prices..amount","metadata.id","prices.variant_id.*"] {
+        assert shaped(bad, false).is_none() && shaped(bad, true).is_none()
+    }
+}
+
+test "reads the query a price list page admits" {
+    let .Some(view) = page_of("limit=20&offset=5") else { assert false; return }
+    assert view.limit == 20 && view.offset == 5
+    assert page_of("q=New%20Year").get()?.search == "New Year"
+    assert page_of("q=%20new%20%20sale%20").get()?.search == "new sale"
+    assert page_of("status[]=active&status[1]=draft").get()?.states == "[\"active\",\"draft\"]"
+    assert page_of("id[]=pl_a&id[1]=pl_b").get()?.wanted == "[\"pl_a\",\"pl_b\"]"
+    assert page_of("id=pl_a").get()?.wanted == "[\"pl_a\"]"
+    for bad in ["q=","q=%20","id=","status[]=","limit=0","limit=101","limit=-1","limit=abc",
+        "offset=-2","offset=1000001","with_deleted=true","starts_at[gte]=2022-01-01",
+        "ends_at[lt]=x","rules_count[]=1",r#"$and=[{"id":"pl_a"}]"#,"order_by=-id",
+        "fields=id&fields=title","expand=prices","name=New","id=pl%20a","id=pl/a",
+        "status[]=published","status[]=active%20","q=a%20b%20c%20d%20e%20f%20g%20h%20i"] {
+        assert page_of(bad).is_none()
+    }
+    let many: Vec<str> = []
+    for at in 0..VALUES_MAX { many.push("id[]=pl_${at}") }
+    assert page_of(std.text.join(many, "&")).is_some()
+    many.push("id[]=pl_extra")
+    assert page_of(std.text.join(many, "&")).is_none()
+    assert write_of("fields=prices.*").get()?.keys.contains("title")
+    assert !page_of("fields=prices.*").get()?.keys.contains("title")
+}
+
+test "keeps a detail read to the one selection it was given" {
+    assert picked("fields=id,title").get()?.keys == "[\"id\",\"title\"]"
+    assert picked("").get()?.names == "[]" && picked("").get()?.limit == PAGE_DEFAULT
+    for bad in ["q=new","limit=10","fields=id&fields=title","fields=id,id","fields=","fields=note"] {
+        assert picked(bad).is_none()
+    }
+    assert picked("fields=prices.price_set.variant.*").get()?.names == "[\"variant_id\"]"
+    let .Some(wide) = picked("fields=prices.*") else { assert false; return }
+    assert wide.keys == shown(["prices"]) && wide.names == shown(priced())
+}

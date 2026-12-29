@@ -1,0 +1,91 @@
+namespace admin.receipts
+
+pub struct Plan {
+    pub cmd: critical.Intent
+    pub mode: critical.Mode
+    pub replay_seconds: u64
+}
+
+pub fn prepare(req: http.Request, actor: admin.identity.Actor, policy: critical.Policy) -> Plan fails { admin.db.Error } {
+    let route = req.route_id
+    let checkout = route == admin.routes.COMPLETE || route == admin.routes.STATUS
+    let mode = policy.mode
+    let probe = mode == .Probe
+    let key = ""
+    if policy.key_required || (mode == .Write && req.header("Idempotency-Key").is_some()) {
+        key = admin.headers.single(req,"Idempotency-Key") ?? fail .Invalid
+        if !critical.key_valid(key) { fail .Invalid }
+    }
+    let operation = http.method_name(req.method())
+    let resource = std.text.from_utf8_slice(req.path()) ?? fail .Invalid
+    let expected = 0i64
+    // A repeated If-Match is present but has no single value, so presence and the value stay two
+    // reads. Each is taken at most once here and shared by the version check and the probe below.
+    let drafts = admin.drafts.handles(route)
+    let present = (probe || drafts) && req.header("If-Match").is_some()
+    let ordered = checkout || admin.orderactions.handles(route) || admin.aftersales.handles(route)
+    let tag = ""
+    if ordered || present { tag = admin.headers.single(req,"If-Match") ?? fail .Invalid }
+    let contract = critical.Contract {
+        policy, version_required: ordered || (drafts && present),
+        replay_seconds: if route == admin.routes.CREATE { 86400u64 } else { 0u64 }
+    }
+    if contract.version_required {
+        let version = admin.headers.version(tag) ?? fail .Invalid
+        expected = version.to_i64()
+    }
+    if checkout {
+        operation = critical.CHECKOUT_OPERATION
+        resource = req.param(0) ?? fail .Invalid
+    } else if probe {
+        operation = admin.headers.single(req,"Command-Method") ?? fail .Invalid
+        resource = admin.headers.single(req,"Command-Path") ?? fail .Invalid
+        if present && tag != "\"0\"" {
+            let version = admin.headers.version(tag) ?? fail .Invalid
+            expected = version.to_i64()
+        }
+        if operation != "POST" && operation != "DELETE" { fail .Invalid }
+        if resource.starts_with("/admin/") {
+            if !actor.admin { fail .Denied }
+        } else if !resource.starts_with("/store/") { fail .Invalid }
+        if resource.contains("?") || resource.contains("#") { fail .Invalid }
+    }
+    if probe && req.method() == .Post && req.body_bytes().len == 0 { fail .Invalid }
+    let semantic = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    let cmd = critical.Intent { tenant: actor.tenant.clone(), subject: actor.subject.clone(),
+        operation, resource, key, expected, semantic }
+    if !contract.accepts(cmd) { fail .Invalid }
+    if route == admin.routes.LOCATIONS_CREATE {
+        cmd.semantic = critical.batch_evidence(cmd.semantic,admin.locations.BATCH_LIMIT) ?? fail .Invalid
+    }
+    if route != admin.routes.STATUS && !cmd.key.is_empty() && (checkout || cmd.resource.starts_with("/store/carts")) {
+        let scope = admin.scope.selector(req)?
+        if !cmd.semantic.is_empty() {
+            let parsed = std.json.Value.parse_bytes(req.body_bytes()) ?? fail .Invalid
+            if parsed.get_view("store_scope").is_some() { fail .Invalid }
+        }
+        if !scope.is_empty() {
+            let payload = if cmd.semantic.is_empty() { "null" } else { cmd.semantic.clone() }
+            cmd.semantic = "{\"store_scope\":${std.json.encode(scope)},\"payload\":$payload}"
+        }
+    }
+    Plan { mode, cmd, replay_seconds: contract.replay_seconds }
+}
+
+pub fn reply(result: critical.Decision) -> str {
+    "{\"decision\":${std.json.encode(result.label())}}"
+}
+
+pub const TOTAL_MS: u64 = 5000
+
+pub fn remaining(started: u64) -> u64 needs { std.sys.Clock } fails { admin.db.Error } {
+    critical.remaining_budget(started, std.sys.Clock.now(), TOTAL_MS) ?? fail .Unavailable
+}
+
+// The evidence and receipt share the checkout transaction and its original deadline.
+pub fn record_checkout(mut db: pg.Conn, cmd: critical.Intent, started: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, admin.db.Error } {
+    let outcome = critical.record_checkout_evidence(mut db,cmd,started,TOTAL_MS)?
+    if outcome == .Denied { fail .Invalid }
+    if outcome != .Applied { fail .Unavailable }
+}

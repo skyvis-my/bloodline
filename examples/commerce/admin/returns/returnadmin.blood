@@ -1,0 +1,202 @@
+namespace admin.returnadmin
+
+
+pub const WINDOW: u64 = 100
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let listing = bf_select.Select.new(bf_select.row8(
+            bf_select.column<str>("id"), bf_select.column<str>("order_id"),
+            bf_select.column<str>("status"), bf_select.column<str>("reason"),
+            bf_select.column<i64>("version"), bf_select.column<str>("actions"),
+            bf_select.column<str>("created_at"), bf_select.column<str>("approved_at")))
+        .from_table("market.returns")
+        .r#where(critical.tenant_filter(tenant,[]) ?? fail .Invalid)
+        .order(bf_select.Order.desc(bf_select.column<str>("created_at")))
+        .order(bf_select.Order.desc(bf_select.column<str>("id")))
+        .limit(WINDOW)
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('returns', COALESCE(json_agg(r ORDER BY r.created_at DESC, r.id DESC), '[]'::json))
+        """))
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .from_query(listing.into_query(),"r")) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("returns",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('return', json_build_object(
+            'id', id, 'order_id', order_id, 'status', status, 'reason', reason,
+            'created_at', created_at, 'approved_at', approved_at, 'version',version,'actions',actions,
+            'received_at',received_at,'location_id',details->'location_id','metadata',details->'metadata',
+            'details',details), 'order_preview', json_build_object('id',order_id,'actions',actions,
+            'items',(SELECT items FROM market.orders WHERE tenant=returns.tenant AND id=returns.order_id)))
+        """)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn cancel(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "returns", "order_id", tenant, "id", id, .Update)?
+    let order_id = admin.db.row(held)?
+    let mutation = critical.tenant_delete(tenant,bf_mutations.Delete {
+        table:admin.returns.registry(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text("requested"))]
+    },1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt, """
+        json_build_object('return', json_build_object('id', id, 'order_id', order_id, 'deleted', true))
+        """)?
+    if result.rows.is_empty() { fail .Conflict }
+    let applied = admin.db.row(result)?
+    admin.events.emit(mut db, tenant, order_id, "return.cancelled")?
+    applied
+}
+
+priv fn options(mut db: pg.Conn, tenant: str, phase: str, body: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"return_options",arguments:["$1", "$2", "COALESCE(NULLIF($3,''),'{}')::jsonb"],as_text:false
+        } }
+    }, [pg.Param.text(phase),pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+    let check = admin.db.query(mut db, statement)?
+    match admin.db.row(check)? {
+        "ok" => {},
+        "missing" => fail .Missing,
+        _ => fail .Invalid,
+    }
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    options(mut db,tenant,"create",body)?
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"source",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("id,subject,status"),
+                    clauses:[
+                        .From("market.orders"),
+                        .Filter("tenant=$1 AND id=$2::jsonb->>'order_id'"),
+                        .Lock("UPDATE")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"draft",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.returns(tenant,id,subject,order_id,reason,status,admin_draft,details)"),
+                    clauses:[
+                        .Source("$1,'return_'||replace(gen_random_uuid()::text,'-',''),subject,id,'admin','draft',true,$2::jsonb-'order_id'"),
+                        .From("source"),
+                        .Filter("status='delivered'"),
+                        .Conflict("DO NOTHING"),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("coalesce((SELECT id FROM draft),'conflict')"),
+            clauses:[
+                .From("source")
+            ]
+        }
+    }, [pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+    let created = admin.db.query(mut db, statement)?
+    let id = admin.db.row(created)?
+    if id == "conflict" { fail .Conflict }
+    get(mut db,tenant,id)?
+}
+
+pub fn transition(mut db: pg.Conn, tenant: str, id: str, route: u32, body: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let phase = match route {
+        admin.routes.RETURN_UPDATE => "update",
+        admin.routes.RETURN_REQUEST => "request",
+        admin.routes.RETURN_RECEIVE => "receive",
+        admin.routes.RETURN_CONFIRM => "confirm",
+        admin.routes.RETURN_UNDO => "undo",
+        _ => "withdraw",
+    }
+    options(mut db,tenant,phase,body)?
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.returns"),
+            clauses:[
+                .Set("""
+                    details=CASE WHEN $3='undo' THEN details-'receipt'
+                                 WHEN $3='receive' THEN details||jsonb_build_object('receipt',COALESCE(NULLIF($4,''),'{}')::jsonb)
+                                 ELSE details||COALESCE(NULLIF($4,''),'{}')::jsonb END,
+                    actions=CASE WHEN $3='undo' THEN (SELECT jsonb_agg(a ORDER BY n)
+                        FROM jsonb_array_elements(actions) WITH ORDINALITY AS e(a,n)
+                        WHERE a->>'type' NOT IN ('receive-items','dismiss-items')) ELSE actions END,
+                    received_at=CASE WHEN $3='confirm' THEN CURRENT_TIMESTAMP ELSE received_at END
+                """),
+                .Filter("""
+                    tenant=$1 AND id=$2 AND admin_draft
+                    AND ($3 NOT IN ('request','receive','confirm') OR actions @> '[{"type":"request-items"}]')
+                    AND ($3<>'confirm' OR NOT EXISTS (
+                        SELECT FROM jsonb_array_elements(actions) a WHERE a ? 'item_id' GROUP BY a->>'item_id'
+                        HAVING sum(CASE WHEN a->>'type'='request-items' THEN 1 ELSE -1 END * (a->>'quantity')::int)<>0
+                    ))
+                """)
+            ]
+        }
+    }, [pg.Param.text(id),pg.Param.text(phase),pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+    let changed = admin.db.exec(mut db, statement)?
+    if changed != 1 { fail .Conflict }
+    if phase == "confirm" {
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            stages:[
+                bf_pg_tx.Stage {
+                    name:"units",
+                    body:bf_pg_tx.Body {
+                        operation:.Select("a->>'item_id' product,sum((a->>'quantity')::int) qty"),
+                        clauses:[
+                            .From("market.returns r,jsonb_array_elements(r.actions) a"),
+                            .Filter("r.tenant=$1 AND r.id=$2 AND a->>'type'='receive-items'"),
+                            .Group("1")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"locked",materialized:true,
+                    body:bf_pg_tx.Body {
+                        operation:.Select("p.id,CASE WHEN p.manage_inventory THEN u.qty ELSE 0 END qty"),
+                        clauses:[
+                            .From("""
+                                market.products p
+                                JOIN units u ON u.product=p.id
+                            """),
+                            .Filter("p.tenant=$1"),
+                            .Order("p.id"),
+                            .Lock("UPDATE OF p")
+                        ]
+                    }
+                },
+                bf_pg_tx.Stage {
+                    name:"restored",
+                    body:bf_pg_tx.Body {
+                        operation:.Update("market.products p"),
+                        clauses:[
+                            .Set("stock=p.stock+l.qty"),
+                            .From("locked l"),
+                            .Filter("p.tenant=$1 AND p.id=l.id AND p.stock<=1000000000-l.qty"),
+                            .Returning("p.id")
+                        ]
+                    }
+                }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("(SELECT count(*) FROM units)-(SELECT count(*) FROM restored)")
+            }
+        }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+        let stock = admin.db.query(mut db, statement)?
+        if admin.db.number(stock)? != 0 { fail .Conflict }
+    }
+}

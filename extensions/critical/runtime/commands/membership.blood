@@ -1,0 +1,175 @@
+namespace critical
+
+priv const LINK_MEMBERS: u64 = 512
+priv const LINK_CSV: u64 = 65_536
+priv const LINK_TENANT: u64 = 96
+priv const LINK_PARENT: u64 = 128
+priv const LINK_ID: u64 = 128
+
+pub struct MemberDelta {
+    pub tenant: str
+    pub parent: str
+    pub add: Vec<str>
+    pub remove: Vec<str>
+    pub cap: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Linkage { Applied, Invalid, Over, Internal }
+
+pub fn delta_ok(links: bf_pg_tx.Membership, change: MemberDelta) -> bool {
+    if !links.valid() || change.cap < 1 || change.cap > LINK_MEMBERS { return false }
+    if !identity_shape_ok(change.tenant,LINK_TENANT) { return false }
+    if !identity_shape_ok(change.parent,LINK_PARENT) { return false }
+    let named = change.add.len() + change.remove.len()
+    if named == 0 || named > LINK_MEMBERS { return false }
+    let seen: Vec<str> = []
+    for at in 0..change.add.len() {
+        let id = change.add[at].clone()
+        if !identity_shape_ok(id,LINK_ID) || seen.contains(id) { return false }
+        seen.push(move id)
+    }
+    for at in 0..change.remove.len() {
+        let id = change.remove[at].clone()
+        if !identity_shape_ok(id,LINK_ID) || seen.contains(id) { return false }
+        seen.push(move id)
+    }
+    true
+}
+
+pub fn settle_members(held: Vec<str>, change: MemberDelta) -> Vec<str> {
+    let kept: Vec<str> = []
+    for at in 0..held.len() {
+        let id = held[at].clone()
+        if !change.remove.contains(id) && !kept.contains(id) { kept.push(move id) }
+    }
+    for at in 0..change.add.len() {
+        let id = change.add[at].clone()
+        if !kept.contains(id) { kept.push(move id) }
+    }
+    kept.sort()
+    kept
+}
+
+pub fn member_query(links: bf_pg_tx.Membership, tenant: str, parent: str) -> Option<bf_pg_tx.Bound> {
+    if !links.valid() || !identity_shape_ok(parent,LINK_PARENT) { return .None }
+    let query = bf_select.Select.new(bf_select.row1(bf_select.column<str>("held.${links.member}")))
+        .from_aliased("${links.schema}.${links.table}", "held")
+        .r#where(bf_select.compare(bf_select.column<str>("held.${links.owner}"),.Eq,.Text(parent.clone())))
+        .limit(LINK_MEMBERS + 1)
+    tenant_read(tenant,"held",move query)
+}
+
+// The caller owns the row locks: the held set is read unlocked, so two deltas on one
+// parent only settle in sequence while each holds that parent's FOR UPDATE, and the
+// referenced rows have already been locked and verified against the caller's own table.
+pub fn membership_delta(mut db: pg.Conn, links: bf_pg_tx.Membership, change: MemberDelta) -> Linkage
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    if !delta_ok(links,change) { return .Invalid }
+    let .Some(stmt) = member_query(links,change.tenant,change.parent) else { return .Internal }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    let held = db.query(stmt.sql,stmt.params,0,.None)?
+    if held.rows.len() > LINK_MEMBERS { return .Over }
+    let current: Vec<str> = []
+    for at in 0..held.rows.len() {
+        let .Some(member) = bf_pg_tx.cell(held,at,0) else { return .Internal }
+        // A stored id outside the batch alphabet cannot travel back through the CSV.
+        if !identity_shape_ok(member,LINK_ID) { return .Invalid }
+        current.push(move member)
+    }
+    let settled = settle_members(current,change)
+    if settled.len() > change.cap { return .Over }
+    let joined = std.text.join(settled,",")
+    if joined.len() > LINK_CSV { return .Invalid }
+    let moved = bf_pg_tx.link_set(mut db,links,change.tenant,change.parent,joined,.Replace)?
+    match moved {
+        .Applied => .Applied,
+        .Conflict => .Invalid,
+        _ => .Internal,
+    }
+}
+
+pub fn Fault.from_linkage(result: Linkage) -> Option<Fault> {
+    match result {
+        .Applied => .None,
+        .Invalid | .Over => .Some(Fault.Invalid),
+        .Internal => .Some(Fault.Internal),
+    }
+}
+
+priv fn rack() -> bf_pg_tx.Membership {
+    bf_pg_tx.Membership { schema:"market", table:"location_fulfillment_providers",
+                          owner:"location_id", member:"provider_id" }
+}
+
+priv fn batch(add: Vec<str>, remove: Vec<str>, cap: u64 = 64) -> MemberDelta {
+    MemberDelta { tenant:"shop-a", parent:"loc-1", add:add.clone(), remove:remove.clone(), cap }
+}
+
+test "a delta names every member once and on one side only" {
+    assert delta_ok(rack(),batch(["ship_a"],["old_b"]))
+    assert delta_ok(rack(),batch(["ship_a"],[]))
+    assert delta_ok(rack(),batch([],["old_b"]))
+    assert !delta_ok(rack(),batch([],[]))
+    assert !delta_ok(rack(),batch(["ship_a","ship_a"],[]))
+    assert !delta_ok(rack(),batch(["ship_a"],["ship_a"]))
+    assert !delta_ok(rack(),batch(["ship,a"],[]))
+    assert !delta_ok(rack(),batch(["ship a"],[]))
+    assert !delta_ok(rack(),batch([std.text.repeat("m",LINK_ID + 1)],[]))
+    assert !delta_ok(rack(),batch(["ship_a"],[],0))
+    assert !delta_ok(rack(),batch(["ship_a"],[],LINK_MEMBERS + 1))
+    assert !delta_ok(rack(),MemberDelta { tenant: std.text.repeat("t",LINK_TENANT + 1), parent:"loc-1",
+                                          add:["ship_a"], remove:[], cap:64 })
+    assert !delta_ok(rack(),MemberDelta { tenant:"shop-a", parent: std.text.repeat("p",LINK_PARENT + 1),
+                                          add:["ship_a"], remove:[], cap:64 })
+    let crowd: Vec<str> = []
+    let at: u64 = 0
+    while at <= LINK_MEMBERS { crowd.push("m$at"); at += 1 }
+    assert !delta_ok(rack(),batch(crowd,[]))
+}
+
+test "a membership that cannot bind one owner column builds no read" {
+    assert !delta_ok(bf_pg_tx.Membership { schema:"market", table:"pairs",
+                                           owner:"member", member:"member" },batch(["a"],[]))
+    assert !delta_ok(bf_pg_tx.Membership { schema:"market", table:"pairs",
+                                           owner:"tenant", member:"member" },batch(["a"],[]))
+    assert !delta_ok(bf_pg_tx.Membership { schema:"market", table:"pairs", owner:"location_id",
+                                           member:"public.member" },batch(["a"],[]))
+    assert member_query(rack(),"shop-a","loc-1").is_some()
+    let widowed = bf_pg_tx.Membership { schema:"market", table:"pairs",
+                                        owner:"location_id", member:"tenant" }
+    assert member_query(widowed,"shop-a","loc-1").is_none()
+}
+
+test "the settled set keeps unmentioned members and counts the ceiling" {
+    let change = batch(["manual_manual","ship_a"],["old_b"])
+    let settled = settle_members(["old_b","other"],change)
+    assert settled.len() == 3
+    assert settled[0] == "manual_manual" && settled[1] == "other" && settled[2] == "ship_a"
+    assert settle_members(["old_b","other"],batch(["other"],["old_b"])).len() == 1
+    assert settle_members(["a","b"],batch([],["a","b"])).is_empty()
+    assert settle_members(["a"],batch(["b"],["missing"])).len() == 2
+    assert settle_members([],batch([],[])).is_empty()
+    let crowd: Vec<str> = []
+    let at: u64 = 0
+    while at < LINK_MEMBERS { crowd.push("h$at"); at += 1 }
+    assert settle_members(crowd,change).len() > LINK_MEMBERS
+}
+
+test "the member read scopes by tenant and binds the parent without inlining either" {
+    let stmt = member_query(rack(),"shop-a","loc-1").get()?
+    assert stmt.params.len() == 2
+    assert stmt.sql.contains(r#""held"."provider_id""#) && stmt.sql.contains(r#""held"."location_id""#)
+    assert stmt.sql.contains(r#""held"."tenant""#) && stmt.sql.contains(" AND ")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("loc-1")
+    assert member_query(rack(),"","loc-1").is_none()
+    assert member_query(rack(),"shop-a","").is_none()
+}
+
+test "a refused delta stays separate from a failed one" {
+    assert Fault.from_linkage(.Applied).is_none()
+    assert Fault.from_linkage(.Over) == .Some(Fault.Invalid)
+    assert Fault.from_linkage(.Invalid) == .Some(Fault.Invalid)
+    assert Fault.from_linkage(.Internal) == .Some(Fault.Internal)
+}

@@ -1,0 +1,187 @@
+namespace admin.carts
+
+pub fn get(mut db: pg.Conn, actor: admin.identity.Actor, id: str, expanded: bool = false, deleted: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let scope = critical.tenant_filter(actor.tenant,[
+        bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(actor.subject.clone())),
+        bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))]) ?? fail .Invalid
+    let fields = if expanded { bf_select.column<str>("document").fragment() } else {
+        bf_select.column<str>("document").fragment().append(bf_select.Fragment.sql(" #- '{region,created_at}'"))
+    }
+    let projection = if !deleted.is_empty() {
+        bf_select.Fragment.sql("jsonb_build_object('id',")
+            .append(bf_select.Fragment.param(.Text(deleted.clone())))
+            .append(bf_select.Fragment.sql("::text,'object','line-item','deleted',true,'parent',"))
+            .append(fields.clone())
+            .append(bf_select.Fragment.sql(",'cart',"))
+            .append(fields)
+            .append(bf_select.Fragment.sql(")"))
+    } else {
+        bf_select.Fragment.sql("jsonb_build_object('cart',")
+            .append(fields)
+            .append(bf_select.Fragment.sql(")"))
+    }
+    let stored = bf_select.Select.new(bf_select.row1(bf_select.column<str>("document")))
+        .from_table("market.store_carts").r#where(scope)
+    let stmt = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.expr<str>(projection)))
+        .from_query(stored.into_query(), "cart")) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let id = critical.prefixed_id("cart_") ?? fail .Unavailable
+    if body.len != 0 {
+        let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+        if doc.is_object() && (doc.get_view("items").is_some() || doc.get_view("sales_channel_id").is_some()) {
+            if doc.get_view("email") is .Some(contact) {
+                if !admin.contact.valid_email(contact.as_str() ?? fail .Invalid) { fail .Invalid }
+            }
+            let raw = std.text.from_utf8_slice(body) ?? fail .Invalid
+            let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+                body:bf_pg_tx.Body {
+                    operation:.Call { schema:"market", name:"variant_cart",
+                        arguments:["$1", "$2", "$3", "$4::jsonb"], as_text:false }
+                }
+            }, [pg.Param.text(actor.subject), pg.Param.text(id), pg.Param.text(raw)])
+                ?? fail admin.db.Error.Unavailable
+            let status = admin.db.command_row(mut db, statement)?
+            if status != "ok" { fail .Unavailable }
+            check_stock(mut db,actor.tenant,id)?
+            return get(mut db,actor,id)?
+        }
+        if !doc.is_object() || doc.len() > 2 { fail .Invalid }
+        if doc.len() > 0 {
+            let region_key = bloodline.json_member_text(doc, "region_id") ?? fail .Invalid
+            let email = ""
+            if doc.len() == 2 {
+                email = bloodline.json_member_text(doc, "email") ?? fail .Invalid
+                if !admin.contact.valid_email(email) { fail .Invalid }
+            }
+            let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.carts(tenant,subject,id,region_id,email,sales_channel_id)"),
+                    clauses:[
+                        .Source("tenant,$2,$3,id,nullif($5,''),market.default_cart_channel($1)"),
+                        .From("market.regions"),
+                        .Filter("tenant=$1 AND id=$4")
+                    ]
+                }
+            }, [pg.Param.text(actor.subject),pg.Param.text(id),
+                                pg.Param.text(region_key),pg.Param.text(email)]) ?? fail admin.db.Error.Unavailable
+            let count = admin.db.exec(mut db, statement)?
+            if count != 1 { fail .Missing }
+            return get(mut db,actor,id)?
+        }
+    }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.carts (tenant, subject, id,sales_channel_id)"),
+            clauses:[
+                .Values("($1, $2, $3,market.default_cart_channel($1))"),
+                .Returning("""
+                    jsonb_build_object('cart', jsonb_build_object(
+                    'id', id, 'version', version, 'completed', completed, 'items', '[]'::jsonb, 'quote', quote)
+                    || CASE WHEN sales_channel_id IS NULL THEN '{}'::jsonb
+                        ELSE jsonb_build_object('sales_channel_id',sales_channel_id) END)
+                """)
+            ]
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// One `fields` ask carries one granted path, so the window is sized for that ask and not for a whole
+// head: the request reading counts the raw query, refusing an oversized one before any decoding.
+priv const MAX_QUERY_BYTES: u64 = 512
+
+priv fn fields_window() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["fields"],
+        repeated: [],
+        max_bytes: MAX_QUERY_BYTES,
+        max_fields: 1
+    }
+}
+
+pub fn expand(req: http.Request) -> bool fails { admin.db.Error } {
+    let pairs = fields_window().read(req) ?? fail .Invalid
+    if pairs.is_empty() {
+        // An absent query asks for nothing, while one that carried only separators named no field.
+        if req.query().len == 0 { return false }
+        fail .Invalid
+    }
+    let paths = critical.extra_fields(pairs[0].1,["region.created_at"]) ?? fail .Invalid
+    paths.contains("region.created_at")
+}
+
+pub fn lock_open(mut db: pg.Conn, actor: admin.identity.Actor, id: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if admin.db.owned(mut db,actor,"carts","completed",id,.Update)? != "false" { fail .Conflict }
+}
+
+pub fn check_stock(mut db: pg.Conn, tenant: str, id: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant,96) { fail admin.db.Error.Unavailable }
+    let unpriced = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+        .from_table("market.line_prices")
+        .r#where(critical.tenant_filter(tenant.clone(),[
+            bf_select.compare(bf_select.column<str>("cart_id"),.Eq,.Text(id.clone())),
+            bf_select.is_null(bf_select.column<i64>("price"))]) ?? fail admin.db.Error.Unavailable)
+    let available = bf_select.Fragment.from_sql("market.components_available(?,?)::text",
+        [.Text(tenant.clone()),.Text(id.clone())]) ?? fail admin.db.Error.Unavailable
+    let probe = bf_select.Fragment.sql("CASE WHEN ")
+        .append(bf_select.Fragment.exists(unpriced.into_query()))
+        .append(bf_select.Fragment.sql(" THEN 'invalid' ELSE "))
+        .append(available)
+        .append(bf_select.Fragment.sql(" END"))
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.expr<str>(probe))))
+        ?? fail admin.db.Error.Unavailable
+    if admin.db.command_row(mut db, statement)? != "true" { fail .InsufficientStock }
+}
+
+// A refusal, a plain read and an expanded one render apart, so no boundary reads as its neighbour.
+priv fn expand_reading(target: str) -> str {
+    let .Some(req) = bloodline.RequestFixture.get(target).build() else { return "!wire" }
+    let kept = expand(req) ?? return "!refused"
+    if kept { return "!expanded" }
+    return "!plain"
+}
+
+test "the cart read expands the granted path and no other path" {
+    assert expand_reading("/carts/cart_1") == "!plain"
+    assert expand_reading("/carts/cart_1?") == "!plain"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at") == "!expanded"
+    assert expand_reading("/carts/cart_1?fields=%2Bregion%2Ecreated%5Fat") == "!expanded"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at,region.updated_at") == "!expanded"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at,+region.updated_at") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=+region.updated_at") == "!plain"
+    assert expand_reading("/carts/cart_1?fields=region.created_at") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at,") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=++region.created_at") == "!refused"
+}
+
+test "the cart window admits one bare fields name and nothing beside it" {
+    assert expand_reading("/carts/cart_1?fields") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=") == "!refused"
+    assert expand_reading("/carts/cart_1?fields[]=+region.created_at") == "!refused"
+    assert expand_reading("/carts/cart_1?fields[0]=+region.created_at") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at&fields=+region.updated_at") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=+region.created_at&expand=region") == "!refused"
+    assert expand_reading("/carts/cart_1?expand=region") == "!refused"
+    assert expand_reading("/carts/cart_1?&") == "!refused"
+    assert expand_reading("/carts/cart_1?fields=%ff") == "!refused"
+}
+
+test "the cart query budget reads the raw query and stops past its cap" {
+    let filler = std.text.repeat("a", MAX_QUERY_BYTES - 8)
+    let at = "fields=+$filler"
+    assert at.len() == MAX_QUERY_BYTES
+    assert expand_reading("/carts/cart_1?$at") == "!plain"
+    assert expand_reading("/carts/cart_1?${at}a") == "!refused"
+    let rest = std.text.repeat("a", MAX_QUERY_BYTES - 26)
+    let granted = "fields=+region.created_at,$rest"
+    assert granted.len() == MAX_QUERY_BYTES
+    assert expand_reading("/carts/cart_1?$granted") == "!expanded"
+    assert expand_reading("/carts/cart_1?${granted}a") == "!refused"
+}

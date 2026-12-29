@@ -1,0 +1,89 @@
+namespace storefront.verify
+
+priv fn edits_exchange_fixture() -> str needs { http.Client } fails { Failure } {
+    let product = r#"{"id":"exchange-source","title":"Exchange source","unit_price":1200,"stock":2}"#
+    let _ = call("admin", .Post, "/admin/products", 200, product, "ex-action-product")?
+    let id = open_cart()?
+    let cart = "/store/carts/$id"
+    let _ = call("alice", .Post, "$cart/line-items", 200, r#"{"product_id":"exchange-source","quantity":2}"#)?
+    let quoted = field(call("alice", .Post, "$cart/quote", 200, GUEST)?, "cart")?
+    let version = field(quoted, "version")?.as_u64() ?? fail Failure { detail: "missing exchange fixture quote version" }
+    let _ = call("alice", .Post, "$cart/complete", 200, "{}", "ex-action-checkout", version)?
+    id
+}
+
+priv fn edits_exchange_one(doc: std.json.Value, lane: str, version: u64) -> std.json.Value fails { Failure } {
+    let exchange = field(doc, "exchange")?
+    let actions = array_field(exchange, "actions")?
+    let preview = array_field(field(doc, "order_preview")?, "actions")?
+    let action = actions.at(0) ?? fail Failure { detail: "missing exchange action for $lane" }
+    if actions.len() != 1 || preview.encode() != actions.encode() ||
+        !bloodline.expect_text(action, "type", lane) || !bloodline.expect_uint(exchange, "version", version) {
+        fail Failure { detail: "unexpected exchange action at version $version for $lane" }
+    }
+    action
+}
+
+priv fn edits_exchange_actions() needs { http.Client } fails { Failure } {
+    let order_id = edits_exchange_fixture()?
+    let base = "/admin/exchanges"
+    let draft = "{\"order_id\":\"$order_id\",\"product_id\":\"exchange-source\",\"replacement\":\"mug\",\"quantity\":1,\"note\":\"replacement\"}"
+    let created = field(call("admin", .Post, base, 200, draft, "ex-action-create")?, "exchange")?
+    let id = field(created, "id")?.as_str() ?? fail Failure { detail: "missing exchange ID" }
+    let path = "$base/$id"
+    let inbound = "$path/inbound/items"
+    let inbound_item = r#"{"items":[{"id":"exchange-source","quantity":1,"reason_id":"rr_damage"}],"location_id":"loc_demo"}"#
+    let _ = call("alice", .Post, inbound, 403, inbound_item, "ex-action-shopper", 1)?
+    let _ = call("second-admin", .Post, inbound, 404, inbound_item, "ex-action-tenant", 1)?
+    let _ = call("admin", .Post, inbound, 404,
+        r#"{"items":[{"id":"exchange-source","quantity":1}],"location_id":"loc_second"}"#,
+        "ex-action-location", 1)?
+    let _ = call("admin", .Post, inbound, 409,
+        r#"{"items":[{"id":"exchange-source","quantity":1},{"id":"exchange-source","quantity":2}]}"#,
+        "ex-action-too-many", 1)?
+
+    let options = "/admin/shipping-options"
+    let shipping_option = r#"{"id":"exchange-dispatch","name":"Exchange dispatch","country":"us","currency":"usd","amount":450}"#
+    let _ = call("admin", .Post, options, 200, shipping_option, "ex-action-shipping-option")?
+    let version = 1u64
+    for lane in ["inbound/items", "outbound/items", "inbound/shipping-method", "outbound/shipping-method"] {
+        let root = "$path/$lane"
+        let shipping = lane.ends_with("shipping-method")
+        let body = match lane {
+            "inbound/items" => inbound_item.clone(),
+            "outbound/items" => r#"{"items":[{"variant_id":"variant_mug","quantity":1}]}"#,
+            _ => r#"{"shipping_option_id":"exchange-dispatch"}"#,
+        }
+        let added = call("admin", .Post, root, 200, body, "ex-action-add-$version", version)?
+        let action = edits_exchange_one(added, lane, version + 1)?
+        if (shipping && !bloodline.expect_uint(action, "amount", 450)) ||
+            (lane == "outbound/items" && !bloodline.expect_uint(action, "unit_price", 800)) {
+            fail Failure { detail: "wrong initial price for $lane" }
+        }
+        let handle = field(action, "id")?.as_str() ?? fail Failure { detail: "missing action ID for $lane" }
+        let detail = "$root/$handle"
+        let patch = if shipping { r#"{"custom_amount":2}"# } else { r#"{"quantity":2}"# }
+        let _ = call("admin", .Post, detail, 412, patch, "ex-action-stale-$version", version)?
+        version += 1
+        if lane == "inbound/items" {
+            let _ = call("admin", .Delete, "$path/outbound/items/$handle", 404, "", "ex-action-wrong-lane", version)?
+        }
+        let edited = call("admin", .Post, detail, 200, patch, "ex-action-edit-$version", version)?
+        let updated = edits_exchange_one(edited, lane, version + 1)?
+        let prop = if shipping { "amount" } else { "quantity" }
+        if !bloodline.expect_text(updated, "id", handle) ||
+            !bloodline.expect_uint(updated, prop, 2) {
+            fail Failure { detail: "patch did not update $lane action in place" }
+        }
+        version += 1
+        let deleted = call("admin", .Delete, detail, 200, "", "ex-action-remove-$version", version)?
+        let exchange = field(deleted, "exchange")?
+        if !bloodline.expect_uint(exchange, "version", version + 1) ||
+            array_field(exchange, "actions")?.len() != 0 ||
+            array_field(field(deleted, "order_preview")?, "actions")?.len() != 0 {
+            fail Failure { detail: "deleted $lane action remains visible" }
+        }
+        version += 1
+    }
+    let _ = call("admin", .Delete, "$options/exchange-dispatch", 200)?
+}

@@ -3,7 +3,6 @@ import { getCookie, setCookie } from 'hono/cookie'
 import { serve } from '@hono/node-server'
 
 const MAX_BYTES = 106000000
-// Multipart framing adds bytes around the part, so the early body guard needs headroom.
 const FRAMING_ALLOWANCE = 8192
 
 const app = new Hono()

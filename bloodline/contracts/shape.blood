@@ -29,6 +29,7 @@ pub struct ShapeMember {
     pub kind: Type,
     pub required: bool = true,
     pub nonblank: bool = false,
+    pub utf8_bytes: bool = false,
 }
 
 pub struct Shape {
@@ -47,6 +48,12 @@ pub fn Shape.text(move shape: Shape, name: str, minimum: u64, maximum: u64) -> S
     let of = Scalar.Text { minimum, maximum }
     if !sane(of) { return voided(move shape) }
     declare(move shape, ShapeMember { name: name.clone(), kind: .Scalar { of } }, 1, 1)
+}
+
+pub fn Shape.text_bytes(move shape: Shape, name: str, minimum: u64, maximum: u64) -> Shape {
+    let of = Scalar.Text { minimum, maximum }
+    if !sane(of) { return voided(move shape) }
+    declare(move shape, ShapeMember { name: name.clone(), kind: .Scalar { of }, utf8_bytes: true }, 1, 1)
 }
 
 pub fn Shape.nonblank(move shape: Shape, name: str) -> Shape {
@@ -241,7 +248,7 @@ priv fn clone_type(source: Type) -> Type {
 }
 
 priv fn clone_member(source: ShapeMember) -> ShapeMember {
-    ShapeMember { name: source.name.clone(), kind: clone_type(source.kind), required: source.required, nonblank: source.nonblank }
+    ShapeMember { name: source.name.clone(), kind: clone_type(source.kind), required: source.required, nonblank: source.nonblank, utf8_bytes: source.utf8_bytes }
 }
 
 priv fn emit_shape(mut out: str, shape: Shape) {
@@ -251,14 +258,13 @@ priv fn emit_shape(mut out: str, shape: Shape) {
         if comma { out.push(",") }
         comma = true
         out.push("${std.json.encode(m.name)}:")
-        if m.nonblank && m.kind is .Scalar { of } {
+        if m.kind is .Scalar { of } {
             if of is .Text { minimum, maximum } {
-                out.push("{\"type\":\"string\",\"minLength\":${minimum},\"maxLength\":${maximum},")
-                out.push(r#""pattern":"[^\\x09-\\x0D ]"}"#)
+                emit_text(mut out, minimum, maximum, m.utf8_bytes, m.nonblank)
                 continue
             }
         }
-        emit_type(mut out, m.kind)
+        emit_type(mut out, m.kind, m.utf8_bytes)
     }
     out.push("},\"required\":[")
     comma = false
@@ -273,12 +279,12 @@ priv fn emit_shape(mut out: str, shape: Shape) {
     out.push("}")
 }
 
-priv fn emit_type(mut out: str, kind: Type) {
+priv fn emit_type(mut out: str, kind: Type, in_bytes: bool) {
     match kind {
-        .Scalar { of } => emit_scalar(mut out, of),
+        .Scalar { of } => emit_scalar(mut out, of, in_bytes),
         .Scalars { of, minimum, maximum } => {
             out.push("{\"type\":\"array\",\"items\":")
-            emit_scalar(mut out, of)
+            emit_scalar(mut out, of, in_bytes)
             out.push(",\"minItems\":${minimum},\"maxItems\":${maximum}}")
         },
         .Object { of } => emit_shape(mut out, of),
@@ -290,14 +296,34 @@ priv fn emit_type(mut out: str, kind: Type) {
     }
 }
 
-priv fn emit_scalar(mut out: str, of: Scalar) {
+priv fn emit_scalar(mut out: str, of: Scalar, in_bytes: bool) {
     match of {
-        .Text { minimum, maximum } => out.push("{\"type\":\"string\",\"minLength\":${minimum},\"maxLength\":${maximum}}"),
+        .Text { minimum, maximum } => emit_text(mut out, minimum, maximum, in_bytes, false),
         .UInt { minimum, maximum } => out.push("{\"type\":\"integer\",\"minimum\":${minimum},\"maximum\":${maximum}}"),
         .Int { minimum, maximum } => out.push("{\"type\":\"integer\",\"minimum\":${minimum},\"maximum\":${maximum}}"),
         .Real { minimum, maximum } => out.push("{\"type\":\"number\",\"minimum\":${std.json.encode(minimum)},\"maximum\":${std.json.encode(maximum)}}"),
         .Flag => out.push("{\"type\":\"boolean\"}"),
     }
+}
+
+priv fn emit_text(mut out: str, minimum: u64, maximum: u64, in_bytes: bool, nonblank: bool) {
+    out.push("{\"type\":\"string\",")
+    if in_bytes {
+        out.push("\"minLength\":${min_code_points(minimum)},\"maxLength\":${maximum},")
+        out.push("\"x-bloodline-utf8-min-bytes\":${minimum},\"x-bloodline-utf8-max-bytes\":${maximum}")
+    } else {
+        out.push("\"minLength\":${minimum},\"maxLength\":${maximum}")
+    }
+    if nonblank {
+        out.push(",")
+        out.push(r#""pattern":"[^\\x09-\\x0D ]""#)
+    }
+    out.push("}")
+}
+
+priv fn min_code_points(bytes: u64) -> u64 {
+    if bytes <= 1 { return bytes }
+    (bytes - 1) / 4 + 1
 }
 
 // Index known fields once. Strict unknowns and duplicate declared keys
@@ -362,16 +388,16 @@ priv fn scan(shape: Shape, node: std.json.DocNode, trail: str) -> Result<(), Fau
 priv fn bound(member: ShapeMember, node: std.json.DocNode, trail: str) -> Result<(), Fault> {
     match member.kind {
         .Scalar { of } => {
-            if scalar_fits(of, node) && (!member.nonblank || !blank_text(node.as_str() ?? "")) { return .Ok(()) }
+            if scalar_fits(of, node, member.utf8_bytes) && (!member.nonblank || !blank_text(node.as_str() ?? "")) { return .Ok(()) }
             .Err(.Field { field: track(trail, member.name) })
         },
-        .Scalars { of, minimum, maximum } => read_list(of, minimum, maximum, node, track(trail, member.name)),
+        .Scalars { of, minimum, maximum } => read_list(of, minimum, maximum, node, track(trail, member.name), member.utf8_bytes),
         .Object { of } => scan(of, node, track(trail, member.name)),
         .Objects { of, minimum, maximum } => scan_list(of, minimum, maximum, node, track(trail, member.name)),
     }
 }
 
-priv fn read_list(of: Scalar, minimum: u64, maximum: u64, node: std.json.DocNode, trail: str) -> Result<(), Fault> {
+priv fn read_list(of: Scalar, minimum: u64, maximum: u64, node: std.json.DocNode, trail: str, in_bytes: bool) -> Result<(), Fault> {
     if !node.is_array() || node.len() < minimum || node.len() > maximum {
         return .Err(.Field { field: trail.clone() })
     }
@@ -379,7 +405,7 @@ priv fn read_list(of: Scalar, minimum: u64, maximum: u64, node: std.json.DocNode
     let elems = node.elems()
     loop {
         let .Some(item) = elems.next(node) else { break }
-        if !scalar_fits(of, item) { return .Err(.Field { field: "$trail[$at]" }) }
+        if !scalar_fits(of, item, in_bytes) { return .Err(.Field { field: "$trail[$at]" }) }
         at += 1
     }
     .Ok(())
@@ -404,10 +430,11 @@ priv fn scan_list(shape: Shape, minimum: u64, maximum: u64, node: std.json.DocNo
     .Ok(())
 }
 
-priv fn scalar_fits(of: Scalar, node: std.json.DocNode) -> bool {
+priv fn scalar_fits(of: Scalar, node: std.json.DocNode, in_bytes: bool) -> bool {
     match of {
         .Text { minimum, maximum } => {
             let text = node.as_str() ?? return false
+            if in_bytes { return text.len() >= minimum && text.len() <= maximum }
             utf8_fits(text, minimum, maximum)
         },
         .UInt { minimum, maximum } => {
@@ -424,6 +451,11 @@ priv fn scalar_fits(of: Scalar, node: std.json.DocNode) -> bool {
         },
         .Flag => node.is_bool(),
     }
+}
+
+priv fn text_width(text: str, in_bytes: bool) -> u64 {
+    if in_bytes { return text.len() }
+    code_points(text)
 }
 
 priv fn code_points(text: str) -> u64 {
@@ -557,7 +589,7 @@ priv fn pull_object(shape: Shape, mut reader: std.json.Pull, mut scratch: std.by
 
 priv fn pull_member(member: ShapeMember, mut reader: std.json.Pull, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
     match member.kind {
-        .Scalar { of } => pull_scalar(of, member.nonblank, mut reader, mut scratch)?,
+        .Scalar { of } => pull_scalar(of, member.nonblank, member.utf8_bytes, mut reader, mut scratch)?,
         .Object { of } => pull_object(of, mut reader, mut scratch)?,
         .Scalars { of, minimum, maximum } => {
             // The document parser is faster for long runs of decimal values.
@@ -566,7 +598,7 @@ priv fn pull_member(member: ShapeMember, mut reader: std.json.Pull, mut scratch:
             let count: u64 = 0
             loop {
                 let .Some(_) = reader.next_elem_kind()? else { break }
-                if count >= maximum || !pull_scalar(of, false, mut reader, mut scratch)? { return false }
+                if count >= maximum || !pull_scalar(of, false, member.utf8_bytes, mut reader, mut scratch)? { return false }
                 count += 1
             }
             count >= minimum
@@ -585,11 +617,12 @@ priv fn pull_member(member: ShapeMember, mut reader: std.json.Pull, mut scratch:
     }
 }
 
-priv fn pull_scalar(of: Scalar, nonblank: bool, mut reader: std.json.Pull, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+priv fn pull_scalar(of: Scalar, nonblank: bool, in_bytes: bool, mut reader: std.json.Pull, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
     match of {
         .Text { minimum, maximum } => {
             let value = reader.read_str_bytes(mut scratch)?
             if nonblank && blank_text(value) { return false }
+            if in_bytes { return value.len >= minimum && value.len <= maximum }
             return utf8_fits(value, minimum, maximum)
         },
         .UInt { minimum, maximum } => {

@@ -1,0 +1,334 @@
+namespace storefront.qualification
+
+priv fn entry(id: str) -> bf_pg_tx.Action fails { NotFound } {
+    bf_pg_tx.create(bf_mutations.Insert {
+        table: bf_mutations.Table { schema:.Some("critical"), name:"demo_rows" },
+        cols:["tenant","id","version"], rows:[[.Text("first"),.Text(id.clone()),.Int(1)]]
+    },1).get()?
+}
+
+pub fn main() fails { std.sys.IoError, pg.Error, NotFound, critical.InputError } {
+    provide { std.sys.Host } {
+        let url = storefront.database_url("MARKET_CHECK_URL")?
+        let cmd = critical.Intent { tenant:"first", subject:"alice", operation:"POST", resource:"/store/check",
+            key:"recover-after-disconnect", expected:0, semantic:"{}" }
+        let empty: Vec<pg.Param> = []
+        interrupt(pg.Config.from_url(url)?,cmd)?
+        let db = pg.connect(pg.Config.from_url(url)?)?
+        defer db.close()
+        check_undo(mut db)?
+        check_order(mut db)?
+        check_cart(mut db)?
+        assert critical.begin(mut db,cmd,.Read)? == .Applied
+        let mode = db.query("SHOW transaction_read_only",empty,0,.None)?
+        assert bf_pg_tx.cell(mode,0,0) == .Some("on")
+        bf_pg_tx.rollback(mut db)
+        assert bf_pg_tx.begin(mut db,false,1000,2000)?
+        let expired = bf_pg_tx.batch_with_budget(mut db,[entry("expired")?],0,0) catch {
+            bf_pg_tx.BatchError.Expired => .Internal,
+            _ => .Conflict,
+        }
+        assert expired == .Internal && db.tx_status() == .Idle
+        let table = bf_mutations.Table { schema:.Some("critical"), name:"demo_rows" }
+        let stale = critical.tenant_delete("first",bf_mutations.Delete {
+            table:table.clone(), filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text("missing"))]
+        },1).get()?
+        let bad = [entry("one")?,move stale]
+        assert critical.execute_actions(mut db,cmd,bad,2000)? == .Stale
+        assert db.tx_status() == .Idle
+        let too_many = critical.tenant_delete("first",bf_mutations.Delete {
+            table:table.clone(), filters:[bf_mutations.Predicate.cmp(.Eq,"version",.Int(1))]
+        },1).get()?
+        let excessive = [entry("one")?,entry("two")?,move too_many]
+        assert critical.execute_actions(mut db,cmd,excessive,2000)? == .Internal
+        assert db.tx_status() == .Idle
+        let good = [entry("one")?,entry("two")?]
+        assert critical.execute_actions(mut db,cmd,good,2000)? == .Applied
+        assert critical.execute_actions(mut db,cmd,good,2000)? == .Replayed
+        assert db.tx_status() == .Idle
+        assert critical.finish(mut db,cmd,.Write)? == .Internal
+        let _ = db.exec("BEGIN",empty,0,.None)?
+        assert critical.begin(mut db,cmd,.Write)? == .Internal
+        assert db.tx_status() == .InTx
+        let gates = bf_pg_tx.lock_plan("first",[bf_pg_tx.Lock { kind:"products", id:"one" }]).get()?
+        assert bf_pg_tx.hold(mut db,gates)? == .Applied
+        let merge = bf_mutations.BulkUpsert { table:table.clone(), cols:["tenant","id","version"],
+            keys:["tenant","id"], take:["version"], rows:[
+                [.Text("first"),.Text("one"),.Int(2)],[.Text("second"),.Text("one"),.Int(3)]] }
+        assert bf_pg_tx.merge_rows(mut db,merge)? == .Applied
+        let scoped = critical.tenant_update("first",bf_mutations.Update {
+            table:move table, sets:[bf_mutations.Assignment.set("version",.Int(4))],
+            filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text("one"))]
+        },1).get()?
+        assert admin.db.exec(mut db,scoped.stmt)? == 1
+        let pairs = bf_pg_tx.Membership { schema:"critical", table:"demo_links", owner:"owner_id", member:"item_id" }
+        assert bf_pg_tx.link_set(mut db,pairs,"first","one","x,y",.Attach)? == .Applied
+        assert bf_pg_tx.link_set(mut db,pairs,"first","one","x",.Detach)? == .Applied
+        let result = db.query("""
+            UPDATE critical.demo_rows SET version=version+1 WHERE tenant='first' AND id='one'
+            RETURNING id,version,(SELECT count(*) FROM critical.demo_links WHERE item_id='y')
+            """,empty,0,.None)?
+        let values = bf_pg_tx.returned(result).get()?
+        assert values.id == "one" && values.version == 5 && values.count == 1
+        for sql in ["SELECT 'x',1,1 WHERE false","SELECT 'x',1,1 UNION ALL SELECT 'y',2,1",
+            "SELECT 'x',1","SELECT NULL::text,1,1","SELECT 'x',-1,1","SELECT 'x',1,'18446744073709551616'"] {
+            let invalid = db.query(sql,empty,0,.None)?
+            assert bf_pg_tx.returned(invalid).is_none()
+        }
+        let broad = bf_pg_tx.Bound { sql:"UPDATE critical.demo_rows SET version=5", params:[] }
+        assert bf_pg_tx.apply(mut db,broad,1,broad)? == .Clash
+        assert db.tx_status() == .Idle
+        let restored = db.query("SELECT count(*) FROM critical.demo_rows WHERE version=1",empty,0,.None)?
+        assert bf_pg_tx.cell(restored,0,0) == .Some("2")
+    }
+}
+
+priv fn interrupt(move config: pg.Config, cmd: critical.Intent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { pg.Error, critical.InputError } {
+    let lost = pg.connect(config)?
+    defer lost.close()
+    assert critical.begin(mut lost,cmd,.Write)? == .Applied
+    let empty: Vec<pg.Param> = []
+    let _ = lost.exec("INSERT INTO critical.demo_rows VALUES('first','one',1)",empty,0,.None)?
+}
+
+priv fn check_undo(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    assert bf_pg_tx.begin(mut db,false,2000,5000)?
+    defer bf_pg_tx.rollback(mut db)
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("""
+        INSERT INTO market.workflow_executions(tenant,id,workflow_id,transaction_id,state,input,context)
+        VALUES ('demo','undo-adapter','returns','tx-adapter','compensating','{}','{}')
+        """,empty,0,.None)?
+    let _ = db.exec("""
+        INSERT INTO market.workflow_steps(tenant,execution_id,ordinal,step_id,awaits,status,output,compensation)
+        VALUES ('demo','undo-adapter',2,'authorize',false,'done','{}','pending')
+        """,empty,0,.None)?
+    let c = critical.Compensation { schema:"market", table:"compensations", ledger:"compensation_effects",
+        tenant:"demo", workflow:"returns", execution:"undo-adapter", step:"authorize", effect:"void",
+        ordinal:2, reverse:1, attempts:0, expected:1 }
+    let queue = critical.undo_queue(c).get()?
+    assert admin.db.exec(mut db,queue)? == 1
+    c.step = "different"
+    let wrong = critical.undo_claim(c).get()?
+    assert admin.db.exec(mut db,wrong)? == 0
+    c.step = "authorize"
+    let claim = critical.undo_claim(c).get()?
+    assert admin.db.exec(mut db,claim)? == 1
+    let next = critical.undo_next(c,0).get()?
+    let row = admin.db.query(mut db,next)?
+    assert bf_pg_tx.cell(row,0,3) == .Some("running") && bf_pg_tx.cell(row,0,4) == .Some("2")
+    assert bf_pg_tx.cell(row,0,5) == .Some("1") && bf_pg_tx.cell(row,0,6) == .Some("1")
+    c.expected = 2
+    c.attempts = 1
+    let effect = critical.undo_effect(c).get()?
+    assert admin.db.exec(mut db,effect)? == 1
+    assert admin.db.exec(mut db,effect)? == 0
+    let settle = critical.undo_settle(c,true,"").get()?
+    assert admin.db.exec(mut db,settle)? == 1
+    let bounds = critical.undo_bounds(c.schema,c.table,c.tenant,c.workflow,c.execution).get()?
+    let placed = admin.db.query(mut db,bounds)?
+    assert bf_pg_tx.cell(placed,0,0) == .Some("2") && bf_pg_tx.cell(placed,0,1) == .Some("1")
+}
+
+priv fn check_order(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    assert bf_pg_tx.begin(mut db,false,2000,5000)?
+    defer bf_pg_tx.rollback(mut db)
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("""
+        INSERT INTO market.workflow_executions(tenant,id,workflow_id,transaction_id,state,input,context)
+        VALUES ('demo','undo-order','returns','tx-order','compensating','{}','{}')
+        """,empty,0,.None)?
+    let _ = db.exec("""
+        INSERT INTO market.workflow_steps(tenant,execution_id,ordinal,step_id,awaits,status,output,compensation)
+        VALUES ('demo','undo-order',1,'reserve',false,'done','{}','pending'),
+               ('demo','undo-order',2,'authorize',false,'done','{}','pending')
+        """,empty,0,.None)?
+    let head = critical.Compensation { schema:"market", table:"compensations", ledger:"compensation_effects",
+        tenant:"demo", workflow:"returns", execution:"undo-order", step:"authorize", effect:"void",
+        ordinal:2, reverse:1, attempts:0, expected:1 }
+    let later = critical.Compensation { schema:"market", table:"compensations", ledger:"compensation_effects",
+        tenant:"demo", workflow:"returns", execution:"undo-order", step:"reserve", effect:"release",
+        ordinal:1, reverse:2, attempts:0, expected:1 }
+    for row in [head.clone(), later.clone()] {
+        let queued = critical.undo_queue(row).get()?
+        assert admin.db.exec(mut db,queued)? == 1
+    }
+    let first = critical.undo_next(head.clone(),0).get()?
+    let standing = admin.db.query(mut db,first)?
+    assert bf_pg_tx.cell(standing,0,0) == .Some("authorize") && bf_pg_tx.cell(standing,0,5) == .Some("1")
+    let skipped = critical.undo_next(head.clone(),1).get()?
+    let gap = admin.db.query(mut db,skipped)?
+    assert bf_pg_tx.cell(gap,0,0).is_none()
+    let early = critical.undo_claim(later.clone()).get()?
+    assert admin.db.exec(mut db,early)? == 0 && db.tx_status() == .InTx
+    let take = critical.undo_claim(head.clone()).get()?
+    assert admin.db.exec(mut db,take)? == 1
+    head.attempts = 1
+    head.expected = 2
+    let held = admin.db.query(mut db,skipped)?
+    assert bf_pg_tx.cell(held,0,0).is_none()
+    let blocked = critical.undo_claim(later.clone()).get()?
+    assert admin.db.exec(mut db,blocked)? == 0 && db.tx_status() == .InTx
+    let effect = critical.undo_effect(head.clone()).get()?
+    assert admin.db.exec(mut db,effect)? == 1
+    let settle = critical.undo_settle(head.clone(),true,"").get()?
+    assert admin.db.exec(mut db,settle)? == 1
+    let turned = critical.undo_next(head,1).get()?
+    let next = admin.db.query(mut db,turned)?
+    assert bf_pg_tx.cell(next,0,0) == .Some("reserve") && bf_pg_tx.cell(next,0,1) == .Some("1")
+    assert bf_pg_tx.cell(next,0,5) == .Some("2") && bf_pg_tx.cell(next,0,3) == .Some("pending")
+    let open = critical.undo_claim(later).get()?
+    assert admin.db.exec(mut db,open)? == 1 && db.tx_status() == .InTx
+}
+
+priv const CART: str = "qual-cart"
+priv const ITEM: str = "mug"
+priv const LEVEL: str = "qual-level"
+priv const SMALL: str = "qual-small"
+priv const TALL: str = "qual-tall"
+
+// One shelf, keyed on the inventory item rather than on the line that names a variant, so both
+// variants of one product draw from it and each line owes `required_quantity` per unit it sells.
+// `FITS` lands the cart exactly on the shelf and `OVER` is the one unit past it.
+priv const SHELF: u64 = 5
+priv const SMALL_UNITS: u64 = 1
+priv const TALL_UNITS: u64 = 2
+priv const SMALL_LINES: u64 = 1
+priv const FITS: u64 = 2
+priv const OVER: u64 = 3
+
+priv fn wanted(small: u64, tall: u64) -> u64 { small * SMALL_UNITS + tall * TALL_UNITS }
+
+priv fn fits(small: u64, tall: u64) -> bool { wanted(small,tall) <= SHELF }
+
+// One word per answer: the cart weighs out, the item runs short, or the gate went wrong beside
+// the stock. The last is a broken qualification, never a verdict about the shelf.
+priv fn weighed(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } {
+    admin.carts.check_stock(mut db,"demo",CART) catch {
+        admin.db.Error.InsufficientStock => return "short",
+        _ => return "lost",
+    }
+    "ok"
+}
+
+priv fn seed(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    let cart = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"carts" },
+        cols:["tenant","subject","id"], rows:[[.Text("demo"),.Text("alice"),.Text(CART)]]
+    }).get()?
+    let _ = admin.db.exec(mut db,cart)?
+    let variants = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"variants" },
+        cols:["tenant","id","product_id","sku","title","unit_price","options","allow_backorder"],
+        rows:[
+            [.Text("demo"),.Text(SMALL),.Text("tea"),.Text(SMALL),.Text("Small"),.Int(400),
+                .Text(r#"{"size":"small"}"#),.Bool(false)],
+            [.Text("demo"),.Text(TALL),.Text("tea"),.Text(TALL),.Text("Tall"),.Int(400),
+                .Text(r#"{"size":"tall"}"#),.Bool(false)]
+        ]
+    }).get()?
+    let _ = admin.db.exec(mut db,variants)?
+    let inventory = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"variant_inventory" },
+        cols:["tenant","variant_id","inventory_item_id","required_quantity"],
+        rows:[
+            [.Text("demo"),.Text(SMALL),.Text(ITEM),.Int(SMALL_UNITS.to_i64())],
+            [.Text("demo"),.Text(TALL),.Text(ITEM),.Int(TALL_UNITS.to_i64())]
+        ]
+    }).get()?
+    let _ = admin.db.exec(mut db,inventory)?
+    let stock = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"stock_levels" },
+        cols:["tenant","id","product","location","available","reserved"],
+        rows:[[.Text("demo"),.Text(LEVEL),.Text(ITEM),.Text("west"),.Int(SHELF.to_i64()),.Int(0)]]
+    }).get()?
+    let _ = admin.db.exec(mut db,stock)?
+}
+
+priv fn line_row(variant: str, units: u64) -> bf_mutations.Insert {
+    bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"lines" },
+        cols:["tenant","cart_id","product_id","variant_id","quantity"],
+        rows:[[.Text("demo"),.Text(CART),.Text("tea"),.Text(variant.clone()),.Int(units.to_i64())]]
+    }
+}
+
+priv fn add_line(mut db: pg.Conn, variant: str, units: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    let line = bf_pg_tx.insert(line_row(variant,units)).get()?
+    let _ = admin.db.exec(mut db,line)?
+}
+
+priv fn line_filters(variant: str) -> Vec<bf_mutations.Predicate> {
+    [bf_mutations.Predicate.cmp(.Eq,"cart_id",.Text(CART)),
+     bf_mutations.Predicate.cmp(.Eq,"variant_id",.Text(variant.clone()))]
+}
+
+priv fn set_line(mut db: pg.Conn, variant: str, units: u64) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    let update = critical.tenant_update("demo",bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"lines" },
+        sets:[bf_mutations.Assignment.set("quantity",.Int(units.to_i64()))],
+        filters:line_filters(variant)
+    },1).get()?
+    admin.db.exec(mut db,update.stmt)?
+}
+
+priv fn drop_line(mut db: pg.Conn, variant: str) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    let delete = critical.tenant_delete("demo",bf_mutations.Delete {
+        table:bf_mutations.Table { schema:.Some("market"),name:"lines" },
+        filters:line_filters(variant)
+    },1).get()?
+    admin.db.exec(mut db,delete.stmt)?
+}
+
+priv fn lines_left(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows = db.query("SELECT count(*)::text FROM market.lines WHERE tenant='demo' AND cart_id=$1",
+        [pg.Param.text(CART)],0,.None)?
+    bf_pg_tx.cell(rows,0,0) ?? return ""
+}
+
+// Every row the fixture wrote, counted in one read outside the transaction that carried them.
+priv fn swept(mut db: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let rows = db.query("""
+        SELECT (SELECT count(*)::text FROM market.carts WHERE tenant='demo' AND id=$1)
+            || (SELECT count(*)::text FROM market.lines WHERE tenant='demo' AND cart_id=$1)
+            || (SELECT count(*)::text FROM market.variants WHERE tenant='demo' AND id IN ($2,$3))
+            || (SELECT count(*)::text FROM market.stock_levels WHERE tenant='demo' AND id=$4)
+        """,[pg.Param.text(CART),pg.Param.text(SMALL),pg.Param.text(TALL),pg.Param.text(LEVEL)],0,.None)?
+    bf_pg_tx.cell(rows,0,0) ?? return ""
+}
+
+priv fn check_cart(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error, NotFound } {
+    assert fits(SMALL_LINES,FITS) && !fits(SMALL_LINES,OVER) && fits(SMALL_LINES,0)
+    assert bf_pg_tx.begin(mut db,false,2000,5000)?
+    defer bf_pg_tx.rollback(mut db)
+    seed(mut db)?
+    let live = db.query("SELECT completed::text FROM market.carts WHERE tenant='demo' AND id=$1",
+        [pg.Param.text(CART)],0,.None)?
+    assert bf_pg_tx.cell(live,0,0) == .Some("false")
+    add_line(mut db,SMALL,SMALL_LINES)?
+    assert weighed(mut db) == "ok"
+    add_line(mut db,TALL,FITS)?
+    assert weighed(mut db) == "ok"
+    assert set_line(mut db,TALL,OVER)? == 1
+    assert weighed(mut db) == "short"
+    assert lines_left(mut db)? == "2"
+    bf_pg_tx.rollback(mut db)
+    assert db.tx_status() == .Idle
+    assert swept(mut db)? == "0000"
+    assert bf_pg_tx.begin(mut db,false,2000,5000)?
+    seed(mut db)?
+    add_line(mut db,SMALL,SMALL_LINES)?
+    add_line(mut db,TALL,OVER)?
+    assert weighed(mut db) == "short"
+    assert drop_line(mut db,TALL)? == 1
+    assert weighed(mut db) == "ok"
+    assert lines_left(mut db)? == "1"
+    bf_pg_tx.rollback(mut db)
+    assert db.tx_status() == .Idle
+    assert swept(mut db)? == "0000"
+}

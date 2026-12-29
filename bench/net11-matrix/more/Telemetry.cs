@@ -1,6 +1,5 @@
 static class Telemetry
 {
-    // All route and service fields are fixed test values.
     public static void Emit(Access a)
     {
         Console.WriteLine(

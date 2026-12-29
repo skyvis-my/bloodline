@@ -1,0 +1,100 @@
+namespace admin.executions
+
+priv const WINDOW: u64 = 100
+
+// The listing keeps its two-key tie-break inside the row number so Critical can order,
+// window and count one projected document instead of a whole record.
+priv const HISTORY: str = """
+    SELECT e.tenant, row_number() OVER (ORDER BY e.created_at DESC, e.id) AS position,
+        json_build_object('id',e.id,'workflow_id',e.workflow_id,'transaction_id',e.transaction_id,
+            'state',e.state,'version',e.version,'created_at',e.created_at,
+            'updated_at',e.updated_at) AS doc
+    FROM market.workflow_executions e WHERE e.tenant = $1
+    """
+
+pub fn feed(route: u32) -> bool {
+    route == admin.routes.WF_FEED || route == admin.routes.WF_PAIR_FEED
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let flow = req.param(0) ?? ""
+    let tx = req.param(1) ?? ""
+    let route = req.route_id
+    if !req.query().is_empty() { fail .Invalid }
+    if route == admin.routes.WF_LIST {
+        let listing = critical.page(critical.Listing { tenant: actor.tenant.clone(),
+            key: "workflow_executions", order: "position", limit: WINDOW, offset: 0,
+            binds: [], body: HISTORY }) ?? fail .Invalid
+        return admin.db.query_row(mut db, listing)?
+    }
+    if feed(route) {
+        let after = req.header("Last-Event-ID") ?? "0"
+        if after.len() > 18 || after.is_empty() { fail .Invalid }
+        for i in 0..after.len() {
+            if after.byte(i) < 48 || after.byte(i) > 57 { fail .Invalid }
+        }
+        let keyed = critical.tenant_join("w","e",bf_select.equal(bf_select.column<str>("w.id"),
+            bf_select.column<str>("e.execution_id"))) ?? fail admin.db.Error.Unavailable
+        let ahead = bf_select.compare(bf_select.column<i64>("e.seq"),.Gt,.Text(after))
+            .append(bf_select.Fragment.sql("::bigint"))
+        let replay = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("""
+            coalesce(string_agg('id: '||e.seq||chr(10)||'event: '||e.event_type||chr(10)||
+            'data: '||(to_jsonb(e)-'tenant')::text||chr(10)||chr(10),'' ORDER BY e.seq),': ready'||chr(10)||chr(10))
+            """))))
+            .from_aliased("market.workflow_executions","w")
+            .join(.Left,bf_select.Source.aliased("market.workflow_step_events","e"),
+                .Some(bf_select.all_of([keyed,ahead])))
+            .r#where(bf_select.all_of([
+                bf_select.compare(bf_select.column<str>("w.workflow_id"),.Eq,.Text(flow.clone())),
+                bf_select.only_if(!tx.is_empty(),
+                    bf_select.compare(bf_select.column<str>("w.transaction_id"),.Eq,.Text(tx.clone())))]))
+            .having(bf_select.Fragment.sql("count(w.id)>0"))
+        let statement = critical.tenant_read(actor.tenant,"w",move replay)
+            ?? fail admin.db.Error.Unavailable
+        return admin.db.query_row(mut db, statement)?
+    }
+    let op = match route {
+        admin.routes.WF_RUN => "run",
+        admin.routes.WF_SUCCESS => "success",
+        admin.routes.WF_FAILURE => "failure",
+        admin.routes.WF_CANCEL => "cancel",
+        admin.routes.WF_RETRY => "retry",
+        _ => "",
+    }
+    let id = flow.clone()
+    if !op.is_empty() {
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+        if body.is_empty() { fail .Invalid }
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body { operation:.Call {
+                schema:"market",name:"review_action",arguments:["$1", "$2", "$3", "$4", "$5::jsonb"],as_text:false
+            } }
+        }, [pg.Param.text(actor.subject),pg.Param.text(flow),
+                     pg.Param.text(op),pg.Param.text(body)]) ?? fail admin.db.Error.Unavailable
+        id = admin.db.command_row(mut db, statement)?
+    }
+    let q = bf_select.builder()
+    let execution_steps = critical.tenant_join("w","s",
+        q.equal(q.column<str>("w.id"),q.column<str>("s.execution_id"))) ?? fail admin.db.Error.Unavailable
+    let steps = q.select1(q.expr<str>(
+        bf_select.Fragment.sql("jsonb_agg(to_jsonb(s)-'tenant' ORDER BY s.ordinal)")))
+        .from_aliased("market.workflow_steps","s").r#where(execution_steps)
+    let document = bf_select.Fragment.sql("""
+        json_build_object('workflow_execution',(to_jsonb(w)-'tenant')||jsonb_build_object('steps',
+        """)
+        .append(bf_select.Fragment.scalar(steps.into_query()))
+        .append(bf_select.Fragment.sql("))"))
+    let found = q.select1(q.expr<str>(document))
+        .from_aliased("market.workflow_executions","w")
+        .r#where(bf_select.all_of([
+            bf_select.only_if(tx.is_empty(),
+                bf_select.compare(bf_select.column<str>("w.id"),.Eq,.Text(id.clone()))),
+            bf_select.only_if(!tx.is_empty(),bf_select.all_of([
+                bf_select.compare(bf_select.column<str>("w.workflow_id"),.Eq,.Text(id.clone())),
+                bf_select.compare(bf_select.column<str>("w.transaction_id"),.Eq,.Text(tx.clone()))]))]))
+    let statement = critical.tenant_read(actor.tenant,"w",move found)
+        ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}

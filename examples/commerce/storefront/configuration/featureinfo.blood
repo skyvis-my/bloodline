@@ -1,0 +1,168 @@
+namespace storefront.verify
+
+
+priv const FEAT_ZONE: str = r#"{"id":"feat-zone","name":"Pitcairn","country":"pn","currency":"nzd","rate":700}"#
+priv const FEAT_REGION: str = r#"{"id":"feat-region","name":"Feature region","country":"pn","currency":"nzd","tax_bps":500}"#
+
+priv fn feat_named(rows: std.json.Value, member: str, key: str) -> bool fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? return false
+        if (row.get(member) ?? return false).as_str() == .Some(key.clone()) { return true }
+    }
+    false
+}
+
+priv fn feat_flag(doc: std.json.Value, key: str) -> bool fails { Failure } {
+    let held = doc.get(key) ?? fail Failure { detail: "no flag $key in ${doc.encode()}" }
+    held.as_bool() ?? fail Failure { detail: "flag $key is not a switch" }
+}
+
+priv fn anonymous(path: str, expected: u16) -> std.json.Value needs { http.Client } fails { Failure } {
+    let req = http.ClientRequest.new(.Get, "$BASE$path")
+    let res = http.Client.execute(req) ?? fail Failure { detail: "transport $path" }
+    let reply = bloodline.Reply.from_live(move res)
+    if reply.status() != expected {
+        fail Failure { detail: "anonymous $path expected $expected received ${reply.status()}" }
+    }
+    std.json.Value.parse_bytes(reply.bytes()) ?? fail Failure { detail: "invalid response $path" }
+}
+
+priv fn unlinked(rows: std.json.Value) -> bool fails { Failure } {
+    for at in 0..rows.len() {
+        let entry = rows.at(at) ?? return false
+        let key = (entry.get("key") ?? return false).as_str() ?? return false
+        if key.ends_with("Link") { return false }
+    }
+    true
+}
+
+priv fn featureinfo() needs { http.Client } fails { Failure } {
+    let modules = "/admin/modules"
+    let plugins = "/admin/plugins"
+    let flags = "/admin/feature-flags"
+    let providers = "/admin/tax-providers"
+
+    for path in [modules.clone(), plugins.clone(), flags.clone(), providers.clone()] {
+        let _ = call("alice", .Get, path, 403)?
+    }
+    let _ = call("admin", .Get, "$modules?limit=1", 404)?
+    let _ = call("admin", .Get, plugins, 400, "{}")?
+
+    // Upstream signs in for the module list and answers the flags for anyone.
+    let _ = anonymous(modules, 401)?
+    let public = field(anonymous(flags, 200)?, "feature_flags")?
+    if !public.is_object() || public.len() != 1 || feat_flag(public, "view_configurations")? {
+        fail Failure { detail: "anonymous flags ${public.encode()}" }
+    }
+
+    let listed = field(call("admin", .Get, modules, 200)?, "modules")?
+    let running = ["product","pricing","cart","promotion","customer","user","store","region","tax","order",
+        "fulfillment","inventory","sales-channel","payment","notification","audit","event-bus","translation",
+        "file","link"]
+    if !listed.is_array() || listed.len() != running.len() { fail Failure { detail: listed.encode() } }
+    for key in running {
+        if !feat_named(listed, "key", key)? { fail Failure { detail: "unlisted $key" } }
+    }
+    if !unlinked(listed)? { fail Failure { detail: "a link module is listed" } }
+    for key in ["auth","api-key","rbac","settings","cache","locking","analytics","workflow-engine","currency",
+        "search","index","plugin","tax-provider"] {
+        if feat_named(listed, "key", key)? { fail Failure { detail: "claimed $key" } }
+    }
+    let shared = field(call("second-admin", .Get, modules, 200)?, "modules")?
+    if !shared.is_array() || shared.len() != running.len() { fail Failure { detail: shared.encode() } }
+    for key in running {
+        if !feat_named(shared, "key", key)? { fail Failure { detail: "second unlisted $key" } }
+    }
+
+    for who in ["admin", "second-admin"] {
+        let shipped = field(call(who, .Get, plugins, 200)?, "plugins")?
+        if !shipped.is_array() || shipped.len() != 0 { fail Failure { detail: shipped.encode() } }
+    }
+
+    let schema = ["order_draft_registry","order_edit_preview","order_claim_workflow","order_exchange_workflow",
+        "payment_capture_records","payment_refund_requests","customer_credit_accounts",
+        "inventory_location_levels","inventory_reservation_holds","fulfillment_service_zones",
+        "product_option_values","pricing_tax_inclusion","promotion_campaign_links",
+        "translation_batch_writes","tax_rate_registry","audit_trail_identity","file_artifact_storage",
+        "store_command_replay","store_outbox_journal","user_invite_roles","link_catalog_memberships"]
+    let held = field(call("admin", .Get, flags, 200)?, "feature_flags")?
+    let other = field(call("second-admin", .Get, flags, 200)?, "feature_flags")?
+    if !held.is_object() || !other.is_object() || held.len() != other.len() ||
+        held.len() != schema.len() + 3 {
+        fail Failure { detail: "${held.encode()} ${other.encode()}" }
+    }
+    if feat_flag(held, "view_configurations")? || feat_flag(other, "view_configurations")? {
+        fail Failure { detail: "the view switch is thrown" }
+    }
+    for word in schema {
+        if !feat_flag(held, word)? || !feat_flag(other, word)? { fail Failure { detail: "off: $word" } }
+        let family = word.split("_")[0]
+        if !feat_named(listed, "key", family)? { fail Failure { detail: "orphan flag $word" } }
+    }
+    if !feat_flag(held, "tax_zones_configured")? { fail Failure { detail: "demo has a priced zone" } }
+
+    let first = call("admin", .Get, "$providers?limit=1", 200)?
+    let window = field(first, "tax_providers")?
+    if !window.is_array() || window.len() != 1 || !bloodline.expect_uint(first, "count", 1) ||
+        !bloodline.expect_uint(first, "offset", 0) || !bloodline.expect_uint(first, "limit", 1) {
+        fail Failure { detail: first.encode() }
+    }
+    let system = window.at(0) ?? fail Failure { detail: first.encode() }
+    if !bloodline.expect_text(system, "id", "tp_system") || !field(system, "name")?.as_str().is_some() ||
+        field(system, "is_enabled")?.as_bool() != .Some(true) ||
+        !field(system, "created_at")?.as_str().is_some() {
+        fail Failure { detail: system.encode() }
+    }
+    let stepped = call("admin", .Get, "$providers?offset=1", 200)?
+    if field(stepped, "tax_providers")?.len() != 0 || !bloodline.expect_uint(stepped, "count", 1) {
+        fail Failure { detail: stepped.encode() }
+    }
+    let named = call("admin", .Get, "$providers?id=tp_system&id=tp_absent", 200)?
+    if field(named, "tax_providers")?.len() != 1 || !bloodline.expect_uint(named, "count", 1) {
+        fail Failure { detail: named.encode() }
+    }
+    let missed = call("admin", .Get, "$providers?id=tp_absent", 200)?
+    if field(missed, "tax_providers")?.len() != 0 || !bloodline.expect_uint(missed, "count", 0) {
+        fail Failure { detail: missed.encode() }
+    }
+    let turned = call("admin", .Get, "$providers?is_enabled=true", 200)?
+    if !bloodline.expect_uint(turned, "count", 1) { fail Failure { detail: turned.encode() } }
+    let muted = call("admin", .Get, "$providers?is_enabled=false", 200)?
+    if field(muted, "tax_providers")?.len() != 0 || !bloodline.expect_uint(muted, "count", 0) {
+        fail Failure { detail: muted.encode() }
+    }
+    let bare = call("admin", .Get, providers, 200)?
+    if field(bare, "tax_providers")?.len() != 1 || !bloodline.expect_uint(bare, "limit", 20) ||
+        !bloodline.expect_uint(bare, "offset", 0) {
+        fail Failure { detail: bare.encode() }
+    }
+    for query in ["?limit=0", "?limit=101", "?limit=-1", "?limit=1.0", "?offset=-1", "?offset=10001",
+        "?is_enabled=maybe", "?is_enabled=", "?is_enabled=1", "?id=TP_System", "?id=tp%20system", "?id=",
+        "?fields=id", "?order=-id", "?q=tax", "?with_deleted=true", "?limit=1&limit=2",
+        "?is_enabled=true&is_enabled=false"] {
+        let _ = call("admin", .Get, "$providers$query", 400)?
+    }
+
+    let _ = call("second-admin", .Post, "/admin/tax-regions", 200, FEAT_ZONE, "featureinfo-zone")?
+    let _ = call("second-admin", .Post, "/admin/regions", 200, FEAT_REGION, "featureinfo-region")?
+    let after = field(call("second-admin", .Get, flags, 200)?, "feature_flags")?
+    if !feat_flag(after, "tax_zones_configured")? || !feat_flag(after, "region_registry_active")? ||
+        after.len() != held.len() {
+        fail Failure { detail: after.encode() }
+    }
+    let enabled = call("second-admin", .Get, "$providers?is_enabled=true", 200)?
+    if !bloodline.expect_uint(enabled, "count", 1) { fail Failure { detail: enabled.encode() } }
+    let stayed = field(call("admin", .Get, flags, 200)?, "feature_flags")?
+    if !feat_flag(stayed, "tax_zones_configured")? || feat_flag(stayed, "region_registry_active")? != feat_flag(held, "region_registry_active")? ||
+        stayed.len() != held.len() {
+        fail Failure { detail: "${stayed.encode()} ${held.encode()}" }
+    }
+    let again = field(call("second-admin", .Get, flags, 200)?, "feature_flags")?
+    if !feat_flag(again, "tax_zones_configured")? || !feat_flag(again, "region_registry_active")? {
+        fail Failure { detail: again.encode() }
+    }
+    let paged = call("second-admin", .Get, providers, 200)?
+    if field(paged, "tax_providers")?.len() != 1 || !bloodline.expect_uint(paged, "count", 1) {
+        fail Failure { detail: paged.encode() }
+    }
+}

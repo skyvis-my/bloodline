@@ -1,0 +1,83 @@
+namespace storefront.verify
+
+priv fn ops_wfread_feed(path: str, cursor: str = "") -> str needs { http.Client } fails { Failure } {
+    let req = request("admin", .Get, path, "", "", 0)?
+    if !cursor.is_empty() {
+        let _ = req.headers.set("Last-Event-ID", cursor) ?? fail Failure { detail: "workflow replay header" }
+    }
+    let res = http.Client.execute(req) ?? fail Failure { detail: "workflow replay transport failed" }
+    if res.status != 200 || res.headers.get("Content-Type") != .Some("text/event-stream") ||
+        res.headers.get("Cache-Control") != .Some("no-store") {
+        fail Failure { detail: "workflow replay returned ${res.status} for $path or missing event headers" }
+    }
+    std.text.from_utf8_lossy(res.bytes())
+}
+
+priv fn ops_wfread() needs { http.Client } fails { Failure } {
+    let base = "/admin/workflows-executions"
+    let flow = "$base/order-review"
+    let tx = "ops-wf-read"
+    let pair = "$flow/$tx"
+    let orders = array_field(call("admin", .Get, "/admin/orders", 200)?, "orders")?
+    let order = orders.at(0) ?? fail Failure { detail: "workflow read fixture needs an order" }
+    let order_id = field(order, "id")?.as_str() ?? fail Failure { detail: "workflow read fixture order ID" }
+    let run_body = "{\"input\":{\"order_id\":\"$order_id\"},\"transaction_id\":\"$tx\"}"
+    let started = field(call("admin", .Post, "$flow/run", 200, run_body)?, "workflow_execution")?
+    let id = field(started, "id")?.as_str() ?? fail Failure { detail: "workflow execution ID missing" }
+
+    let page = call("admin", .Get, base, 200)?
+    let rows = array_field(page, "workflow_executions")?
+    let seen = false
+    for index in 0..rows.len() {
+        let row = rows.at(index) ?? fail Failure { detail: "missing workflow list row" }
+        if bloodline.expect_text(row, "id", id) {
+            seen = bloodline.expect_text(row, "workflow_id", "order-review") &&
+                bloodline.expect_text(row, "transaction_id", tx) && bloodline.expect_text(row, "state", "waiting")
+        }
+    }
+    if !seen || field(page, "count")?.as_u64() != .Some(rows.len()) ||
+        field(page, "limit")?.as_u64() != .Some(100) || field(page, "offset")?.as_u64() != .Some(0) {
+        fail Failure { detail: "workflow execution list missed the waiting run or its page metadata" }
+    }
+    let foreign = call("second-admin", .Get, base, 200)?
+    if field(foreign, "count")?.as_u64() != .Some(0) || array_field(foreign, "workflow_executions")?.len() != 0 {
+        fail Failure { detail: "workflow execution list crossed tenant boundaries" }
+    }
+
+    for path in ["$base/$id", pair.clone()] {
+        let read = field(call("admin", .Get, path, 200)?, "workflow_execution")?
+        if !bloodline.expect_text(read, "id", id) || !bloodline.expect_text(read, "state", "waiting") ||
+            array_field(read, "steps")?.len() != 2 {
+            fail Failure { detail: "workflow execution detail missed the waiting run or its steps" }
+        }
+        let _ = call("second-admin", .Get, path, 404)?
+    }
+    let _ = call("alice", .Get, base, 403)?
+    let _ = call("admin", .Get, "$base?limit=1", 400)?
+    let _ = call("admin", .Get, "$flow/absent-execution", 404)?
+
+    let all = ops_wfread_feed("$flow/subscribe")?
+    if !all.contains(id) || !all.contains("event: step_waiting") {
+        fail Failure { detail: "workflow subscription missed the waiting run" }
+    }
+    let pair_events = ops_wfread_feed("$pair/subscribe")?
+    let cutoff = pair_events.find("\n") ?? fail Failure { detail: "workflow replay has no first event" }
+    if cutoff <= 4 || !pair_events.starts_with("id: ") || !pair_events.contains("event: run_started") {
+        fail Failure { detail: "workflow replay is missing its first event cursor" }
+    }
+    let resumed = ops_wfread_feed("$pair/subscribe", pair_events[4..cutoff].clone())?
+    if resumed.contains("event: run_started") || !resumed.contains("event: step_waiting") {
+        fail Failure { detail: "workflow replay ignored Last-Event-ID or lost a later event" }
+    }
+    if ops_wfread_feed("$pair/subscribe", "999999999999999999")? != ": ready\n\n" {
+        fail Failure { detail: "workflow replay did not acknowledge an exhausted cursor" }
+    }
+    let req = request("admin", .Get, "$pair/subscribe", "", "", 0)?
+    let _ = req.headers.set("Last-Event-ID", "-1") ?? fail Failure { detail: "workflow invalid replay header" }
+    let invalid = http.Client.execute(req) ?? fail Failure { detail: "workflow invalid replay transport failed" }
+    if invalid.status != 400 { fail Failure { detail: "workflow replay accepted a negative cursor" } }
+    let _ = call("second-admin", .Get, "$flow/subscribe", 404)?
+    let _ = call("second-admin", .Get, "$pair/subscribe", 404)?
+    let _ = call("admin", .Get, "$flow/absent-execution/subscribe", 404)?
+    let _ = call("admin", .Post, "$flow/cancel", 200, "{\"transaction_id\":\"$tx\"}")?
+}

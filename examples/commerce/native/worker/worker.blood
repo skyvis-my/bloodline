@@ -1,0 +1,74 @@
+namespace storefront.worker
+
+priv struct Settings {
+    url: str,
+    phase: str,
+}
+
+pub fn main() fails { std.sys.IoError, pg.Error, NotFound, critical.InputError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let env = bloodline.EnvConfig.new()
+        let candidate = Settings {
+            url: env.url("MARKET_WORKER_URL", .None, ["postgres", "postgresql"]),
+            phase: env.one_of("MARKET_WORKER_PHASE", .None, ["validate", "run", "deliver", "publish", "recover"]),
+        }
+        let settings = storefront.finish_settings<Settings>(move env, move candidate)?
+        if settings.phase == "validate" || settings.phase == "run" || settings.phase == "deliver" {
+            let email = storefront.provider.config("EMAIL")?
+            let webhook = storefront.provider.config("WEBHOOK")?
+            let payment = storefront.provider.config("PAYMENT")?
+            if settings.phase == "validate" { return }
+
+            let db = pg.connect(pg.Config.from_url(settings.url)?)?
+            defer db.close()
+            if settings.phase == "deliver" {
+                for cycle in 0..32 {
+                    if !poll(mut db,email,webhook,payment)? { break }
+                }
+                return
+            }
+            loop {
+                if !poll(mut db,email,webhook,payment)? {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
+                }
+            }
+        }
+        let db = pg.connect(pg.Config.from_url(settings.url)?)?
+        defer db.close()
+        let stream = "event:order-email"
+        let task = critical.take_task(mut db,"worker-demo",stream,30)?.get()?
+        assert critical.renew_task(mut db,task,60)? == .Applied
+        let outcome = handoff(mut db,task,"order-email")?
+        if settings.phase == "publish" {
+            // Simulate exit after the effect commits but before acknowledging the task.
+            assert outcome == .Applied && task.attempt == 1
+            return
+        }
+        assert task.attempt == 2 && outcome == .Replayed
+        assert critical.settle_task(mut db,task,.Done,"{}")? == .Applied
+        assert critical.renew_task(mut db,task,60)? == .Stale
+        assert critical.settle_task(mut db,task,.Done,"{}")? == .Stale
+        assert critical.take_task(mut db,"worker-demo",stream,30)?.is_none()
+        // Exercise the normal multi-tenant polling path with the HTTP suite's orders.
+        for index in 0..256 {
+            if !dispatch_next(mut db)? { return }
+        }
+    }
+}
+
+priv fn poll(mut db: pg.Conn, email: storefront.provider.Config, webhook: storefront.provider.Config,
+    payment: storefront.provider.Config) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { pg.Error, critical.InputError } {
+    let handoff = dispatch_next(mut db)?
+    let emailed = deliver_notification(mut db,"email",email)?
+    let webhook_delivered = deliver_notification(mut db,"webhook",webhook)?
+    let paid = if payment.url.is_empty() { false } else {
+        provide { http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: payment.local, allow_private_ips: payment.local, max_conns_per_host: 2
+        }) } {
+            storefront.payment_provider.dispatch_next(mut db,payment)?
+        }
+    }
+    handoff || emailed || webhook_delivered || paid
+}

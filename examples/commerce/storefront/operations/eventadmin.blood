@@ -1,0 +1,200 @@
+namespace storefront.verify
+
+
+priv fn eventadmin_holds(rows: std.json.Value, id: str) -> bool fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? return false
+        if row.as_str() == .Some(id.clone()) { return true }
+        if !row.is_object() { continue }
+        if (row.get("id") ?? return false).as_str() == .Some(id.clone()) { return true }
+    }
+    false
+}
+
+priv fn eventadmin_pick(rows: std.json.Value, outcome: str) -> Option<str> {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? return .None
+        if (row.get("outcome") ?? return .None).as_str() == .Some(outcome.clone()) {
+            return .Some((row.get("id") ?? return .None).as_str() ?? return .None)
+        }
+    }
+    .None
+}
+
+priv fn eventadmin_roster(rows: std.json.Value, id: str) -> Option<std.json.Value> {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? return .None
+        if (row.get("id") ?? return .None).as_str() == .Some(id.clone()) { return .Some(row) }
+    }
+    .None
+}
+
+priv fn eventadmin() needs { http.Client } fails { Failure } {
+    let before = field(call("admin", .Get, "/admin/events", 200)?, "events")?.len()
+    for path in ["/admin/events/delivered", "/admin/events/failed", "/admin/events/subscribers"] {
+        let _ = call("alice", .Get, path, 403)?
+        let _ = call("admin", .Get, "$path?limit=1", 404)?
+        let _ = call("admin", .Get, path, 400, "{}")?
+    }
+    for path in ["/admin/events/failed/retry", "/admin/events/failed/retry/preview",
+        "/admin/events/failed/discard"] {
+        let _ = call("alice", .Post, path, 403, r#"{"all":true}"#)?
+        let _ = call("admin", .Get, path, 404)?
+    }
+
+    let page = call("admin", .Get, "/admin/events/subscribers", 200)?
+    let roster = field(page, "subscribers")?
+    if !roster.is_array() || roster.len() == 0 || field(page, "count")?.as_u64() != .Some(roster.len()) {
+        fail Failure { detail: page.encode() }
+    }
+    let kept = roster.at(0) ?? fail Failure { detail: page.encode() }
+    if !field(kept, "id")?.as_str().is_some() || !field(kept, "events")?.is_array() ||
+        !field(kept, "registered")?.as_bool().is_some() ||
+        !field(kept, "in_process")?.is_bool() ||
+        field(kept, "failed_count")?.as_u64() != .Some(0) {
+        fail Failure { detail: kept.encode() }
+    }
+
+    let plan = call("admin", .Post, "/admin/events/failed/retry/preview", 200, r#"{"all":true}"#)?
+    let events = field(plan, "events")?
+    if !events.is_array() || events.len() == 0 || field(plan, "count")?.as_u64() != .Some(events.len()) {
+        fail Failure { detail: plan.encode() }
+    }
+    let twice = call("admin", .Post, "/admin/events/failed/retry/preview", 200, r#"{"all":true}"#)?
+    if twice.encode() != plan.encode() { fail Failure { detail: "a preview attempted an event" } }
+    for state in ["/admin/events/failed", "/admin/events/delivered"] {
+        if field(call("admin", .Get, state, 200)?, "count")?.as_u64() != .Some(0) {
+            fail Failure { detail: "a preview wrote $state" }
+        }
+    }
+    let broken = eventadmin_pick(events, "failed") ?? fail Failure { detail: "nothing blocks an event" }
+    let whole = eventadmin_pick(events, "delivered") ?? fail Failure { detail: "nothing takes an event" }
+
+    let held = "{\"filters\":{\"id\":[\"$broken\"]}}"
+    let tried = call("admin", .Post, "/admin/events/failed/retry", 200, held, "eventadmin-blocked")?
+    if field(tried, "count")?.as_u64() != .Some(1) ||
+        !eventadmin_holds(field(tried, "ids")?, broken.clone())? {
+        fail Failure { detail: tried.encode() }
+    }
+    let replay = call("admin", .Post, "/admin/events/failed/retry", 200, held, "eventadmin-blocked")?
+    if field(replay, "decision")?.as_str() != .Some("replayed") { fail Failure { detail: replay.encode() } }
+
+    let detail = call("admin", .Get, "/admin/events/failed/$broken", 200)?
+    if field(detail, "id")?.as_str() != .Some(broken.clone()) ||
+        field(detail, "attempts")?.as_u64() != .Some(1) || !field(detail, "delivered_at")?.is_null() ||
+        !field(detail, "failed_at")?.as_str().is_some() ||
+        field(field(detail, "data")?, "ordering_key")?.as_str() != .Some("[hidden]") {
+        fail Failure { detail: detail.encode() }
+    }
+    let fault = field(detail, "errors")?.at(0) ?? fail Failure { detail: detail.encode() }
+    if !field(fault, "message")?.as_str().is_some() || !field(fault, "stack")?.is_null() ||
+        !field(fault, "subscriber_id")?.as_str().is_some() {
+        fail Failure { detail: fault.encode() }
+    }
+    let runs = field(detail, "subscribers")?
+    if !runs.is_array() || runs.len() < 2 { fail Failure { detail: detail.encode() } }
+    let ran = runs.at(0) ?? fail Failure { detail: detail.encode() }
+    if field(ran, "status")?.as_str() != .Some("failed") || field(ran, "registered")?.as_bool() != .Some(true) ||
+        !field(ran, "source")?.as_str().is_some() || field(ran, "error")?.is_null() {
+        fail Failure { detail: ran.encode() }
+    }
+
+    let payload = field(call("admin", .Get, "/admin/events/failed/$broken/payload", 200)?, "payload")?
+    let key = field(field(payload, "data")?, "ordering_key")?
+    if key.as_str() == .Some("[hidden]") || key.as_str().is_none() {
+        fail Failure { detail: "the payload route hid ${key.encode()}" }
+    }
+    if field(field(payload, "metadata")?, "attempts")?.as_u64() != .Some(1) {
+        fail Failure { detail: payload.encode() }
+    }
+    let _ = call("admin", .Get, "/admin/events/delivered/$broken", 404)?
+    let _ = call("admin", .Get, "/admin/events/failed/0", 404)?
+    let _ = call("admin", .Get, "/admin/events/delivered/0/payload", 404)?
+
+    let deeper = call("admin", .Post, "/admin/events/failed/retry", 200, held, "eventadmin-blocked-again")?
+    if field(deeper, "count")?.as_u64() != .Some(1) { fail Failure { detail: deeper.encode() } }
+    let twice_detail = call("admin", .Get, "/admin/events/failed/$broken", 200)?
+    if field(twice_detail, "attempts")?.as_u64() != .Some(2) ||
+        field(twice_detail, "completed_subscriber_ids")?.len() != 1 {
+        fail Failure { detail: "a re-attempt ran a subscriber twice: ${twice_detail.encode()}" }
+    }
+
+    let took = "{\"filters\":{\"id\":[\"$whole\"]}}"
+    let settled = call("admin", .Post, "/admin/events/failed/retry", 200, took, "eventadmin-taken")?
+    if field(settled, "count")?.as_u64() != .Some(1) { fail Failure { detail: settled.encode() } }
+    let shipped = call("admin", .Get, "/admin/events/delivered/$whole", 200)?
+    if !field(shipped, "delivered_at")?.as_str().is_some() || field(shipped, "errors")?.len() != 0 ||
+        field(shipped, "completed_subscriber_ids")?.len() < 1 {
+        fail Failure { detail: shipped.encode() }
+    }
+    let listed = call("admin", .Get, "/admin/events/delivered", 200)?
+    if field(listed, "count")?.as_u64() != .Some(1) ||
+        !eventadmin_holds(field(listed, "events")?, whole.clone())? ||
+        field(listed, "offset")?.as_u64() != .Some(0) || field(listed, "limit")?.as_u64() != .Some(100) {
+        fail Failure { detail: listed.encode() }
+    }
+    if field(call("admin", .Get, "/admin/events/failed", 200)?, "count")?.as_u64() != .Some(1) {
+        fail Failure { detail: "both lists claimed an event" }
+    }
+    let _ = call("admin", .Get, "/admin/events/failed/$whole", 404)?
+    let _ = call("admin", .Get, "/admin/events/delivered/$whole/payload", 200)?
+
+    let culprit = field(fault, "subscriber_id")?.as_str() ?? fail Failure { detail: fault.encode() }
+    let told = eventadmin_roster(field(call("admin", .Get, "/admin/events/subscribers", 200)?,
+        "subscribers")?, culprit) ?? fail Failure { detail: "the roster dropped $culprit" }
+    if field(told, "failed_count")?.as_u64() != .Some(1) ||
+        field(told, "in_process")?.as_bool() != .Some(false) {
+        fail Failure { detail: told.encode() }
+    }
+
+    let _ = call("second-admin", .Get, "/admin/events/failed/$broken", 404)?
+    let _ = call("second-admin", .Get, "/admin/events/delivered/$whole/payload", 404)?
+    let _ = call("second-admin", .Post, "/admin/events/failed/retry", 404, held, "eventadmin-other")?
+    let _ = call("second-admin", .Post, "/admin/events/failed/discard", 404,
+        "{\"ids\":[\"$broken\"]}", "eventadmin-steal")?
+    let theirs = call("second-admin", .Get, "/admin/events/failed", 200)?
+    if eventadmin_holds(field(theirs, "events")?, broken.clone())? { fail Failure { detail: theirs.encode() } }
+
+    let _ = call("admin", .Post, "/admin/events/failed/discard", 409,
+        "{\"ids\":[\"$whole\"]}", "eventadmin-discard-settled")?
+    let gone = call("admin", .Post, "/admin/events/failed/discard", 200,
+        "{\"ids\":[\"$broken\"]}", "eventadmin-discard")?
+    if field(gone, "deleted")?.as_bool() != .Some(true) || field(gone, "object")?.as_str() != .Some("event") ||
+        field(gone, "ids")?.len() != 1 {
+        fail Failure { detail: gone.encode() }
+    }
+    let _ = call("admin", .Get, "/admin/events/failed/$broken", 404)?
+    let _ = call("admin", .Get, "/admin/events/failed/$broken/payload", 404)?
+    if field(call("admin", .Get, "/admin/events/failed", 200)?, "count")?.as_u64() != .Some(0) {
+        fail Failure { detail: "a discarded event stayed failed" }
+    }
+    let after = call("admin", .Post, "/admin/events/failed/retry/preview", 200, r#"{"all":true}"#)?
+    if eventadmin_holds(field(after, "events")?, broken.clone())? {
+        fail Failure { detail: "a preview returned a discarded event" }
+    }
+    let swept = call("admin", .Post, "/admin/events/failed/retry", 200, r#"{"all":true}"#, "eventadmin-rest")?
+    if eventadmin_holds(field(swept, "ids")?, broken.clone())? {
+        fail Failure { detail: "a retry took a discarded event" }
+    }
+    let _ = call("admin", .Post, "/admin/events/failed/discard", 409,
+        "{\"ids\":[\"$broken\"]}", "eventadmin-discard-again")?
+    if field(call("admin", .Get, "/admin/events", 200)?, "events")?.len() != before {
+        fail Failure { detail: "the ledger wrote to the outbox" }
+    }
+
+    let bad = 0u64
+    for body in [r#"{}"#, "[]", r#"{"all":false}"#, r#"{"all":"true"}"#, r#"{"filters":{}}"#,
+        r#"{"filters":{"id":[]}}"#, r#"{"filters":{"id":["1,2"]}}"#, r#"{"filters":{"id":["1","1"]}}"#,
+        r#"{"filters":{"nope":"x"}}"#, r#"{"all":true,"filters":{"id":["1"]}}"#,
+        r#"{"filters":{"failed_at":{"$gte":"yesterday"}}}"#, r#"{"filters":{"failed_at":{"$gt":1}}}"#] {
+        bad += 1
+        let _ = call("admin", .Post, "/admin/events/failed/retry", 400, body, "eventadmin-bad-$bad")?
+    }
+    for body in [r#"{}"#, "[]", r#"{"ids":[]}"#, r#"{"ids":"1"}"#, r#"{"ids":[1]}"#, r#"{"ids":null}"#,
+        r#"{"ids":["1","1"]}"#, r#"{"ids":["1"],"x":1}"#] {
+        bad += 1
+        let _ = call("admin", .Post, "/admin/events/failed/discard", 400, body, "eventadmin-bad-$bad")?
+    }
+    let _ = call("admin", .Post, "/admin/events/failed/discard", 404, r#"{"ids":["900000"]}"#,
+        "eventadmin-absent")?
+}

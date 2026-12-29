@@ -1,0 +1,264 @@
+namespace admin.productgroups
+
+
+priv const ID_LIMIT: u64 = 64
+
+priv const SIDE_LIMIT: u64 = 256
+
+priv const CARRIED_LIMIT: u64 = 512
+
+priv fn valid_id(id: str) -> bool { admin.products.valid_id(id, ID_LIMIT) }
+
+priv fn parse(body: [u8], partial: bool = false) -> Option<bloodline.ChangeSet> {
+    bloodline.changes(body, SIDE_LIMIT, valid_id, partial)
+}
+
+priv fn named(batch: bloodline.ChangeSet) -> Vec<str> {
+    let union: Vec<str> = []
+    for at in 0..batch.add.len() { union.push(batch.add[at].clone()) }
+    for at in 0..batch.remove.len() { union.push(batch.remove[at].clone()) }
+    union.sort()
+    union
+}
+
+pub fn products(mut db: pg.Conn, tenant: str, kind: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object($2::text, json_build_object(
+                'id', t.id, 'name', t.name, 'description', t.description, 'parent_id', t.parent_id,
+                'rank', t.rank, 'is_active', t.is_active, 'created_at', t.created_at,
+                'products', COALESCE((SELECT json_agg(l.product_id ORDER BY l.product_id)
+                                      FROM market.catalog_links l
+                                      WHERE l.tenant = t.tenant AND l.kind = t.kind
+                                        AND l.taxonomy_id = t.id), '[]'::json)))
+            """),
+            clauses:[
+                .From("market.taxonomy t"),
+                .Filter("t.tenant = $1 AND t.kind = $2 AND t.id = $3")
+            ]
+        }
+    }, [pg.Param.text(kind), pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn links_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "catalog_links", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "product_id", kind: .Text },
+        bf_mutations.Column { name: "kind", kind: .Text },
+        bf_mutations.Column { name: "taxonomy_id", kind: .Text },
+    ] }
+}
+
+priv fn linking(tenant: str, kind: str, id: str, added: Vec<str>) -> bf_pg_tx.Bound
+    fails { admin.db.Error } {
+    let rows: Vec<Vec<bf_mutations.Value>> = []
+    for at in 0..added.len() {
+        let link: Vec<bf_mutations.Value> = [.Text(tenant.clone()), .Text(added[at].clone()),
+            .Text(kind.clone()), .Text(id.clone())]
+        rows.push(move link)
+    }
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: links_table(),
+        cols:["tenant","product_id","kind","taxonomy_id"],rows:move rows,
+        conflict:.Some(.DoNothing(.Columns(["tenant","product_id","kind","taxonomy_id"])))
+    }) ?? fail .Unavailable
+}
+
+priv fn unlinking(tenant: str, kind: str, id: str, gone: Vec<str>) -> bf_pg_tx.Bound
+    fails { admin.db.Error } {
+    let wanted: Vec<bf_mutations.Value> = []
+    for at in 0..gone.len() { wanted.push(.Text(gone[at].clone())) }
+    let action = critical.tenant_delete(tenant, bf_mutations.Delete {
+        table: links_table(),
+        filters:[
+            bf_mutations.Predicate.cmp(.Eq,"kind",.Text(kind.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"taxonomy_id",.Text(id.clone())),
+            bf_mutations.Predicate.list(.In,"product_id",move wanted)]
+    }, 0) ?? fail .Unavailable
+    move action.stmt
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, kind: str, id: str, batch: bloodline.ChangeSet, expanded: bool) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let union = named(batch)
+    let joining = std.json.encode(batch.add)
+    let leaving = std.json.encode(batch.remove)
+    let selection = admin.db.project("taxonomy",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("1")), [
+            bf_select.compare(bf_select.column<str>("kind"),.Eq,.Text(kind.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+    let owned = admin.db.locked(mut db, selection, .Update)?
+    if owned.rows.is_empty() { fail .Missing }
+    admin.db.lock_required_ids(mut db,"products",tenant,union)?
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("""
+                    (
+                    SELECT kept.product_id AS id FROM market.catalog_links kept
+                    WHERE kept.tenant = $1 AND kept.kind = $2 AND kept.taxonomy_id = $3
+                      AND NOT (kept.product_id IN (SELECT g.id FROM jsonb_array_elements_text($4::jsonb) AS g (id)))
+                    UNION
+                    SELECT wanted.id FROM jsonb_array_elements_text($5::jsonb) AS wanted (id)) settled
+                """)
+            ]
+        }
+    }, [pg.Param.text(kind), pg.Param.text(id),
+                  pg.Param.text(leaving), pg.Param.text(joining)]) ?? fail admin.db.Error.Unavailable
+    let carried = admin.db.query(mut db, statement)?
+    if admin.db.number(carried)? > CARRIED_LIMIT { fail .Invalid }
+    if !batch.add.is_empty() {
+        let linked = linking(tenant.clone(), kind.clone(), id.clone(), batch.add.clone())?
+        let _ = admin.db.exec(mut db, linked)?
+    }
+    if !batch.remove.is_empty() {
+        let unlinked = unlinking(tenant.clone(), kind.clone(), id.clone(), batch.remove.clone())?
+        let _ = admin.db.exec(mut db, unlinked)?
+    }
+    if expanded { return admin.taxonomy.collection(mut db, tenant, id, true)? }
+    products(mut db, tenant, kind, id)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let kind = match req.route_id {
+        admin.routes.PRODUCTGROUPS_COLLECTION_PRODUCTS => "collection",
+        admin.routes.PRODUCTGROUPS_CATEGORY_PRODUCTS => "category",
+        _ => fail admin.db.Error.Missing,
+    }
+    let id = req.param(0) ?? fail admin.db.Error.Invalid
+    if !admin.products.valid_id(id, ID_LIMIT) { fail admin.db.Error.Invalid }
+    let expanded = admin.taxonomy.expand_products(req)?
+    let batch = parse(req.body_bytes(), kind == "collection") ?? fail admin.db.Error.Invalid
+    apply(mut db, actor.tenant, kind, id, batch, expanded)?
+}
+
+priv fn request(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+priv fn only_add(side: str) -> str { ("{\"add\":$side}") }
+
+priv fn only_remove(side: str) -> str { ("{\"remove\":$side}") }
+
+priv fn listing(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"$prefix$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "a batch names both sides in the order they arrived" {
+    let .Some(batch) = parse(request(r#"["mug","tea"]"#, r#"["mint"]"#)) else {
+        assert false
+        return
+    }
+    assert batch.add.len() == 2 && batch.add[0] == "mug"
+    assert batch.remove.len() == 1 && batch.remove[0] == "mint"
+    assert parse(request(r#"["tea"]"#, "[]")).get()?.remove.is_empty()
+    assert parse(request("[]", r#"["tea"]"#)).get()?.add.is_empty()
+}
+
+test "a batch that names no product asks for no change" {
+    assert parse(request("[]", "[]")).is_none()
+}
+
+test "a collection names one side alone and a category never does" {
+    let joining = parse(only_add(r#"["tea"]"#), true).get()?
+    assert joining.add.len() == 1 && joining.add[0] == "tea" && joining.remove.is_empty()
+    let parted = parse(only_remove(r#"["tea"]"#), true).get()?
+    assert parted.add.is_empty() && parted.remove.len() == 1 && parted.remove[0] == "tea"
+    let both = parse(request(r#"["tea"]"#, r#"["mug"]"#), true).get()?
+    assert both.add.len() == 1 && both.remove.len() == 1
+    assert parse(only_add(r#"["tea","tea"]"#), true).is_none()
+    assert parse(only_add(r#"["tea",""]"#), true).is_none()
+    assert parse(only_add("[]"), true).is_none()
+    assert parse(only_remove("[]"), true).is_none()
+    assert parse(only_add(r#"["tea"]"#)).is_none()
+    assert parse(only_remove(r#"["tea"]"#)).is_none()
+    assert parse("{\"add\":\"tea\"}", true).is_none()
+    assert parse("{\"add\":[1]}", true).is_none()
+    assert parse("{\"remove\":\"tea\"}", true).is_none()
+    assert parse("{\"mode\":\"replace\"}", true).is_none()
+    assert parse("{}", true).is_none()
+    let widest = parse(only_add(listing("a", SIDE_LIMIT)), true).get()?
+    assert named(widest).len() == SIDE_LIMIT
+    assert parse(only_add(listing("b", SIDE_LIMIT + 1)), true).is_none()
+}
+
+test "a product is named once across both sides" {
+    assert parse(request(r#"["tea","mug"]"#, r#"["mint"]"#)).is_some()
+    assert parse(request(r#"["tea","tea"]"#, "[]")).is_none()
+    assert parse(request("[]", r#"["tea","tea"]"#)).is_none()
+    assert parse(request(r#"["tea"]"#, r#"["tea"]"#)).is_none()
+    assert parse(request(r#"["tea","mug"]"#, r#"["mug"]"#)).is_none()
+    assert parse(request(r#"["mug"]"#, r#"["tea","mug"]"#)).is_none()
+}
+
+test "each side carries handles either registry issues" {
+    for id in ["", "pg a", "pg/a", "pg.a", "PG", "hub!", "húb", "北", " ", "\"", "p%20"] {
+        assert parse(request("[\"$id\"]", "[]")).is_none()
+        assert parse(request("[]", "[\"$id\"]")).is_none()
+    }
+    assert parse(request(r#"["0","-","_","p-1","p_1","pcol_9f3"]"#, "[]")).is_some()
+    let widest = std.text.repeat("g", ID_LIMIT)
+    assert parse(request("[\"$widest\"]", "[]")).is_some()
+    assert parse(request("[\"${widest}x\"]", "[]")).is_none()
+    assert admin.products.valid_id("pcat_9f3", ID_LIMIT) && admin.products.valid_id(widest, ID_LIMIT)
+    for bad in ["", "pcat 1", "pCAT_1", std.text.repeat("p", ID_LIMIT + 1)] {
+        assert !admin.products.valid_id(bad, ID_LIMIT)
+    }
+}
+
+test "a body carries the two sides and no other spelling of them" {
+    for body in ["{}", "[]", "null", "\"add\"", "", "3",
+        r#"{"add":["tea"]}"#, r#"{"remove":["tea"]}"#,
+        r#"{"adds":["tea"],"remove":[]}"#, r#"{"joins":["tea"],"removes":[]}"#,
+        r#"{"products":["tea"],"remove":[]}"#, r#"{"add":["tea"],"mode":"replace"}"#,
+        r#"{"add":["tea"],"remove":["mug"],"collection":"pcol_1"}"#,
+        r#"{"add":["tea"],"add":["mug"]}"#,
+        r#"{"add":"tea","remove":[]}"#, r#"{"add":null,"remove":[]}"#, r#"{"add":3,"remove":[]}"#,
+        r#"{"add":{},"remove":[]}"#, r#"{"add":[1],"remove":[]}"#, r#"{"add":[null],"remove":[]}"#,
+        r#"{"add":[["tea"]],"remove":[]}"#, r#"{"add":[{"id":"tea"}],"remove":[]}"#,
+        r#"{"add":["tea",1],"remove":[]}"#] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"remove":["mint"],"add":["tea"]}"#).is_some()
+}
+
+test "each side takes the ceiling and no further" {
+    assert parse(request(listing("a", SIDE_LIMIT), "[]")).is_some()
+    assert parse(request("[]", listing("b", SIDE_LIMIT))).is_some()
+    assert parse(request(listing("a", SIDE_LIMIT + 1), "[]")).is_none()
+    assert parse(request("[]", listing("b", SIDE_LIMIT + 1))).is_none()
+    assert parse(request(listing("a", SIDE_LIMIT), listing("b", SIDE_LIMIT))).is_some()
+}
+
+test "the lock runs over both sides together" {
+    let batch = parse(request(listing("a", 3), listing("b", 2))).get()?
+    let union = named(batch)
+    assert union.len() == 5
+    assert union[0] == "a0" && union[4] == "b1"
+    let joined = parse(request(listing("a", SIDE_LIMIT), "[]")).get()?
+    assert named(joined).len() == SIDE_LIMIT
+}
+
+test "the membership writes bind each product they name" {
+    let linked = linking("shop-a","collection","pcol_1",["pgc-a","pgc-b"])?
+    assert linked.params.len() == 8
+    assert linked.sql.contains(r#""catalog_links""#) && linked.sql.contains(r#""taxonomy_id""#)
+    assert linked.sql.contains("DO NOTHING")
+    let cleared = unlinking("shop-a","category","pcat_1",["pgc-a","pgc-b"])?
+    assert cleared.params.len() == 5
+    assert cleared.sql.contains(r#"DELETE FROM "market"."catalog_links""#) && cleared.sql.contains(" IN (")
+    for statement in [move linked,move cleared] {
+        assert !statement.sql.contains("shop-a") && !statement.sql.contains("pgc-a")
+    }
+    let joined = linking("shop-a","tag","tag_x",["pgc-a"])?
+    assert joined.params.len() == 4
+    let parted = unlinking("shop-a","type","ptype_1",["pgc-a"])?
+    assert parted.params.len() == 4
+}

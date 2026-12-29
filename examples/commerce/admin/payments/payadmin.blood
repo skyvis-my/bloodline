@@ -1,0 +1,676 @@
+namespace admin.payadmin
+
+
+priv const COLLECTION_PREFIX: str = admin.paykeys.COLLECTION_PREFIX
+
+priv const SESSION_PREFIX: str = admin.paykeys.SESSION_PREFIX
+
+priv const CAPTURE_PREFIX: str = admin.paykeys.CAPTURE_PREFIX
+
+priv const PROVIDER: str = "offline"
+
+priv const SYSTEM: str = "pp_system_default"
+
+priv const HANDLED: str = "pp_"
+
+priv const CONFIRMED: str = "pp_pending-auth_pending-auth"
+
+priv const HANDLED_MAX: u64 = 64
+
+priv struct Claim { order: str, amount: u64 }
+
+priv fn claim(body: [u8]) -> Option<Claim> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let order = bloodline.json_member_text(doc, "order_id") ?? return .None
+    let amount = bloodline.json_uint(doc, "amount") ?? return .None
+    if !admin.keys.cart(order) || amount < 1 || !bf_pg_tx.signed(amount) { return .None }
+    .Some(Claim { order, amount })
+}
+
+priv struct Intent { provider: str, data: str }
+
+priv const SESSION_KEYS: [str; 2] = ["provider_id", "data"]
+
+priv const ATTEST_KEYS: [str; 2] = ["order_id", "provider_id"]
+
+priv fn intent(body: [u8]) -> Option<Intent> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, SESSION_KEYS) { return .None }
+    let named = bloodline.json_member_text(doc, "provider_id") ?? return .None
+    if named != PROVIDER && named != SYSTEM { return .None }
+    match doc.get_view("data") {
+        .Some(note) => {
+            if !note.is_object() { return .None }
+            .Some(Intent { provider: named, data: note.encode() })
+        }
+        .None => .Some(Intent { provider: named, data: "{}" })
+    }
+}
+
+priv struct Attested { order: str, provider: str, named: bool }
+
+// An attestation names the provider the money actually came through. Only a provider handle the
+// deployment registers can be named: the offline counter, or a pp_* provider id. The pending-auth
+// provider settles when the buyer confirms, so an admin attestation never runs through it.
+priv fn offered(provider: str) -> bool {
+    if provider == PROVIDER { return true }
+    if provider == CONFIRMED || !provider.starts_with(HANDLED) { return false }
+    bloodline.identifier_token(provider[HANDLED.len()..provider.len()], HANDLED_MAX - HANDLED.len())
+}
+
+priv fn attested(body: [u8]) -> Option<Attested> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, ATTEST_KEYS) { return .None }
+    let order = bloodline.json_member_text(doc, "order_id") ?? return .None
+    if !admin.keys.cart(order) { return .None }
+    let .Some(written) = bloodline.optional_text(doc, "provider_id", HANDLED_MAX) else { return .None }
+    match written {
+        .Some(provider) => {
+            if !offered(provider) { return .None }
+            .Some(Attested { order, provider, named: true })
+        }
+        .None => .Some(Attested { order, provider: SYSTEM, named: false })
+    }
+}
+
+priv struct Placed { session: str, provider: str }
+
+// A collection holds one live session, so an attestation either matches the hold that is already
+// there or opens a new one under the named provider. A named provider that disagrees with a live
+// hold is refused rather than swapped: the hold belongs to the checkout, not to this request.
+priv fn placed(named: bool, wanted: str, session: str, provider: str) -> Option<Placed> {
+    if session.is_empty() { return .Some(Placed { session: "", provider: wanted.clone() }) }
+    if named && wanted != provider { return .None }
+    .Some(Placed { session: session.clone(), provider: provider.clone() })
+}
+
+priv fn settled(body: [u8]) -> Option<str> {
+    let doc = bloodline.exact_object(body, 1) ?? return .None
+    let session = bloodline.json_member_text(doc, "payment_session_id") ?? return .None
+    if !critical.minted(session, SESSION_PREFIX) { return .None }
+    .Some(session)
+}
+
+priv fn collection(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let order_join = critical.tenant_join("p","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let shown = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('payment_collection', json_build_object(
+                'id', p.id, 'cart_id', p.cart_id, 'manual', p.manual, 'requested_by', p.requested_by,
+                'order_id', o.id, 'currency', p.currency, 'amount', p.amount, 'created_at', p.created_at,
+                'captured_amount', COALESCE((SELECT sum(k.amount) FROM market.net_captures k
+                    WHERE k.tenant = p.tenant AND k.collection_id = p.id), 0),
+                'status', CASE WHEN EXISTS (SELECT 1 FROM market.net_captures k
+                    WHERE k.tenant = p.tenant AND k.collection_id = p.id AND k.amount=p.amount) THEN 'completed'
+                    WHEN EXISTS (SELECT 1 FROM market.net_captures k WHERE k.tenant=p.tenant AND k.collection_id=p.id)
+                    THEN 'partially_refunded' ELSE 'pending' END,
+                'payment_sessions', COALESCE((SELECT json_agg(json_build_object('id', s.id, 'provider', s.provider,
+                    'provider_id', s.provider, 'amount', p.amount, 'currency_code', p.currency,
+                    'status', s.status, 'data', s.data, 'created_at', s.created_at) ORDER BY s.provider)
+                    FROM market.current_sessions s
+                    WHERE s.tenant = p.tenant AND s.collection_id = p.id), '[]'::json),
+                'reversals', COALESCE((SELECT json_agg(json_build_object('session_id',r.session_id,
+                    'receipt',r.receipt,'kind',r.kind,'currency',r.currency,'amount',r.amount)
+                    ORDER BY r.created_at,r.receipt)
+                    FROM market.session_reversals r JOIN market.payment_sessions h
+                        ON h.tenant=r.tenant AND h.id=r.session_id
+                    WHERE h.tenant=p.tenant AND h.collection_id=p.id), '[]'::json),
+                'payments', COALESCE((SELECT json_agg(json_build_object('id', k.id, 'session_id', k.session_id,
+                    'amount', k.amount, 'currency', k.currency, 'created_at', k.created_at,
+                    'provider_id', COALESCE(k.provider, (SELECT q.provider FROM market.payment_sessions q
+                        WHERE q.tenant = k.tenant AND q.id = k.session_id)),
+                    'captured_at', COALESCE(k.captured_at, k.created_at), 'created_by', k.created_by)
+                    ORDER BY k.created_at, k.id)
+                    FROM market.payment_captures k
+                    WHERE k.tenant = p.tenant AND k.collection_id = p.id), '[]'::json)))
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .join(.Left,bf_select.Source.aliased("market.orders","o"),.Some(order_join))
+        .r#where(bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())))
+    let statement = critical.tenant_read(tenant,"p",move shown) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? ""
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.PAYADMIN_GET => collection(mut db,actor.tenant,id)?,
+        admin.routes.PAYADMIN_CREATE => collect(mut db, actor, body)?,
+        admin.routes.PAYADMIN_SESSION => session(mut db, actor, id, body)?,
+        admin.routes.PAYADMIN_PAID => settle(mut db, actor, id, body)?,
+        admin.routes.PAYADMIN_DELETE => withdraw(mut db, actor, id)?,
+        admin.routes.PAYADMIN_AUTHORIZE => authorize(mut db, actor, id, body)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn noted(mut db: pg.Conn, actor: admin.identity.Actor, order: str, action: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let tenant = actor.tenant.clone()
+    admin.audit.record(mut db, actor, order.clone(), action.clone())?
+    admin.events.emit(mut db, tenant, order, action)?
+}
+
+priv fn collect(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let asked = claim(body) ?? fail .Invalid
+    let tenant = actor.tenant.clone()
+    let order = asked.order.clone()
+    let priced = critical.tenant_join("o","c",bf_select.equal(bf_select.column<str>("c.id"),
+        bf_select.column<str>("o.id"))) ?? fail admin.db.Error.Unavailable
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('total', (o.quote->>'total')::bigint, 'status', o.status,
+                'claimed', EXISTS (SELECT 1 FROM market.payment_collections p
+                    WHERE p.tenant = o.tenant AND p.cart_id = o.id AND p.manual),
+                'quoted', EXISTS (SELECT 1 FROM market.payment_collections p
+                    WHERE p.tenant = o.tenant AND p.cart_id = o.id AND p.version = c.version))::text
+            """))))
+        .from_aliased("market.orders","o")
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(priced))
+        .r#where(bf_select.compare(bf_select.column<str>("o.id"),.Eq,.Text(order.clone())))
+    let probe = critical.tenant_read(tenant,"o",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdateOrder)?
+    let raw = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let total = bloodline.json_uint(doc, "total") ?? fail .Unavailable
+    let status = bloodline.json_member_text(doc, "status") ?? fail .Unavailable
+    let claimed = (doc.get("claimed") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    let quoted = (doc.get("quoted") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    if status == "cancelled" || claimed || quoted || asked.amount > total { fail .Conflict }
+    let id = critical.prefixed_id(COLLECTION_PREFIX) ?? fail .Unavailable
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("""
+                market.payment_collections
+                (tenant, id, cart_id, version, currency, amount, manual, requested_by)
+            """),
+            clauses:[
+                .Source("o.tenant, $3, o.id, c.version, o.currency, $4, true, $5"),
+                .From("""
+                    market.orders o
+                    JOIN market.carts c ON c.tenant = o.tenant AND c.id = o.id
+                """),
+                .Filter("o.tenant = $1 AND o.id = $2"),
+                .Conflict("(tenant, cart_id)"),
+                .Filter("manual DO NOTHING")
+            ]
+        }
+    }, [pg.Param.text(order.clone()), pg.Param.text(id.clone()),
+                  pg.Param.text("${asked.amount}"), pg.Param.text(actor.subject.clone())]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != 1 { fail .Conflict }
+    noted(mut db, actor, order, "payment.collected")?
+    collection(mut db, tenant, id)?
+}
+
+priv struct Promise {
+    tenant: str, subject: str, cart: str, currency: str, amount: u64, version: u64,
+    collection: str, provider: str, session: str, note: str
+}
+
+priv fn promise(mut db: pg.Conn, ask: Promise) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let decision = admin.payment.offline(admin.payment.Request { tenant: ask.tenant.clone(),
+        subject: ask.subject.clone(), cart_id: ask.cart.clone(), currency: ask.currency.clone(),
+        amount: ask.amount, version: ask.version })
+    if decision is .Declined { fail .Conflict }
+    let statement = critical.tenant_plan(ask.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.payment_sessions (tenant, id, collection_id, provider, status, data)"),
+            clauses:[
+                .Source("$1, $2, p.id, $4, $5, $6::jsonb"),
+                .From("market.payment_collections p"),
+                .Filter("p.tenant = $1 AND p.id = $3"),
+                .Conflict("(tenant, collection_id)"),
+                .Filter("retired_at IS NULL DO NOTHING")
+            ]
+        }
+    }, [pg.Param.text(ask.session),
+                  pg.Param.text(ask.collection), pg.Param.text(ask.provider),
+                  pg.Param.text(admin.payment.label(decision)), pg.Param.text(ask.note)]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    written == 1
+}
+
+priv fn session(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, COLLECTION_PREFIX) { fail .Missing }
+    let asked = intent(body) ?? fail .Invalid
+    let tenant = actor.tenant.clone()
+    let priced = critical.tenant_join("p","c",bf_select.equal(bf_select.column<str>("c.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let order_join = critical.tenant_join("p","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let held_on = critical.tenant_join("p","s",bf_select.all_of([
+        bf_select.equal(bf_select.column<str>("s.collection_id"),bf_select.column<str>("p.id")),
+        bf_select.compare(bf_select.column<str>("s.provider"),.Eq,.Text(asked.provider.clone()))]))
+        ?? fail admin.db.Error.Unavailable
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('cart', p.cart_id, 'currency', p.currency, 'amount', p.amount,
+                'version', p.version,
+                'moved', NOT c.completed AND c.version <> p.version,
+                'status', COALESCE(o.status, 'none'), 'state', COALESCE(s.status, 'open'),
+                'session', COALESCE(s.id, ''))::text
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(priced))
+        .join(.Left,bf_select.Source.aliased("market.orders","o"),.Some(order_join))
+        .join(.Left,bf_select.Source.aliased("market.current_sessions","s"),.Some(held_on))
+        .r#where(bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())))
+    let probe = critical.tenant_read(tenant,"p",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdateAliasP)?
+    let raw = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let cart = bloodline.json_member_text(doc, "cart") ?? fail .Unavailable
+    let currency = bloodline.json_member_text(doc, "currency") ?? fail .Unavailable
+    let amount = bloodline.json_uint(doc, "amount") ?? fail .Unavailable
+    let version = bloodline.json_uint(doc, "version") ?? fail .Unavailable
+    let moved = (doc.get("moved") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    let status = bloodline.json_member_text(doc, "status") ?? fail .Unavailable
+    let state = bloodline.json_member_text(doc, "state") ?? fail .Unavailable
+    let opened = bloodline.json_member_text(doc, "session") ?? fail .Unavailable
+    if moved { fail .Stale }
+    if status == "cancelled" { fail .Conflict }
+    if state != "open" && state != "pending" { fail .Conflict }
+    if !opened.is_empty() { return collection(mut db, tenant, id)? }
+    let minted = critical.prefixed_id(SESSION_PREFIX) ?? fail .Unavailable
+    if !promise(mut db, Promise { tenant: tenant.clone(), subject: actor.subject.clone(), cart: cart.clone(),
+            currency, amount, version, collection: id.clone(), provider: asked.provider,
+            session: minted, note: asked.data })? { fail .Conflict }
+    noted(mut db, actor, cart, "payment.session")?
+    collection(mut db, tenant, id)?
+}
+
+priv fn promise_for(mut db: pg.Conn, ask: Promise) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !ask.session.is_empty() { return ask.session.clone() }
+    let minted = critical.prefixed_id(SESSION_PREFIX) ?? fail .Unavailable
+    let claim = Promise { tenant: ask.tenant.clone(), subject: ask.subject.clone(), cart: ask.cart.clone(),
+        currency: ask.currency.clone(), amount: ask.amount, version: ask.version,
+        collection: ask.collection.clone(), provider: ask.provider.clone(), session: minted.clone(),
+        note: ask.note.clone() }
+    if !promise(mut db, claim)? { fail .Conflict }
+    minted
+}
+
+priv fn settle(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, COLLECTION_PREFIX) { fail .Missing }
+    let asked = attested(body) ?? fail .Invalid
+    let tenant = actor.tenant.clone()
+    let order_join = critical.tenant_join("p","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('cart', p.cart_id, 'currency', p.currency, 'amount', p.amount,
+                'version', p.version, 'recorded',
+                EXISTS (SELECT 1 FROM market.net_captures k
+                    WHERE k.tenant = p.tenant AND k.collection_id = p.id),
+                'session', COALESCE((SELECT s.id FROM market.current_sessions s
+                    WHERE s.tenant = p.tenant AND s.collection_id = p.id), ''),
+                'held', COALESCE((SELECT s.provider FROM market.current_sessions s
+                    WHERE s.tenant = p.tenant AND s.collection_id = p.id), ''),
+                'state', COALESCE((SELECT s.status FROM market.current_sessions s
+                    WHERE s.tenant = p.tenant AND s.collection_id = p.id), 'open'),
+                'status', COALESCE(o.status, 'none'))::text
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .join(.Left,bf_select.Source.aliased("market.orders","o"),.Some(order_join))
+        .r#where(bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())))
+    let probe = critical.tenant_read(tenant,"p",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdateAliasP)?
+    let raw = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let cart = bloodline.json_member_text(doc, "cart") ?? fail .Unavailable
+    let currency = bloodline.json_member_text(doc, "currency") ?? fail .Unavailable
+    let amount = bloodline.json_uint(doc, "amount") ?? fail .Unavailable
+    let version = bloodline.json_uint(doc, "version") ?? fail .Unavailable
+    let recorded = (doc.get("recorded") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    let session_id = bloodline.json_member_text(doc, "session") ?? fail .Unavailable
+    let holder = bloodline.json_member_text(doc, "held") ?? fail .Unavailable
+    let state = bloodline.json_member_text(doc, "state") ?? fail .Unavailable
+    let status = bloodline.json_member_text(doc, "status") ?? fail .Unavailable
+    if cart != asked.order { fail .Conflict }
+    if status == "none" { fail .Missing }
+    if status == "cancelled" || (state != "open" && state != "pending") { fail .Conflict }
+    if recorded { return collection(mut db, tenant, id)? }
+    let place = placed(asked.named, asked.provider.clone(), session_id, holder) ?? fail .Conflict
+    let target = promise_for(mut db, Promise { tenant: tenant.clone(), subject: actor.subject.clone(),
+        cart: cart.clone(), currency, amount, version, collection: id.clone(), provider: place.provider,
+        session: place.session, note: "{}" })?
+    let capture = critical.prefixed_id(CAPTURE_PREFIX) ?? fail .Unavailable
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("""
+                market.payment_captures
+                (tenant, id, session_id, collection_id, amount, currency, provider, captured_at,
+                 created_by)
+            """),
+            clauses:[
+                .Source("""
+                    s.tenant, $5, s.id, s.collection_id, p.amount, p.currency, s.provider,
+                    CURRENT_TIMESTAMP, $4
+                """),
+                .From("""
+                    market.current_sessions s
+                    JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+                    JOIN market.orders o ON o.tenant = p.tenant AND o.id = p.cart_id AND o.status <> 'cancelled'
+                """),
+                .Filter("""
+                    s.tenant = $1 AND s.id = $2 AND s.collection_id = $3 AND s.status = 'pending'
+                """),
+                .Conflict("(tenant, session_id) DO NOTHING")
+            ]
+        }
+    }, [pg.Param.text(target), pg.Param.text(id.clone()), pg.Param.text(actor.subject.clone()),
+                  pg.Param.text(capture)]) ?? fail admin.db.Error.Unavailable
+    let written = admin.db.exec(mut db, statement)?
+    if written != 1 { fail .Conflict }
+    noted(mut db, actor, cart, "payment.paid")?
+    collection(mut db, tenant, id)?
+}
+
+priv fn withdraw(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.minted(id, COLLECTION_PREFIX) { fail .Missing }
+    let tenant = actor.tenant.clone()
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('cart', p.cart_id, 'recorded',
+                EXISTS (SELECT 1 FROM market.payment_captures k
+                    WHERE k.tenant = p.tenant AND k.collection_id = p.id))::text
+            """))))
+        .from_aliased("market.payment_collections","p")
+        .r#where(bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(id.clone())))
+    let probe = critical.tenant_read(tenant,"p",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdateAliasP)?
+    let raw = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let cart = bloodline.json_member_text(doc, "cart") ?? fail .Unavailable
+    let recorded = (doc.get("recorded") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    if recorded { fail .Conflict }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.payment_collections"),
+            clauses:[
+                .Filter("""
+                    tenant = $1 AND id = $2
+                    AND NOT EXISTS (SELECT 1 FROM market.payment_captures k
+                        WHERE k.tenant = $1 AND k.collection_id = $2)
+                """)
+            ]
+        }
+    }, [pg.Param.text(id.clone())]) ?? fail admin.db.Error.Unavailable
+    let gone = admin.db.exec(mut db, statement)?
+    if gone != 1 { fail .Conflict }
+    noted(mut db, actor, cart, "payment.deleted")?
+    "{\"id\":${std.json.encode(id)},\"object\":\"payment-collection\",\"deleted\":true}"
+}
+
+priv fn authorize(mut db: pg.Conn, actor: admin.identity.Actor, order: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !admin.keys.cart(order) { fail .Missing }
+    let want = settled(body) ?? fail .Invalid
+    let tenant = actor.tenant.clone()
+    let collected = critical.tenant_join("s","p",bf_select.equal(bf_select.column<str>("p.id"),
+        bf_select.column<str>("s.collection_id"))) ?? fail admin.db.Error.Unavailable
+    let order_join = critical.tenant_join("p","o",bf_select.equal(bf_select.column<str>("o.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail admin.db.Error.Unavailable
+    let guarded = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('provider', s.provider, 'collection', p.id, 'state', s.status, 'status', o.status, 'recorded',
+                EXISTS (SELECT 1 FROM market.net_captures k
+                    WHERE k.tenant = s.tenant AND k.session_id = s.id))::text
+            """))))
+        .from_aliased("market.current_sessions","s")
+        .join(.Inner,bf_select.Source.aliased("market.payment_collections","p"),.Some(collected))
+        .join(.Inner,bf_select.Source.aliased("market.orders","o"),.Some(order_join))
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("s.id"),.Eq,.Text(want.clone())),
+            bf_select.compare(bf_select.column<str>("p.cart_id"),.Eq,.Text(order.clone()))]))
+    let probe = critical.tenant_read(tenant,"s",move guarded) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.locked(mut db, probe, .UpdateAliasP)?
+    let raw = admin.db.row(held)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Unavailable
+    let provider = bloodline.json_member_text(doc, "provider") ?? fail .Unavailable
+    if provider == CONFIRMED {
+        return check_provider(mut db,actor,order,want)?
+    }
+    let collection_id = bloodline.json_member_text(doc, "collection") ?? fail .Unavailable
+    let state = bloodline.json_member_text(doc, "state") ?? fail .Unavailable
+    let status = bloodline.json_member_text(doc, "status") ?? fail .Unavailable
+    let recorded = (doc.get("recorded") ?? fail .Unavailable).as_bool() ?? fail .Unavailable
+    if status == "cancelled" { fail .Conflict }
+    if !recorded && state != "pending" { fail .Conflict }
+    if !recorded {
+        let capture = critical.prefixed_id(CAPTURE_PREFIX) ?? fail .Unavailable
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Insert("""
+                    market.payment_captures
+                    (tenant, id, session_id, collection_id, amount, currency, provider, captured_at,
+                     created_by)
+                """),
+                clauses:[
+                    .Source("""
+                        s.tenant, $5, s.id, s.collection_id, p.amount, p.currency, s.provider,
+                        CURRENT_TIMESTAMP, $4
+                    """),
+                    .From("""
+                        market.current_sessions s
+                        JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+                        JOIN market.orders o ON o.tenant = p.tenant AND o.id = p.cart_id AND o.status <> 'cancelled'
+                    """),
+                    .Filter("""
+                        s.tenant = $1 AND s.id = $2 AND s.collection_id = $3 AND s.status = 'pending'
+                        AND s.provider = 'offline'
+                    """),
+                    .Conflict("(tenant, session_id) DO NOTHING")
+                ]
+            }
+        }, [pg.Param.text(want.clone()),
+                          pg.Param.text(collection_id), pg.Param.text(actor.subject.clone()),
+                          pg.Param.text(capture)]) ?? fail admin.db.Error.Unavailable
+        let written = admin.db.exec(mut db, statement)?
+        if written != 1 { fail .Conflict }
+        noted(mut db, actor, order.clone(), "payment.authorized")?
+    }
+    let order_read = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                json_build_object('order', json_build_object('id', o.id, 'status', o.status,
+                'payment', o.payment, 'items', o.items, 'quote', o.quote, 'currency', o.currency),
+                'is_authorized', o.status <> 'cancelled' AND COALESCE((SELECT sum(k.amount)
+                    FROM market.net_captures k
+                    JOIN market.payment_collections p ON p.tenant = k.tenant AND p.id = k.collection_id
+                    WHERE p.tenant = o.tenant AND p.cart_id = o.id), -1) >=
+                        COALESCE((o.quote->>'total')::bigint, 0))
+            """))))
+        .from_aliased("market.orders","o")
+        .r#where(bf_select.compare(bf_select.column<str>("o.id"),.Eq,.Text(order.clone())))
+    let statement = critical.tenant_read(tenant,"o",move order_read) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const CAPTURED: str = "paycap_0123456789abcdef0123456789abcdef"
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+
+priv fn taken(body: str) -> bool { claim((body)).is_some() }
+
+test "an operator's claim is an order and the amount asked for it" {
+    assert taken("{\"order_id\":\"${CART}\",\"amount\":2568}")
+    assert taken("{ \"amount\" : 1 , \"order_id\" : \"${CART}\" }")
+    assert taken("{\"order_id\":\"${CART}\",\"amount\":9223372036854775807}")
+    for body in ["{}", "{\"order_id\":\"${CART}\"}", "{\"amount\":10}",
+        "{\"order_id\":\"${CART}\",\"amount\":0}", "{\"order_id\":\"${CART}\",\"amount\":-1}",
+        "{\"order_id\":\"${CART}\",\"amount\":\"10\"}",
+        "{\"order_id\":\"${CART}\",\"amount\":9223372036854775808}",
+        "{\"order_id\":\"${CART}\",\"amount\":10,\"currency\":\"usd\"}",
+        "{\"order_id\":\"${CART}\",\"amount\":10,\"provider_id\":\"offline\"}",
+        "{\"order_id\":\"${COLLECTED}\",\"amount\":10}", "{\"order_id\":\"cart_short\",\"amount\":10}",
+        "{\"order_id\":\"${CART}0\",\"amount\":10}", "{\"order_id\":\"\",\"amount\":10}", "[]", "null"] {
+        assert !taken(body)
+    }
+}
+
+priv fn opened(body: str) -> bool { intent((body)).is_some() }
+
+test "a session asks the wired provider and may carry a note" {
+    assert opened("{\"provider_id\":\"pp_system_default\"}")
+    assert opened("{\"provider_id\":\"offline\"}")
+    assert opened("{\"provider_id\":\"offline\",\"data\":{}}")
+    assert opened("{\"data\":{\"reference\":\"cash-1\"},\"provider_id\":\"offline\"}")
+    for body in ["{}", "{\"provider_id\":\"stripe\"}", "{\"provider_id\":\"OFFLINE\"}",
+        "{\"provider_id\":\"offline\",\"offline\":true}", "{\"provider_id\":\"offline\",\"data\":[]}",
+        "{\"provider_id\":\"offline\",\"data\":null}", "{\"provider_id\":\"offline\",\"data\":\"x\"}",
+        "{\"provider_id\":\"offline\",\"data\":{},\"amount\":10}", "{\"data\":{}}", "true"] {
+        assert !opened(body)
+    }
+}
+
+priv fn marked(body: str) -> bool { attested((body)).is_some() }
+
+test "marking a collection paid restates the order and may name a provider" {
+    let bare = attested(("{\"order_id\":\"${CART}\"}")).get()?
+    assert bare.order == CART
+    assert bare.provider == SYSTEM
+    assert !bare.named
+    let counter = attested(("{\"order_id\":\"${CART}\",\"provider_id\":\"offline\"}")).get()?
+    assert counter.provider == PROVIDER
+    assert counter.named
+    let second = attested(("{\"order_id\":\"${CART}\",\"provider_id\":\"pp_system_default_2\"}")).get()?
+    assert second.provider == "pp_system_default_2"
+    assert second.named
+    for body in ["{}", "{\"order_id\":\"${CART}\",\"provider_id\":\"manual\"}",
+        "{\"order_id\":\"${CART}\",\"provider_id\":null}", "{\"order_id\":\"${CART}\",\"amount\":10}",
+        "{\"order_id\":\"${CART}\",\"provider_id\":\"offline\",\"data\":{}}",
+        "{\"provider_id\":\"offline\"}", "{\"order_id\":\"cart_short\"}", "[]",
+        "{\"order_id\":\"${CART}\",\"provider_id\":\"${CONFIRMED}\"}"] {
+        assert !marked(body)
+    }
+}
+
+test "an attested provider is the counter or a provider handle" {
+    assert offered(PROVIDER)
+    assert offered(SYSTEM)
+    assert offered("pp_system_default_2")
+    assert offered("pp_pos_cash-1")
+    let tail = std.text.repeat("a", HANDLED_MAX - 3)
+    let over = std.text.repeat("a", HANDLED_MAX - 2)
+    let full = "pp_${tail}"
+    let wider = "pp_${over}"
+    assert offered(full)
+    assert !offered(wider)
+    for junk in ["", "manual", "stripe", "offline2", "offline ", "pp_", "pp_system default",
+        "PP_SYSTEM_DEFAULT", " pp_system_default", "pp_system_default ", "pp_system_default;",
+        "pp_system_default'", "pp_system_default\"", "pp-thing", CONFIRMED,
+        "pp_pending-auth_pending-auth.", "pp_é"] {
+        assert !offered(junk)
+    }
+}
+
+test "an attestation keeps the hold it agrees with and opens one where nothing is held" {
+    let minted = placed(false, SYSTEM, "", "").get()?
+    assert minted.session.is_empty()
+    assert minted.provider == SYSTEM
+    let kept = placed(false, SYSTEM, SESSIONED, PROVIDER).get()?
+    assert kept.session == SESSIONED
+    assert kept.provider == PROVIDER
+    let agreed = placed(true, PROVIDER, SESSIONED, PROVIDER).get()?
+    assert agreed.session == SESSIONED
+    assert agreed.provider == PROVIDER
+    assert placed(true, "pp_system_default_2", SESSIONED, PROVIDER).is_none()
+    let spare = placed(true, "pp_system_default_2", "", "").get()?
+    assert spare.session.is_empty()
+    assert spare.provider == "pp_system_default_2"
+    assert placed(false, "pp_system_default_2", "", "").get()?.provider == "pp_system_default_2"
+}
+
+priv fn naming(body: str) -> bool { settled((body)).is_some() }
+
+test "an authorization names a session and nothing beside it" {
+    assert naming("{\"payment_session_id\":\"${SESSIONED}\"}")
+    for body in ["{}", "{\"payment_session_id\":\"${COLLECTED}\"}",
+        "{\"payment_session_id\":\"${CAPTURED}\"}", "{\"payment_session_id\":\"${CART}\"}",
+        "{\"payment_session_id\":\"${SESSIONED}\",\"amount\":10}",
+        "{\"payment_session_id\":\"paysess_0123456789ABCDEF0123456789ABCDEF\"}",
+        "{\"payment_session_id\":\"paysess_0123456789abcdef0123456789abcde\"}",
+        "{\"payment_session_id\":\"\"}", "[]", "null"] {
+        assert !naming(body)
+    }
+}
+
+test "an identifier belongs to the surface whose prefix it carries" {
+    assert critical.minted(COLLECTED, COLLECTION_PREFIX)
+    assert critical.minted(SESSIONED, SESSION_PREFIX)
+    assert !critical.minted(SESSIONED, COLLECTION_PREFIX)
+    assert !critical.minted(COLLECTED, SESSION_PREFIX)
+    assert !critical.minted(CAPTURED, COLLECTION_PREFIX)
+    assert !critical.minted(CART, SESSION_PREFIX)
+    let long = "${COLLECTED}0"
+    let upper = "paycol_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paycol 0123456789abcdef0123456789abcdef"
+    for bad in ["", "paycol_", COLLECTION_PREFIX, long, upper, spaced] {
+        assert !critical.minted(bad, COLLECTION_PREFIX)
+    }
+}
+
+priv fn check_provider(mut db: pg.Conn, actor: admin.identity.Actor, order: str, session: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let probe = critical.tenant_plan(actor.tenant,bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN o.status='cancelled' THEN 'closed'
+                    WHEN s.status='authorized' THEN 'done'
+                    WHEN s.status<>'pending_authorization' THEN 'closed'
+                    WHEN s.data->'payment_received'='true'::jsonb THEN 'received' ELSE 'waiting' END
+                """),
+            clauses:[
+                .From("""
+                    market.orders o
+                    JOIN market.pending_orders p ON p.tenant=o.tenant AND p.id=o.id
+                    JOIN market.current_sessions s ON s.tenant=o.tenant AND s.id=p.session_id
+                    """),
+                .Filter("o.tenant=$1 AND o.id=$2 AND s.id=$3"),
+                .Lock("UPDATE OF o,s")
+            ]
+        }
+    }, [pg.Param.text(order),pg.Param.text(session)]) ?? fail .Unavailable
+    let held = admin.db.query(mut db, probe)?
+    let decision = admin.db.row(held)?
+    if decision=="closed" { fail .Conflict }
+    if decision=="received" {
+        let promoted = bf_pg_tx.revise(critical.status_change(critical.StatusChange {
+            schema:"market", name:"payment_sessions", tenant:actor.tenant.clone(),
+            id:session.clone(), previous:"pending_authorization", next:"authorized" }),1)
+            ?? fail .Unavailable
+        let settled = critical.tenant_update(actor.tenant,bf_mutations.Update {
+            table: bf_mutations.Table { schema:.Some("market"),name:"orders",columns:[
+                bf_mutations.Column { name:"tenant",kind:.Text },
+                bf_mutations.Column { name:"id",kind:.Text },
+                bf_mutations.Column { name:"payment",kind:.Text }] },
+            sets:[bf_mutations.Assignment.set("payment",.Text("authorized"))],
+            filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(order.clone()))]
+        },1) ?? fail .Unavailable
+        let result = bf_pg_tx.batch(mut db,[promoted,settled]) catch {
+            pg.Error.Server(server) => fail pg.Error.Server(server),
+            _ => fail admin.db.Error.Unavailable,
+        }
+        if result != .Applied { fail admin.db.Error.Unavailable }
+        noted(mut db,actor,order.clone(),"payment.authorized")?
+    }
+    let selection = admin.db.by_id("pending_orders",actor.tenant,order,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            jsonb_build_object('is_authorized',summary->>'payment_status'='authorized',
+                 'order',summary||jsonb_build_object('id',id))
+            """)))?
+    admin.db.query_row(mut db, selection)?
+}

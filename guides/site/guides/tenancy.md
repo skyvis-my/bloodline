@@ -8,7 +8,7 @@ From the Bloodline root, generate a starter with the released Borm dependencies.
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../inventory --with borm --with-cache --db postgres
+"$cli" new ../inventory --starter borm --with-cache --db postgres
 cd ../inventory
 blood pkg fetch
 blood test hp

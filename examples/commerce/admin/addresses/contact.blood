@@ -1,0 +1,150 @@
+namespace admin.contact
+
+priv const EMAIL_MAX: u64 = 254
+
+priv const ADDRESS_MAX: u64 = 2_048
+
+priv const COUNTRY_WIDTH: u64 = 2
+
+priv struct Contact {
+    email: str,
+    shipping_address: str
+}
+
+priv fn country_ok(code: str) -> bool {
+    match critical.alpha_key(code, COUNTRY_WIDTH) {
+        .Some(folded) => folded == code,
+        .None => false,
+    }
+}
+
+priv fn parse(body: [u8]) -> Option<Contact> {
+    let value = bloodline.exact_object(body, 2) ?? return .None
+    let email = bloodline.json_member_text(value, "email") ?? return .None
+    if !valid_email(email) { return .None }
+    let shipping = value.get("shipping_address") ?? return .None
+    if !shipping.is_object() || shipping.len() == 0 { return .None }
+    let country = bloodline.json_member_text(shipping, "country") ?? return .None
+    if !country_ok(country) { return .None }
+    let raw = shipping.encode()
+    if raw.len() > ADDRESS_MAX { return .None }
+    .Some(Contact { email: move email, shipping_address: move raw })
+}
+
+pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if doc.is_object() && doc.len()==1 {
+        let email = ""
+        let channel = ""
+        if doc.get_view("email") is .Some(field) {
+            email = field.as_str() ?? fail .Invalid
+            if !valid_email(email) { fail .Invalid }
+        } else {
+            channel = bloodline.json_member_text(doc, "sales_channel_id") ?? fail .Invalid
+            if channel.is_empty() { fail .Invalid }
+        }
+        admin.carts.lock_open(mut db,actor,id)?
+        let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body {
+                operation:.Update("market.carts"),
+                clauses:[
+                    .Set("""
+                        email=coalesce(nullif($4,''),email),
+                        sales_channel_id=coalesce(nullif($5,''),sales_channel_id),
+                        details=CASE WHEN $4='' THEN details ELSE jsonb_set(details,'{email}',to_jsonb($4::text)) END,
+                        version=version+1,quote=NULL
+                    """),
+                    .Filter("""
+                        tenant=$1 AND subject=$2 AND id=$3 AND store_key=market.store_key()
+                        AND ($5='' OR EXISTS (SELECT FROM market.effective_channels WHERE tenant=$1 AND channel_id=$5))
+                    """)
+                ]
+            }
+        }, [pg.Param.text(actor.subject),pg.Param.text(id),
+                        pg.Param.text(email),pg.Param.text(channel)]) ?? fail admin.db.Error.Unavailable
+        let moved = admin.db.exec(mut db, statement)?
+        if moved!=1 { fail .Invalid }
+        let scope = critical.tenant_filter(actor.tenant,[
+            bf_select.compare(bf_select.column<str>("cart_id"),.Eq,.Text(id.clone())),
+            bf_select.Fragment.sql("NOT market.cart_eligible(tenant,cart_id,product_id)")
+        ]) ?? fail .Invalid
+        let selection = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<str>("product_id")))
+            .from_table("market.lines").r#where(scope).limit(1)) ?? fail .Unavailable
+        let blocked = admin.db.query(mut db, selection)?
+        if !blocked.rows.is_empty() { fail .Conflict }
+        admin.carts.check_stock(mut db,actor.tenant,id)?
+        return admin.carts.get(mut db,actor,id)?
+    }
+    let contact = parse(body) ?? fail .Invalid
+    admin.carts.lock_open(mut db,actor,id)?
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.carts"),
+            clauses:[
+                .Set("email = $4, shipping_address = $5::jsonb, details=jsonb_build_object('email',$4::text,'country',$5::jsonb->>'country','address',coalesce($5::jsonb->>'address',$5::jsonb->>'address_1',$5::jsonb->>'line1'),'coupon',''), version = version + 1, quote = NULL"),
+                .Filter("tenant = $1 AND subject = $2 AND id = $3")
+            ]
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text(id),
+                  pg.Param.text(contact.email), pg.Param.text(contact.shipping_address)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    admin.carts.get(mut db, actor, id)?
+}
+
+test "the destination is required and the rest of the address is kept" {
+    let given = std.bytes.of_str(
+        r#"{"email":"a@b.test","shipping_address":{"country":"us","line1":"1 Main St","postal_code":"94105"}}"#)
+    let .Some(kept) = parse(given) else {
+        assert false
+        return
+    }
+    assert kept.email == "a@b.test"
+    assert kept.shipping_address.contains("postal_code")
+    assert kept.shipping_address.contains("1 Main St")
+    assert kept.shipping_address.contains("us")
+}
+
+test "an address no rate can serve is refused before anything is cleared" {
+    for bad in [
+        r#"{"email":"a@b.test","shipping_address":{}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"line1":"1 Main St"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":"US","line1":"1 Main St"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":"usa"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":"u"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":"12"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":null}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":94105}}"#,
+        r#"{"email":"a@b.test","shipping_address":[]}"#,
+        r#"{"email":"a@b.test","shipping_address":"1 Main St"}"#,
+        r#"{"email":"a@b.test","shipping_address":null}"#
+    ] {
+        assert parse(std.bytes.of_str(bad)).is_none()
+    }
+}
+
+test "the contact body names both fields and no third" {
+    for bad in [
+        r#"{}"#,
+        r#"{"email":"a@b.test"}"#,
+        r#"{"shipping_address":{"country":"us"}}"#,
+        r#"{"email":"a@b.test","shipping_address":{"country":"us"},"discount":90}"#,
+        r#"{"email":"ab.test","shipping_address":{"country":"us"}}"#,
+        r#"{"email":"a@@b.test","shipping_address":{"country":"us"}}"#,
+        r#"{"email":"a@b","shipping_address":{"country":"us"}}"#,
+        r#"{"email":"a @b.test","shipping_address":{"country":"us"}}"#,
+        r#"{"email":"@b.test","shipping_address":{"country":"us"}}"#,
+        r#"{"email":"","shipping_address":{"country":"us"}}"#,
+        r#"{"email":null,"shipping_address":{"country":"us"}}"#,
+        r#"{"email":"a@b.test,shipping_address":{"country":"us"}}"#,
+        r#"not json"#
+    ] {
+        assert parse(std.bytes.of_str(bad)).is_none()
+    }
+}
+
+pub fn valid_email(email: str) -> bool {
+    let parts = email.split("@")
+    !(email.len() > EMAIL_MAX || parts.len() != 2 || parts[0].is_empty() || !parts[1].contains(".") ||
+        email.contains(" "))
+}

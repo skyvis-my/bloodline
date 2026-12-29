@@ -1,0 +1,401 @@
+namespace admin.reservations
+
+priv const ID_LIMIT: u64 = 64
+priv const QUANTITY_LIMIT: u64 = admin.inventory.MAX_QUANTITY
+
+priv struct Reservation {
+    id: str,
+    product: str,
+    quantity: u64,
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
+
+// The counter ledger, declared with the kinds and defaults its migration carries. A non-empty column
+// list is the whole table, so a write naming a column the store does not have, or binding a count as
+// text, is refused while the statement is built rather than inside the transaction. `created_at` is
+// the store's clock, never the caller's.
+pub fn ledger() -> bf_mutations.Table {
+    bf_mutations.Table {
+        schema: .Some("market"), name: "reservations", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "product_id", kind: .Text },
+            bf_mutations.Column { name: "quantity", kind: .Int },
+            bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        ]
+    }
+}
+
+priv fn parse(body: [u8]) -> Option<Reservation> {
+    let doc = bloodline.exact_object(body, 3) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let product = bloodline.json_member_text(doc, "product_id") ?? return .None
+    let quantity = bloodline.json_uint(doc, "quantity") ?? return .None
+    if !valid_id(id) || !valid_id(product) || quantity < 1 || quantity > QUANTITY_LIMIT {
+        return .None
+    }
+    .Some(Reservation { id, product, quantity })
+}
+
+// Both reads answer with the whole envelope in one typed statement: the aggregation is the projection,
+// so no raw shell wraps the scoped read and the tenant predicate stays Critical's.
+priv fn entries(tenant: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    let rows = bf_select.Fragment.sql(
+        "jsonb_build_object('reservations',COALESCE(jsonb_agg(document ORDER BY document->>'id'),'[]'::jsonb))")
+    admin.db.project("reservation_documents",tenant,bf_select.expr<str>(rows),[])?
+}
+
+priv fn entry(tenant: str, id: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    let doc = bf_select.Fragment.sql("jsonb_build_object('reservation',document)")
+    admin.db.project("reservation_documents",tenant,bf_select.expr<str>(doc),
+        [bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, entries(tenant)?)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.db.query_row(mut db, entry(tenant, id)?)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let filing = admin.reserve.shelved(body)
+    if filing is .Some(shelved) {
+        // A filing that names a shelf holds units there instead of drawing them from the
+        // product counter, so the same units are never moved through both recorders.
+        let record = admin.reserve.hold(mut db, tenant, shelved)?
+        return get(mut db, tenant, record)?
+    }
+    counter(mut db, tenant, body)?
+}
+
+priv fn counter(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let reservation = parse(body) ?? fail .Invalid
+    let create_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table: ledger(),
+        cols:["tenant", "id", "product_id", "quantity"],
+        rows:[[.Text(tenant.clone()), .Text(reservation.id.clone()),
+               .Text(reservation.product.clone()), .Int(reservation.quantity.to_i64())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, create_row)?
+    if inserted != 1 { fail .Conflict }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.products"),
+            clauses:[
+                .Set("stock = stock - $3"),
+                .Filter("tenant = $1 AND id = $2 AND stock >= $3")
+            ]
+        }
+    }, [pg.Param.text(reservation.product),
+                  pg.Param.text("${reservation.quantity}")]) ?? fail admin.db.Error.Unavailable
+    let moved = admin.db.exec(mut db, statement)?
+    if moved != 1 { fail .Conflict }
+    get(mut db, tenant, reservation.id)?
+}
+
+/// Amend one reservation. A description belongs to a shelf hold only: the counter ledger has
+/// no column for it, so a filing that asks for one is refused rather than quietly dropped.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let place = admin.reserve.locate(mut db, tenant, id)?
+    if place == admin.reserve.Record.Shelf {
+        let change = admin.reserve.revised(body) ?? fail .Invalid
+        admin.reserve.revise(mut db, tenant, id, change)?
+        return get(mut db, tenant, id)?
+    }
+    if place == admin.reserve.Record.Counter {
+        return amend(mut db, tenant, id, body)?
+    }
+    fail .Missing
+}
+
+// The counter filing is amended against the units it still holds, so the ledger row is read under the
+// lock the amendment needs. The plan carries the tenant predicate, the handle bind and the row lock in
+// one statement, so nothing is judged free before it is held.
+priv fn locked(tenant: str, id: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("json_build_object('product', product_id, 'quantity', quantity)"),
+            clauses:[
+                .From("market.reservations"),
+                .Filter("tenant = $1 AND id = $2"),
+                .Lock("UPDATE")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+}
+
+// Amend a counter reservation to the quantity its body names. The body carries one member, so this is
+// the same shape the item writes parse; the locked read, the product stock move and the ledger update all
+// act on the reservation this handle names. The batch route and the counter update both reach one flow.
+pub fn amend(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let wanted = admin.inventory.parse(body) ?? fail .Invalid
+    restock(mut db, tenant, id, wanted)?
+}
+
+priv fn restock(mut db: pg.Conn, tenant: str, id: str, wanted: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = admin.db.query_row(mut db, locked(tenant, id)?)?
+    let doc = std.json.Value.parse_bytes(raw) ?? fail .Invalid
+    let product = bloodline.json_member_text(doc, "product") ?? fail .Invalid
+    let open = bloodline.json_uint(doc, "quantity") ?? fail .Invalid
+    if wanted != open {
+        let statement = if wanted > open {
+            let take = wanted - open
+            critical.tenant_plan(tenant, bf_pg_tx.Plan {
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.products"),
+                    clauses:[
+                        .Set("stock = stock - $3"),
+                        .Filter("tenant = $1 AND id = $2 AND stock >= $3")
+                    ]
+                }
+            }, [pg.Param.text(product), pg.Param.text("$take")])
+        } else {
+            let back = open - wanted
+            critical.tenant_plan(tenant, bf_pg_tx.Plan {
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.products"),
+                    clauses:[
+                        .Set("stock = stock + $3"),
+                        .Filter("tenant = $1 AND id = $2 AND stock + $3 <= ${QUANTITY_LIMIT}")
+                    ]
+                }
+            }, [pg.Param.text(product), pg.Param.text("$back")])
+        } ?? fail admin.db.Error.Unavailable
+        if admin.db.exec(mut db, statement)? != 1 { fail .Conflict }
+    }
+    let action = critical.tenant_update(tenant, bf_mutations.Update {
+        table: ledger(),
+        filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))],
+        sets: [bf_mutations.Assignment.set("quantity", .Int(wanted.to_i64()))]
+    }, 1) ?? fail .Unavailable
+    if admin.db.exec(mut db, action.stmt)? != 1 { fail .Conflict }
+    get(mut db, tenant, id)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let place = admin.reserve.locate(mut db, tenant, id)?
+    if place == admin.reserve.Record.Shelf { return admin.reserve.release(mut db, tenant, id)? }
+    if place == admin.reserve.Record.Checkout {
+        // A cart allocation is released by the order it belongs to. Deleting its hold here
+        // would leave `checkout_reserved` and the level it counts against pointing at units
+        // no order owns any more.
+        fail .Conflict
+    }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"released",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.reservations"),
+                    clauses:[
+                        .Filter("tenant = $1 AND id = $2"),
+                        .Returning("id, product_id, quantity, created_at")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"restocked",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.products p"),
+                    clauses:[
+                        .Set("stock = p.stock + r.quantity"),
+                        .From("released r"),
+                        .Filter("p.tenant = $1 AND p.id = r.product_id"),
+                        .Returning("p.id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'id', r.id, 'object', 'reservation', 'deleted', true,
+                'product_id', r.product_id, 'quantity', r.quantity, 'created_at', r.created_at,
+                'reservation', json_build_object(
+                'id', r.id, 'product_id', r.product_id, 'quantity', r.quantity,
+                'created_at', r.created_at, 'restored', true))
+            """),
+            clauses:[
+                .From("released r JOIN restocked s ON s.id = r.product_id")
+            ]
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn sent(id: str, product: str, quantity: u64) -> str {
+    ("{\"id\":\"$id\",\"product_id\":\"$product\",\"quantity\":$quantity}")
+}
+
+priv fn kept(id: str, product: str, quantity: u64) -> bool {
+    match parse(sent(id, product, quantity)) {
+        .Some(read) => read.id == id && read.product == product && read.quantity == quantity,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, product: str, quantity: u64) -> bool {
+    parse(sent(id, product, quantity)).is_none()
+}
+
+test "keeps a filing with the three members it was given" {
+    assert kept("hold-1", "tea", 3)
+    assert kept("a_1", "a", 1)
+    assert kept("hold-1", "tea", QUANTITY_LIMIT)
+    assert kept(std.text.repeat("a", ID_LIMIT), std.text.repeat("a", ID_LIMIT), QUANTITY_LIMIT)
+}
+
+test "refuses a handle that is not one path segment" {
+    for id in ["", "hold 1", "hold/1", "Hold", "hold!", "húb", "-", "_", "_hold", "-hold", "a%",
+        std.text.repeat("a", ID_LIMIT + 1)] {
+        assert refused(id, "tea", 1)
+    }
+    for product in ["", "tea latte", "tea/1", "TEA", "_tea", "-tea",
+        std.text.repeat("a", ID_LIMIT + 1)] {
+        assert refused("hold-1", product, 1)
+    }
+    assert kept("hold-_1", "tea-1_x", 1)
+}
+
+test "refuses a quantity that holds nothing or overflows the ledger" {
+    assert refused("hold-1", "tea", 0)
+    assert refused("hold-1", "tea", QUANTITY_LIMIT + 1)
+    assert refused("hold-1", "tea", std.u64.MAX)
+    assert kept("hold-1", "tea", 1)
+    assert kept("hold-1", "tea", QUANTITY_LIMIT)
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hold-1\"}", "{\"id\":\"hold-1\",\"product_id\":\"tea\"}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":1,\"location_id\":\"north-hub\"}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":1,\"quantity\":2}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":null}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":\"1\"}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":1.5}",
+        "{\"id\":\"hold-1\",\"product_id\":\"tea\",\"quantity\":-1}",
+        "{\"id\":\"hold-1\",\"product_id\":1,\"quantity\":1}",
+        "{\"id\":1,\"product_id\":\"tea\",\"quantity\":1}",
+        "[]", "\"hold-1\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"quantity\":2,\"product_id\":\"tea\",\"id\":\"hold-1\"}")).is_some()
+}
+
+// Two filings reach one reservation surface: the counter filing moves units out of the product
+// balance and the shelf filing names a location. Each parser accepts only its own shape, so a
+// request can never be read as both and hold the same units twice.
+test "a counter filing and a shelf filing stay apart" {
+    let counter = r#"{"id":"hold-1","product_id":"tea","quantity":1}"#
+    let shelf = r#"{"line_item_id":"line-item-id-1","inventory_item_id":"iitem1","location_id":"sloc1","description":"test description","quantity":1}"#
+    assert parse((counter)).is_some() && admin.reserve.shelved((counter)).is_none()
+    assert parse((shelf)).is_none() && admin.reserve.shelved((shelf)).is_some()
+    for body in [r#"{"product_id":"tea","quantity":1}"#,
+        r#"{"inventory_item_id":"iitem1","quantity":1}"#,
+        r#"{"inventory_item_id":"iitem1","location_id":"sloc1"}"#,
+        r#"{"inventory_item_id":"iitem1","location_id":"sloc1","quantity":0}"#,
+        r#"{"inventory_item_id":"iitem1","location_id":"sloc1","quantity":1,"product_id":"tea"}"#] {
+        assert admin.reserve.shelved((body)).is_none()
+    }
+}
+
+test "a shelf filing records the location it holds and the note it was given" {
+    match admin.reserve.shelved((r#"{"line_item_id":"line-item-id-2","inventory_item_id":"iitem2",
+        "location_id":"sloc1","description":"test description","quantity":2}"#)) {
+        .Some(holding) => assert holding.item == "iitem2" && holding.location == "sloc1" &&
+            holding.line == "line-item-id-2" && holding.note == "test description" &&
+            holding.quantity == "2" && holding.record == "",
+        .None => assert false
+    }
+    match admin.reserve.shelved((r#"{"id":"hold-9","inventory_item_id":"iitem2","location_id":"sloc1","quantity":1.5}"#)) {
+        .Some(holding) => assert holding.record == "hold-9" && holding.quantity == "1.5" &&
+            holding.line == "" && holding.note == "",
+        .None => assert false
+    }
+}
+
+test "a revision carries at least one member and nothing else" {
+    match admin.reserve.revised(("{\"quantity\":\"3\"}")) {
+        .Some(change) => assert change.quantity == "3" && change.note == "",
+        .None => assert false
+    }
+    match admin.reserve.revised(("{\"description\":\"test description 1\"}")) {
+        .Some(change) => assert change.quantity == "" && change.note == "test description 1",
+        .None => assert false
+    }
+    for body in ["{}", "{\"quantity\":null}", "{\"quantity\":0}", "{\"description\":\"\"}",
+        "{\"quantity\":1.5000000001}", "{\"quantity\":3,\"location_id\":\"sloc1\"}",
+        "{\"quantity\":3,\"description\":\"kept\",\"line_item_id\":\"item_1\"}",
+        "{\"description\":\"\"}", "[]", "null"] {
+        assert admin.reserve.revised((body)).is_none()
+    }
+}
+
+test "the counter ledger names its own columns and reads a count as a number" {
+    let filed = bf_mutations.Insert {
+        table: ledger(),
+        cols:["tenant","id","product_id","quantity"],
+        rows:[[.Text("shop-a"), .Text("hold-1"), .Text("tea"), .Int(2)]]
+    }.build(.Postgres)?
+    assert filed.sql == r#"INSERT INTO "market"."reservations" ("tenant", "id", "product_id", "quantity") VALUES ($1, $2, $3, $4)"#
+    assert filed.binds.len() == 4 && !filed.sql.contains("created_at")
+    let invented = try bf_mutations.Insert {
+        table: ledger(),
+        cols:["tenant","id","product_id","count"],
+        rows:[[.Text("shop-a"), .Text("hold-1"), .Text("tea"), .Int(2)]]
+    }.build(.Postgres)
+    assert invented.err() == .Some(bf_mutations.BuildError.UnknownColumn {
+        table: "market.reservations", column: "count" })
+    let counted = try bf_mutations.Insert {
+        table: ledger(),
+        cols:["tenant","id","product_id","quantity"],
+        rows:[[.Text("shop-a"), .Text("hold-1"), .Text("tea"), .Text("2")]]
+    }.build(.Postgres)
+    assert counted.err() == .Some(bf_mutations.BuildError.TypeMismatch {
+        column: "quantity", expected: .Int, found: .Text })
+}
+
+test "both reservation reads keep the tenant inside the statement" {
+    let all = entries("shop-a")?
+    assert all.params.len() == 1 && !all.sql.contains("shop-a")
+    assert all.sql.contains(r#""market"."reservation_documents""#) && all.sql.contains(r#""tenant" = $1"#)
+    assert all.sql.contains("jsonb_agg(document")
+    let held = entry("shop-a","hold-1")?
+    assert held.params.len() == 2 && !held.sql.contains("hold-1")
+    assert held.sql.contains(r#""id" = $2"#) && held.sql.contains("jsonb_build_object('reservation'")
+}
+
+test "the amendment reads the ledger row it locks, in the tenant" {
+    let stmt = locked("shop-a","hold-1")?
+    assert stmt.params.len() == 2 && !stmt.sql.contains("shop-a") && !stmt.sql.contains("hold-1")
+    assert stmt.sql.contains("FROM market.reservations") && stmt.sql.contains("tenant = $1")
+    assert stmt.sql.contains("id = $2") && stmt.sql.contains("json_build_object('product', product_id")
+    // The lock is drawn with the read rather than appended to rendered SQL, so the count the move is
+    // judged on is the count of the row the move holds.
+    assert stmt.sql.ends_with("FOR UPDATE")
+}
+
+// The counter amendment takes a body carrying only the quantity, the shared shape the item writes use.
+test "the amendment takes a quantity and nothing else" {
+    assert admin.inventory.parse(r#"{"quantity":4}"#) == .Some(4)
+    for body in ["{}", "[]", "null", "", r#"{"quantity":0}"#, r#"{"quantity":1.5}"#, r#"{"quantity":-2}"#,
+        r#"{"quantity":"2"}"#, r#"{"quantity":null}"#, "{\"quantity\":${QUANTITY_LIMIT}x}",
+        "{\"quantity\":2,\"location_id\":\"west\"}", "{\"quantity\":2,\"quantity\":3}",
+        r#"{"description":"moved"}"#] {
+        assert admin.inventory.parse(body).is_none()
+    }
+    assert admin.inventory.parse("{\"quantity\":${QUANTITY_LIMIT}}").is_some()
+    assert admin.inventory.parse("{\"quantity\":${QUANTITY_LIMIT + 1}}").is_none()
+    assert admin.inventory.parse(r#"{"quantity":18446744073709551616}"#).is_none()
+}

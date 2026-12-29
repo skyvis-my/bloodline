@@ -1,5 +1,4 @@
 #!/bin/sh
-# Build an isolated Apple Silicon toolchain with a matching sealed std-store.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 out=${1:?usage: sh build.sh NEW_DIRECTORY}

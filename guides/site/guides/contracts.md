@@ -5,11 +5,14 @@ Run the launcher from a Bloodline checkout. Save its absolute path before changi
 ```sh
 cli="$PWD/bloodline-cli"
 "$cli" doctor
-"$cli" new ../hello --template minimal
-"$cli" new ../workshop --template rest
-"$cli" new ../inventory --with borm --with-cache --db postgres
-"$cli" new ../ledger --with critical --db postgres
+"$cli" new ../hello --starter minimal
+"$cli" new ../workshop --starter rest
+"$cli" new ../managed --template managed
+"$cli" new ../inventory --starter borm --with-cache --db postgres
+"$cli" new ../ledger --pack critical-service
 ```
+
+REST is the default. Use `--with critical` for the runtime or `--pack critical-service` for the command package. Both leave SQL files to the application. Run `sh examples/critical/setup.sh ../commands` for the [reference application](../../../examples/critical/README.md) with migrations. Use `--with NAME` for other individual extensions and repeat `--pack NAME` for combinations such as `uploads` and `response-optimization`. See the [catalog](../../../extensions/CATALOG.md).
 
 ## Which service is running?
 
@@ -17,10 +20,13 @@ cli="$PWD/bloodline-cli"
 |---|---|---|---|
 | Core minimal | `api.main` | 18487 | None |
 | Core REST | `api.main` | 18486 | POST project preview |
+| REST playground | `api.playground.main` | 18486 | Same verifier as REST |
+| Managed | `api.main` | 18643 | Public status and lifecycle probes |
 | Borm lookup | `hp.main` | 18526 | GET project by ID |
-| Critical | `hp.main` | 18526 | State write and status. Add `--with-archive` for the archive pair. |
 
-The repository sample uses `sample.main` on 18481. The two database examples share a default port. Stop one or set `HP_PORT` before starting the other. Both database generators need the [pinned Borm checkout](https://skyvis-my.github.io/bloodline/profiles.html). Database-free tests can run before configuring a server.
+Set `HP_PORT` to override these defaults. See [startup configuration](configuration.md) for accepted values, typed settings and smoke checks. The standalone [extension examples](../../../examples/extensions/README.md) use `BLOODLINE_EXAMPLE_PORT` instead.
+
+The repository sample uses `sample.main` on 18481. The Critical example and Borm lookup share a default port. Stop one or set `HP_PORT` before starting the other. In a database starter, run `blood pkg fetch` to install the pinned Borm packages. Database-free tests can run before configuring a server. See the [database starter guide](../../../extensions/borm/README.md) for migration setup.
 
 ## Inspect a REST application
 

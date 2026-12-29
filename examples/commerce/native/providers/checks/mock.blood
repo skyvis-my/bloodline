@@ -1,0 +1,83 @@
+namespace storefront.mock_provider
+
+priv fn text_field(doc: std.json.Value, key: str) -> str {
+    let v = doc.get_view(key) ?? return ""
+    v.as_str() ?? ""
+}
+
+priv fn accept(req: http.Request, name: str) -> http.Response needs { std.sys.Stdio } {
+    if req.header("Authorization") != .Some("Bearer fixture-$name") {
+        return http.Response.text(401,"unauthorized")
+    }
+    let key = req.header("Idempotency-Key") ?? return http.Response.text(400,"missing key")
+    if key.is_empty() || req.header("Content-Type") != .Some("application/json") {
+        return http.Response.text(400,"invalid headers")
+    }
+    let doc = std.json.Value.parse_bytes(req.body_bytes()) ?? return http.Response.text(400,"invalid JSON")
+    let selector = ""
+    if name == "resend" {
+        let recipients = doc.get("to") ?? return http.Response.text(400,"missing recipient")
+        if !key.starts_with("dispatch:") || recipients.encode() != "[\"buyer@example.invalid\"]" ||
+            text_field(doc,"from") != "orders@example.invalid" || text_field(doc,"subject") != "Order received" ||
+            text_field(doc,"text") != "Thank you. We received your order resend-order." || doc.len() != 4 {
+            return http.Response.text(400,"unexpected email")
+        }
+        return http.Response.ok("{\"id\":\"message-id\"}")
+    }
+    if name == "payment" {
+        let operation = text_field(doc,"operation")
+        if (operation != "capture" && operation != "refund") ||
+            text_field(doc,"currency").is_empty() || doc.get_view("amount_minor").is_none() {
+            return http.Response.text(400,"invalid payment")
+        }
+        selector = text_field(doc,"payment_reference")
+    } else {
+        if !key.starts_with("dispatch:") || text_field(doc,"channel") != name || text_field(doc,"to").is_empty() {
+            return http.Response.text(400,"invalid notification")
+        }
+        selector = text_field(doc,"resource_id")
+    }
+    // Only synthetic fixture keys enter this private trace. The normal worker
+    // never logs authorization, provider payloads or customer identifiers.
+    if (name == "payment" && selector == "recover") || (name == "webhook" && selector == "retry") {
+        let kind = if name == "payment" { text_field(doc,"operation") } else { "webhook" }
+        std.sys.Stdio.write_out("$kind $key\n") catch {
+            std.sys.IoError { .. } => return http.Response.text(500,"trace write failed")
+        }
+    }
+    if selector.is_empty() { return http.Response.text(400,"missing reference") }
+    if selector == "decline" { return http.Response.text(422,"declined") }
+    if selector == "retry" { return http.Response.text(503,"retry") }
+    http.Response.ok("confirmed")
+}
+
+priv layer Receiver: http.App needs { std.sys.Stdio } {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Get,"/ready",1)?
+        routes.add(.Post,"/email",2)?
+        routes.add(.Post,"/webhook",3)?
+        routes.add(.Post,"/payment",4)?
+        routes.add(.Post,"/emails",5)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1 => http.Response.ok("ready"),
+            2 => accept(req,"email"),
+            3 => accept(req,"webhook"),
+            4 => accept(req,"payment"),
+            5 => accept(req,"resend"),
+            _ => http.Response.text(404,"unknown endpoint"),
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Receiver } {
+        let env = bloodline.EnvConfig.new()
+        let selected = env.port("MARKET_MOCK_PORT",.None)
+        let port = storefront.finish_settings<u16>(move env,selected)?
+        let listener = http.listen_on(http.LOOPBACK,port)?
+        defer std.sys.Net.close_quiet(move listener)
+        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+    }
+}

@@ -1,4 +1,20 @@
-# Reproducing the experiments
+# Bloodline benchmarks
+
+| Workload | Start here |
+| --- | --- |
+| HTTP throughput, route counts and instrumentation | [Native HTTP](http/README.md) |
+| Cross-framework JSON comparison | [HTTP comparison](comparison/README.md) |
+| Managed admission and queue latency | [Managed API](managed/README.md) |
+| .NET JIT and Native AOT comparisons | [.NET benchmark matrix](net11-matrix/README.md) |
+| Developer workflows and peer fixtures | [Developer experience](dx/README.md) |
+| Guarded routes, middleware and uploads | [Integration workloads](next/README.md) |
+| Earlier published comparisons | [Historical reports](reports/README.md) |
+
+Put fresh runs under `bench/local/`, which Git ignores. Keep reproducible
+workload source, published summaries and the raw evidence they reference
+with the corresponding benchmark.
+
+## Core, scale and payload experiments
 
 Run from the project root on a quiet machine with Blood 0.0.25, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
 

@@ -1,0 +1,569 @@
+namespace admin.itemwrite
+
+priv const ID_LIMIT: u64 = 64
+
+priv const SKU_KEYS: [str; 15] = ["sku", "title", "description", "origin_country", "hs_code", "mid_code",
+    "material", "unit_of_measure", "weight", "length", "height", "width", "requires_shipping",
+    "metadata", "location_levels"]
+
+priv const PATCH_KEYS: [str; 13] = ["title", "description", "origin_country", "hs_code", "mid_code",
+    "material", "unit_of_measure", "weight", "length", "height", "width", "requires_shipping",
+    "metadata"]
+
+priv const SHELF_KEYS: [str; 3] = ["location_id", "stocked_quantity", "incoming_quantity"]
+
+priv const TITLE_WIDE: u64 = 512
+priv const DESCRIPTION_WIDE: u64 = 4096
+priv const CODE_WIDE: u64 = 64
+priv const MATERIAL_WIDE: u64 = 512
+priv const UNIT_WIDE: u64 = 64
+priv const SHELF_MAX: u64 = 32
+priv const COUNT_LIMIT: u64 = admin.inventory.MAX_QUANTITY
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? ""
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.POST_INVENTORY_ITEMS => register(mut db,actor.tenant,body)?,
+        admin.routes.POST_INVENTORY_ITEMS_ID => revise(mut db, actor.tenant, id, body)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+// One shelf the item was filed with. `stocked` and `incoming` are the canonical decimals the body
+// carried, defaulting to zero, because a shelf opened with an incoming count still has nothing on it.
+priv struct Shelf {
+    location: str,
+    stocked: str,
+    incoming: str,
+}
+
+// Every member of an item body, resolved once and shared by both writes. An empty text means the
+// member was not sent: a sent value is never empty, and a member sent as null reads back as absent, so
+// a write keeps the stored value instead of clearing it. Metadata is the exception the caller can
+// clear, and it keeps "null" apart from "".
+priv struct Draft {
+    sku: str,
+    title: str,
+    description: str,
+    origin: str,
+    hs_code: str,
+    mid_code: str,
+    material: str,
+    unit: str,
+    weight: str,
+    length: str,
+    height: str,
+    width: str,
+    shipping: Option<bool>,
+    meta: str,
+    shelves: Vec<Shelf>,
+}
+
+// A member answers in three ways, and the two refusals are not the same: an absent member takes the
+// caller's default and a member sent in the wrong shape fails the whole body.
+priv fn text_of(doc: std.json.Value, key: str, wide: u64) -> Option<Option<str>> {
+    let .Some(held) = doc.get_view(key) else { return .None }
+    if held.is_null() { return .Some(.Some("")) }
+    let .Some(value) = held.as_str() else { return .Some(.None) }
+    if value.is_empty() || value.len() > wide { return .Some(.None) }
+    .Some(.Some(value.clone()))
+}
+
+priv fn count_of(doc: std.json.Value, key: str) -> Option<Option<str>> {
+    let .Some(held) = doc.get_view(key) else { return .None }
+    if held.is_null() { return .Some(.None) }
+    .Some(critical.decimal_count(held.encode(),COUNT_LIMIT,9,true))
+}
+
+priv fn label_of(doc: std.json.Value, key: str) -> Option<Option<bool>> {
+    let .Some(held) = doc.get_view(key) else { return .None }
+    if held.is_null() { return .Some(.None) }
+    .Some(.Some(held.as_bool() ?? return .Some(.None)))
+}
+
+priv fn meta_of(doc: std.json.Value) -> Option<Option<str>> {
+    let .Some(held) = doc.get_view("metadata") else { return .None }
+    if held.is_null() { return .Some(.Some("null")) }
+    if !held.is_object() { return .Some(.None) }
+    .Some(.Some(held.encode()))
+}
+
+priv fn sent(found: Option<Option<str>>, blank: str) -> Option<str> {
+    let .Some(inner) = found else { return .Some(blank.clone()) }
+    inner.clone()
+}
+
+priv fn sent_flag(found: Option<Option<bool>>) -> Option<Option<bool>> {
+    let .Some(inner) = found else { return .Some(.None) }
+    let .Some(flag) = inner else { return .None }
+    .Some(.Some(flag))
+}
+
+priv fn shelf_of(held: std.json.Value) -> Option<Shelf> {
+    if !held.is_object() || held.len() < 1 || held.len() > SHELF_KEYS.len() { return .None }
+    if !bloodline.json_keys_only(held, SHELF_KEYS) { return .None }
+    let location = bloodline.json_member_text(held, "location_id") ?? return .None
+    if !bloodline.identifier_part(location, ID_LIMIT) { return .None }
+    let .Some(stocked) = sent(count_of(held, "stocked_quantity"), "0") else { return .None }
+    let .Some(incoming) = sent(count_of(held, "incoming_quantity"), "0") else { return .None }
+    .Some(Shelf { location, stocked, incoming })
+}
+
+// Shelves are the one member the write opens rows in another table for, so a repeated location is
+// refused here rather than left to the plan, where it would silently widen the level count.
+priv fn shelves_of(doc: std.json.Value) -> Option<Vec<Shelf>> {
+    let .Some(list) = doc.get_view("location_levels") else { return .Some([]) }
+    if !list.is_array() || list.len() < 1 || list.len() > SHELF_MAX { return .None }
+    let filed: Vec<Shelf> = []
+    let held = Set.new<str>()
+    for at in 0..list.len() {
+        let shelf = shelf_of(list.at(at) ?? return .None) ?? return .None
+        if !held.insert(shelf.location.clone()) { return .None }
+        filed.push(shelf)
+    }
+    .Some(move filed)
+}
+
+pub fn drafted(doc: std.json.Value) -> Option<Draft> {
+    if !doc.is_object() || doc.len() < 1 || !bloodline.json_keys_only(doc, SKU_KEYS) { return .None }
+    let sku = sent(text_of(doc, "sku", ID_LIMIT), "") ?? return .None
+    if !sku.is_empty() && !admin.inventory.sku_shape(sku) { return .None }
+    let title = sent(text_of(doc, "title", TITLE_WIDE), "") ?? return .None
+    let description = sent(text_of(doc, "description", DESCRIPTION_WIDE), "") ?? return .None
+    let origin = sent(text_of(doc, "origin_country", CODE_WIDE), "") ?? return .None
+    let hs_code = sent(text_of(doc, "hs_code", CODE_WIDE), "") ?? return .None
+    let mid_code = sent(text_of(doc, "mid_code", CODE_WIDE), "") ?? return .None
+    let material = sent(text_of(doc, "material", MATERIAL_WIDE), "") ?? return .None
+    let unit = sent(text_of(doc, "unit_of_measure", UNIT_WIDE), "") ?? return .None
+    let weight = sent(count_of(doc, "weight"), "") ?? return .None
+    let length = sent(count_of(doc, "length"), "") ?? return .None
+    let height = sent(count_of(doc, "height"), "") ?? return .None
+    let width = sent(count_of(doc, "width"), "") ?? return .None
+    let shipping = sent_flag(label_of(doc, "requires_shipping")) ?? return .None
+    let meta = sent(meta_of(doc), "") ?? return .None
+    let shelves = shelves_of(doc) ?? return .None
+    .Some(Draft { sku, title, description, origin, hs_code, mid_code, material, unit,
+        weight, length, height, width, shipping, meta, shelves })
+}
+
+// For a caller holding only the bytes: a body that is not JSON is refused like any other bad shape.
+priv fn drafted_from(body: [u8]) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    drafted(doc)
+}
+
+pub fn register(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if admin.catalog.product_of(doc) is .Some(product) { return admin.admin.publish(mut db,tenant,product)? }
+    let made = drafted(doc) ?? fail .Invalid
+    let statement = filed(tenant.clone(), made) ?? fail .Invalid
+    let answer = admin.db.query(mut db, statement)?
+    let status = bf_pg_tx.cell(answer,0,0) ?? fail .Unavailable
+    if status == "conflict" { fail .Conflict }
+    if status == "invalid" { fail .Invalid }
+    if status == "missing" { fail .Missing }
+    let id = bf_pg_tx.cell(answer,0,1) ?? fail .Unavailable
+    admin.inventory.show(mut db, tenant, id)?
+}
+
+// One statement files the product the ledger keys the item on, the attributes the item carries and the
+// shelves it was asked to open. `claimed` is read before any of them: a sku that already has an item
+// under this tenant is left alone, and a product the catalog routes created keeps its row and gains the
+// attributes it never had. The shelf rows are refused whole when a location is not the tenant's or a
+// quantity is out of range.
+priv fn filed(tenant: str, made: Draft) -> Option<bf_pg_tx.Bound> {
+    let asking = !made.title.is_empty() || !made.description.is_empty() || !made.origin.is_empty()
+        || !made.hs_code.is_empty() || !made.mid_code.is_empty() || !made.material.is_empty()
+        || !made.weight.is_empty() || !made.length.is_empty() || !made.height.is_empty()
+        || !made.width.is_empty() || made.shipping.is_some() || !made.meta.is_empty()
+        || !made.shelves.is_empty()
+    let shelves = shelf_rows(made.shelves)
+    let shipping = match made.shipping {
+        .Some(flag) => if flag { "true" } else { "false" },
+        .None => "",
+    }
+    let meta = if made.meta == "null" { "" } else { made.meta.clone() }
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"input",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        COALESCE(NULLIF($2,''),'invitem_'||replace(gen_random_uuid()::text,'-','')) AS id
+                    """)
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"claimed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        EXISTS(SELECT 1 FROM market.products p WHERE p.tenant=$1 AND p.id=input.id) AS hit,
+                        EXISTS(SELECT 1 FROM market.inventory_items i WHERE i.tenant=$1 AND i.id=input.id) AS ours
+                    """),
+                    clauses:[
+                        .From("input")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"asked",
+                body:bf_pg_tx.Body {
+                    operation:.Select("a.j AS j"),
+                    clauses:[
+                        .From("""
+                            jsonb_array_elements(CASE WHEN jsonb_typeof($16::jsonb)='array'
+                            THEN $16::jsonb ELSE '[]'::jsonb END) WITH ORDINALITY a(j,n)
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"valid",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        count(*) FILTER (WHERE jsonb_typeof(j)<>'object'
+                            OR jsonb_typeof(j->'location_id')<>'string' OR btrim(j->>'location_id')=''
+                            OR (j?'stocked_quantity' AND market.stock_count(j->'stocked_quantity') IS NULL)
+                            OR (j?'incoming_quantity' AND market.stock_count(j->'incoming_quantity') IS NULL)) bad,
+                        count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM market.locations l
+                            WHERE l.tenant=$1 AND l.id=j->>'location_id')) lost,
+                        count(*) - count(DISTINCT j->>'location_id') dup
+                    """),
+                    clauses:[
+                        .From("asked")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"goods",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.products(tenant,id,title,unit_price,stock,publication,unit_of_measure)"),
+                    clauses:[
+                        .Source("$1,id,COALESCE(NULLIF($3,''),id),0,0,'draft',NULLIF($9,'')"),
+                        .From("input"),
+                        .Filter("NOT (SELECT hit FROM claimed)"),
+                        .Conflict("DO NOTHING")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"items",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("""
+                        market.inventory_items(tenant,id,title,description,origin_country,hs_code,
+                        mid_code,material,weight,length,height,width,requires_shipping,metadata)
+                    """),
+                    clauses:[
+                        .Source("""
+                            $1,id,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),NULLIF($7,''),
+                            NULLIF($8,''),NULLIF($10,'')::numeric,NULLIF($11,'')::numeric,
+                            NULLIF($12,'')::numeric,NULLIF($13,'')::numeric,
+                            COALESCE(NULLIF($14,'')::boolean,true),
+                            CASE WHEN $15='' THEN NULL ELSE $15::jsonb END
+                        """),
+                        .From("input"),
+                        .Filter("NOT (SELECT ours FROM claimed)"),
+                        .Conflict("DO NOTHING")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"levels",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.stock_levels(tenant,id,product,location,available,reserved,incoming)"),
+                    clauses:[
+                        .Source("""
+                            $1,'level_'||replace(gen_random_uuid()::text,'-',''),input.id,
+                            asked.j->>'location_id',
+                            COALESCE(market.stock_count(asked.j->'stocked_quantity'),0),0,
+                            COALESCE(market.stock_count(asked.j->'incoming_quantity'),0)
+                        """),
+                        .From("asked CROSS JOIN input"),
+                        .Filter("""
+                            NOT (SELECT ours FROM claimed) AND (SELECT bad FROM valid)=0
+                            AND (SELECT lost FROM valid)=0 AND (SELECT dup FROM valid)=0
+                        """),
+                        .Conflict("DO NOTHING")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN (SELECT ours FROM claimed) AND $17='1' THEN 'conflict'
+                WHEN (SELECT bad FROM valid)>0 THEN 'invalid'
+                WHEN (SELECT lost FROM valid)>0 THEN 'missing'
+                WHEN (SELECT dup FROM valid)>0 THEN 'invalid' ELSE 'ok' END,
+                input.id
+            """),
+            clauses:[
+                .From("input")
+            ]
+        }
+    }, [pg.Param.text(made.sku.clone()),pg.Param.text(made.title.clone()),
+        pg.Param.text(made.description.clone()),pg.Param.text(made.origin.clone()),
+        pg.Param.text(made.hs_code.clone()),pg.Param.text(made.mid_code.clone()),
+        pg.Param.text(made.material.clone()),pg.Param.text(made.unit.clone()),
+        pg.Param.text(made.weight.clone()),pg.Param.text(made.length.clone()),
+        pg.Param.text(made.height.clone()),pg.Param.text(made.width.clone()),
+        pg.Param.text(shipping),pg.Param.text(meta),pg.Param.text(shelves),
+        pg.Param.text(if asking { "1" } else { "0" })])
+}
+
+// The shelves reach the plan as one bound document, assembled from the location ids and the canonical
+// decimals this call already checked, so no shelf name reaches the statement as text of its own.
+pub fn shelf_rows(shelves: Vec<Shelf>) -> str {
+    let parts: Vec<str> = []
+    for shelf in shelves {
+        parts.push(("{\"location_id\":\"${shelf.location}\",\"stocked_quantity\":${shelf.stocked},\"incoming_quantity\":${shelf.incoming}}"))
+    }
+    if parts.is_empty() { return "[]" }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn products_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "products", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "title", kind: .Text },
+        bf_mutations.Column { name: "unit_price", kind: .Int },
+        bf_mutations.Column { name: "stock", kind: .Int },
+        bf_mutations.Column { name: "metadata", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "publication", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "channel_scoped", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "unit_of_measure", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "manage_inventory", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "requires_shipping", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "shipping_profile_id", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "draft_options", kind: .Json, nullable: true },
+    ] }
+}
+
+priv fn revise(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !admin.inventory.sku_shape(id) { fail .Invalid }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if !doc.is_object() || doc.len() == 0 { fail .Invalid }
+    if doc.len() == 1 && !doc.get_view("stock").is_none() { return restock(mut db,tenant,id,doc)? }
+    if !bloodline.json_keys_only(doc, PATCH_KEYS) { fail .Invalid }
+    let made = drafted(doc) ?? fail .Invalid
+    let unit = made.unit.clone()
+    let asked = asked_for(made)
+    if asked.cols.is_empty() && asked.wiped.is_empty() && unit.is_empty() { fail .Invalid }
+    let held = admin.db.lookup(mut db,"products","id",tenant,"id",id,.Update)?
+    if held.rows.is_empty() { fail .Missing }
+    if !unit.is_empty() {
+        let priced = critical.tenant_update(tenant.clone(),bf_mutations.Update {
+            table: products_table(),
+            sets:[bf_mutations.Assignment.set("unit_of_measure",.Text(unit.clone()))],
+            filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+        },1) ?? fail .Invalid
+        let moved = admin.db.exec(mut db, priced.stmt)?
+        if moved != 1 { fail .Missing }
+    }
+    if !asked.cols.is_empty() || !asked.wiped.is_empty() { let _ = revise_item(mut db,tenant,id,asked)? }
+    admin.inventory.show(mut db, tenant, id)?
+}
+
+// The stock ledger writes an item by raising its product balance, and answers with the product it
+// changed. That member is not part of the item document, so it stays a route of its own, and it reads
+// the document the write already narrowed to this one member.
+priv fn restock(mut db: pg.Conn, tenant: str, id: str, doc: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stock = bloodline.json_uint(doc, "stock") ?? fail .Invalid
+    if stock > admin.inventory.MAX_QUANTITY { fail .Invalid }
+    let action = critical.tenant_update(tenant.clone(),bf_mutations.Update {
+        table: products_table(),
+        sets: [bf_mutations.Assignment.set("stock",.Int(stock.to_i64()))],
+        filters: [bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    let updated = admin.db.exec(mut db, action.stmt)?
+    if updated != 1 { fail .Missing }
+    admin.products.get(mut db, tenant, id)?
+}
+
+priv struct Patch {
+    cols: Vec<str>,
+    fields: Vec<bf_mutations.Value>,
+    wiped: Vec<str>,
+}
+
+// The columns the write actually carries, so a member that was not sent keeps its stored value on the
+// conflict path and the statement never needs a sentinel for it. A member the body cleared is left out
+// of the insert row too: a new item takes its table default and a patched item is written NULL.
+pub fn asked_for(made: Draft) -> Patch {
+    let cols: Vec<str> = []
+    let fields: Vec<bf_mutations.Value> = []
+    let wiped: Vec<str> = []
+    if !made.title.is_empty() { cols.push("title"); fields.push(.Text(made.title.clone())) }
+    if !made.description.is_empty() { cols.push("description"); fields.push(.Text(made.description.clone())) }
+    if !made.origin.is_empty() { cols.push("origin_country"); fields.push(.Text(made.origin.clone())) }
+    if !made.hs_code.is_empty() { cols.push("hs_code"); fields.push(.Text(made.hs_code.clone())) }
+    if !made.mid_code.is_empty() { cols.push("mid_code"); fields.push(.Text(made.mid_code.clone())) }
+    if !made.material.is_empty() { cols.push("material"); fields.push(.Text(made.material.clone())) }
+    if !made.weight.is_empty() { cols.push("weight"); fields.push(.Text(made.weight.clone())) }
+    if !made.length.is_empty() { cols.push("length"); fields.push(.Text(made.length.clone())) }
+    if !made.height.is_empty() { cols.push("height"); fields.push(.Text(made.height.clone())) }
+    if !made.width.is_empty() { cols.push("width"); fields.push(.Text(made.width.clone())) }
+    if made.shipping is .Some(flag) { cols.push("requires_shipping"); fields.push(.Bool(flag)) }
+    if !made.meta.is_empty() {
+        if made.meta == "null" { wiped.push("metadata") }
+        else { cols.push("metadata"); fields.push(.Text(made.meta.clone())) }
+    }
+    Patch { cols, fields, wiped }
+}
+
+// An item the levels routes created has no row here yet, so a patch arrives as an insert and the patches
+// after it update the row it made.
+//
+// The table is left undeclared on purpose: the measures arrive as decimal text, which a `numeric`
+// column refuses as a bind, and only the columns the request carried are written. Every bind is then
+// text or boolean, since that is all the statement builder carries to the driver, and a cleared member
+// is a raw `NULL` in the set list rather than a parameter.
+priv fn patched(tenant: str, id: str, move asked: Patch) -> Option<bf_pg_tx.Bound> {
+    let cols: Vec<str> = ["tenant","id"]
+    for name in asked.cols { cols.push(name.clone()) }
+    let row: Vec<bf_mutations.Value> = [.Text(tenant.clone()),.Text(id.clone())]
+    for field in asked.fields { row.push(field.clone()) }
+    let sets: Vec<bf_mutations.Assignment> = []
+    for name in asked.cols { sets.push(bf_mutations.Assignment.excluded(name.clone())) }
+    for name in asked.wiped { sets.push(bf_mutations.Assignment.raw(name.clone(), "NULL")) }
+    sets.push(bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP"))
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema:.Some("market"),name:"inventory_items" },
+        cols:move cols, rows:[move row],
+        conflict:.Some(.DoUpdate{ target:.Columns(["tenant","id"]), sets:move sets, check:.None })
+    })
+}
+
+priv fn revise_item(mut db: pg.Conn, tenant: str, id: str, move asked: Patch) -> i64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let written = patched(tenant, id, move asked) ?? fail .Unavailable
+    admin.db.exec(mut db, written)?
+}
+
+test "an item body reads every member the console writes" {
+    let plain = drafted_from(r#"{"sku":"12345"}"#).get()?
+    assert plain.sku == "12345" && plain.title.is_empty() && plain.shipping.is_none()
+    assert plain.meta.is_empty() && plain.shelves.is_empty()
+    let full = drafted_from(r#"{"sku":"Test Sku","title":"Test Item","description":"w","origin_country":"UK","hs_code":"1234","mid_code":"5678","material":"cotton","unit_of_measure":"g","weight":10,"length":1.5,"height":2,"width":3,"requires_shipping":true,"metadata":{"a":"b"},"location_levels":[{"location_id":"loc1","stocked_quantity":20,"incoming_quantity":5}]}"#).get()?
+    assert full.title == "Test Item" && full.description == "w" && full.origin == "UK"
+    assert full.hs_code == "1234" && full.mid_code == "5678" && full.material == "cotton"
+    assert full.unit == "g" && full.weight == "10" && full.length == "1.5"
+    assert full.width == "3" && full.shipping == .Some(true) && full.meta == r#"{"a":"b"}"#
+    assert full.shelves.len() == 1 && full.shelves[0].location == "loc1"
+    assert full.shelves[0].stocked == "20" && full.shelves[0].incoming == "5"
+    let open = drafted_from(r#"{"location_levels":[{"location_id":"loc2"}]}"#).get()?
+    assert open.sku.is_empty() && open.shelves[0].stocked == "0" && open.shelves[0].incoming == "0"
+    let off = drafted_from(r#"{"requires_shipping":false}"#).get()?
+    assert off.shipping == .Some(false) && off.title.is_empty()
+    let cleared = drafted_from(r#"{"metadata":null}"#).get()?
+    assert cleared.meta == "null"
+    let kept = drafted_from(r#"{"sku":"12345","title":null}"#).get()?
+    assert kept.sku == "12345" && kept.title.is_empty()
+}
+
+test "an item body refuses a member it cannot store" {
+    for bad in [r#"{}"#, r#"[]"#, r#""sku""#, r#"null"#, r#"3"#, r#"{"sku":123}"#, r#"{"title":123}"#,
+        r#"{"weight":"10"}"#, r#"{"weight":-1}"#, r#"{"weight":null}"#, r#"{"weight":1000000001}"#,
+        r#"{"weight":1.12345678901}"#, r#"{"requires_shipping":"yes"}"#, r#"{"requires_shipping":null}"#,
+        r#"{"metadata":[1]}"#, r#"{"metadata":"a"}"#, r#"{"sku":""}"#, r#"{"title":""}"#,
+        r#"{"sku":"a/b"}"#, r#"{"sku":"  "}"#, r#"{"unknown":1}"#, r#"{"stock":3}"#,
+        r#"{"location_levels":[]}"#, r#"{"location_levels":null}"#, r#"{"location_levels":{}}"#,
+        r#"{"location_levels":"loc1"}"#, r#"{"location_levels":[{"unknown":1}]}"#,
+        r#"{"location_levels":[{"location_id":""}]}"#, r#"{"location_levels":[{"location_id":"loc 1"}]}"#,
+        r#"{"location_levels":[{"location_id":"loc1","unknown":1}]}"#,
+        r#"{"location_levels":[{"location_id":"loc1","stocked_quantity":-2}]}"#,
+        r#"{"location_levels":[{"location_id":"loc1"},{"location_id":"loc1"}]}"#] {
+        assert drafted_from(bad).is_none()
+    }
+    assert drafted_from(("{\"sku\":\"${wide(ID_LIMIT)}\"}")).is_some()
+    assert drafted_from(("{\"title\":\"${wide(TITLE_WIDE)}\"}")).is_some()
+    assert drafted_from(("{\"sku\":\"${wide(ID_LIMIT + 1)}\"}")).is_none()
+    assert drafted_from(("{\"title\":\"${wide(TITLE_WIDE + 1)}\"}")).is_none()
+    assert drafted_from(("{\"location_levels\":[${opened(SHELF_MAX)}]}")).is_some()
+    assert drafted_from(("{\"location_levels\":[${opened(SHELF_MAX + 1)}]}")).is_none()
+}
+
+priv fn wide(count: u64) -> str { std.text.repeat("a", count) }
+
+priv fn opened(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push(("{\"location_id\":\"loc$at\"}")) }
+    std.text.join(parts, ",")
+}
+
+test "the patch carries only the members the body sent" {
+    let plain = drafted_from(r#"{"sku":"12345"}"#).get()?
+    let bare = asked_for(plain)
+    assert bare.cols.is_empty() && bare.fields.is_empty() && bare.wiped.is_empty()
+    let made = drafted_from(r#"{"title":"Test Item","hs_code":"1234","weight":10,"requires_shipping":false,"metadata":null}"#).get()?
+    let asked = asked_for(made)
+    assert asked.cols.len() == 4 && asked.fields.len() == 4 && asked.wiped.len() == 1
+    assert asked.cols[0] == "title" && asked.cols[1] == "hs_code" && asked.cols[2] == "weight"
+    assert asked.cols[3] == "requires_shipping" && asked.wiped[0] == "metadata"
+    let sized = drafted_from(r#"{"unit_of_measure":"g","length":1.5}"#).get()?
+    assert asked_for(sized).cols.len() == 1 && asked_for(sized).cols[0] == "length"
+    let held = asked_for(drafted_from(r#"{"metadata":{"a":"b"}}"#).get()?)
+    assert held.cols.len() == 1 && held.wiped.is_empty() && held.cols[0] == "metadata"
+    assert held.fields[0] is .Text(_)
+}
+
+test "the patch writes a carried member and clears a sent null" {
+    let kept = patched("shop-a", "Test Sku", asked_for(drafted_from(
+        r#"{"title":"Test Item","weight":10,"requires_shipping":true,"metadata":{"a":"b"}}"#).get()?)).get()?
+    assert kept.params.len() == 6
+    assert !kept.sql.contains("shop-a") && !kept.sql.contains("Test Item")
+    assert kept.sql.contains("INSERT INTO \"market\".\"inventory_items\" (\"tenant\", \"id\"")
+    assert kept.sql.contains("ON CONFLICT (\"tenant\", \"id\") DO UPDATE SET ")
+    assert kept.sql.contains("\"title\" = excluded.\"title\"")
+    assert kept.sql.contains("\"requires_shipping\" = excluded.\"requires_shipping\"")
+    assert kept.sql.contains("\"metadata\" = excluded.\"metadata\"")
+    assert kept.sql.contains("\"updated_at\" = CURRENT_TIMESTAMP")
+    let wiped = patched("shop-a", "Test Sku", asked_for(drafted_from(r#"{"metadata":null}"#).get()?)).get()?
+    assert wiped.params.len() == 2
+    assert wiped.sql.contains("\"metadata\" = NULL") && !wiped.sql.contains("excluded.\"metadata\"")
+    assert wiped.sql.contains("(\"tenant\", \"id\") VALUES ($1, $2)")
+    assert !wiped.sql.contains("$3")
+}
+
+test "the shelf document binds the ids and keeps the counts numeric" {
+    assert shelf_rows([]) == "[]"
+    let one = drafted_from(r#"{"location_levels":[{"location_id":"loc1","stocked_quantity":20,"incoming_quantity":5}]}"#).get()?
+    assert shelf_rows(one.shelves) ==
+        r#"[{"location_id":"loc1","stocked_quantity":20,"incoming_quantity":5}]"#
+    let pair = drafted_from(r#"{"location_levels":[{"location_id":"loc1"},{"location_id":"loc_2"}]}"#).get()?
+    let text = shelf_rows(pair.shelves)
+    assert text.starts_with("[{") && text.ends_with("}]") && text.contains("loc_2")
+    assert text.contains("\"location_id\":\"loc1\"") && text.contains("\"stocked_quantity\":0")
+    assert text.contains("\"incoming_quantity\":0") && text.contains("},{")
+    let half = drafted_from(r#"{"location_levels":[{"location_id":"loc1","stocked_quantity":20.5}]}"#).get()?
+    assert shelf_rows(half.shelves).contains("\"stocked_quantity\":20.5")
+}
+
+test "the item write binds every value and keeps the tenant off the statement" {
+    let made = drafted_from(r#"{"sku":"Test Sku","title":"Test Item","weight":10,"metadata":{"a":"b"},"location_levels":[{"location_id":"loc1","stocked_quantity":20}]}"#).get()?
+    let stmt = filed("shop-a", made).get()?
+    assert stmt.params.len() == 17
+    assert stmt.sql.contains("$2") && stmt.sql.contains("$3")
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("Test Sku")
+    assert !stmt.sql.contains("Test Item") && !stmt.sql.contains("loc1")
+    assert stmt.sql.contains("WHERE p.tenant=$1") && stmt.sql.contains("i.tenant=$1")
+    assert stmt.sql.contains("l.tenant=$1") && stmt.sql.contains("$1,id,")
+    assert stmt.sql.contains("$16::jsonb") && stmt.sql.contains("$17='1'")
+    assert stmt.sql.contains("WITH input AS") && stmt.sql.contains("claimed AS")
+    assert stmt.sql.contains("NOT (SELECT hit FROM claimed)")
+    assert stmt.sql.contains("NOT (SELECT ours FROM claimed)")
+    assert stmt.sql.contains("'invitem_'||replace(gen_random_uuid()")
+    assert stmt.sql.contains("market.inventory_items(tenant,id,") && stmt.sql.contains("DO NOTHING")
+    assert !stmt.sql.contains("LIMIT") && !stmt.sql.contains(";")
+    let bare = filed("shop-a", drafted_from(r#"{"sku":"12345"}"#).get()?).get()?
+    assert bare.sql.contains("CASE WHEN $15='' THEN NULL ELSE $15::jsonb END")
+    assert bare.sql.contains("COALESCE(NULLIF($14,'')::boolean,true)")
+    assert bare.sql.contains("COALESCE(NULLIF($2,''),'invitem_'")
+    assert bare.params.len() == 17
+}

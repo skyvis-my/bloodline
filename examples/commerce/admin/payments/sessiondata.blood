@@ -1,0 +1,177 @@
+namespace admin.payments
+
+priv const WANTED: [str; 2] = ["pp_system_default", "pp_pending-auth_pending-auth"]
+
+pub fn requested(body: [u8]) -> Option<str> {
+    let doc = bloodline.exact_object(body, 1) ?? return provider_id(body)
+    let provider = bloodline.json_choice(doc, "provider_id", WANTED) ?? return provider_id(body)
+    .Some(provider)
+}
+
+pub fn disabled_region(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let checkout = req.route_id==admin.routes.COMPLETE
+    let provider = if checkout { "" } else { requested(req.body_bytes()) ?? return "" }
+    if provider=="offline" { return "" }
+    let key = req.param(0) ?? fail .Missing
+    let stmt = if checkout {
+        critical.owned_state("market","carts","id",actor.tenant,actor.subject,key,.Update) ?? fail .Unavailable
+    } else {
+        critical.owned_parent("market","carts","payment_collections","cart_id",
+            actor.tenant,actor.subject,key) ?? fail .Unavailable
+    }
+    let locked = admin.db.query(mut db, stmt)?
+    if checkout && locked.rows.is_empty() { return "" }
+    let cart = admin.db.row(locked)?
+    let selection = admin.db.project("carts",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("coalesce(region_id,'')")), [
+            bf_select.compare(bf_select.column<str>("subject"),.Eq,.Text(actor.subject.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(cart.clone())),
+            bf_select.compare(bf_select.column<bool>("completed"),.Eq,.Bool(false))])?
+    let held = admin.db.query(mut db, selection)?
+    if checkout && held.rows.is_empty() { return "" }
+    let area = admin.db.row(held)?
+    if checkout {
+        let priced = critical.tenant_join("p","c",bf_select.all_of([
+            bf_select.equal(bf_select.column<str>("c.id"),bf_select.column<str>("p.cart_id")),
+            bf_select.equal(bf_select.column<str>("c.version"),bf_select.column<str>("p.version"))]))
+            ?? fail admin.db.Error.Unavailable
+        let held_on = critical.tenant_join("p","s",bf_select.equal(bf_select.column<str>("s.collection_id"),
+            bf_select.column<str>("p.id"))) ?? fail admin.db.Error.Unavailable
+        let live = bf_select.Select.new(bf_select.row1(bf_select.column<str>("s.provider")))
+            .from_aliased("market.payment_collections","p")
+            .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(priced))
+            .join(.Inner,bf_select.Source.aliased("market.current_sessions","s"),.Some(held_on))
+            .r#where(bf_select.all_of([
+                bf_select.compare(bf_select.column<str>("p.cart_id"),.Eq,.Text(key.clone())),
+                bf_select.in_values(bf_select.column<str>("s.provider"),
+                    [.Text("pp_system_default"),.Text("pp_pending-auth_pending-auth")])]))
+        let statement = critical.tenant_read(actor.tenant,"p",move live)
+            ?? fail admin.db.Error.Unavailable
+        let active = admin.db.query(mut db, statement)?
+        if active.rows.is_empty() { return "" }
+        provider = admin.db.row(active)?
+    }
+    if area.is_empty() { fail .Invalid }
+    let lock = admin.db.lookup(mut db, "regions", "id", actor.tenant, "id", area, .Share)?
+    if lock.rows.is_empty() { fail .Invalid }
+    let scope = admin.db.project("region_providers",actor.tenant,
+        bf_select.column<str>("region_id"), [
+            bf_select.compare(bf_select.column<str>("region_id"),.Eq,.Text(area.clone())),
+            bf_select.compare(bf_select.column<str>("provider_id"),.Eq,.Text(provider.clone()))])?
+    let enabled = admin.db.query(mut db, scope)?
+    if enabled.rows.is_empty() { return "Payment provider $provider is not enabled in the cart's region $area." }
+    ""
+}
+
+priv const PATCH_KEYS: [str; 2] = ["client_data", "data"]
+
+priv fn client_patch(doc: std.json.Value) -> Option<str> {
+    if !bloodline.json_keys_only(doc, PATCH_KEYS) { return .None }
+    if !bloodline.json_exclusive(doc, PATCH_KEYS) { return .None }
+    let data = doc.get("client_data") ?? (doc.get("data") ?? return .None)
+    if !data.is_object() { return .None }
+    .Some(data.encode())
+}
+
+pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, collection: str, session: str, doc: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let patch = client_patch(doc) ?? fail .Invalid
+    if !critical.identity_shape_ok(actor.subject,150) { fail .Unavailable }
+    let probe = critical.tenant_plan(actor.tenant,bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("s.status"),
+            clauses:[
+                .From("""
+                    market.carts c
+                    JOIN market.payment_collections p ON p.tenant=c.tenant AND p.cart_id=c.id AND p.version=c.version
+                    JOIN market.current_sessions s ON s.tenant=p.tenant AND s.collection_id=p.id
+                    """),
+                .Filter("c.tenant=$1 AND c.subject=$2 AND p.id=$3 AND s.id=$4 AND NOT c.completed"),
+                .Lock("SHARE OF c"),
+                .Lock("UPDATE OF s")
+            ]
+        }
+    }, [pg.Param.text(actor.subject),pg.Param.text(collection),pg.Param.text(session)]) ?? fail .Unavailable
+    let held = admin.db.query(mut db, probe)?
+    let state = admin.db.row(held)?
+    if state == "pending_authorization" { fail .Authorizing }
+    if state != "pending" { fail .Invalid }
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Update("market.payment_sessions s"),
+            clauses:[
+                .Set("data=jsonb_set(s.data,'{client}',coalesce(s.data->'client','{}')||$4::jsonb)"),
+                .From("market.payment_collections p"),
+                .Filter("""
+                    s.tenant=$1 AND s.collection_id=$2 AND s.id=$3 AND s.status='pending'
+                    AND p.tenant=s.tenant AND p.id=s.collection_id
+                    AND NOT EXISTS (SELECT FROM market.payment_captures k WHERE k.tenant=s.tenant AND k.session_id=s.id)
+                """),
+                .Returning("market.session_response(s,p)")
+            ]
+        }
+    }, [pg.Param.text(collection),pg.Param.text(session),pg.Param.text(patch)]) ?? fail admin.db.Error.Unavailable
+    let changed = admin.db.query(mut db, statement)?
+    if changed.rows.is_empty() { fail .Conflict }
+    admin.db.row(changed)?
+}
+
+pub enum Replacement {
+    Open,
+    Paid,
+    Frozen(str),
+    Authorizing(str),
+}
+
+pub fn replace_pending(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> Replacement
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let provider = requested(req.body_bytes()) ?? fail .Invalid
+    if provider=="offline" { return .Open }
+    let collection = req.param(0) ?? fail .Invalid
+    let linked = critical.tenant_join("p","c",bf_select.equal(bf_select.column<str>("c.id"),
+        bf_select.column<str>("p.cart_id"))) ?? fail .Unavailable
+    let collection_read = bf_select.Select.new(bf_select.row1(bf_select.column<str>("p.id")))
+        .from_aliased("market.payment_collections","p")
+        .join(.Inner,bf_select.Source.aliased("market.carts","c"),.Some(linked))
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.column<str>("p.id"),.Eq,.Text(collection.clone())),
+            bf_select.compare(bf_select.column<str>("c.subject"),.Eq,.Text(actor.subject.clone())),
+            bf_select.compare(bf_select.column<bool>("c.completed"),.Eq,.Bool(false))]))
+    let scope = critical.tenant_read(actor.tenant,"p",move collection_read) ?? fail .Unavailable
+    let held = admin.db.locked(mut db, scope, .UpdateAliasP)?
+    if held.rows.is_empty() { fail .Missing }
+    let child = critical.child_state("market","current_sessions","id",actor.tenant,
+        "collection_id",collection,.Update) ?? fail .Unavailable
+    let locked = admin.db.query(mut db, child)?
+    if locked.rows.is_empty() { return .Open }
+    let id = admin.db.row(locked)?
+    let evidence_ask = bf_select.Select.new(bf_select.row1(
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+                CASE
+                WHEN s.provider='offline' THEN 'offline'
+                WHEN s.status='authorized' OR EXISTS (SELECT FROM market.payment_captures k
+                  WHERE k.tenant=s.tenant AND k.session_id=s.id) THEN 'frozen'
+                WHEN s.status='pending_authorization' THEN 'authorizing'
+                WHEN s.data->'payment_received'='true'::jsonb THEN 'paid'
+                WHEN s.status='pending' THEN 'replace' ELSE 'closed' END
+            """))))
+        .from_aliased("market.current_sessions","s")
+        .r#where(bf_select.compare(bf_select.column<str>("s.id"),.Eq,.Text(id.clone())))
+    let statement = critical.tenant_read(actor.tenant,"s",move evidence_ask)
+        ?? fail admin.db.Error.Unavailable
+    let state = admin.db.query_row(mut db, statement)?
+    if state=="authorizing" { return .Authorizing(id) }
+    if state=="frozen" { return .Frozen(id) }
+    if state=="paid" { return .Paid }
+    if state!="replace" { fail .Conflict }
+    let retire = critical.tenant_delete(actor.tenant,bf_mutations.Delete {
+        table:bf_mutations.Table { schema:.Some("market"),name:"payment_sessions" },
+        filters:[bf_mutations.Predicate.is_null("retired_at"),
+            bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+            bf_mutations.Predicate.cmp(.Eq,"status",.Text("pending"))]
+    },1) ?? fail .Unavailable
+    let removed = admin.db.exec(mut db, retire.stmt)?
+    if removed!=1 { fail .Conflict }
+    .Open
+}

@@ -6,11 +6,11 @@ Run the sample, inspect a protected response, then generate a standalone API. Bl
 
 ## Install the toolchain
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and Clang 16 or newer.
 
 Use Git to clone the repository and Blood to build, verify and run the sample. Build tools for optional workflows are listed in their respective guides.
 
-Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
+Already using Blood? Run `blood toolchain install 0.0.26` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git
@@ -38,7 +38,7 @@ Stop the sample with Ctrl-C. From the repository root, generate a project in a n
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../my-api --template rest
+"$cli" new ../my-api --starter rest
 cd ../my-api
 blood pkg fetch
 blood test
@@ -52,6 +52,10 @@ curl -i http://127.0.0.1:18486/health
 ```
 
 Expect HTTP 200 and the body `ready`. Open `api/projects.blood` to inspect the typed feature and `api/main.blood` to see where the application supplies its verifier. The project preview remains denied until you connect it to your identity system.
+
+If port 18486 is busy, run `HP_PORT=19080 blood run api.main` and change the curl URL to match. See [startup configuration](configuration.md) to validate other settings before listening.
+
+For a health endpoint alone, choose `--starter minimal`. See the [starter reference](contracts.md) for PostgreSQL and Critical command services, and the [extension catalog](../../../extensions/CATALOG.md) for optional capabilities.
 
 ## Add a protected feature
 

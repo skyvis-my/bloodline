@@ -1,0 +1,502 @@
+namespace admin.staffroles
+
+priv const ID_LIMIT: u64 = 64
+priv const HANDLE_LIMIT: u64 = 32
+priv const SCOPE_LIMIT: u64 = 64
+priv const BATCH_LIMIT: u64 = 32
+priv const ROLES_MAX: u64 = 16
+priv const PROVIDERS_MAX: u64 = 4
+priv const NAME_LIMIT: u64 = 128
+priv const STORE_SCOPE: str = "store"
+
+@derive(std.Json)
+priv struct Seat {
+    role: str,
+    scope: str,
+    scope_id: str,
+}
+
+priv struct Names {
+    first_name: str,
+    last_name: str,
+}
+
+priv struct Links {
+    add: Vec<str>,
+    remove: Vec<str>,
+}
+
+priv fn valid_account(id: str) -> bool { bloodline.identifier_token(id, ID_LIMIT) }
+
+priv fn valid_handle(role: str) -> bool { bloodline.identifier(role, HANDLE_LIMIT) }
+
+priv fn valid_scope(id: str) -> bool { bloodline.identifier(id, SCOPE_LIMIT) }
+
+priv fn valid_name(name: str) -> bool {
+    (name.is_empty() || !name.trim().is_empty()) && name.len() <= NAME_LIMIT
+}
+
+priv fn assignment(doc: std.json.Value) -> Option<Seat> {
+    if !doc.is_object() || doc.len() < 1 || doc.len() > 3 { return .None }
+    let role = bloodline.json_member_text(doc, "role_id") ?? return .None
+    if !valid_handle(role) { return .None }
+    let named = doc.get_view("scope")
+    let placed = doc.get_view("scope_id")
+    if named.is_none() && placed.is_none() { if doc.len() != 1 { return .None }; return .Some(Seat { role, scope: "", scope_id: "" }) }
+    let kind = (named ?? return .None).as_str() ?? return .None
+    let target = (placed ?? return .None).as_str() ?? return .None
+    if doc.len() != 3 || !valid_handle(kind) || !valid_scope(target) { return .None }
+    .Some(Seat { role, scope: kind, scope_id: target })
+}
+
+priv fn assignments(body: [u8]) -> Option<Vec<Seat>> {
+    let doc = bloodline.exact_object(body, 1) ?? return .None
+    let listed = doc.get("assignments") ?? return .None
+    if !listed.is_array() || listed.len() < 1 || listed.len() > BATCH_LIMIT { return .None }
+    let held: Vec<Seat> = []
+    let named: Vec<str> = []
+    for at in 0..listed.len() {
+        let seat = assignment(listed.at(at) ?? return .None) ?? return .None
+        let key = "${seat.role}|${seat.scope}|${seat.scope_id}"
+        if named.contains(key) { return .None }
+        named.push(move key)
+        held.push(move seat)
+    }
+    .Some(held)
+}
+
+priv fn lone(body: [u8], role: str) -> Option<Seat> {
+    if body.len() == 0 { return .Some(Seat { role: role.clone(), scope: "", scope_id: "" }) }
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let kind = bloodline.json_member_text(doc, "scope") ?? return .None
+    let target = bloodline.json_member_text(doc, "scope_id") ?? return .None
+    if !valid_handle(kind) || !valid_scope(target) { return .None }
+    .Some(Seat { role: role.clone(), scope: kind, scope_id: target })
+}
+
+priv fn revision(body: [u8]) -> Option<Names> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let first_name = bloodline.json_member_text(doc, "first_name") ?? return .None
+    let last_name = bloodline.json_member_text(doc, "last_name") ?? return .None
+    if !valid_name(first_name) || !valid_name(last_name) { return .None }
+    .Some(Names { first_name, last_name })
+}
+
+priv fn pairs(body: [u8]) -> Option<Links> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let joining = doc.get("add") ?? return .None
+    let leaving = doc.get("remove") ?? return .None
+    if !joining.is_array() || !leaving.is_array() { return .None }
+    if joining.len() > BATCH_LIMIT || leaving.len() > BATCH_LIMIT { return .None }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    for at in 0..joining.len() {
+        let route = (joining.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_handle(route) || add.contains(route) { return .None }
+        add.push(move route)
+    }
+    for at in 0..leaving.len() {
+        let route = (leaving.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_handle(route) || remove.contains(route) || add.contains(route) { return .None }
+        remove.push(move route)
+    }
+    if add.is_empty() && remove.is_empty() { return .None }
+    .Some(Links { add, remove })
+}
+
+priv fn roster(mut db: pg.Conn, tenant: str, account: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("""
+        COALESCE((SELECT json_agg(g ORDER BY g.scope NULLS FIRST, g.scope_id NULLS FIRST, g.role)::text
+                FROM (SELECT role, NULLIF(scope, '') AS scope, NULLIF(scope_id, '') AS scope_id,
+                             granted_by, granted_at
+                      FROM market.user_roles WHERE tenant = users.tenant AND user_id = users.id) g), '[]')
+        """))
+    let stmt = admin.db.by_id("users", tenant, account, document)?
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn linked(mut db: pg.Conn, tenant: str, account: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let document = bf_select.expr<str>(bf_select.Fragment.sql("""
+        COALESCE((SELECT json_agg(p ORDER BY p.provider)::text
+                FROM (SELECT provider, linked_at FROM market.user_providers
+                      WHERE tenant = users.tenant AND user_id = users.id) p), '[]')
+        """))
+    let stmt = admin.db.by_id("users", tenant, account, document)?
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn listing(mut db: pg.Conn, tenant: str, account: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let seats = roster(mut db, tenant, account)?
+    let selection = admin.db.project("user_roles",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("count(*)::text")), [
+            bf_select.compare(bf_select.column<str>("user_id"),.Eq,.Text(account.clone()))])?
+    let total = admin.db.query(mut db, selection)?
+    let count = admin.db.number(total)?
+    ("{\"roles\":$seats,\"count\":$count,\"offset\":0,\"limit\":${ROLES_MAX}}")
+}
+
+priv fn providers(mut db: pg.Conn, tenant: str, account: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let routes = linked(mut db, tenant, account)?
+    ("{\"providers\":$routes}")
+}
+
+priv fn seated(mut db: pg.Conn, tenant: str, account: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "users", "id", tenant, "id", account, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+}
+
+priv fn grant(mut db: pg.Conn, tenant: str, granter: str, account: str, seats: Vec<Seat>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let batch = std.json.encode(seats)
+    seated(mut db, tenant, account)?
+    let statement = bf_pg_tx.compose(bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("jsonb_array_elements($2::jsonb) AS entry(item)"),
+                .Filter("entry.item->>'scope' NOT IN ('', $1)")
+            ]
+        }
+    }, [pg.Param.text(STORE_SCOPE), pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let foreign = admin.db.query(mut db, statement)?
+    if admin.db.number(foreign)? != 0 { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("jsonb_array_elements($3::jsonb) AS entry(item)"),
+                .Filter("""
+                    entry.item->>'scope' = $2 AND NOT EXISTS (
+                    SELECT 1 FROM market.stores s WHERE s.tenant = $1 AND s.id = entry.item->>'scope_id')
+                """)
+            ]
+        }
+    }, [pg.Param.text(STORE_SCOPE), pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let absent = admin.db.query(mut db, statement)?
+    if admin.db.number(absent)? != 0 { fail .Missing }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("""
+                    (
+                    SELECT kept.role, kept.scope, kept.scope_id FROM market.user_roles kept
+                    WHERE kept.tenant = $1 AND kept.user_id = $2
+                    UNION
+                    SELECT item->>'role', item->>'scope', item->>'scope_id'
+                    FROM jsonb_array_elements($3::jsonb) AS entry(item)) settled
+                """)
+            ]
+        }
+    }, [pg.Param.text(account), pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let carried = admin.db.query(mut db, statement)?
+    if admin.db.number(carried)? > ROLES_MAX { fail .Invalid }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.user_roles (tenant, user_id, role, scope, scope_id, granted_by)"),
+            clauses:[
+                .Source("$1, $2, item->>'role', item->>'scope', item->>'scope_id', $3"),
+                .From("jsonb_array_elements($4::jsonb) AS entry(item)"),
+                .Conflict("(tenant, user_id, scope, scope_id, role) DO NOTHING")
+            ]
+        }
+    }, [pg.Param.text(account), pg.Param.text(granter),
+                  pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    let settled = roster(mut db, tenant, account)?
+    ("{\"roles\":$settled}")
+}
+
+priv fn strip(mut db: pg.Conn, tenant: str, account: str, seats: Vec<Seat>) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let roles = named(seats)
+    let batch = std.json.encode(seats)
+    let ids = std.json.encode(roles)
+    seated(mut db, tenant, account)?
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("count(*)::text"),
+            clauses:[
+                .From("jsonb_array_elements($3::jsonb) AS entry(item)"),
+                .Filter("""
+                    EXISTS (SELECT 1 FROM market.user_roles u WHERE u.tenant = $1 AND u.user_id = $2
+                    AND u.role = entry.item->>'role' AND u.scope = entry.item->>'scope'
+                    AND u.scope_id = entry.item->>'scope_id')
+                """)
+            ]
+        }
+    }, [pg.Param.text(account), pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let held = admin.db.query(mut db, statement)?
+    if admin.db.number(held)? != roles.len() { fail .Missing }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Delete("market.user_roles"),
+            clauses:[
+                .Filter("""
+                    tenant = $1 AND user_id = $2
+                    AND (scope, scope_id, role) IN (
+                        SELECT item->>'scope', item->>'scope_id', item->>'role'
+                        FROM jsonb_array_elements($3::jsonb) AS entry(item))
+                """)
+            ]
+        }
+    }, [pg.Param.text(account), pg.Param.text(batch)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.exec(mut db, statement)?
+    ("{\"ids\":$ids,\"object\":\"user_role\",\"deleted\":true}")
+}
+
+priv fn withdraw(mut db: pg.Conn, tenant: str, account: str, seat: Seat) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let mutation = critical.tenant_delete(tenant,bf_mutations.Delete {
+        table:bf_mutations.Table { schema:.Some("market"),name:"user_roles" },
+        filters:[bf_mutations.Predicate.cmp(.Eq,"user_id",.Text(account.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"role",.Text(seat.role.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"scope",.Text(seat.scope.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"scope_id",.Text(seat.scope_id.clone()))]
+    },1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt,
+        "json_build_object('id', role, 'object', 'user_role', 'deleted', true)")?
+    admin.db.row(result)?
+}
+
+priv fn link(mut db: pg.Conn, tenant: str, account: str, batch: Links) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    seated(mut db, tenant, account)?
+    let routes = bf_pg_tx.Membership { schema:"market", table:"user_providers",
+        owner:"user_id", member:"provider" }
+    let delta = critical.MemberDelta { tenant:tenant.clone(), parent:account.clone(),
+        add:batch.add.clone(), remove:batch.remove.clone(), cap:PROVIDERS_MAX }
+    match critical.membership_delta(mut db,routes,delta)? {
+        .Applied => {},
+        .Invalid | .Over => fail admin.db.Error.Invalid,
+        .Internal => fail admin.db.Error.Unavailable,
+    }
+    providers(mut db, tenant, account)?
+}
+
+priv fn revise(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let names = revision(body) ?? fail .Invalid
+    let change_user = critical.tenant_update(actor.tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"users" },
+        sets:[admin.db.optional_name("first_name",names.first_name),
+              admin.db.optional_name("last_name",names.last_name),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(actor.subject.clone()))]
+    },1) ?? fail .Unavailable
+    let landed = bf_pg_tx.batch(mut db,[change_user]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Stale => fail admin.db.Error.Missing,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    admin.users.get(mut db, actor.tenant, actor.subject)?
+}
+
+priv fn named(seats: Vec<Seat>) -> Vec<str> {
+    let roles: Vec<str> = []
+    for at in 0..seats.len() { roles.push(seats[at].role.clone()) }
+    roles
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    match req.route_id {
+        admin.routes.STAFFROLES_ME => admin.users.get(mut db, actor.tenant, actor.subject)?,
+        admin.routes.STAFFROLES_ME_REVISE => revise(mut db, actor, req.body_bytes())?,
+        _ => {
+            if !actor.admin { fail .Denied }
+            addressed(mut db, actor, req)?
+        },
+    }
+}
+
+priv fn addressed(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let account = req.param(0) ?? fail .Invalid
+    if !valid_account(account) { fail .Invalid }
+    let body = req.body_bytes()
+    match req.route_id {
+        admin.routes.STAFF_RESET => reset(mut db,actor,account)?,
+        admin.routes.STAFFROLES_ROLES => listing(mut db, actor.tenant, account)?,
+        admin.routes.STAFFROLES_PROVIDERS => providers(mut db, actor.tenant, account)?,
+        admin.routes.STAFFROLES_PROVIDERS_LINK =>
+            link(mut db, actor.tenant, account, pairs(body) ?? fail .Invalid)?,
+        admin.routes.STAFFROLES_ROLES_GRANT =>
+            grant(mut db, actor.tenant, actor.subject, account, assignments(body) ?? fail .Invalid)?,
+        admin.routes.STAFFROLES_ROLES_DROP =>
+            strip(mut db, actor.tenant, account, assignments(body) ?? fail .Invalid)?,
+        admin.routes.STAFFROLES_ROLE_DROP => {
+            let role = req.param(1) ?? fail .Invalid
+            if !valid_handle(role) { fail .Invalid }
+            withdraw(mut db, actor.tenant, account, lone(body, role) ?? fail .Invalid)?
+        },
+        _ => fail .Missing,
+    }
+}
+
+priv fn batch(items: str) -> str { ("{\"assignments\":$items}") }
+
+priv fn one(item: str) -> str { batch("[$item]") }
+
+priv fn pair(first: str, second: str) -> str { batch("[$first,$second]") }
+
+priv fn entry(role: str, scope: str, placed: str) -> str {
+    if scope.is_empty() { return ("{\"role_id\":\"$role\"}") }
+    ("{\"role_id\":\"$role\",\"scope\":\"$scope\",\"scope_id\":\"$placed\"}")
+}
+
+priv fn given(name: str) -> str { ("{\"first_name\":\"$name\",\"last_name\":\"L\"}") }
+
+priv fn added(route: str) -> str { ("{\"add\":[\"$route\"],\"remove\":[]}") }
+
+test "assignments reads the pair a seat is scoped by" {
+    let bare = assignments(one(entry("desk", "", ""))) ?? return
+    assert bare.len() == 1 && bare[0].role == "desk"
+    assert bare[0].scope.is_empty() && bare[0].scope_id.is_empty()
+    let scoped = assignments(one(entry("desk", "store", "west"))) ?? return
+    assert scoped[0].scope == "store" && scoped[0].scope_id == "west"
+    let both = assignments(pair(entry("desk", "", ""), entry("desk", "store", "west"))) ?? return
+    assert both.len() == 2 && both[1].scope == "store"
+}
+
+test "assignments refuses a half-named scope and a role that is not one handle" {
+    for item in [entry("desk", "store", ""), r#"{"role_id":"desk","scope_id":"west"}"#,
+        entry("desk", "Store", "west"), entry("Desk", "store", "west"), entry("", "store", "west"),
+        entry("d!sk", "store", "west"), entry("desk", "store", "west "), entry("desk", "store", "West"),
+        entry("desk", "store", "-x"), entry("desk", "store", std.text.repeat("w", SCOPE_LIMIT + 1)),
+        entry(std.text.repeat("r", HANDLE_LIMIT + 1), "", "")] {
+        assert assignments(one(item)).is_none()
+    }
+    assert assignments(pair(entry("desk", "", ""), entry("desk", "", ""))).is_none()
+    assert assignments("[]").is_none() && assignments(batch("[]")).is_none()
+    assert assignments(pair(entry("desk", "store", "west"), entry("desk", "store", "east"))).is_some()
+    let items: Vec<str> = []
+    for at in 0..BATCH_LIMIT { items.push(entry("r${at}", "", "")) }
+    let full = std.text.join(items, ",")
+    assert assignments(batch("[$full]")).is_some()
+    items.push(entry("over", "", ""))
+    let over = std.text.join(items, ",")
+    assert assignments(batch("[$over]")).is_none()
+}
+
+test "assignments takes the array and nothing beside it" {
+    for body in ["{}", "[]", "null", "", r#"{"assignment":[{"role_id":"desk"}]}"#,
+        r#"{"assignments":{"role_id":"desk"}}"#, r#"{"assignments":"desk"}"#,
+        r#"{"assignments":[{"role_id":"desk"}],"mode":"replace"}"#, r#"{"assignments":[{"id":"desk"}]}"#,
+        r#"{"assignments":[{"role_id":"desk","role":"other"}]}"#, r#"{"assignments":[{"role_id":1}]}"#,
+        r#"{"assignments":[null]}"#, r#"{"assignments":[[]]}"#] {
+        assert assignments(body).is_none()
+    }
+    assert assignments(batch("[{\"scope\":\"store\",\"scope_id\":\"west\",\"role_id\":\"desk\"}]")).is_some()
+}
+
+test "lone reads the scope beside a role the path already named" {
+    let global = lone("", "desk") ?? return
+    assert global.role == "desk" && global.scope.is_empty() && global.scope_id.is_empty()
+    let scoped = lone(r#"{"scope":"store","scope_id":"west"}"#, "desk") ?? return
+    assert scoped.role == "desk" && scoped.scope_id == "west"
+    for body in ["{}", "[]", "null", "\"store\"", r#"{"scope":"store"}"#, r#"{"scope_id":"west"}"#,
+        r#"{"scope":"store","scope_id":"West"}"#, r#"{"scope":"store","scope_id":"west","role_id":"other"}"#] {
+        assert lone(body, "desk").is_none()
+    }
+}
+
+test "revision takes the two names and refuses the fields the directory owns" {
+    let names = revision(r#"{"first_name":"Ada","last_name":""}"#) ?? return
+    assert names.first_name == "Ada" && names.last_name.is_empty()
+    for body in ["{}", r#"{"first_name":"Ada"}"#, r#"{"email":"ada@example.test","last_name":"L"}"#,
+        r#"{"first_name":"Ada","role":"owner"}"#, r#"{"first_name":null,"last_name":"L"}"#,
+        r#"{"first_name":" ","last_name":"L"}"#, given(std.text.repeat("W", NAME_LIMIT + 1))] {
+        assert revision(body).is_none()
+    }
+    assert revision(given(std.text.repeat("W", NAME_LIMIT))).is_some()
+}
+
+test "pairs names each route once across both sides" {
+    let batch = pairs(r#"{"add":["email"],"remove":["sso"]}"#) ?? return
+    assert batch.add.len() == 1 && batch.remove.len() == 1
+    let alone = pairs(r#"{"add":["email"],"remove":[]}"#) ?? return
+    assert alone.remove.is_empty()
+    for body in [r#"{"add":["email"],"remove":["email"]}"#, r#"{"add":["email","email"],"remove":[]}"#,
+        r#"{"add":[],"remove":[]}"#, "{}", r#"{"add":["Email"],"remove":[]}"#, r#"{"add":["-sso"],"remove":[]}"#,
+        r#"{"add":"email","remove":[]}"#, r#"{"adds":["email"],"remove":[]}"#, r#"{"add":[1],"remove":[]}"#,
+        added(std.text.repeat("p", HANDLE_LIMIT + 1))] {
+        assert pairs(body).is_none()
+    }
+    assert pairs(added(std.text.repeat("p", HANDLE_LIMIT))).is_some()
+}
+
+test "the handles a seat is named by stay inside one path segment" {
+    for id in ["", "staff ops", "ops/store", "ops.store", "Ops", "usér", "a%", "北"] {
+        assert !valid_account(id)
+    }
+    assert valid_account("staffrole-ops") && valid_account("0") && valid_account("_ops") && valid_account("-")
+    assert valid_account(std.text.repeat("a", ID_LIMIT)) && !valid_account(std.text.repeat("a", ID_LIMIT + 1))
+    assert valid_scope("west") && valid_scope("0-a_b") && valid_scope(std.text.repeat("w", SCOPE_LIMIT))
+    for scope in ["", "west ", "West", "eu-west-1!", "-", std.text.repeat("w", SCOPE_LIMIT + 1)] {
+        assert !valid_scope(scope)
+    }
+    assert valid_handle("email") && valid_handle("p-1_x") && valid_handle("0")
+    for route in ["", "-sso", "sso ", "SSO", "sso/", "role keeper", std.text.repeat("p", HANDLE_LIMIT + 1)] {
+        assert !valid_handle(route)
+    }
+}
+
+test "an unscoped seat and a scoped one are different grants" {
+    let blank = std.json.Value.parse_bytes("{}") ?? return
+    assert assignment(blank).is_none()
+    let global = assignments(one(entry("desk", "", ""))) ?? return
+    let scoped = assignments(one(entry("desk", "store", "west"))) ?? return
+    assert global.len() == 1 && scoped.len() == 1
+    assert global[0].scope.is_empty() && global[0].scope_id.is_empty()
+    assert scoped[0].scope == "store" && scoped[0].scope_id == "west"
+    assert assignments(pair(entry("desk", "", ""), entry("desk", "store", "west"))).get()?.len() == 2
+}
+
+priv fn reset(mut db: pg.Conn, actor: admin.identity.Actor, account: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    seated(mut db, actor.tenant, account)?
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"fresh",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("gen_random_uuid()::text AS token")
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"kept",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.reset_grants(tenant,user_id,digest,expires_at,issued_by)"),
+                    clauses:[
+                        .Source("$1,$2,sha256(convert_to(f.token,'UTF8')),now()+interval '5 minutes',$3"),
+                        .From("fresh f JOIN market.user_providers p ON p.tenant=$1 AND p.user_id=$2 AND p.provider='emailpass'"),
+                        .Conflict("""
+                            (tenant,user_id) DO UPDATE SET digest=excluded.digest,
+                            expires_at=excluded.expires_at,issued_by=excluded.issued_by
+                        """),
+                        .Returning("user_id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("json_build_object('token',token)"),
+            clauses:[
+                .From("fresh,kept")
+            ]
+        }
+    }, [pg.Param.text(account),pg.Param.text(actor.subject)]) ?? fail admin.db.Error.Unavailable
+    let issued = admin.db.query(mut db, statement)?
+    if issued.rows.is_empty() { fail .Invalid }
+    admin.db.row(issued)?
+}

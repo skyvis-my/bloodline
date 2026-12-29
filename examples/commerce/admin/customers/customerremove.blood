@@ -1,0 +1,181 @@
+namespace admin.customerremove
+
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    if req.route_id != admin.routes.CUSTOMERREMOVE_DELETE_CUSTOMERS_ID { fail .Missing }
+    let subject = req.param(0) ?? fail .Missing
+    remove(mut db, actor, subject)?
+}
+
+priv fn remove(mut db: pg.Conn, actor: admin.identity.Actor, subject: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "customers", "subject", actor.tenant, "subject", subject, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    let probe = credit_probe(actor.tenant,subject) ?? fail .Invalid
+    let funded = admin.db.query(mut db, probe)?
+    if !funded.rows.is_empty() { fail .Conflict }
+    let filing = group_memberships(actor.tenant,subject) ?? fail .Invalid
+    let memberships = admin.db.query_row(mut db, filing)?
+    let unlink = cart_release(actor.tenant,subject) ?? fail .Unavailable
+    let detached = admin.db.exec(mut db, unlink.stmt)?
+    admin.db.clear_links(mut db,"group_members",actor.tenant,"subject",subject)?
+    let sweep = address_sweep(actor.tenant,subject) ?? fail .Unavailable
+    let buried = admin.db.exec(mut db, sweep.stmt)?
+    let record = critical.prefixed_id("custdel_") ?? fail .Unavailable
+    let statement = removal_filing(actor.tenant,subject,record,actor.subject,memberships,
+                                   "${detached}","${buried}") ?? fail admin.db.Error.Unavailable
+    let kept = admin.db.exec(mut db, statement)?
+    if kept != 1 { fail .Missing }
+    let last = customer_drop(actor.tenant,subject) ?? fail .Missing
+    let gone = admin.db.exec(mut db, last.stmt)?
+    if gone != 1 { fail .Missing }
+    receipt(subject)
+}
+
+priv fn credit_probe(tenant: str, subject: str) -> Option<bf_pg_tx.Bound> {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(bf_select.Fragment.sql("1"))))
+        .from_aliased("market.credit_accounts","ca")
+        .r#where(bf_select.compare(bf_select.qualified<str>("ca","subject"),.Eq,.Text(subject.clone())))
+        .limit(1)
+    critical.tenant_read(tenant,"ca",move query)
+}
+
+priv fn group_memberships(tenant: str, subject: str) -> Option<bf_pg_tx.Bound> {
+    let members = bf_select.expr<str>(bf_select.Fragment.sql(
+        "COALESCE(json_agg(m.group_id ORDER BY m.group_id), '[]'::json)"))
+    let query = bf_select.Select.new(bf_select.row1(members))
+        .from_aliased("market.group_members","m")
+        .r#where(bf_select.compare(bf_select.qualified<str>("m","subject"),.Eq,.Text(subject.clone())))
+    critical.tenant_read(tenant,"m",move query)
+}
+
+priv fn carts_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"carts", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"subject", kind:.Text },
+        bf_mutations.Column { name:"version", kind:.Int, has_default:true },
+        bf_mutations.Column { name:"completed", kind:.Bool, has_default:true },
+        bf_mutations.Column { name:"quote", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"details", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"email", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"shipping_address", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"customer_subject", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"region_id", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"sales_channel_id", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"store_key", kind:.Text, nullable:true, has_default:true },
+        bf_mutations.Column { name:"price_snapshot", kind:.Json, nullable:true },
+    ] }
+}
+
+priv fn addresses_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"addresses", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"subject", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text },
+        bf_mutations.Column { name:"address_name", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"company", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"metadata", kind:.Json, has_default:true },
+        bf_mutations.Column { name:"first_name", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"last_name", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"is_default_billing", kind:.Bool, has_default:true },
+        bf_mutations.Column { name:"is_default_shipping", kind:.Bool, has_default:true },
+        bf_mutations.Column { name:"line1", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"line2", kind:.Text },
+        bf_mutations.Column { name:"city", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"state", kind:.Text },
+        bf_mutations.Column { name:"postal", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"country", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"phone", kind:.Text },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true },
+    ] }
+}
+
+priv fn cart_release(tenant: str, subject: str) -> Option<bf_pg_tx.Action> {
+    critical.tenant_update(tenant,bf_mutations.Update {
+        table: carts_table(),
+        sets:[bf_mutations.Assignment.raw("customer_subject","NULL")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"customer_subject",.Text(subject.clone()))]
+    },0)
+}
+
+priv fn address_sweep(tenant: str, subject: str) -> Option<bf_pg_tx.Action> {
+    critical.tenant_delete(tenant,bf_mutations.Delete {
+        table: addresses_table(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"subject",.Text(subject.clone()))]
+    },0)
+}
+
+priv fn customer_drop(tenant: str, subject: str) -> Option<bf_pg_tx.Action> {
+    critical.tenant_delete(tenant,bf_mutations.Delete {
+        table: admin.customers.customers_table(),
+        filters:[bf_mutations.Predicate.cmp(.Eq,"subject",.Text(subject.clone()))]
+    },1)
+}
+
+priv fn removal_filing(tenant: str, subject: str, record: str, actor: str, memberships: str,
+                       detached: str, buried: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("""
+                market.customer_removals (tenant, id, subject, actor, email, first_name, last_name,
+                phone, memberships, detached, addresses)
+            """),
+            clauses:[
+                .Source("$1, $3, $2, $4, email, first_name, last_name, phone, $5::jsonb, $6::bigint, $7::bigint"),
+                .From("market.customers"),
+                .Filter("tenant = $1 AND subject = $2")
+            ]
+        }
+    }, [pg.Param.text(subject), pg.Param.text(record),
+                  pg.Param.text(actor), pg.Param.text(memberships), pg.Param.text(detached),
+                  pg.Param.text(buried)])
+}
+
+priv fn receipt(subject: str) -> str {
+    ("{\"id\":${std.json.encode(subject)},\"object\":\"customer\",\"deleted\":true}")
+}
+
+test "every removal statement binds the tenant and the handle" {
+    let probe = credit_probe("shop-a","cus_1").get()?
+    assert probe.sql.contains("credit_accounts") && probe.sql.contains("LIMIT")
+    assert probe.sql.contains("subject") && probe.sql.contains("tenant")
+    assert !probe.sql.contains("shop-a") && !probe.sql.contains("cus_1")
+    let keys = group_memberships("shop-a","cus_1").get()?
+    assert keys.params.len() == 2 && keys.sql.contains("group_members")
+    assert keys.sql.contains("group_id") && !keys.sql.contains("cus_1")
+    let unlink = cart_release("shop-a","cus_1").get()?
+    assert unlink.stmt.params.len() == 2 && unlink.stmt.sql.contains("carts")
+    assert unlink.stmt.sql.contains("customer_subject") && !unlink.stmt.sql.contains("cus_1")
+    let sweep = address_sweep("shop-a","cus_1").get()?
+    assert sweep.stmt.params.len() == 2 && sweep.stmt.sql.contains("addresses")
+    assert sweep.stmt.sql.contains("subject") && !sweep.stmt.sql.contains("shop-a")
+    let last = customer_drop("shop-a","cus_1").get()?
+    assert last.stmt.params.len() == 2 && last.stmt.sql.contains("customers")
+    assert !last.stmt.sql.contains("cus_1")
+    assert credit_probe("","cus_1").is_none() && address_sweep("shop a","cus_1").is_none()
+    assert cart_release("shop-a","cus_1").get()?.stmt.sql.contains("tenant")
+}
+
+test "the removal filing keeps one slot beside each recorded value" {
+    let filed = removal_filing("shop-a","cus_1","custdel_9","usr_admin","[\"cg_1\"]","3","2").get()?
+    assert filed.params.len() == 7 && filed.sql.contains("customer_removals")
+    assert filed.sql.contains("memberships") && filed.sql.contains("detached") && filed.sql.contains("addresses")
+    assert filed.sql.contains("$6::bigint") && filed.sql.contains("$7::bigint")
+    assert filed.sql.contains("tenant = $1 AND subject = $2")
+    for value in ["shop-a","cus_1","custdel_9","usr_admin","cg_1"] {
+        assert !filed.sql.contains(value)
+    }
+    assert removal_filing("shop-a","cus_1","custdel_9","usr_admin","[]","0","0").is_some()
+}
+
+test "the receipt is the object Medusa hands back" {
+    assert receipt("cus_9") == r#"{"id":"cus_9","object":"customer","deleted":true}"#
+    let quoted = receipt("a\"b")
+    assert quoted.contains("\\\"") && quoted != receipt("ab")
+    assert receipt("").contains(r#""id":""#) && receipt("").ends_with(r#""deleted":true}"#)
+}

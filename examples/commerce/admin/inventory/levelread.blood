@@ -1,0 +1,140 @@
+namespace admin.levelread
+
+priv const SHELF_LIMIT: u64 = 64
+
+// The columns one level row carries, shared with the writers so a create, an update and a list
+// describe the same shelf the same way. Unqualified on purpose: the callers bind it under any alias.
+pub const LEVEL_FIELDS: str = """
+    'id',id,'inventory_item_id',product,'location',location,'location_id',location,
+    'available',available,'available_quantity',available,'reserved',reserved,'reserved_quantity',reserved,
+    'in_stock',available+reserved,'stocked_quantity',available+reserved,'incoming',incoming,
+    'incoming_quantity',incoming,'object','inventory-level','metadata',NULL,'created_at',created_at
+    """
+
+priv struct LevelPage { ids: Vec<str>, limit: u64, offset: u64 }
+
+priv fn shelf_schema() -> bloodline.QuerySchema {
+    bloodline.QuerySchema { allowed: ["limit", "offset"], repeated: ["location_id"],
+        index_limit: SHELF_LIMIT, max_bytes: 8192, max_fields: SHELF_LIMIT + 2 }
+}
+
+priv fn shelves(raw: str) -> Option<LevelPage> {
+    let pairs = shelf_schema().parse(raw) ?? return .None
+    // A zero limit is a count-only read, so the window keeps the shelf open rather than
+    // treating it as a missing page. The ceilings are the ones the query schema admits.
+    // The split takes the paging pair off the list, so the shelf loop reads only filters.
+    let split = bloodline.PageRules { default_limit: 50, min_limit: 0, max_limit: 100,
+        max_offset: 10000, max_digits: 7, max_bytes: 8192,
+        max_fields: SHELF_LIMIT + 2 }.split(pairs) ?? return .None
+    let page = split.page
+    let wanted: Vec<str> = []
+    for pair in split.filters {
+        if pair.1.is_empty() || pair.1.len() > 128 || wanted.len() >= SHELF_LIMIT { return .None }
+        wanted.push(pair.1.clone())
+    }
+    .Some(LevelPage { ids:move wanted, limit:page.limit, offset:page.offset })
+}
+
+// The read is one composed plan: the item anchor, the shelf filter and the page share a bind space
+// that Critical opens with the tenant at the first slot, so the count and the rows the page answers
+// with are read under one scope. Nothing is woven onto a rendered subquery bind-by-bind.
+priv fn paged(tenant: str, item: str, ask: LevelPage) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"item",
+                body:bf_pg_tx.Body {
+                    operation:.Select("id"),
+                    clauses:[
+                        .From("market.products"),
+                        .Filter("tenant = $1 AND id = $2")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                jsonb_build_object('inventory_item_id',p.id,'location_levels',levels.rows,
+                'inventory_levels',levels.rows,'count',levels.total,'limit',$4::int,'offset',$5::int)
+                """),
+            clauses:[
+                .From("""
+                item p CROSS JOIN LATERAL (
+                    WITH matching AS (
+                        SELECT s.* FROM market.stock_levels s WHERE s.tenant=$1 AND s.product=p.id
+                        AND ($3::jsonb='[]'::jsonb OR s.location IN (
+                            SELECT a.id FROM jsonb_array_elements_text($3::jsonb) AS a (id)))
+                    )
+                    SELECT (SELECT count(*) FROM matching) AS total, COALESCE(jsonb_agg(jsonb_build_object(
+                        ${LEVEL_FIELDS}) ORDER BY location),'[]'::jsonb) AS rows
+                    FROM (SELECT * FROM matching ORDER BY location LIMIT $4::int OFFSET $5::int) s
+                ) levels
+                """)
+            ]
+        }
+    }, [pg.Param.text(item), pg.Param.text(std.json.encode(ask.ids)),
+        pg.Param.text("${ask.limit}"), pg.Param.text("${ask.offset}")]) ?? fail admin.db.Error.Unavailable
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? ""
+    let wanted = shelves(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    admin.db.query_row(mut db, paged(actor.tenant, id, wanted)?)?
+}
+
+priv fn named(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push(("location_id[]=s$at")) }
+    std.text.join(parts, "&")
+}
+
+test "a level read keeps only the shelves the query names" {
+    assert shelves("").get()?.limit == 50
+    assert shelves("limit=1&offset=2").get()?.offset == 2
+    assert shelves("limit=0&limit=1").is_none()
+    assert shelves("offset=10001").is_none()
+    assert shelves("limit=0").get()?.limit == 0 && shelves("limit=0").get()?.offset == 0
+    assert shelves("limit=100").get()?.limit == 100
+    assert shelves("limit=101").is_none()
+    assert shelves("limit=10000000").is_none()
+    assert shelves("limit=x").is_none()
+    assert shelves("unknown=5").is_none()
+    assert shelves("location_id[64]=west").is_none()
+    let one = shelves("location_id[]=west").get()?.ids
+    assert one.len() == 1 && one[0] == "west"
+    let both = shelves("location_id[]=west&location_id[]=east").get()?.ids
+    assert both.len() == 2 && both[0] == "west" && both[1] == "east"
+    assert shelves("location_id=west").get()?.ids.len() == 1
+    assert shelves("location_id[0]=west").get()?.ids.len() == 1
+    assert shelves("location_id[63]=west").get()?.ids.len() == 1
+    assert shelves("location_id[]=s0&location_id=s1").get()?.ids.len() == 2
+    assert shelves(named(SHELF_LIMIT)).get()?.ids.len() == SHELF_LIMIT
+    assert shelves(named(SHELF_LIMIT + 1)).is_none()
+    let decoded = shelves("location_id[]=%E5%95%86%E5%93%81").get()?.ids
+    assert decoded[0] == "商品"
+    assert shelves("location_id[]=west&location_id[]=west").get()?.ids.len() == 2
+}
+
+test "a level row answers with the handles and counts the console reads" {
+    for named in ["'inventory_item_id',product", "'location_id',location", "'available_quantity',available",
+        "'reserved_quantity',reserved", "'stocked_quantity',available+reserved", "'incoming_quantity',incoming",
+        "'object','inventory-level'", "'metadata',NULL", "'created_at',created_at"] {
+        assert LEVEL_FIELDS.contains(named)
+    }
+    assert !LEVEL_FIELDS.contains("updated_at") && !LEVEL_FIELDS.contains("deleted_at")
+    assert LEVEL_FIELDS.contains("'id',id")
+}
+
+test "the level page carries its anchor, shelves and page in one bound statement" {
+    let ask = shelves("limit=20&offset=40&location_id[]=west&location_id[]=east").get()?
+    let stmt = paged("shop-a","iitem1",ask)?
+    assert stmt.params.len() == 5
+    assert !stmt.sql.contains("shop-a") && !stmt.sql.contains("iitem1") && !stmt.sql.contains("west")
+    assert stmt.sql.starts_with("WITH item AS (SELECT id FROM market.products")
+    assert stmt.sql.contains("tenant = $1 AND id = $2") && stmt.sql.contains("item p CROSS JOIN LATERAL")
+    assert stmt.sql.contains("s.tenant=$1 AND s.product=p.id")
+    assert stmt.sql.contains("jsonb_array_elements_text($3::jsonb)") && stmt.sql.contains("LIMIT $4::int OFFSET $5::int")
+    assert stmt.sql.contains("'count',levels.total") && stmt.sql.contains("'limit',$4::int,'offset',$5::int")
+}

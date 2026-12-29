@@ -1,0 +1,1166 @@
+namespace admin.pricebatch
+
+
+priv const NOTE_LIMIT: u64 = 512
+
+priv const META_LIMIT: u64 = 1024
+
+priv const BATCH_LIMIT: u64 = 64
+
+// The products body writes all three lanes and caps each one on its own, so 192 is the most an ask
+// can name. The total is spelled out beside the side cap to keep the two limits told apart.
+priv const BATCH_TOTAL: u64 = BATCH_LIMIT * 3
+
+priv const ACTIVE: str = "active"
+priv const IDLE: str = "inactive"
+// A paused list is documented as draft but the column only stores inactive.
+priv const DRAFT: str = "draft"
+
+// The upstream batch body moves quantity tiers, not product numbers. A tier row has no column of
+// its own, so it is named by the parts the unique key holds and the same spelling is used by the
+// read, the delete and the reply.
+priv fn allowed_lanes() -> Vec<str> { ["create", "update", "delete"] }
+priv const TIER_PREFIX: str = "tp_"
+priv const TIER_GAP: str = "."
+priv const TIER_NONE: str = "-"
+priv const CURRENCY: str = "usd"
+// market.quantity_prices stores cents, and market.put_tier refuses anything past ten figures.
+priv const AMOUNT_LIMIT: u64 = 1_000_000
+priv const QUANTITY_LIMIT: u64 = 999_999_999
+priv fn allowed_tier_keys() -> Vec<str> { ["amount", "currency_code", "variant_id", "min_quantity",
+    "max_quantity", "rules"] }
+priv fn allowed_fix_keys() -> Vec<str> { ["id", "amount", "currency_code", "variant_id", "min_quantity",
+    "max_quantity", "rules"] }
+priv fn allowed_rule_keys() -> Vec<str> { ["region_id"] }
+
+@derive(std.Json)
+priv struct Entry {
+    product_id: str,
+    price: u64
+}
+
+priv struct Amend {
+    name: str,
+    note: str,
+    status: str,
+    metadata: str,
+}
+
+priv fn amended(body: [u8]) -> Option<Amend> {
+    let doc = bloodline.exact_object(body, 4) ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let note = bloodline.json_member_text(doc, "description") ?? return .None
+    let status = bloodline.json_member_text(doc, "status") ?? return .None
+    let details = doc.get("metadata") ?? return .None
+    if name.trim().is_empty() || name.len() > admin.pricelists.NAME_LIMIT || note.len() > NOTE_LIMIT ||
+        !details.is_object() { return .None }
+    let metadata = details.encode()
+    if metadata.len() > META_LIMIT { return .None }
+    if status != ACTIVE && status != IDLE && status != DRAFT { return .None }
+    let stored = if status == DRAFT { IDLE } else { status }
+    .Some(Amend { name, note, status: stored, metadata })
+}
+
+// bloodline.exact_object reads bytes, while the route hands over the document it parsed once, so the
+// shape it checks is checked here instead.
+priv fn batched(doc: std.json.Value) -> Option<str> {
+    if !doc.is_object() || doc.len() != 3 { return .None }
+    let lanes = bloodline.partial_batch(doc, BATCH_LIMIT, BATCH_TOTAL) ?? return .None
+    let added: Vec<Entry> = []
+    let moved: Vec<Entry> = []
+    let gone: Vec<str> = []
+    let named: Vec<str> = []
+    for at in 0..lanes.create.len() {
+        let entry = lanes.create.at(at) ?? return .None
+        if !entry.is_object() || entry.len() != 2 { return .None }
+        let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
+        let price = bloodline.json_uint(entry, "price") ?? return .None
+        if !admin.pricelists.valid_product(product_id) || price > admin.pricelists.MAX_PRICE { return .None }
+        if named.contains(product_id) { return .None }
+        named.push(product_id.clone())
+        added.push(Entry { product_id, price })
+    }
+    for at in 0..lanes.update.len() {
+        let entry = lanes.update.at(at) ?? return .None
+        if !entry.is_object() || entry.len() != 2 { return .None }
+        let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
+        let price = bloodline.json_uint(entry, "price") ?? return .None
+        if !admin.pricelists.valid_product(product_id) || price > admin.pricelists.MAX_PRICE { return .None }
+        if named.contains(product_id) { return .None }
+        named.push(product_id.clone())
+        moved.push(Entry { product_id, price })
+    }
+    for at in 0..lanes.delete.len() {
+        let product_id = (lanes.delete.at(at) ?? return .None).as_str() ?? return .None
+        if !admin.pricelists.valid_product(product_id) { return .None }
+        if named.contains(product_id) { return .None }
+        named.push(product_id.clone())
+        gone.push(product_id)
+    }
+    return .Some(spelled(added, moved, gone))
+}
+
+priv fn batch(body: [u8]) -> Option<str> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    batched(doc)
+}
+
+priv fn spelled(added: Vec<Entry>, moved: Vec<Entry>, gone: Vec<str>) -> str {
+    let withdrawn: Vec<str> = []
+    for at in 0..gone.len() { withdrawn.push("\"${gone[at]}\"") }
+    let entering = std.json.encode(added)
+    let resting = std.json.encode(moved)
+    let leaving = std.text.join(withdrawn, ",")
+    ("{\"create\":${entering},\"update\":${resting},\"delete\":[${leaving}]}")
+}
+
+priv fn removed(body: [u8]) -> Option<str> {
+    let doc = bloodline.exact_object(body, 1) ?? return .None
+    let listed = bloodline.bounded_array(doc, "remove", BATCH_LIMIT) ?? return .None
+    if listed.len() < 1 { return .None }
+    let gone: Vec<str> = []
+    for at in 0..listed.len() {
+        let product_id = (listed.at(at) ?? return .None).as_str() ?? return .None
+        if !admin.pricelists.valid_product(product_id) || gone.contains(product_id) { return .None }
+        gone.push(product_id)
+    }
+    let added: Vec<Entry> = []
+    let moved: Vec<Entry> = []
+    return .Some(spelled(added, moved, gone))
+}
+
+priv fn read(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let result = critical.call_result(mut db, tenant, "market", "price_list_doc",
+        [pg.Param.text(id)])? ?? fail admin.db.Error.Unavailable
+    admin.db.row(result)?
+}
+
+priv fn amend(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let edit = amended(body) ?? fail .Invalid
+    let changes: Vec<bf_mutations.Assignment> = [bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")]
+    changes.push(bf_mutations.Assignment.set("name",.Text(edit.name.clone())))
+    changes.push(bf_mutations.Assignment.set("description",.Text(edit.note.clone())))
+    changes.push(bf_mutations.Assignment.set("status",.Text(edit.status.clone())))
+    changes.push(bf_mutations.Assignment.set("metadata",.Text(edit.metadata.clone())))
+    let revision = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"pricelists" },
+        sets:move changes,filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    let written = admin.db.exec(mut db, revision.stmt)?
+    if written != 1 { fail .Missing }
+    read(mut db, tenant, id)?
+}
+
+priv fn retire(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("pricelists",tenant,id)?
+    if admin.db.exec(mut db, removal)? != 1 { fail .Missing }
+    ("{\"pricelist\":{\"id\":\"${id}\",\"deleted\":true}}")
+}
+
+priv fn applied(mut db: pg.Conn, tenant: str, id: str, payload: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rows = critical.call_result(mut db,tenant,"market","price_batch",
+        [pg.Param.text(id),pg.Param.text(payload)])? ?? fail admin.db.Error.Unavailable
+    if admin.db.command(rows)? != "ok" { fail .Invalid }
+}
+
+priv fn replied(mut db: pg.Conn, tenant: str, id: str, payload: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                'created', COALESCE((SELECT json_agg(json_build_object('product_id', c.product_id, 'price', c.price)
+                                      ORDER BY c.product_id) FROM market.prices c
+                                     WHERE c.tenant = $1 AND c.pricelist_id = $2
+                                       AND c.product_id IN (SELECT e.entry->>'product_id'
+                                                            FROM jsonb_array_elements($3::jsonb->'create')
+                                                            AS e(entry))), '[]'::json),
+                'updated', COALESCE((SELECT json_agg(json_build_object('product_id', u.product_id, 'price', u.price)
+                                      ORDER BY u.product_id) FROM market.prices u
+                                     WHERE u.tenant = $1 AND u.pricelist_id = $2
+                                       AND u.product_id IN (SELECT e.entry->>'product_id'
+                                                            FROM jsonb_array_elements($3::jsonb->'update')
+                                                            AS e(entry))), '[]'::json),
+                'deleted', json_build_object('ids', COALESCE($3::jsonb->'delete', '[]'::jsonb),
+                                             'object', 'price', 'deleted', true),
+                'pricelist', market.price_list_doc($1, $2))
+            """)
+        }
+    }, [pg.Param.text(id), pg.Param.text(payload)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The tier mark and the ask are read from one parse, so the body is decoded once whichever kind of
+// batch it turns out to name, and a body that will not read is refused as an invalid one.
+priv fn priced(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if claims(doc) { return tiered(mut db, tenant, id, doc)? }
+    let payload = batched(doc) ?? fail .Invalid
+    applied(mut db, tenant, id, payload)?
+    replied(mut db, tenant, id, payload)?
+}
+
+priv fn detached(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let payload = removed(body) ?? fail .Invalid
+    applied(mut db, tenant, id, payload)?
+    read(mut db, tenant, id)?
+}
+
+priv struct Held {
+    given: bool,
+    number: u64,
+    name: str,
+}
+
+priv struct Filing {
+    variant: str,
+    area: str,
+    minimum: u64,
+    maximum: u64,
+    amount: u64,
+}
+
+priv struct Part {
+    variant: str,
+    area: str,
+    minimum: u64,
+}
+
+priv struct Fix {
+    handle: str,
+    variant: Held,
+    area: Held,
+    minimum: Held,
+    maximum: Held,
+    amount: Held,
+}
+
+priv struct Ask {
+    fresh: Vec<Filing>,
+    amend: Vec<Fix>,
+    drop: Vec<str>,
+}
+
+priv struct Tally {
+    removals: Vec<str>,
+    filings: Vec<Filing>,
+    created: Vec<Filing>,
+    updated: Vec<Filing>,
+    dropped: Vec<str>,
+    variants: Vec<str>,
+    areas: Vec<str>,
+}
+
+priv fn absent() -> Held { Held { given: false, number: 0, name: "" } }
+
+// A count spelled the way the handle and the column hold it: figures only, no leading zero.
+priv fn figures(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 9 { return .None }
+    let head = raw.byte(0)
+    if head < '1' || head > '9' { return .None }
+    let total: u64 = 0
+    for at in 0..raw.len() {
+        let b = raw.byte(at)
+        if b < '0' || b > '9' { return .None }
+        total = total * 10 + (b - '0').to_u64()
+    }
+    .Some(total)
+}
+
+priv fn keyed(part: Part) -> str {
+    let area = if part.area.is_empty() { TIER_NONE } else { part.area.clone() }
+    ("$TIER_PREFIX${part.variant}$TIER_GAP$area$TIER_GAP${part.minimum}")
+}
+
+priv fn filed_key(row: Filing) -> str {
+    keyed(Part { variant: row.variant.clone(), area: row.area.clone(), minimum: row.minimum })
+}
+
+// The handle a body carries has to be the one this file spells, so a tier is addressed one way.
+priv fn split_handle(text: str) -> Option<Part> {
+    let body = std.text.strip_prefix(text, TIER_PREFIX) ?? return .None
+    let tail = std.text.rsplit_once(body, TIER_GAP) ?? return .None
+    let minimum = figures(tail.after) ?? return .None
+    if minimum > QUANTITY_LIMIT { return .None }
+    let parts = std.text.split_once(tail.before, TIER_GAP) ?? return .None
+    if !bloodline.identifier_part(parts.before, admin.pricelists.ID_LIMIT) { return .None }
+    let area = if parts.after == TIER_NONE { ("") } else { parts.after.clone() }
+    if !area.is_empty() && !bloodline.identifier_part(area, admin.pricelists.ID_LIMIT) {
+        return .None
+    }
+    .Some(Part { variant: parts.before, area, minimum })
+}
+
+// A field the body leaves out takes the default the column holds; a field it carries has to be a
+// count in range, so a malformed one is refused rather than read as the default.
+priv fn priced_by(node: std.json.Value, key: str, floor: u64, ceiling: u64) -> Option<u64> {
+    if node.get_view(key).is_none() { return .Some(if floor > 0 { floor } else { 0 }) }
+    let held = bloodline.json_uint(node, key) ?? return .None
+    if held < floor || held > ceiling { return .None }
+    .Some(held)
+}
+
+priv fn area_of(node: std.json.Value) -> Option<str> {
+    let rules = node.get_view("rules") ?? return .Some("")
+    if !rules.is_object() || !bloodline.json_keys_only(rules, allowed_rule_keys()) { return .None }
+    let area = bloodline.json_member_text(rules, "region_id") ?? return .None
+    if !bloodline.identifier_part(area, admin.pricelists.ID_LIMIT) { return .None }
+    .Some(area)
+}
+
+priv fn coin_of(node: std.json.Value) -> Option<bool> {
+    if node.get_view("currency_code").is_none() { return .Some(false) }
+    let coin = bloodline.json_member_text(node, "currency_code") ?? return .None
+    if coin != CURRENCY { return .None }
+    .Some(true)
+}
+
+priv fn added(node: std.json.Value) -> Option<Filing> {
+    if !node.is_object() || !bloodline.json_keys_only(node, allowed_tier_keys()) { return .None }
+    if node.get_view("amount").is_none() || node.get_view("variant_id").is_none() { return .None }
+    let amount = priced_by(node, "amount", 0, AMOUNT_LIMIT) ?? return .None
+    let variant = bloodline.json_member_text(node, "variant_id") ?? return .None
+    if !bloodline.identifier_part(variant, admin.pricelists.ID_LIMIT) { return .None }
+    let _ = coin_of(node) ?? return .None
+    let minimum = priced_by(node, "min_quantity", 1, QUANTITY_LIMIT) ?? return .None
+    let maximum = priced_by(node, "max_quantity", 0, QUANTITY_LIMIT) ?? return .None
+    if maximum != 0 && maximum < minimum { return .None }
+    let area = area_of(node) ?? return .None
+    .Some(Filing { variant, area, minimum, maximum, amount })
+}
+
+priv fn counted_held(node: std.json.Value, key: str, floor: u64, ceiling: u64) -> Option<Held> {
+    if node.get_view(key).is_none() { return .Some(absent()) }
+    let held = bloodline.json_uint(node, key) ?? return .None
+    if held < floor || held > ceiling { return .None }
+    .Some(Held { given: true, number: held, name: "" })
+}
+
+priv fn named_held(node: std.json.Value, key: str) -> Option<Held> {
+    if node.get_view(key).is_none() { return .Some(absent()) }
+    let text = bloodline.json_member_text(node, key) ?? return .None
+    if !bloodline.identifier_part(text, admin.pricelists.ID_LIMIT) { return .None }
+    .Some(Held { given: true, number: 0, name: text })
+}
+
+priv fn area_held(node: std.json.Value) -> Option<Held> {
+    let area = area_of(node) ?? return .None
+    if area.is_empty() { return .Some(absent()) }
+    .Some(Held { given: true, number: 0, name: area })
+}
+
+priv fn moved(node: std.json.Value) -> Option<Fix> {
+    if !node.is_object() || !bloodline.json_keys_only(node, allowed_fix_keys()) { return .None }
+    let raw = bloodline.json_member_text(node, "id") ?? return .None
+    let target = split_handle(raw) ?? return .None
+    if keyed(target) != raw { return .None }
+    let amount = counted_held(node, "amount", 0, AMOUNT_LIMIT) ?? return .None
+    let variant = named_held(node, "variant_id") ?? return .None
+    let minimum = counted_held(node, "min_quantity", 1, QUANTITY_LIMIT) ?? return .None
+    let maximum = counted_held(node, "max_quantity", 1, QUANTITY_LIMIT) ?? return .None
+    let area = area_held(node) ?? return .None
+    let _ = coin_of(node) ?? return .None
+    .Some(Fix { handle: raw, variant, area, minimum, maximum, amount })
+}
+
+// The tier contract is the one that names tier fields. A body that names none of them stays on the
+// product numbers this route has always moved.
+priv fn tier_marked(node: std.json.Value) -> bool {
+    if !node.is_object() { return false }
+    for key in allowed_tier_keys() {
+        if node.get_view(key).is_some() { return true }
+    }
+    false
+}
+
+priv fn claims(doc: std.json.Value) -> bool {
+    if !doc.is_object() || !bloodline.json_keys_only(doc, allowed_lanes()) { return false }
+    for lane in ["create", "update"] {
+        if doc.get_view(lane) is .Some(list) {
+            for at in 0..list.len() {
+                { let entry = list.at(at) ?? return false
+                    if tier_marked(entry) { return true }
+                }
+            }
+        }
+    }
+    if doc.get_view("delete") is .Some(list) {
+        for at in 0..list.len() {
+            { let entry = list.at(at) ?? return false
+                if entry.as_str() is .Some(text) {
+                    if split_handle(text).is_some() { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn claimed(body: [u8]) -> bool {
+    let doc = std.json.Value.parse_bytes(body) ?? return false
+    claims(doc)
+}
+
+// The tier ask keeps one shared budget of BATCH_LIMIT across the lanes it writes, unlike the product
+// body, where each of the three lanes is capped on its own.
+priv fn asked(doc: std.json.Value) -> Option<Ask> {
+    let lanes = bloodline.partial_batch(doc, BATCH_LIMIT, BATCH_LIMIT) ?? return .None
+    let fresh: Vec<Filing> = []
+    let amend: Vec<Fix> = []
+    let drop: Vec<str> = []
+    let named: Vec<str> = []
+    for at in 0..lanes.create.len() {
+        let node = lanes.create.at(at) ?? return .None
+        let row = added(node) ?? return .None
+        let key = filed_key(row.clone())
+        if named.contains(key.clone()) { return .None }
+        named.push(key)
+        fresh.push(row)
+    }
+    for at in 0..lanes.update.len() {
+        let node = lanes.update.at(at) ?? return .None
+        let fix = moved(node) ?? return .None
+        if named.contains(fix.handle.clone()) { return .None }
+        named.push(fix.handle.clone())
+        amend.push(fix)
+    }
+    for at in 0..lanes.delete.len() {
+        let node = lanes.delete.at(at) ?? return .None
+        let raw = node.as_str() ?? return .None
+        let target = split_handle(raw) ?? return .None
+        if keyed(target) != raw || named.contains(raw.clone()) { return .None }
+        named.push(raw.clone())
+        drop.push(raw)
+    }
+    .Some(Ask { fresh, amend, drop })
+}
+
+priv fn tiers(body: [u8]) -> Option<Ask> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    asked(doc)
+}
+
+priv fn resting(rows: [Filing], handle: str) -> Option<Filing> {
+    for at in 0..rows.len {
+        if filed_key(rows[at]) == handle { return .Some(rows[at].clone()) }
+    }
+    .None
+}
+
+priv fn overlaid(src: Filing, fix: Fix) -> Option<Filing> {
+    let variant = if fix.variant.given { fix.variant.name.clone() } else { src.variant.clone() }
+    let area = if fix.area.given { fix.area.name.clone() } else { src.area.clone() }
+    let minimum = if fix.minimum.given { fix.minimum.number } else { src.minimum }
+    let maximum = if fix.maximum.given { fix.maximum.number } else { src.maximum }
+    let amount = if fix.amount.given { fix.amount.number } else { src.amount }
+    if maximum != 0 && maximum < minimum { return .None }
+    .Some(Filing { variant, area, minimum, maximum, amount })
+}
+
+priv fn colliding(filings: [Filing], key: str) -> bool {
+    for at in 0..filings.len {
+        if filed_key(filings[at]) == key { return true }
+    }
+    false
+}
+
+// An update carries the fields it names and keeps the rest, so every ask lands as a whole row. A
+// number filed over one the list already holds replaces it; a row left standing on the same handle
+// is the collision the unique key would refuse.
+priv fn settle(rows: Vec<Filing>, ask: Ask) -> Tally fails { admin.db.Error } {
+    let removals: Vec<str> = []
+    let filings: Vec<Filing> = []
+    let created: Vec<Filing> = []
+    let updated: Vec<Filing> = []
+    let dropped: Vec<str> = []
+    let variants: Vec<str> = []
+    let areas: Vec<str> = []
+    for at in 0..ask.amend.len() {
+        let fix = ask.amend[at].clone()
+        let src = resting(rows, fix.handle.clone()) ?? fail .Missing
+        removals.push(fix.handle.clone())
+        let next = overlaid(src, fix) ?? fail .Invalid
+        if colliding(filings, filed_key(next.clone())) { fail .Conflict }
+        if !variants.contains(next.variant.clone()) { variants.push(next.variant.clone()) }
+        if !next.area.is_empty() && !areas.contains(next.area.clone()) {
+            areas.push(next.area.clone())
+        }
+        filings.push(next.clone())
+        updated.push(next)
+    }
+    for at in 0..ask.drop.len() {
+        let text = ask.drop[at].clone()
+        let _ = resting(rows, text.clone()) ?? fail .Missing
+        removals.push(text.clone())
+        dropped.push(text)
+    }
+    for at in 0..ask.fresh.len() {
+        let row = ask.fresh[at].clone()
+        let key = filed_key(row.clone())
+        if resting(rows, key.clone()).is_some() { removals.push(key.clone()) }
+        if colliding(filings, key) { fail .Conflict }
+        if !variants.contains(row.variant.clone()) { variants.push(row.variant.clone()) }
+        if !row.area.is_empty() && !areas.contains(row.area.clone()) {
+            areas.push(row.area.clone())
+        }
+        filings.push(row.clone())
+        created.push(row)
+    }
+    for at in 0..rows.len() {
+        let key = filed_key(rows[at].clone())
+        if !removals.contains(key) && colliding(filings, key) { fail .Conflict }
+    }
+    Tally { removals, filings, created, updated, dropped, variants, areas }
+}
+
+priv fn listed_rows(answer: str) -> Vec<Filing> fails { admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(answer) ?? fail .Unavailable
+    if !doc.is_array() { fail .Unavailable }
+    let rows: Vec<Filing> = []
+    for at in 0..doc.len() {
+        let node = doc.at(at) ?? fail .Unavailable
+        let variant = bloodline.json_member_text(node, "variant") ?? fail .Unavailable
+        let area = bloodline.json_member_text(node, "region") ?? fail .Unavailable
+        let minimum = bloodline.json_uint(node, "minimum") ?? fail .Unavailable
+        let maximum = bloodline.json_uint(node, "maximum") ?? fail .Unavailable
+        let cents = bloodline.json_uint(node, "cents") ?? fail .Unavailable
+        rows.push(Filing { variant, area, minimum, maximum, amount: cents / 100 })
+    }
+    rows
+}
+
+priv fn doc_of(row: Filing) -> str {
+    let key = filed_key(row.clone())
+    let open = if row.maximum == 0 { ("null") } else { "${row.maximum}" }
+    let rules = if row.area.is_empty() { ("") } else {
+        (",\"rules\":{\"region_id\":\"${row.area}\"}")
+    }
+    ("{\"id\":\"$key\",\"variant_id\":\"${row.variant}\",\"currency_code\":\"$CURRENCY\",\"amount\":${row.amount},\"min_quantity\":${row.minimum},\"max_quantity\":$open$rules}")
+}
+
+priv fn docs_of(rows: Vec<Filing>) -> str {
+    let parts: Vec<str> = []
+    for row in rows { parts.push(doc_of(row)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn names_of(ids: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for id in ids { parts.push("\"$id\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// The list row is taken under a write lock first: the tiers are read, replaced and filed against
+// that one snapshot, and a list that still holds product numbers has no tiers to move.
+priv fn held_tiers(mut db: pg.Conn, tenant: str, id: str) -> Vec<Filing>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages: [
+            bf_pg_tx.Stage {
+                name: "held", materialized: true,
+                body: bf_pg_tx.Body {
+                    operation: .Select("1"),
+                    clauses: [
+                        .From("market.pricelists l"),
+                        .Filter("l.tenant = $1 AND l.id = $2"),
+                        .Lock("UPDATE OF l")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name: "shown", materialized: true,
+                body: bf_pg_tx.Body {
+                    operation: .Select("""
+                        COALESCE(json_agg(json_build_object('variant', p.variant_id,
+                            'region', COALESCE(p.region_id, ''), 'minimum', p.minimum,
+                            'maximum', COALESCE(p.maximum, 0), 'cents', p.amount)
+                            ORDER BY p.variant_id, COALESCE(p.region_id, ''), p.minimum),
+                            '[]'::json)::text AS shown
+                    """),
+                    clauses: [
+                        .From("market.quantity_prices p"),
+                        .Filter("p.tenant = $1 AND p.list_id = $2")
+                    ]
+                }
+            }
+        ],
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                CASE WHEN NOT EXISTS(SELECT FROM held) THEN 'missing'
+                WHEN EXISTS(SELECT FROM market.prices q WHERE q.tenant = $1 AND q.pricelist_id = $2)
+                THEN 'conflict'
+                ELSE (SELECT shown FROM shown) END
+            """),
+            clauses: []
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    listed_rows(admin.db.command_row(mut db, statement)?)?
+}
+
+// A tier only holds once the variant it prices exists, and a region rule only holds once the region
+// it names exists: the columns carry the foreign keys, so the ask is counted before anything is filed.
+priv fn anchored(mut db: pg.Conn, tenant: str, table: str, held: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if held.is_empty() { return }
+    if !bf_pg_tx.simple_ident(table) { fail .Invalid }
+    let keys: Vec<bf_select.Bind> = []
+    for id in held.clone() { keys.push(.Text(id.clone())) }
+    let query = bf_select.Select.new(bf_select.row1(bf_select.count_star()))
+        .from_table("market.$table")
+        .r#where(bf_select.in_values(bf_select.column<str>("id"), keys))
+    let listing = critical.tenant_read(tenant, table, move query) ?? fail .Unavailable
+    let answer = admin.db.query(mut db, listing)?
+    if admin.db.number(answer)? != held.len() { fail .Missing }
+}
+
+// The handle is three keyed columns, so the withdrawal names them instead of rebuilding the
+// handle string: a variant and a region are identifier parts, so no handle can stand for two rows.
+priv fn tier_table() -> bf_mutations.Table {
+    bf_mutations.Table { name: "quantity_prices", schema: .Some("market"), columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "variant_id", kind: .Text },
+        bf_mutations.Column { name: "list_id", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "region_id", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "minimum", kind: .Int },
+        bf_mutations.Column { name: "maximum", kind: .Int, nullable: true },
+        bf_mutations.Column { name: "amount", kind: .Int }
+    ] }
+}
+
+priv fn withdrawn(mut db: pg.Conn, tenant: str, id: str, handles: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let picked: Vec<bf_mutations.Predicate> = []
+    for handle in handles.clone() {
+        let part = split_handle(handle) ?? fail .Invalid
+        let area = if part.area.is_empty() { bf_mutations.Predicate.is_null("region_id") }
+            else { bf_mutations.Predicate.cmp(.Eq,"region_id",.Text(part.area.clone())) }
+        let branch = bf_mutations.Predicate.and([
+            bf_mutations.Predicate.cmp(.Eq,"variant_id",.Text(part.variant.clone())),
+            move area,
+            bf_mutations.Predicate.cmp(.Eq,"minimum",.Int(part.minimum.to_i64()))])
+            ?? fail .Invalid
+        picked.push(move branch)
+    }
+    let rows = bf_mutations.Predicate.or(move picked) ?? fail .Invalid
+    let statement = critical.tenant_delete(tenant, bf_mutations.Delete {
+        table: tier_table(),
+        filters: [bf_mutations.Predicate.cmp(.Eq,"list_id",.Text(id.clone())), move rows]
+    }, handles.len()) ?? fail admin.db.Error.Unavailable
+    if admin.db.exec(mut db, statement.stmt)? != handles.len().to_i64() { fail .Conflict }
+}
+
+// The numbers are filed by market.put_tier, the same write the list creation takes: it refuses a
+// range that overlaps one the list already holds, so no rule here has to repeat the arithmetic.
+priv fn filed(mut db: pg.Conn, tenant: str, id: str, rows: Vec<Filing>)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let filing: Vec<str> = []
+    for row in rows { filing.push(filing_of(row)) }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                CASE WHEN bool_and(market.put_tier($1, f.row->>'variant_id', $2, (f.row - 'variant_id')))
+                THEN 'ok' ELSE 'conflict' END
+            """),
+            clauses: [ .From("jsonb_array_elements($3::jsonb) AS f(row)") ]
+        }
+    }, [pg.Param.text(id),
+        pg.Param.text("[${std.text.join(filing, ",")}]")]) ?? fail admin.db.Error.Unavailable
+    // market.put_tier answers false rather than raising, and admin.db.command turns that marker into
+    // a conflict, so a range the list already covers stops the write instead of being replied as filed.
+    let _ = admin.db.command_row(mut db, statement)?
+}
+
+// market.put_tier takes the entry the batch body spells, without the variant the call names aside.
+priv fn filing_of(row: Filing) -> str {
+    let highest = if row.maximum == 0 { ("") } else { (",\"max_quantity\":${row.maximum}") }
+    let rules = if row.area.is_empty() { ("") } else {
+        (",\"rules\":{\"region_id\":\"${row.area}\"}")
+    }
+    ("{\"amount\":${row.amount},\"currency_code\":\"$CURRENCY\",\"variant_id\":\"${row.variant}\",\"min_quantity\":${row.minimum}$highest$rules}")
+}
+
+priv fn stamped(mut db: pg.Conn, tenant: str, id: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let action = critical.tenant_update(tenant, bf_mutations.Update {
+        table: bf_mutations.Table { schema:.Some("market"), name:"pricelists" },
+        sets:[bf_mutations.Assignment.raw("updated_at", "CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone()))]
+    }, 1) ?? fail .Unavailable
+    if admin.db.exec(mut db, action.stmt)? != action.expect.to_i64() { fail .Missing }
+}
+
+// The sale document is the list read back with the numbers it now holds; a list whose tiers all
+// went answers with nothing, since the document is built from them.
+priv fn shown(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("COALESCE(market.sale_document($1, $2)::text, 'null')")
+        }
+    }, [pg.Param.text(id)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn tiered(mut db: pg.Conn, tenant: str, id: str, doc: std.json.Value) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let ask = asked(doc) ?? fail .Invalid
+    let plan = settle(held_tiers(mut db, tenant, id)?, ask)?
+    anchored(mut db, tenant, "variants", plan.variants.clone())?
+    anchored(mut db, tenant, "regions", plan.areas.clone())?
+    if !plan.removals.is_empty() { withdrawn(mut db, tenant, id, plan.removals.clone())? }
+    if !plan.filings.is_empty() { filed(mut db, tenant, id, plan.filings.clone())? }
+    stamped(mut db, tenant, id)?
+    let adds = docs_of(plan.created.clone())
+    let moves = docs_of(plan.updated.clone())
+    let gone = names_of(plan.dropped.clone())
+    let list = shown(mut db, tenant, id)?
+    ("{\"created\":$adds,\"updated\":$moves,\"deleted\":{\"ids\":$gone,\"object\":\"price\",\"deleted\":true},\"price_list\":$list}")
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail admin.db.Error.Denied }
+    let id = req.param(0) ?? fail .Missing
+    if !admin.pricelists.valid_id(id) { fail admin.db.Error.Invalid }
+    match req.route_id {
+        admin.routes.PRICEBATCH_UPDATE => amend(mut db, actor.tenant, id, req.body_bytes())?,
+        admin.routes.PRICEBATCH_DELETE => retire(mut db, actor.tenant, id)?,
+        admin.routes.PRICEBATCH_PRICES_BATCH => priced(mut db, actor.tenant, id, req.body_bytes())?,
+        admin.routes.PRICEBATCH_PRODUCTS => detached(mut db, actor.tenant, id, req.body_bytes())?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn wrote(name: str, note: str, status: str, metadata: str) -> str {
+    ("{\"name\":\"$name\",\"description\":\"$note\",\"status\":\"$status\",\"metadata\":$metadata}")
+}
+
+priv fn entries(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"product_id\":\"p${at}\",\"price\":1}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn sides(create: str, update: str, delete: str) -> str {
+    ("{\"create\":$create,\"update\":$update,\"delete\":$delete}")
+}
+
+// A lane whose ids are named after the lane carrying them, so a whole ask of three lanes has no
+// repeated product to trip over while the caps are being read.
+priv fn lane_prices(prefix: str, count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"product_id\":\"$prefix${at}\",\"price\":1}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn lane_products(prefix: str, count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("\"$prefix${at}\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+test "a rename takes the four members an edit moves" {
+    let kept = amended(wrote("Autumn", "Fall pricing", ACTIVE, r#"{"tier":"a"}"#)).get()?
+    assert kept.name == "Autumn"
+    assert kept.note == "Fall pricing"
+    assert kept.status == "active"
+    assert kept.metadata == r#"{"tier":"a"}"#
+    assert amended(r#"{"metadata":{},"status":"inactive","description":"","name":"W"}"#).is_some()
+    assert amended(wrote("W", "", IDLE, "{}")).is_some()
+}
+
+test "a rename pauses on the draft status a sale list is read back with" {
+    let paused = amended(wrote("Autumn", "Fall pricing", DRAFT, r#"{"tier":"a"}"#)).get()?
+    assert paused.status == IDLE
+    assert paused.name == "Autumn"
+    assert paused.note == "Fall pricing"
+    assert paused.metadata == r#"{"tier":"a"}"#
+    let live = amended(wrote("Autumn", "", ACTIVE, "{}")).get()?
+    assert live.status == ACTIVE
+    let cold = amended(wrote("Autumn", "", IDLE, "{}")).get()?
+    assert cold.status == IDLE
+    for status in ["Draft", "DRAFT", " draft", "draft ", "drafty", "draf", "paused", "archived",
+        "true", "", "null"] {
+        assert amended(wrote("Autumn", "", status, "{}")).is_none()
+    }
+}
+
+test "a rename refuses a key, a currency, a patch and a surplus" {
+    let base = wrote("Autumn", "", ACTIVE, "{}")
+    for body in ["{}", wrote("Autumn", "", ACTIVE, "[]"),
+        wrote("Autumn", "", ACTIVE, "null"), wrote("Autumn", "", ACTIVE, "\"{}\""),
+        "${base},\"currency\":\"eur\"}",
+        "${base},\"id\":\"other\"}",
+        "${base},\"metadata\":{}}",
+        wrote("Autumn", "", "archived", "{}"), wrote("Autumn", "", "Active", "{}"),
+        wrote("Autumn", "", "true", "{}"), wrote("", "", ACTIVE, "{}"),
+        wrote("  ", "", ACTIVE, "{}"),
+        wrote("Autumn", std.text.repeat("d", NOTE_LIMIT + 1), ACTIVE, "{}"),
+        "{\"name\":\"Autumn\",\"description\":\"\",\"status\":\"active\",\"metadata\":{}}x",
+        "[]", "null", "", r#"{"name":null,"description":"","status":"active","metadata":{}}"#] {
+        assert amended(body).is_none()
+    }
+    assert amended(wrote("Autumn", "", ACTIVE, "{}")).is_some()
+}
+
+test "a rename holds the widths the columns take" {
+    assert amended(wrote(std.text.repeat("a", admin.pricelists.NAME_LIMIT), "", ACTIVE, "{}")).is_some()
+    assert amended(wrote(std.text.repeat("a", admin.pricelists.NAME_LIMIT + 1), "", ACTIVE, "{}")).is_none()
+    assert amended(wrote("W", std.text.repeat("d", NOTE_LIMIT), ACTIVE, "{}")).is_some()
+    let wide = "{\"tier\":\"${std.text.repeat("v", META_LIMIT)}\"}"
+    assert amended(wrote("W", "", ACTIVE, wide)).is_none()
+    assert amended(wrote("W", "", ACTIVE, "{\"tier\":\"one\"}")).is_some()
+}
+
+test "a batch names each side in the shape the write takes" {
+    let payload = batch(sides(r#"[{"product_id":"tea","price":1200}]"#,
+        r#"[{"product_id":"mug","price":0}]"#, r#"["mint"]"#)).get()?
+    assert payload == r#"{"create":[{"product_id":"tea","price":1200}],"update":[{"product_id":"mug","price":0}],"delete":["mint"]}"#
+    assert batch(sides("[]", "[]", r#"["a"]"#)).is_some()
+    assert batch(sides(r#"[{"product_id":"a","price":1}]"#, "[]", "[]")).is_some()
+    assert batch(sides(entries(BATCH_LIMIT), "[]", "[]")).is_some()
+    assert batch(sides(entries(BATCH_LIMIT + 1), "[]", "[]")).is_none()
+    assert batch(sides("[]", entries(BATCH_LIMIT), entries(1))).is_none()
+}
+
+test "a batch refuses a body that cannot name one entry to move" {
+    let one = r#"[{"product_id":"tea","price":1}]"#
+    let sample = sides(one, "[]", "[]")
+    for body in ["{}", sides("[]", "[]", "[]"), "${sample}}",
+        sides("[]", one, one), sides(one, "[]", r#"["tea"]"#), sides(one, r#"["tea"]"#, "[]"),
+        sides(r#"[{"product_id":"tea"}]"#, "[]", "[]"),
+        sides(r#"[{"price":1}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":1,"note":"x"}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":100000001}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":-1}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":"1"}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":null}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea/","price":1}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"","price":1}]"#, "[]", "[]"),
+        sides(r#"[{"product_id":"tea","price":1},{"product_id":"tea","price":1}]"#, "[]", "[]"),
+        sides(r#"["tea"]"#, "[]", "[]"), sides("null", "[]", "[]"), sides("\"tea\"", "[]", "[]"),
+        sides("[]", "[]", r#"["tea","tea"]"#), sides("[]", "[]", "[1]"), sides("[]", "[]", r#"["tea!"]"#),
+        "{\"create\":[],\"update\":[]}", "null", "", "[]", "0"] {
+        assert batch(body).is_none()
+    }
+}
+
+test "a batch fills the three lanes to the cap and refuses one lane over it" {
+    let whole = sides(lane_prices("c", BATCH_LIMIT), lane_prices("u", BATCH_LIMIT),
+        lane_products("d", BATCH_LIMIT))
+    assert batch(whole).is_some()
+    assert batch(sides(lane_prices("c", BATCH_LIMIT), lane_prices("u", BATCH_LIMIT),
+        lane_products("d", BATCH_LIMIT - 1))).is_some()
+    assert batch(sides(lane_prices("c", BATCH_LIMIT), lane_prices("u", 1), "[]")).is_some()
+    assert batch(sides("[]", "[]", lane_products("d", BATCH_LIMIT))).is_some()
+    for body in [sides(lane_prices("c", BATCH_LIMIT + 1), "[]", "[]"),
+        sides("[]", lane_prices("u", BATCH_LIMIT + 1), "[]"),
+        sides("[]", "[]", lane_products("d", BATCH_LIMIT + 1)),
+        sides(lane_prices("c", BATCH_LIMIT), lane_prices("u", BATCH_LIMIT),
+            lane_products("d", BATCH_LIMIT + 1)),
+        sides(lane_products("c", 1), "[]", "[]"), sides("[]", lane_products("u", 1), "[]"),
+        sides("[]", "[]", lane_prices("d", 1)),
+        sides("{}", "[]", "[]"), sides("{\"x\":1}", "[]", "[]"),
+        "{\"create\":[],\"create\":[],\"update\":[],\"delete\":[]}",
+        "{\"create\":[],\"update\":[],\"delete\":[],\"remove\":[]}",
+        "{\"create\":[],\"update\":[],\"delete\":{}}", "{\"create\":[],\"update\":[]}",
+        sides("[]", "[]", "[]")] {
+        assert batch(body).is_none()
+    }
+}
+
+test "a removal names the products whose numbers the list withdraws" {
+    assert removed(r#"{"remove":["tea","mug"]}"#).get()? == r#"{"create":[],"update":[],"delete":["tea","mug"]}"#
+    assert removed(r#"{"remove":["0"]}"#).is_some()
+    assert removed("{\"remove\":[\"${std.text.repeat("t", admin.pricelists.ID_LIMIT)}\"]}").is_some()
+    assert removed("{\"remove\":[\"${std.text.repeat("t", admin.pricelists.ID_LIMIT + 1)}\"]}").is_none()
+    for body in ["{}", r#"{"remove":[]}"#, r#"{"remove":null}"#, r#"{"remove":"tea"}"#,
+        r#"{"remove":["tea"],"add":["mug"]}"#, r#"{"remove":["tea","tea"]}"#, r#"{"remove":["tea",""]}"#,
+        r#"{"remove":["tea","tea/mug"]}"#, r#"{"remove":[1]}"#, r#"{"remove":[null]}"#, r#"{"drop":["tea"]}"#,
+        "{\"remove\":[\"${std.text.repeat("t", admin.pricelists.ID_LIMIT)}\"],\"remove\":[]}",
+        "", "null", "[]"] {
+        assert removed(body).is_none()
+    }
+}
+
+test "a removal keeps the withdrawn products inside the one lane it names" {
+    let full = lane_products("r", BATCH_LIMIT)
+    let past = lane_products("r", BATCH_LIMIT + 1)
+    let total = lane_products("r", BATCH_TOTAL)
+    assert removed("{\"remove\":$full}").is_some()
+    assert removed("{\"remove\":$past}").is_none()
+    assert removed("{\"remove\":$total}").is_none()
+}
+
+test "a path handle is one segment in the spelling the registry files" {
+    assert admin.pricelists.valid_id("spring")
+    assert admin.pricelists.valid_id("0")
+    assert admin.pricelists.valid_id("pb-1_x")
+    assert admin.pricelists.valid_id(std.text.repeat("a", admin.pricelists.ID_LIMIT))
+    for id in ["", "Spring", "spring store", "spring/store", "spring.", "-", "_", "-spring", " spring",
+        std.text.repeat("a", admin.pricelists.ID_LIMIT + 1)] {
+        assert !admin.pricelists.valid_id(id)
+    }
+    assert admin.pricelists.valid_product("-_0")
+    for id in ["", "Tea", "tea!", "tea%", std.text.repeat("t", admin.pricelists.ID_LIMIT + 1)] {
+        assert !admin.pricelists.valid_product(id)
+    }
+}
+
+priv fn tier_row(variant: str, area: str, minimum: u64, maximum: u64, amount: u64) -> Filing {
+    Filing { variant: variant.clone(), area: area.clone(), minimum, maximum, amount }
+}
+
+priv fn tier_body(body: str) -> Option<Filing> {
+    let node = std.json.Value.parse_bytes(body) ?? return .None
+    added(node)
+}
+
+priv fn fix_body(body: str) -> Option<Fix> {
+    let node = std.json.Value.parse_bytes(body) ?? return .None
+    moved(node)
+}
+
+// The kinds settle answers with, named so a refusal is told from the transport it shares a type with.
+priv fn refused(rows: Vec<Filing>, ask: Ask) -> str {
+    try { let _ = settle(rows, ask)?; "filed" } catch {
+        admin.db.Error.Invalid => "invalid",
+        admin.db.Error.Missing => "missing",
+        admin.db.Error.Conflict => "conflict",
+        _ => "unexpected"
+    }
+}
+
+priv fn unlisted(answer: str) -> str {
+    try { let _ = listed_rows(answer)?; "read" } catch {
+        admin.db.Error.Unavailable => "unavailable",
+        _ => "unexpected"
+    }
+}
+
+priv fn lane_rows(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"variant_id\":\"tier${at}\",\"amount\":1}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn lane_fixes(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"id\":\"tp_tier${at}.-.1\",\"amount\":2}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn lane_handles(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("\"tp_tier${at}.-.1\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn standing() -> Vec<Filing> {
+    [tier_row("large", "", 1, 100, 100), tier_row("large", "", 101, 500, 80)]
+}
+
+test "a tier is named by the three parts the unique key holds" {
+    assert keyed(Part { variant: "large", area: "", minimum: 1 }) == "tp_large.-.1"
+    assert keyed(Part { variant: "large", area: "reg_eu", minimum: 101 }) == "tp_large.reg_eu.101"
+    assert filed_key(tier_row("large", "", 1, 100, 100)) == "tp_large.-.1"
+    let ruled = split_handle("tp_large.reg_eu.1001").get()?
+    assert ruled.variant == "large" && ruled.area == "reg_eu" && ruled.minimum == 1001
+    let plain = split_handle("tp_large.-.1").get()?
+    assert plain.area == "" && keyed(plain) == "tp_large.-.1"
+    // A hole where the region should be still reads, so only the canonical spelling a body carries is kept.
+    let slipped = split_handle("tp_large..1").get()?
+    assert slipped.area == "" && slipped.minimum == 1 && keyed(slipped) == "tp_large.-.1"
+    assert figures("1") == .Some(1)
+    assert figures("999999999") == .Some(999999999)
+    assert split_handle("tp_${std.text.repeat("v", admin.pricelists.ID_LIMIT)}.-.1").is_some()
+    for raw in ["", "0", "01", "1a", "-1", "1.0", "1000000000", std.text.repeat("9", 10)] {
+        assert figures(raw).is_none()
+    }
+    for handle in ["tp", "tp_", "tp_large", "tp_large.", "tp_large.-", "tp_large.-.",
+        "tp_large.-.0", "tp_large.-.01", "tp_large.-.1000000000", "tp_large.-.-1", "tp_large.-.1x",
+        "tp_large.-.1.", "tp_Large.-.1", "tp_-.!.1", "pl_large.-.1", "tp_large.eu region.1",
+        "tp_large.${std.text.repeat("r", admin.pricelists.ID_LIMIT + 1)}.1",
+        "tp_${std.text.repeat("v", admin.pricelists.ID_LIMIT + 1)}.-.1"] {
+        assert split_handle(handle).is_none()
+    }
+}
+
+test "a tier entry files the numbers the columns hold" {
+    let deep = tier_body(r#"{"amount":45,"currency_code":"usd","variant_id":"large","min_quantity":1001,"max_quantity":2000}"#).get()?
+    assert deep.variant == "large" && deep.area == "" && deep.amount == 45
+    assert deep.minimum == 1001 && deep.maximum == 2000
+    let plain = tier_body(r#"{"amount":100,"currency_code":"usd","variant_id":"large"}"#).get()?
+    assert plain.minimum == 1 && plain.maximum == 0
+    assert tier_body(r#"{"amount":0,"variant_id":"large"}"#).is_some()
+    assert tier_body(r#"{"amount":1000000,"variant_id":"large"}"#).is_some()
+    let ruled = tier_body(r#"{"amount":1,"currency_code":"usd","variant_id":"large","rules":{"region_id":"reg_eu"}}"#).get()?
+    assert ruled.area == "reg_eu" && filed_key(ruled) == "tp_large.reg_eu.1"
+    for body in ["{}", "null", "[]", "0", r#"{"variant_id":"large"}"#, r#"{"amount":1}"#,
+        r#"{"amount":1,"variant_id":"large","currency_code":"eur"}"#,
+        r#"{"amount":1,"variant_id":"large","currency_code":null}"#,
+        r#"{"amount":1,"variant_id":"large","currency_code":["usd"]}"#,
+        r#"{"amount":null,"variant_id":"large"}"#, r#"{"amount":"45","variant_id":"large"}"#,
+        r#"{"amount":-1,"variant_id":"large"}"#, r#"{"amount":1.5,"variant_id":"large"}"#,
+        r#"{"amount":1000001,"variant_id":"large"}"#,
+        r#"{"amount":1,"variant_id":"large","min_quantity":0}"#,
+        r#"{"amount":1,"variant_id":"large","min_quantity":1000000000}"#,
+        r#"{"amount":1,"variant_id":"large","min_quantity":"1"}"#,
+        r#"{"amount":1,"variant_id":"large","min_quantity":5,"max_quantity":4}"#,
+        r#"{"amount":1,"variant_id":"Tea"}"#, r#"{"amount":1,"variant_id":""}"#,
+        r#"{"amount":1,"variant_id":"tea/mug"}"#, r#"{"amount":1,"variant_id":"-"}"#,
+        r#"{"amount":1,"variant_id":"large","rules":{}}"#,
+        r#"{"amount":1,"variant_id":"large","rules":null}"#,
+        r#"{"amount":1,"variant_id":"large","rules":"reg_eu"}"#,
+        r#"{"amount":1,"variant_id":"large","rules":{"region_id":"EU"}}"#,
+        r#"{"amount":1,"variant_id":"large","rules":{"region_id":null}}"#,
+        r#"{"amount":1,"variant_id":"large","rules":{"currency_code":"usd"}}"#,
+        r#"{"amount":1,"variant_id":"large","product_id":"tea"}"#,
+        r#"{"amount":1,"variant_id":"large","id":"tp_large.-.1"}"#,
+        "{\"amount\":1,\"variant_id\":\"large\",\"variant_id\":\"small\"}",
+        "{\"amount\":1,\"currency_code\":\"usd\",\"variant_id\":\"${std.text.repeat("v", admin.pricelists.ID_LIMIT + 1)}\"}"] {
+        assert tier_body(body).is_none()
+    }
+}
+
+test "an update names the tier it moves and only the numbers it carries" {
+    let raised = fix_body(r#"{"id":"tp_large.-.101","amount":250,"currency_code":"usd","variant_id":"large"}"#).get()?
+    assert raised.handle == "tp_large.-.101"
+    assert raised.amount.given && raised.amount.number == 250
+    assert raised.variant.given && raised.variant.name == "large"
+    assert !raised.minimum.given && !raised.maximum.given && !raised.area.given
+    let alone = fix_body(r#"{"id":"tp_large.-.1"}"#).get()?
+    assert !alone.amount.given && alone.variant.name == "" && alone.amount.number == 0
+    let src = tier_row("large", "", 101, 500, 500)
+    let kept = overlaid(src.clone(), alone.clone()).get()?
+    assert kept.minimum == 101 && kept.maximum == 500 && kept.amount == 500
+    let moved_on = overlaid(src.clone(), raised.clone()).get()?
+    assert moved_on.amount == 250 && moved_on.variant == "large" && filed_key(moved_on) == "tp_large.-.101"
+    let ruled = fix_body(r#"{"id":"tp_large.-.1","rules":{"region_id":"reg_eu"}}"#).get()?
+    assert ruled.area.given && ruled.area.name == "reg_eu"
+    assert overlaid(src.clone(), ruled).get()?.area == "reg_eu"
+    let lowered = fix_body(r#"{"id":"tp_large.-.1","min_quantity":600}"#).get()?
+    assert overlaid(src, lowered).is_none()
+    for body in ["{}", "null", "[]", r#"{"amount":1}"#, r#"{"id":1}"#, r#"{"id":null}"#,
+        r#"{"id":"tp_large.-.01","amount":1}"#, r#"{"id":"tp_large..1","amount":1}"#,
+        r#"{"id":"tp_large.-.1","id":"tp_large.-.2"}"#,
+        r#"{"id":"tp_large.-.1","currency":"eur"}"#,
+        r#"{"id":"tp_large.-.1","currency_code":"eur"}"#,
+        r#"{"id":"tp_large.-.1","currency_code":null}"#,
+        r#"{"id":"tp_large.-.1","max_quantity":0}"#,
+        r#"{"id":"tp_large.-.1","max_quantity":1000000000}"#,
+        r#"{"id":"tp_large.-.1","min_quantity":0}"#,
+        r#"{"id":"tp_large.-.1","amount":1000001}"#, r#"{"id":"tp_large.-.1","amount":"250"}"#,
+        r#"{"id":"tp_large.-.1","variant_id":"Large"}"#,
+        r#"{"id":"tp_large.-.1","rules":{}}"#, r#"{"id":"tp_large.-.1","note":"x"}"#,
+        r#"{"id":"tp_large.-.1","create":[]}"#] {
+        assert fix_body(body).is_none()
+    }
+}
+
+test "a body naming tier fields is filed and one naming product numbers is not" {
+    assert claimed(r#"{"create":[{"variant_id":"large","amount":45,"min_quantity":1001,"max_quantity":2000}]}"#)
+    assert claimed(r#"{"update":[{"id":"tp_large.-.101","amount":250}]}"#)
+    assert claimed(r#"{"delete":["tp_large.-.1"]}"#)
+    assert claimed(r#"{"create":[{"currency_code":"usd"}]}"#)
+    assert claimed(r#"{"update":[{"variant_id":"large"}],"delete":["tea"]}"#)
+    assert !claimed(r#"{"create":[{"product_id":"tea","price":1200}],"update":[],"delete":[]}"#)
+    assert !claimed(r#"{"create":[{"product_id":"tea","price":1,"note":"x"}]}"#)
+    assert !claimed(r#"{"update":[{"product_id":"tea","price":1}]}"#)
+    assert !claimed(r#"{"delete":["tea","mug"]}"#)
+    assert !claimed(r#"{"delete":["tp_large.-.01"]}"#)
+    assert !claimed(r#"{"remove":["tea"]}"#)
+    assert !claimed(r#"{"create":[{"region_id":"reg_eu"}]}"#)
+    assert !claimed("{}")
+    assert !claimed(r#"{"create":[]}"#)
+    assert !claimed(r#"{"create":{"variant_id":"large"}}"#)
+    assert !claimed(r#"{"create":"large"}"#)
+    assert !claimed("[]") && !claimed("null") && !claimed("") && !claimed("0")
+    assert !claimed(r#"{"create":[{"product_id":"tea","price":1}],"remove":["mug"]}"#)
+    assert tier_marked(std.json.Value.parse_bytes(r#"{"rules":{"region_id":"reg_eu"}}"#)?)
+    assert !tier_marked(std.json.Value.parse_bytes(r#"{"price":1}"#)?)
+    assert !tier_marked(std.json.Value.parse_bytes("null")?)
+}
+
+test "each lane files, moves or withdraws its own tiers" {
+    let one = tiers(r#"{"create":[{"amount":45,"variant_id":"large","min_quantity":1001,"max_quantity":2000}]}"#).get()?
+    assert one.fresh.len() == 1 && one.amend.is_empty() && one.drop.is_empty()
+    assert one.fresh[0].amount == 45 && filed_key(one.fresh[0].clone()) == "tp_large.-.1001"
+    let each = tiers(r#"{"create":[{"amount":1,"variant_id":"large"}],"update":[{"id":"tp_small.-.1","amount":2}],"delete":["tp_mug.-.1"]}"#).get()?
+    assert each.fresh.len() == 1 && each.amend.len() == 1 && each.drop.len() == 1
+    assert each.amend[0].handle == "tp_small.-.1" && each.drop[0] == "tp_mug.-.1"
+    assert tiers("{\"create\":${lane_rows(BATCH_LIMIT)}}").get()?.fresh.len() == BATCH_LIMIT
+    assert tiers("{\"delete\":${lane_handles(BATCH_LIMIT)}}").get()?.drop.len() == BATCH_LIMIT
+    for body in ["{}", "null", "[]", "", "0", r#"{"create":[]}"#, r#"{"create":{},"update":[],"delete":[]}"#,
+        r#"{"remove":["a"]}"#, r#"{"create":[{"amount":1,"variant_id":"large"}],"currency_code":"usd"}"#,
+        r#"{"create":[{"amount":1,"variant_id":"large"}],"delete":["tp_large.-.1"]}"#,
+        r#"{"create":[{"amount":1,"variant_id":"large","min_quantity":1},{"amount":2,"variant_id":"large","min_quantity":1}]}"#,
+        r#"{"create":[{"amount":1,"variant_id":"large"},"x"]}"#,
+        r#"{"create":[{"amount":1}]}"#,
+        r#"{"update":[{"id":"tp_large..1"}]}"#, r#"{"update":[{"id":"tp_large.-.1","note":"x"}]}"#,
+        r#"{"delete":[1]}"#, r#"{"delete":[null]}"#, r#"{"delete":"tp_large.-.1"}"#,
+        r#"{"delete":["tp_large.-.1","tp_large.-.1"]}"#, r#"{"delete":["tea"]}"#,
+        "{\"create\":${lane_rows(BATCH_LIMIT + 1)}}",
+        "{\"update\":${lane_fixes(BATCH_LIMIT + 1)}}",
+        "{\"delete\":${lane_handles(BATCH_LIMIT + 1)}}",
+        "{\"create\":${lane_rows(BATCH_LIMIT)},\"update\":${lane_fixes(1)}}",
+        "{\"create\":${lane_rows(40)},\"delete\":${lane_handles(25)}}"] {
+        assert tiers(body).is_none()
+    }
+}
+
+test "settle replaces a number the list holds and refuses one it would land twice" {
+    let rows = standing()
+    let over = settle(rows.clone(), tiers(r#"{"create":[{"amount":45,"variant_id":"large","min_quantity":1,"max_quantity":100}]}"#).get()?)?
+    assert over.removals.len() == 1 && over.removals[0] == "tp_large.-.1"
+    assert over.filings.len() == 1 && over.created.len() == 1 && over.created[0].amount == 45
+    assert over.updated.is_empty() && over.dropped.is_empty()
+    assert over.variants.len() == 1 && over.variants[0] == "large" && over.areas.is_empty()
+    let fresh = settle(rows.clone(), tiers(r#"{"create":[{"amount":30,"variant_id":"large","min_quantity":601,"rules":{"region_id":"reg_eu"}}]}"#).get()?)?
+    assert fresh.removals.is_empty() && fresh.created[0].area == "reg_eu"
+    assert fresh.areas.len() == 1 && fresh.areas[0] == "reg_eu"
+    let shifted = settle(rows.clone(), tiers(r#"{"update":[{"id":"tp_large.-.101","amount":250}]}"#).get()?)?
+    assert shifted.removals.len() == 1 && shifted.removals[0] == "tp_large.-.101"
+    assert shifted.updated.len() == 1 && shifted.updated[0].amount == 250
+    assert shifted.updated[0].minimum == 101 && shifted.updated[0].maximum == 500 && shifted.created.is_empty()
+    let gone = settle(rows.clone(), tiers(r#"{"delete":["tp_large.-.1"]}"#).get()?)?
+    assert gone.dropped.len() == 1 && gone.dropped[0] == "tp_large.-.1"
+    assert gone.removals.len() == 1 && gone.filings.is_empty() && gone.created.is_empty()
+    let mixed = settle(rows.clone(), tiers(r#"{"create":[{"amount":9,"variant_id":"mug"}],"update":[{"id":"tp_large.-.101","amount":70}],"delete":["tp_large.-.1"]}"#).get()?)?
+    assert mixed.filings.len() == 2 && mixed.removals.len() == 2 && mixed.dropped.len() == 1
+    assert mixed.variants.len() == 2 && mixed.created[0].variant == "mug"
+    assert refused(rows.clone(), tiers(r#"{"delete":["tp_mug.-.1"]}"#).get()?) == "missing"
+    assert refused(rows.clone(), tiers(r#"{"update":[{"id":"tp_mug.-.1","amount":1}]}"#).get()?) == "missing"
+    assert refused(rows.clone(), tiers(r#"{"update":[{"id":"tp_large.-.1","min_quantity":200}]}"#).get()?) == "invalid"
+    assert refused(rows.clone(), tiers(r#"{"update":[{"id":"tp_large.-.1","min_quantity":101,"max_quantity":500}]}"#).get()?) == "conflict"
+    assert refused(rows.clone(), tiers(r#"{"create":[{"amount":5,"variant_id":"large","min_quantity":1}],"update":[{"id":"tp_large.-.101","min_quantity":1}]}"#).get()?) == "conflict"
+}
+
+test "the reply and the write body spell the tier the list is read back with" {
+    let ruled = tier_row("large", "reg_eu", 1, 100, 45)
+    assert doc_of(ruled.clone()) == r#"{"id":"tp_large.reg_eu.1","variant_id":"large","currency_code":"usd","amount":45,"min_quantity":1,"max_quantity":100,"rules":{"region_id":"reg_eu"}}"#
+    assert filing_of(ruled.clone()) == r#"{"amount":45,"currency_code":"usd","variant_id":"large","min_quantity":1,"max_quantity":100,"rules":{"region_id":"reg_eu"}}"#
+    let open = tier_row("mug", "", 101, 0, 80)
+    assert doc_of(open.clone()) == r#"{"id":"tp_mug.-.101","variant_id":"mug","currency_code":"usd","amount":80,"min_quantity":101,"max_quantity":null}"#
+    assert filing_of(open.clone()) == r#"{"amount":80,"currency_code":"usd","variant_id":"mug","min_quantity":101}"#
+    assert docs_of([ruled, open]) == "[${doc_of(tier_row("large", "reg_eu", 1, 100, 45))},${doc_of(tier_row("mug", "", 101, 0, 80))}]"
+    assert docs_of([]) == "[]" && names_of([]) == "[]"
+    assert names_of(["tp_large.-.1", "tp_mug.-.101"]) == r#"["tp_large.-.1","tp_mug.-.101"]"#
+    let listed = listed_rows(r#"[{"variant":"large","region":"","minimum":1,"maximum":0,"cents":10000}]"#)?
+    assert listed.len() == 1 && listed[0].amount == 100 && listed[0].area == ""
+    assert filed_key(listed[0].clone()) == "tp_large.-.1" && listed[0].maximum == 0
+    let ruled_read = listed_rows(r#"[{"variant":"large","region":"reg_eu","minimum":101,"maximum":500,"cents":4500}]"#)?
+    assert ruled_read[0].amount == 45 && ruled_read[0].area == "reg_eu" && ruled_read[0].minimum == 101
+    assert listed_rows("[]")?.is_empty()
+    for answer in ["null", "[]x", "", "{}", "0", r#"[{"variant":"large"}]"#,
+        r#"[{"variant":"large","region":"","minimum":1,"maximum":0,"cents":"100"}]"#,
+        r#"["large"]"#] {
+        assert unlisted(answer) == "unavailable"
+    }
+}

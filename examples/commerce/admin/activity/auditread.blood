@@ -1,0 +1,434 @@
+namespace admin.auditread
+
+// Audit records are buffered by the writer and flushed before a read, so a listing answers for the
+// whole tenant window at once. Only the names below reach a client: the request envelope carries the
+// route, status and client identity that explain a change, and the secret that authenticated the
+// request is never stored, so it can never be projected out either.
+
+priv const QUERY_MAX: u64 = 1024
+
+priv const DEFAULT_TAKE: u64 = 20
+
+priv const TAKE_CAP: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+priv const VALUES_MAX: u64 = 32
+
+priv const FIELD_MAX: u64 = VALUES_MAX * 5 + 9
+
+priv const ACTOR_MAX: u64 = 96
+
+priv const ACTION_MAX: u64 = 128
+
+priv const TYPE_MAX: u64 = 64
+
+priv const NESTED: str = "request."
+
+priv struct View {
+    keys: str,
+    subkeys: str,
+    actions: str,
+    outcomes: str,
+    actors: str,
+    types: str,
+    resources: str,
+    after: str,
+    from: str,
+    before: str,
+    upto: str,
+    order: str,
+}
+
+// What a client may name in `fields`. The nested request members are listed whole because an
+// operator may ask for one of them without taking the rest of the envelope.
+priv fn named() -> Vec<str> {
+    ["id", "started_at", "ended_at", "actor_type", "actor_id", "impersonator_id", "action",
+        "resource_type", "resource_id", "outcome", "request", "request_data", "response_data",
+        "metadata"]
+}
+
+priv fn nested() -> Vec<str> {
+    ["request.method", "request.route", "request.path", "request.status_code",
+        "request.request_id", "request.ip_address", "request.user_agent"]
+}
+
+priv fn exposed() -> Vec<str> {
+    let out: Vec<str> = named()
+    for path in nested() { out.push(path.clone()) }
+    out
+}
+
+priv fn sortable() -> Vec<str> { ["started_at", "id"] }
+
+priv fn closed() -> Vec<str> { ["succeeded", "failed", "denied"] }
+
+priv fn kinds() -> Vec<str> { ["user", "api-key", "anonymous"] }
+
+priv fn window(single: bool) -> bloodline.QuerySchema {
+    if single {
+        return bloodline.QuerySchema { allowed: ["fields"], max_bytes: QUERY_MAX, max_fields: 1 }
+    }
+    bloodline.QuerySchema {
+        allowed: ["fields", "order", "limit", "offset", "started_at[$$gt]", "started_at[$$gte]",
+            "started_at[$$lt]", "started_at[$$lte]"],
+        repeated: ["action", "outcome", "actor_type", "resource_type", "resource_id"],
+        index_limit: VALUES_MAX,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX
+    }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let single = req.route_id == admin.routes.GET_AUDIT_LOGS_ID
+    if !single && req.route_id != admin.routes.GET_AUDIT_LOGS { fail .Missing }
+    // Existing order audit IDs are numeric. Request audit IDs use the audlog_ prefix.
+    if req.query().is_empty() {
+        if single {
+            let id = req.param(0) ?? fail .Missing
+            if bf_pg_tx.whole(id).is_some() { return order_history(mut db, actor, req)? }
+        } else {
+            let q = bf_select.builder()
+            let scope = critical.tenant_filter(actor.tenant, []) ?? fail .Invalid
+            let statement = bf_pg_tx.read(q.select1(q.expr<i64>(bf_select.Fragment.sql("1")))
+                .from_table("market.audit_logs").r#where(scope).limit(1)) ?? fail .Unavailable
+            let probe = admin.db.query(mut db, statement)?
+            if probe.rows.is_empty() { return order_history(mut db, actor, req)? }
+        }
+    }
+    let pairs = window(single).read(req) ?? fail .Invalid
+    let paged = paging(pairs) ?? fail .Invalid
+    let view = admitted(paged.filters) ?? fail .Invalid
+    if single { return entry(mut db, actor.tenant, req.param(0) ?? "", view)? }
+    listing(mut db, actor.tenant, view, paged.page.limit, paged.page.offset)?
+}
+
+// One pass reads the paging pair and hands back every other name, so the window and the filter loop
+// agree on what the query spelled.
+priv fn paging(pairs: Vec<(str, str)>) -> Option<bloodline.PagedQuery> {
+    bloodline.PageRules {
+        default_limit: DEFAULT_TAKE,
+        min_limit: 0,
+        max_limit: TAKE_CAP,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELD_MAX,
+    }.split(pairs)
+}
+
+// Names are collected as two sets: the top level the record answers with, and the request members
+// left over when a client narrows the envelope. Naming `request` itself keeps the whole object, so
+// the choice is made before the first name is read.
+priv fn shaped(raw: str) -> Option<(Vec<str>, Vec<str>)> {
+    let picked = critical.projection(raw, named(), exposed()) ?? return .None
+    let whole = picked.contains("request")
+    let top: Vec<str> = []
+    let deep: Vec<str> = []
+    for path in picked {
+        if path.starts_with(NESTED) {
+            if whole { continue }
+            deep.push(path[NESTED.len()..path.len()].clone())
+            if !top.contains("request") { top.push("request") }
+            continue
+        }
+        if !top.contains(path) { top.push(path.clone()) }
+    }
+    .Some((top, deep))
+}
+
+priv fn admitted(pairs: Vec<(str, str)>) -> Option<View> {
+    let keys = named()
+    let subkeys: Vec<str> = []
+    let actions: Vec<str> = []
+    let outcomes: Vec<str> = []
+    let actors: Vec<str> = []
+    let types: Vec<str> = []
+    let resources: Vec<str> = []
+    let order = ""
+    let after = ""
+    let from = ""
+    let before = ""
+    let upto = ""
+    for pair in pairs {
+        if pair.1.is_empty() { return .None }
+        if pair.0 == "fields" {
+            let picked = shaped(pair.1) ?? return .None
+            keys = picked.0
+            subkeys = picked.1
+            continue
+        }
+        if pair.0 == "order" {
+            order = pair.1.clone()
+            continue
+        }
+        if pair.0 == "action" {
+            if !admin.filters.held(mut actions, pair.1, VALUES_MAX, ACTION_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "outcome" {
+            if !closed().contains(pair.1) { return .None }
+            if !admin.filters.held(mut outcomes, pair.1, VALUES_MAX, TYPE_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "actor_type" {
+            if !kinds().contains(pair.1) { return .None }
+            if !admin.filters.held(mut actors, pair.1, VALUES_MAX, TYPE_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "resource_type" {
+            if !admin.filters.held(mut types, pair.1, VALUES_MAX, TYPE_MAX) { return .None }
+            continue
+        }
+        if pair.0 == "resource_id" {
+            if !admin.filters.held(mut resources, pair.1, VALUES_MAX, ACTOR_MAX) { return .None }
+            continue
+        }
+        // An impossible bound aborts the transaction, so it is refused before it reaches Postgres.
+        if !critical.valid_instant(pair.1) { return .None }
+        match pair.0 {
+            "started_at[$$gt]" => after = pair.1.clone(),
+            "started_at[$$gte]" => from = pair.1.clone(),
+            "started_at[$$lt]" => before = pair.1.clone(),
+            "started_at[$$lte]" => upto = pair.1.clone(),
+            _ => return .None,
+        }
+    }
+    .Some(View { keys: std.json.encode(keys), subkeys: std.json.encode(subkeys),
+        actions: std.json.encode(actions), outcomes: std.json.encode(outcomes),
+        actors: std.json.encode(actors), types: std.json.encode(types),
+        resources: std.json.encode(resources), after: after.clone(), from: from.clone(),
+        before: before.clone(), upto: upto.clone(), order: order.clone() })
+}
+
+// Newest first, with the primary key breaking a tie, because records flushed together share an
+// instant and a page that reordered between reads would repeat or drop one.
+priv fn shelf(sort: str) -> str {
+    """
+        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,
+            market.audit_log_document(l,$2::jsonb,$3::jsonb) AS doc
+        FROM market.audit_logs l
+        WHERE l.tenant = $1
+            AND ($4::jsonb = '[]'::jsonb OR l.action IN
+                (SELECT a.v FROM jsonb_array_elements_text($4::jsonb) a (v)))
+            AND ($5::jsonb = '[]'::jsonb OR l.outcome IN
+                (SELECT c.v FROM jsonb_array_elements_text($5::jsonb) c (v)))
+            AND ($6::jsonb = '[]'::jsonb OR l.actor_type IN
+                (SELECT t.v FROM jsonb_array_elements_text($6::jsonb) t (v)))
+            AND ($7::jsonb = '[]'::jsonb OR l.resource_type IN
+                (SELECT u.v FROM jsonb_array_elements_text($7::jsonb) u (v)))
+            AND ($8::jsonb = '[]'::jsonb OR l.resource_id IN
+                (SELECT w.v FROM jsonb_array_elements_text($8::jsonb) w (v)))
+            AND ($9 = '' OR l.started_at > NULLIF($9,'')::timestamptz)
+            AND ($10 = '' OR l.started_at >= NULLIF($10,'')::timestamptz)
+            AND ($11 = '' OR l.started_at < NULLIF($11,'')::timestamptz)
+            AND ($12 = '' OR l.started_at <= NULLIF($12,'')::timestamptz)
+        """
+}
+
+priv fn listing(mut db: pg.Conn, tenant: str, view: View, take: u64, skip: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw: str = if view.order.is_empty() { "-started_at" } else { view.order.clone() }
+    let sort = critical.stable_order(raw, sortable(), "id") ?? fail .Invalid
+    let stmt = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "audit_logs", order: "position", limit: take, offset: skip,
+        binds: [view.keys.clone(), view.subkeys.clone(), view.actions.clone(),
+            view.outcomes.clone(), view.actors.clone(), view.types.clone(),
+            view.resources.clone(), view.after.clone(), view.from.clone(),
+            view.before.clone(), view.upto.clone()],
+        body: shelf(sort.clone())
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn entry(mut db: pg.Conn, tenant: str, id: str, view: View) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if id.is_empty() || !critical.identity_shape_ok(id, ACTOR_MAX) { fail .Missing }
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("""
+                json_build_object('audit_log',market.audit_log_document(l,$2::jsonb,$3::jsonb))
+            """),
+            clauses: [
+                .From("market.audit_logs l"),
+                .Filter("l.tenant = $1 AND l.id = $4")
+            ]
+        }
+    }, [pg.Param.text(view.keys.clone()), pg.Param.text(view.subkeys.clone()),
+        pg.Param.text(id)]) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+test "the audit window admits its filter names and holds every other name out" {
+    let listed = window(false)
+    assert listed.parse("limit=2&offset=0&fields=id,action") is .Some(_)
+    assert listed.parse("action=customer.create&action=order.cancel") is .Some(_)
+    assert listed.parse("action[0]=customer.create&action[31]=order.cancel") is .Some(_)
+    assert listed.parse("outcome=denied&actor_type=api-key&resource_type=customer") is .Some(_)
+    assert listed.parse("started_at[$$gte]=2026-12-29T00:00:00Z&order=started_at") is .Some(_)
+    assert listed.parse("") is .Some(_)
+    for bad in ["fields=id&fields=action", "order=started_at&order=-id", "limit=2&limit=3",
+        "unknown=1", "tenant=x", "started_at=2026-12-29T00:00:00Z",
+        "action[32]=order.cancel"] {
+        assert listed.parse(bad).is_none()
+    }
+    assert window(true).parse("fields=id,action") is .Some(_)
+    assert window(true).parse("fields=id&limit=1").is_none()
+    assert window(true).parse("action=customer.create").is_none()
+}
+
+priv fn paged(raw: str) -> Option<bloodline.PagedQuery> {
+    let pairs = window(false).parse(raw) ?? return .None
+    paging(pairs)
+}
+
+test "the audit listing takes its own paging bounds and skips the filters" {
+    let quiet = paged("").get()?
+    assert quiet.page.limit == DEFAULT_TAKE && quiet.page.offset == 0
+    let read = paged("limit=2&offset=4&action=customer.create").get()?
+    assert read.page.limit == 2 && read.page.offset == 4
+    let kept = read.filters
+    assert kept.len() == 1 && kept[0].0 == "action" && kept[0].1 == "customer.create"
+    assert paged("limit=100").get()?.page.limit == TAKE_CAP
+    assert paged("offset=1000000").get()?.page.offset == SKIP_CAP
+    for raw in ["limit=101", "offset=1000001", "limit=", "offset=", "limit=x", "limit=-1",
+        "limit=+1", "limit=1.0", "limit=0x1", "limit=10000000", "offset=10000000",
+        "limit=1&limit=2", "offset=1&offset=2"] {
+        assert paged(raw).is_none()
+    }
+}
+
+test "a projection splits the envelope from its named members" {
+    let wide = shaped("").get()?
+    assert wide.0.len() == 14 && wide.1.is_empty()
+    let pair = shaped("id,action").get()?
+    assert pair.0.len() == 2 && pair.1.is_empty()
+    let cut = shaped("request.method,request.status_code").get()?
+    assert cut.0.len() == 1 && cut.0.contains("request")
+    assert cut.1.len() == 2 && cut.1.contains("method") && !cut.1.contains("request.method")
+    let kept = shaped("request.method,request").get()?
+    assert kept.0.len() == 1 && kept.0.contains("request") && kept.1.is_empty()
+    assert shaped("+id").get()?.0.len() == 14
+    assert shaped("id,id").is_none()
+    assert shaped("metadata,internal").is_none()
+    assert shaped("request.nope").is_none()
+}
+
+test "only a closed set narrows the actor or the outcome" {
+    let wanted: Vec<(str, str)> = [("outcome", "failed"), ("actor_type", "api-key")]
+    let settled = admitted(wanted).get()?
+    assert settled.outcomes == r#"["failed"]"# && settled.actors == r#"["api-key"]"#
+    let twice: Vec<(str, str)> = [("outcome", "failed"), ("outcome", "denied")]
+    assert admitted(twice).get()?.outcomes == r#"["failed","denied"]"#
+    let stale: Vec<(str, str)> = [("outcome", "cancelled")]
+    assert admitted(stale).is_none()
+    let root: Vec<(str, str)> = [("actor_type", "root")]
+    assert admitted(root).is_none()
+}
+
+test "an impossible or open instant is refused before it reaches the driver" {
+    for open in ["2026-12-29", "2026-12-29T00:00:00", "2026-12-29T00:00:00.Z",
+        "2026-12-29T00:00:00+0100", "2026-12-29 00:00:00Z", "20261229T000000Z",
+        "2026-13-29T00:00:00Z", "2026-12-32T00:00:00Z", "2026-02-30T00:00:00Z",
+        "2026-02-29T00:00:00Z", "2026-12-00T00:00:00Z", "2026-12-29T24:00:00Z",
+        "2026-12-29T23:60:00Z", "2026-12-29T23:59:61Z", "2026-12-29T23:59:60+24:00",
+        "2026-12-29T00:00:00Z ", "2026-12-29T00:00:00Z+01:00"] {
+        assert !critical.valid_instant(open)
+        let raw: Vec<(str, str)> = [("started_at[$$gte]", open.clone())]
+        assert admitted(raw).is_none()
+    }
+    for whole in ["2026-12-29T00:00:00Z", "2026-12-29T00:00:00.5Z", "2026-12-29T00:00:00.000Z",
+        "2026-12-29T00:00:00.000+01:00", "2026-12-29T00:00:00-05:30", "2024-02-29T12:00:00Z",
+        "2000-02-29T00:00:00Z", "2026-12-29T23:59:60Z", "2026-04-30T00:00:00Z"] {
+        assert critical.valid_instant(whole)
+    }
+    let bound: Vec<(str, str)> = [("started_at[$$gte]", "2026-12-29T00:00:00Z"),
+        ("started_at[$$lt]", "2026-12-29T06:00:00Z")]
+    let held = admitted(bound).get()?
+    assert held.from == "2026-12-29T00:00:00Z" && held.before == "2026-12-29T06:00:00Z"
+    assert held.after == "" && held.upto == ""
+}
+
+test "a repeated filter keeps its order and stops at the bound" {
+    let pair: Vec<(str, str)> = [("action", "customer.create"), ("action", "order.cancel")]
+    assert admitted(pair).get()?.actions == r#"["customer.create","order.cancel"]"#
+    let once: Vec<(str, str)> = [("resource_type", "customer"), ("resource_id", "cus_a")]
+    let kept = admitted(once).get()?
+    assert kept.types == r#"["customer"]"# && kept.resources == r#"["cus_a"]"#
+    let exact: u64 = VALUES_MAX
+    let full: Vec<(str, str)> = []
+    for at in 0..exact { full.push(("action", "a${at}")) }
+    assert admitted(full).is_some()
+    let past: u64 = VALUES_MAX + 1
+    let wide: Vec<(str, str)> = []
+    for at in 0..past { wide.push(("action", "a${at}")) }
+    assert admitted(wide).is_none()
+    for junk in [std.text.repeat("x", ACTION_MAX + 1), "a b", "a;b", "a$$b", "a=b", ""] {
+        let foul: Vec<(str, str)> = [("action", junk.clone())]
+        assert admitted(foul).is_none()
+    }
+}
+
+test "the window keeps the record whole until a client names a member" {
+    let plain: Vec<(str, str)> = [("fields", "id,action")]
+    let cut = admitted(plain).get()?
+    assert cut.keys == r#"["id","action"]"# && cut.subkeys == "[]"
+    let narrow: Vec<(str, str)> = [("fields", "id,request.ip_address")]
+    let deep = admitted(narrow).get()?
+    assert deep.keys == r#"["id","request"]"# && deep.subkeys == r#"["ip_address"]"#
+    let none: Vec<(str, str)> = []
+    let full = admitted(none).get()?
+    assert full.keys == std.json.encode(named()) && full.subkeys == "[]"
+    assert full.actions == "[]" && full.outcomes == "[]" && full.actors == "[]"
+    assert full.types == "[]" && full.resources == "[]" && full.order == ""
+    let blank: Vec<(str, str)> = [("fields", "")]
+    assert admitted(blank).is_none()
+    let empty: Vec<(str, str)> = [("action", "")]
+    assert admitted(empty).is_none()
+}
+
+test "the audit listing guards its tenant and carries the caller's order and filters" {
+    let sort = critical.stable_order("-started_at", sortable(), "id").get()?
+    assert sort == r#""started_at" DESC, "id" ASC"#
+    assert critical.stable_order("action", sortable(), "id").is_none()
+    assert critical.stable_order("started_at", sortable(), "id").get()?
+        == r#""started_at" ASC, "id" ASC"#
+    let body = shelf(sort)
+    assert body.contains(r#"row_number() OVER (ORDER BY "started_at" DESC, "id" ASC)"#)
+    assert body.contains("SELECT $1::text AS tenant") && body.contains("WHERE l.tenant = $1")
+    assert body.contains("market.audit_log_document(l,$2::jsonb,$3::jsonb)")
+    assert body.contains("$4::jsonb = '[]'::jsonb") && body.contains("NULLIF($12,'')::timestamptz")
+    assert !body.contains("$13") && !body.contains(";")
+}
+
+priv fn order_history(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if req.route_id == admin.routes.GET_AUDIT_LOGS {
+        let listing = bf_select.Select.new(bf_select.row5(
+                bf_select.expr<str>(bf_select.Fragment.sql("id::text")).aliased("id"), bf_select.column<str>("subject"),
+                bf_select.column<str>("order_id"), bf_select.column<str>("action"),
+                bf_select.column<str>("created_at")))
+            .from_table("market.audit")
+            .r#where(critical.tenant_filter(actor.tenant,[]) ?? fail .Invalid)
+            .order(bf_select.Order.desc(bf_select.column<str>("market.audit.id")))
+            .limit(100)
+        let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('audit_logs', COALESCE(json_agg(a ORDER BY a.id::bigint DESC), '[]'::json))
+            """))
+        let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+            .from_query(listing.into_query(), "a")) ?? fail .Unavailable
+        return admin.db.query_row(mut db, statement)?
+    }
+    let id = req.param(0) ?? fail .Missing
+    let selection = admin.db.project("audit",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('audit_log',json_build_object('id',id::text,
+                'subject',subject,'order_id',order_id,'action',action,'created_at',created_at))
+            """)), [
+            bf_select.Fragment.from_sql("id::text=?",[.Text(id.clone())]) ?? fail .Invalid])?
+    admin.db.query_row(mut db, selection)?
+}

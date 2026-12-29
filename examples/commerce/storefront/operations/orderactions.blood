@@ -1,0 +1,244 @@
+namespace storefront.verify
+
+
+priv fn oa_line(doc: std.json.Value, index: u64) -> std.json.Value fails { Failure } {
+    field(field(doc, "edit")?, "actions")?.at(index) ?? fail Failure { detail: doc.encode() }
+}
+
+priv fn oa_action(doc: std.json.Value, index: u64, prop: str) -> str fails { Failure } {
+    let line = oa_line(doc, index)?
+    field(line, prop)?.as_str() ?? fail Failure { detail: line.encode() }
+}
+
+priv fn oa_number(doc: std.json.Value, index: u64, prop: str) -> u64 fails { Failure } {
+    let line = oa_line(doc, index)?
+    field(line, prop)?.as_u64() ?? fail Failure { detail: line.encode() }
+}
+
+priv fn oa_staged(doc: std.json.Value) -> u64 fails { Failure } {
+    field(field(doc, "edit")?, "actions")?.len()
+}
+
+priv fn oa_version(doc: std.json.Value) -> u64 fails { Failure } {
+    field(field(doc, "edit")?, "version")?.as_u64() ?? fail Failure { detail: doc.encode() }
+}
+
+priv fn oa_state(doc: std.json.Value, want: str) fails { Failure } {
+    let status = field(field(doc, "edit")?, "status")?.as_str() ?? fail Failure { detail: doc.encode() }
+    if status != want { fail Failure { detail: "$want expected in ${doc.encode()}" } }
+}
+
+priv fn oa_same(got: str, want: str, doc: std.json.Value) fails { Failure } {
+    if got != want { fail Failure { detail: "$want expected in ${doc.encode()}" } }
+}
+
+priv fn oa_amount(quote: std.json.Value, key: str, want: u64) fails { Failure } {
+    if field(quote, key)?.as_u64() != .Some(want) {
+        fail Failure { detail: "$key $want expected in ${quote.encode()}" }
+    }
+}
+
+priv fn oa_stock(product: str) -> u64 needs { http.Client } fails { Failure } {
+    let doc = call("alice", .Get, "/store/products/$product", 200)?
+    field(field(doc, "product")?, "stock")?.as_u64() ?? fail Failure { detail: doc.encode() }
+}
+
+priv fn oa_feed(order: str) -> u64 needs { http.Client } fails { Failure } {
+    field(call("admin", .Get, "/admin/order-changes/$order", 200)?, "changes")?.len()
+}
+
+priv struct Written { order: str, sold: u64, held: u64, feed: u64 }
+
+priv fn oa_order() -> str needs { http.Client } fails { Failure } {
+    let id = open_cart()?
+    let path = "/store/carts/$id"
+    let _ = call("alice", .Post, "$path/line-items", 200, TEA)?
+    let quoted = call("alice", .Post, "$path/quote", 200, GUEST)?
+    let cart = field(quoted, "cart")?
+    oa_amount(field(cart, "quote")?, "total", 2568)?
+    let revision = field(cart, "version")?.as_u64() ?? fail Failure { detail: cart.encode() }
+    let collection = call("alice", .Post, "/store/payment-collections", 200, "{\"cart_id\":\"$id\"}")?
+    let cid = field(field(collection, "payment_collection")?, "id")?.as_str()
+        ?? fail Failure { detail: collection.encode() }
+    let _ = call("alice", .Post, "/store/payment-collections/$cid/payment-sessions", 200,
+        r#"{"provider_id":"offline","offline":true}"#)?
+    let done = call("alice", .Post, "$path/complete", 200, "", "order-actions-cart", revision)?
+    oa_same(field(done, "decision")?.as_str() ?? "", "applied", done)?
+    let placed = field(call("alice", .Get, "/store/orders/$id", 200)?, "order")?
+    if field(placed, "payment")?.as_str() != .Some("pending") { fail Failure { detail: placed.encode() } }
+    if field(placed, "status")?.as_str() != .Some("placed") { fail Failure { detail: placed.encode() } }
+    id
+}
+
+priv fn oa_open(order: str, id: str, requested: str) needs { http.Client } fails { Failure } {
+    let body = "{\"id\":\"$id\",\"order_id\":\"$order\",\"requested\":\"$requested\",\"note\":\"staged here\"}"
+    let response = call("admin", .Post, "/admin/order-edits", 200, body, "oa-open-$id")?
+    let born = field(response, "edit")?
+    if field(born, "version")?.as_u64() != .Some(1) { fail Failure { detail: born.encode() } }
+    if field(born, "order_id")?.as_str() != .Some(order.clone()) { fail Failure { detail: born.encode() } }
+    oa_state(response, "proposed")?
+    if oa_staged(response)? != 0 { fail Failure { detail: born.encode() } }
+}
+
+priv fn oa_lifecycle(order: str) needs { http.Client } fails { Failure } {
+    oa_open(order, "edit-oa-hold", "shipped")?
+    let root = "/admin/order-edits/edit-oa-hold"
+    let hold = "/admin/order-changes/edit-oa-hold"
+    let _ = call("admin", .Post, "$root/items", 400, r#"{"items":[{"product_id":"tea","quantity":1}]}"#)?
+    let _ = call("alice", .Post, "$root/request", 403, "", "oa-hold-buyer")?
+    let _ = call("second-admin", .Post, "$root/request", 404, "", "oa-hold-abroad", 1)?
+    let _ = call("admin", .Post, "/admin/order-changes/edit-oa-none", 404, "", "oa-hold-none", 1)?
+    let _ = call("admin", .Post, "$hold", 400, r#"{"no_notification":true}"#, "oa-hold-told", 1)?
+    let _ = call("admin", .Post, "$hold", 409, "", "oa-hold-early", 1)?
+    let handed = call("admin", .Post, "$root/request", 200, "", "oa-hold-ask", 1)?
+    oa_state(handed, "requested")?
+    if oa_version(handed)? != 2 { fail Failure { detail: handed.encode() } }
+    if handed.get_view("decision").is_some() { fail Failure { detail: handed.encode() } }
+    let replay = call("admin", .Post, "$root/request", 200, "", "oa-hold-ask", 1)?
+    oa_same(field(replay, "decision")?.as_str() ?? "", "replayed", replay)?
+    let _ = call("admin", .Post, "$root/items", 409, r#"{"items":[{"product_id":"tea","quantity":1}]}"#,
+        "oa-hold-late", 2)?
+    let _ = call("admin", .Post, "$root/request", 409, "", "oa-hold-twice", 2)?
+    let _ = call("admin", .Post, "$hold/cancel", 412, "", "oa-hold-blind", 1)?
+    let withdrawn = call("admin", .Post, "$hold/cancel", 200, "", "oa-hold-drop", 2)?
+    oa_state(withdrawn, "cancelled")?
+    if oa_staged(withdrawn)? != 0 { fail Failure { detail: withdrawn.encode() } }
+    let _ = call("admin", .Post, "$hold", 409, "", "oa-hold-dead", 3)?
+    let _ = call("admin", .Post, "$hold/cancel", 409, "", "oa-hold-gone-twice", 3)?
+    let _ = call("admin", .Post, "$root/confirm", 409, "", "oa-hold-confirm")?
+    let _ = call("admin", .Delete, root, 404, "", "oa-hold-purge")?
+    let held = call("admin", .Get, root, 200)?
+    oa_state(held, "cancelled")?
+}
+
+priv fn oa_lines(order: str) -> Written needs { http.Client } fails { Failure } {
+    oa_open(order, "edit-oa-lines", "shipped")?
+    let root = "/admin/order-edits/edit-oa-lines"
+    let items = "$root/items"
+    let ship = "$root/shipping-method"
+    let one = r#"{"items":[{"product_id":"mug","quantity":1}]}"#
+    let claim = "{\"id\":\"edit-oa-lines\",\"order_id\":\"$order\",\"requested\":\"shipped\",\"note\":\"\"}"
+    let _ = call("second-admin", .Post, "/admin/order-edits", 404, claim, "oa-lines-abroad")?
+    let _ = call("admin", .Post, "/admin/order-edits", 409, claim, "oa-lines-again")?
+    let _ = call("admin", .Post, "$items?at=1", 404, one, "oa-lines-query", 1)?
+    let _ = call("admin", .Post, "$items", 400, r#"{"quantity":1}"#, "oa-lines-plain", 1)?
+    let _ = call("admin", .Post, "$items", 400, r#"{"items":[]}"#, "oa-lines-empty", 1)?
+    let _ = call("admin", .Post, "$items", 400, r#"{"items":[{"product_id":"mug","color":"blue"}]}"#, "oa-keys", 1)?
+    let _ = call("admin", .Post, "$items", 400, r#"{"items":[{"product_id":"mug","quantity":0}]}"#, "oa-nil", 1)?
+    let _ = call("admin", .Post, "$items", 404, r#"{"items":[{"product_id":"oa-unknown","quantity":1}]}"#,
+        "oa-catalogue", 1)?
+    let _ = call("admin", .Post, "$items", 409, r#"{"items":[{"product_id":"tea","quantity":1}]}"#, "oa-sold", 1)?
+
+    let added = call("admin", .Post, items, 200, one, "oa-mug", 1)?
+    let mug = oa_action(added, 0, "action_id")?
+    if oa_staged(added)? != 1 { fail Failure { detail: added.encode() } }
+    if oa_number(added, 0, "unit_price")? != 800 { fail Failure { detail: added.encode() } }
+    if oa_number(added, 0, "quantity")? != 1 { fail Failure { detail: added.encode() } }
+    oa_same(oa_action(added, 0, "item_id"), "mug", added)?
+    let _ = call("admin", .Post, items, 409, one, "oa-mug-twice", 2)?
+    let _ = call("admin", .Post, "$items/act_absent", 404, r#"{"quantity":1}"#, "oa-absent", 2)?
+
+    let grown = call("admin", .Post, "$items/$mug", 200, r#"{"quantity":2}"#, "oa-mug-two", 2)?
+    if oa_number(grown, 0, "quantity")? != 2 { fail Failure { detail: grown.encode() } }
+    let _ = call("admin", .Delete, "$items/$mug", 400, "{}", "oa-mug-said", 3)?
+    let gone = call("admin", .Delete, "$items/$mug", 200, "", "oa-mug-drop", 3)?
+    if oa_staged(gone)? != 0 { fail Failure { detail: gone.encode() } }
+    let _ = call("admin", .Post, "$items/$mug", 404, r#"{"quantity":1}"#, "oa-mug-back", 4)?
+
+    let _ = call("admin", .Post, "$items/item/mug", 404, r#"{"quantity":1}"#, "oa-unsold", 4)?
+    let _ = call("admin", .Post, "$items/item/tea", 400, r#"{"quantity":0}"#, "oa-tea-nil", 4)?
+    let restated = call("admin", .Post, "$items/item/tea", 200,
+        r#"{"quantity":3,"unit_price":1000,"metadata":{"wrap":"gift"}}"#, "oa-tea", 4)?
+    let tea = oa_action(restated, 0, "action_id")?
+    if oa_staged(restated)? != 1 { fail Failure { detail: restated.encode() } }
+    if oa_number(restated, 0, "quantity")? != 3 { fail Failure { detail: restated.encode() } }
+    if oa_number(restated, 0, "unit_price")? != 1000 { fail Failure { detail: restated.encode() } }
+    if oa_line(restated, 0)?.get_view("product_id").is_some() { fail Failure { detail: restated.encode() } }
+    let _ = call("admin", .Post, "$items/$tea", 400, r#"{"unit_price":900}"#, "oa-resale", 5)?
+    let _ = call("admin", .Post, "$items/$tea", 400, r#"{"quantity":3,"quantity":4}"#, "oa-doubled", 5)?
+    let _ = call("admin", .Post, "$items/$tea", 400, r#"{"quantity":100}"#, "oa-deep", 5)?
+
+    let dispatch = r#"{"shipping_option_id":"dispatch"}"#
+    let _ = call("admin", .Post, ship, 400, r#"{"custom_amount":400}"#, "oa-bare", 5)?
+    let _ = call("admin", .Post, ship, 404, r#"{"shipping_option_id":"overnight"}"#, "oa-nooption", 5)?
+    let staged = call("admin", .Post, ship, 200, dispatch, "oa-ship", 5)?
+    let fee = oa_action(staged, 1, "action_id")?
+    let method = oa_action(staged, 1, "method_id")?
+    if oa_number(staged, 1, "amount")? != 400 { fail Failure { detail: staged.encode() } }
+    let _ = call("admin", .Post, ship, 409, dispatch, "oa-ship-twice", 6)?
+    let cheaper = call("admin", .Post, "$ship/$fee", 200,
+        r#"{"shipping_option_id":"dispatch","custom_amount":250}"#, "oa-ship-cheap", 6)?
+    if oa_number(cheaper, 1, "amount")? != 250 { fail Failure { detail: cheaper.encode() } }
+    let addressed = call("admin", .Post, "$ship/method/$method", 200, dispatch, "oa-ship-back", 7)?
+    if oa_number(addressed, 1, "amount")? != 400 { fail Failure { detail: addressed.encode() } }
+    let dropped = call("admin", .Delete, "$ship/$fee", 200, "", "oa-ship-drop", 8)?
+    if oa_staged(dropped)? != 1 { fail Failure { detail: dropped.encode() } }
+    let _ = call("admin", .Delete, "$ship/$fee", 404, "", "oa-ship-gone", 9)?
+    let _ = call("admin", .Post, "$ship/method/ship_absent", 404, dispatch, "oa-method-gone", 9)?
+    let replaced = call("admin", .Post, ship, 200, dispatch, "oa-ship-final", 9)?
+    if oa_staged(replaced)? != 2 { fail Failure { detail: replaced.encode() } }
+    oa_same(oa_action(replaced, 0, "item_id"), "tea", replaced)?
+
+    let _ = call("admin", .Post, "$root/request", 400, r#"{"internal_note":"now"}"#, "oa-ask-said", 10)?
+    let handed = call("admin", .Post, "$root/request", 200, "", "oa-ask-lines", 10)?
+    oa_state(handed, "requested")?
+    if oa_version(handed)? != 11 { fail Failure { detail: handed.encode() } }
+    let _ = call("admin", .Post, "$items/$tea", 409, r#"{"quantity":4}"#, "oa-frozen", 11)?
+    let _ = call("admin", .Post, "/admin/order-changes/edit-oa-lines", 412, "", "oa-blind", 10)?
+    let sold = oa_stock("tea")?
+    let held = oa_stock("mug")?
+    let changes = oa_feed(order)?
+    let applied = call("admin", .Post, "/admin/order-changes/edit-oa-lines", 200, "", "oa-apply", 11)?
+    oa_state(applied, "applied")?
+    if oa_version(applied)? != 12 { fail Failure { detail: applied.encode() } }
+    if field(field(applied, "edit")?, "applied_at")?.as_str().is_none() {
+        fail Failure { detail: applied.encode() }
+    }
+    let _ = call("admin", .Post, "/admin/order-changes/edit-oa-lines", 409, "", "oa-apply-twice", 12)?
+    let _ = call("admin", .Post, "/admin/order-changes/edit-oa-lines/cancel", 409, "", "oa-cancel-dead", 12)?
+    let _ = call("admin", .Post, "$root/confirm", 409, "", "oa-confirm-lines")?
+    Written { order: order.clone(), sold: sold, held: held, feed: changes }
+}
+
+priv fn oa_written(done: Written) needs { http.Client } fails { Failure } {
+    let order = done.order.clone()
+    let current = field(call("alice", .Get, "/store/orders/$order", 200)?, "order")?
+    oa_same(field(current, "status")?.as_str() ?? "", "shipped", current)?
+    let priced = field(current, "quote")?
+    oa_amount(priced, "subtotal", 3000)?
+    oa_amount(priced, "discount", 240)?
+    oa_amount(priced, "tax", 138)?
+    oa_amount(priced, "shipping", 400)?
+    oa_amount(priced, "total", 3298)?
+    oa_same(field(priced, "currency")?.as_str() ?? "", "usd", priced)?
+    let lines = field(current, "items")?
+    if lines.len() != 1 { fail Failure { detail: lines.encode() } }
+    let line = lines.at(0) ?? fail Failure { detail: lines.encode() }
+    if line.len() != 4 { fail Failure { detail: line.encode() } }
+    oa_same(field(line, "product_id")?.as_str() ?? "", "tea", line)?
+    if field(line, "quantity")?.as_u64() != .Some(3) { fail Failure { detail: line.encode() } }
+    if field(line, "unit_price")?.as_u64() != .Some(1000) { fail Failure { detail: line.encode() } }
+    if (oa_stock("mug")?) != done.held { fail Failure { detail: "a withdrawn line moved stock" } }
+    if (oa_stock("tea")?) + 1 != done.sold { fail Failure { detail: "the restated line reserved no more" } }
+    let feed = call("admin", .Get, "/admin/order-changes/$order", 200)?
+    if field(feed, "changes")?.len() != done.feed + 1 { fail Failure { detail: feed.encode() } }
+    let newest = field(feed, "changes")?.at(0) ?? fail Failure { detail: feed.encode() }
+    oa_same(field(newest, "kind")?.as_str() ?? "", "order.edit.applied", feed)?
+    let ledger = call("admin", .Get, "/admin/orders/$order/changes", 200)?
+    let first = field(ledger, "changes")?.at(0) ?? fail Failure { detail: ledger.encode() }
+    oa_same(field(first, "kind")?.as_str() ?? "", "order.edit.applied", ledger)?
+    let kept = call("admin", .Get, "/admin/order-edits/edit-oa-lines", 200)?
+    oa_state(kept, "applied")?
+    if oa_staged(kept)? != 2 { fail Failure { detail: kept.encode() } }
+    if oa_version(kept)? != 12 { fail Failure { detail: kept.encode() } }
+    let _ = call("admin", .Delete, "/admin/order-edits/edit-oa-lines", 404, "", "oa-lines-purge")?
+}
+
+priv fn order_actions() needs { http.Client } fails { Failure } {
+    let order = oa_order()?
+    oa_lifecycle(order)?
+    oa_written(oa_lines(order)?)?
+    let left = oa_stock("tea")?
+    let _ = call("admin",.Post,"/admin/orders/$order/fulfillment",409,r#"{"status":"cancelled"}"#)?
+    if oa_stock("tea")? != left { fail Failure { detail:"refused cancellation changed shipped stock" } }
+}

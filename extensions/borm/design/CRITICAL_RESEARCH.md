@@ -6,7 +6,7 @@ This is a design review of ten established API frameworks selected for overlappi
 
 ## Second review against the generated package
 
-The [registry](../../critical/starter/policy/registry.in) now binds the action, grant, receipt namespace and admission lane to the matched operation. A second POST and its status route exercise this design in the [HTTP tests](../../critical/starter/tests/http_tests.in) without expanding the public API.
+The [registry](../../critical/service/policy/registry.in) now binds the action, grant, receipt namespace and admission lane to the matched operation. A second POST and its status route exercise this design in the [HTTP tests](../../critical/service/tests/http_tests.in) without expanding the public API.
 
 The original C1–C6 design now has an implementation. The table below maps additional documented mechanisms to [the C7–C14 criteria](CRITICAL_NEXT.md). The comparison examines available features, including opt-in features. It does not score vendor defaults.
 
@@ -25,12 +25,12 @@ The original C1–C6 design now has an implementation. The table below maps addi
 
 ### What the generator enforces
 
-* [Authorization](../../critical/starter/commands/command.in) rejects cookies and ambiguous authorization headers before calling the identity provider. The default hooks deny access. The state pair additionally checks live grants.
-* The [coordinator](../../critical/starter/commands/atomic.in) owns the Borm transaction. It distinguishes failure to start from loss of a commit acknowledgement. [Receipts](../../critical/starter/commands/records.in) compare resource and version under tenant, subject, operation and key. State receipts also compare the versioned boolean descriptor.
-* [OpenAPI](../../critical/critical_contract.in) derives result schemas from the allowed decisions for each action. [Verification](../../critical/contract_check/verify_contract.blood) uses independent fixtures and explicit checks that run in release builds.
-* [Admission](../../critical/starter/admission.in) checks tenant and principal budgets together. Writes and probes leave capacity for status reads. Limits apply to one process.
-* [Delivery](../../critical/starter/delivery/delivery.in) checks the remaining lease after claiming a row and fences acknowledgement by generation. Publishers must respect the supplied timeout. Consumers still need deduplication. See [AWS transactional outbox guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html).
-* [Startup](../../critical/critical.in) checks the [version marker](../../critical/migrations/03_capabilities.sql) and project and receipt reads. The API role needs no audit or outbox read grant.
+* [Authorization](../../critical/service/commands/command.in) rejects cookies and ambiguous authorization headers before calling the identity provider. The default hooks deny access. The state pair additionally checks live grants.
+* The [coordinator](../../critical/service/commands/atomic.in) owns the Borm transaction. It distinguishes failure to start from loss of a commit acknowledgement. [Receipts](../../critical/service/commands/records.in) compare resource and version under tenant, subject, operation and key. State receipts also compare the versioned boolean descriptor.
+* [OpenAPI](../../../examples/critical/profile_contract.in) derives result schemas from the allowed decisions for each action. [Verification](../../critical/contract_check/verify_contract.blood) uses independent fixtures and explicit checks that run in release builds.
+* [Admission](../../critical/service/admission.in) checks tenant and principal budgets together. Writes and probes leave capacity for status reads. Limits apply to one process.
+* [Delivery](../../critical/service/delivery/delivery.in) checks the remaining lease after claiming a row and fences acknowledgement by generation. Publishers must respect the supplied timeout. Consumers still need deduplication. See [AWS transactional outbox guidance](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html).
+* [Startup](../../../examples/critical/main.in) checks the [version marker](../../../examples/critical/sql/03_capabilities.sql) and project and receipt reads. The API role needs no audit or outbox read grant.
 
 ## Original comparison and C1–C6 rationale
 

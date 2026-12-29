@@ -1,35 +1,35 @@
 # Borm for Core and Critical
 
-[Headless commerce example](../../high_pressure/commerce/README.md) · [Medusa feature comparison and benchmark](../../high_pressure/commerce/compare.md)
+[Headless commerce example](commerce/README.md) · [Medusa feature comparison and benchmark](commerce/compare.md)
 
 [Enforcement criteria C7–C14](design/CRITICAL_NEXT.md) · [Ten-framework comparison](design/CRITICAL_RESEARCH.md)
 
 [Baseline implementation C1–C6](design/CRITICAL_IMPLEMENTATION.md)
 
-[Implementation plan and release gates](design/PLAN.md) · [Generated project guide](starter/README.md) · [Transaction coordinator](../critical/starter/commands/atomic.in)
+[Implementation plan and release gates](design/PLAN.md) · [Generated project guide](starter/README.md) · [Transaction coordinator](../critical/service/commands/atomic.in)
 
-Core starts with HTTP alone. The Borm-backed starters use the external Borm packages pinned in [borm.rev](borm.rev). This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. Choose Critical for guarded versioned commands. These are experimental local starters for synthetic data.
+Core starts with HTTP alone. The Borm-backed starters use the external Borm packages pinned in [borm.rev](borm.rev). This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. See the [Critical example](../../examples/critical/README.md) for guarded versioned commands with synthetic data.
 
-## Borm repository starters
+[Opt into PostgreSQL tenant requests with local Borm](context/README.md).
 
-Run `./bloodline-cli new shop --with-borm` for PostgreSQL. Append `--tenant`
-for tenant isolation. Both starters deny requests until you implement the
-verifier. Git fetches Borm v0.3.0 and the generator checks the pinned commit.
-See the [starter guide](context/project.md) for prerequisites and verification.
+For a self-contained local Borm project lookup starter, run
+`bloodline-cli new DEST --with-borm`. Add `--tenant` for tenant integration
+and isolation checks. The generated app includes its Borm sources, a default-
+deny `Projects` service and its typed model and SQL migration. See the
+[generated project guide](context/project.md) for `BORM_ROOT` discovery,
+inspection commands and the opt-in `HP_TEST_DATABASE_URL` test.
 
 ## Generate an application
 
 Run one of these commands from the Bloodline checkout. Each requires a fresh destination.
 
 ```sh
-./bloodline-cli new hello --template minimal
-./bloodline-cli new inventory --with borm --db postgres
-./bloodline-cli new sky --with borm --with-cache --db postgres
-./bloodline-cli new commands --with critical --db postgres
-./bloodline-cli --dry-run new preview --with critical
+./bloodline-cli new hello --starter minimal
+./bloodline-cli new inventory --starter borm --db postgres
+./bloodline-cli new sky --starter borm --with-cache --db postgres
 ```
 
-The PostgreSQL starters use Blood 0.0.26. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.3.0](https://github.com/skyvis-my/borm/releases/tag/v0.3.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
+The PostgreSQL starters use Blood 0.0.26. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.2.0](https://github.com/skyvis-my/borm/releases/tag/v0.2.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
 
 For migrations, run `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the framework root with a fresh destination. The script checks the release against [borm.rev](borm.rev) and builds the CLI. Run `/tmp/borm-cli/bin/borm` from your generated project. To upgrade, change both manifests, refresh the plain and Redis lockfiles, update the CLI tag and revision together, and run `sh extensions/borm/verify.sh --starters`.
 
@@ -43,21 +43,19 @@ The current adapter targets PostgreSQL. Database grants and migrations remain sp
 
 ## Critical execution
 
-Generate the [guarded project resource](design/CRITICAL_IMPLEMENTATION.md#c31c40-implementation) with `bloodline-cli new app --with critical --crud`. Inside the generated app, `bloodline-cli critical check` emits the enforcement inventory as JSON without opening a database connection.
-
-By default, `--with critical` installs health, a versioned state write and its receipt lookup. Set `archived` to true or false to archive or restore a project. The generated Critical package omits the legacy archive handlers, CRUD mappings and their tests. Existing scripts can keep `--state-only`. To regenerate the previous route set, add `--with-archive`. The [C23–C30 guide](design/CRITICAL_IMPLEMENTATION.md#c23c30-implementation) covers optional fleet quotas, deadlines, worker lifecycle and CI.
+Run `sh examples/critical/setup.sh ../commands` from the checkout for the [Critical example](../../examples/critical/README.md). It has a health route, a versioned state write and a receipt lookup. Add `archive` for the bodyless archive pair or `crud` for the guarded resource. Inside the example, `bloodline-cli critical check` prints the enforcement inventory without opening a database connection.
 
 The [C15–C22 guide](design/CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all generated migrations before starting a new Critical server.
 
-The [command adapter](../critical/starter/commands/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](../critical/starter/commands/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](../critical/starter/commands/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
+The [command adapter](../critical/service/commands/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](../critical/service/commands/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](../critical/service/commands/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
 
-The [project archive example](../critical/starter/commands/archive.in) uses Borm’s version increment and guards the update by tenant, resource and current state. The optional [registry](../critical/starter/policy/registry.in) binds each action to its method and path. [Admission](../critical/starter/admission.in) shares capacity and quota across workers. The opt-in [delivery worker](../critical/starter/delivery/delivery.in) publishes a restricted event after commit. The [starter guide](starter/README.md#critical-commands) covers permissions, request examples and response semantics.
+The [project archive example](../critical/service/commands/archive.in) uses Borm’s version increment and guards the update by tenant, resource and current state. The optional [registry](../critical/service/policy/registry.in) binds each action to its method and path. [Admission](../critical/service/admission.in) shares capacity and quota across workers. The opt-in [delivery worker](../critical/service/delivery/delivery.in) publishes a restricted event after commit. The [example guide](../../examples/critical/README.md#critical-commands) covers permissions, request examples and response semantics.
 
 ## Verification
 
-Run `sh extensions/borm/verify.sh --borm` or `sh extensions/borm/verify.sh` with Blood, Git and the pinned Borm checkout. Both generate all optional starters, check and lint them, run in-process tests, build release servers and compare OpenAPI, route inventories and authorization policies. The Critical tests use a recorder under Borm to check query order, rollback and recovery without a database.
+Run `sh extensions/borm/verify.sh --borm` or `sh extensions/borm/verify.sh` with Blood, Git and the pinned Borm checkout. Both prepare the Borm starters and Critical example, check and lint them, run in-process tests, build release servers and compare OpenAPI, route inventories and authorization policies. The Critical tests use a recorder under Borm to check query order, rollback and recovery without a database.
 
-Use `sh extensions/borm/verify.sh --starters` for optional database integration. The [financial reference application](finance/README.md) has its own schema and drills. Its historical qualification results do not apply to the new command starter.
+Use `sh extensions/borm/verify.sh --starters` for optional database integration. The [financial reference application](finance/README.md) has its own schema and drills. Its historical qualification results do not apply to the command example.
 
 ## Optional Redis caching
 

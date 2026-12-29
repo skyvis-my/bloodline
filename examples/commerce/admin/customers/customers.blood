@@ -1,0 +1,121 @@
+namespace admin.customers
+
+priv const NAME_MAX: u64 = 128
+priv const PHONE_MAX: u64 = 32
+
+pub const HANDLE_LIMIT: u64 = 64
+
+pub struct Profile {
+    pub email: str,
+    pub first_name: str,
+    pub last_name: str,
+    pub phone: str,
+}
+
+pub fn customers_table() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "customers", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "subject", kind: .Text },
+        bf_mutations.Column { name: "email", kind: .Text },
+        bf_mutations.Column { name: "has_account", kind: .Bool, has_default: true },
+        bf_mutations.Column { name: "metadata", kind: .Json, has_default: true },
+        bf_mutations.Column { name: "company_name", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "first_name", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "last_name", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "phone", kind: .Text, nullable: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true },
+    ] }
+}
+
+// The whole profile, addresses included, stays one read: the document is assembled where the
+// tenant guard already applies, so no second statement can name a row the guard refused.
+pub fn get(mut db: pg.Conn, actor: admin.identity.Actor) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = profile_read(actor.tenant,actor.subject) ?? fail .Unavailable
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn profile_read(tenant: str, subject: str) -> Option<bf_pg_tx.Bound> {
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(profile_document())))
+        .from_aliased("market.customers","c")
+        .r#where(bf_select.all_of([
+            bf_select.compare(bf_select.qualified<str>("c","subject"),.Eq,.Text(subject.clone())),
+            bf_select.compare(bf_select.qualified<bool>("c","has_account"),.Eq,.Bool(true))]))
+    critical.tenant_read(tenant,"c",move query)
+}
+
+priv fn profile_document() -> bf_select.Fragment {
+    bf_select.Fragment.sql("""
+        jsonb_build_object('customer',jsonb_build_object(
+            'id',c.subject,'email',c.email,'company_name',c.company_name,'first_name',c.first_name,'last_name',c.last_name,'phone',c.phone,
+            'metadata',c.metadata,'has_account',c.has_account,'created_at',extract(epoch from c.created_at)::bigint,
+            'updated_at',extract(epoch from c.updated_at)::bigint)
+            || jsonb_build_object('addresses',coalesce((
+                SELECT jsonb_agg(market.address_document(a) ORDER BY a.created_at,a.id)
+                FROM market.addresses a WHERE a.tenant=c.tenant AND a.subject=c.subject),'[]'))
+                )
+        """)
+}
+
+pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    save(mut db,actor,body,false)?
+}
+
+pub fn optional(field: str) -> pg.Param {
+    if field.is_empty() { pg.Param.null() } else { pg.Param.text(field) }
+}
+
+pub fn parse(body: [u8]) -> Option<Profile> {
+    let value = bloodline.exact_object(body, 4) ?? return .None
+    profile_of(value)
+}
+
+// The rules a profile must satisfy, read off a document the caller already parsed. Each caller
+// keeps its own member count: this one is the profile alone, the console create adds a subject.
+pub fn profile_of(doc: std.json.Value) -> Option<Profile> {
+    let email = bloodline.json_member_text(doc, "email") ?? return .None
+    let first = bloodline.json_member_text(doc, "first_name") ?? return .None
+    let last = bloodline.json_member_text(doc, "last_name") ?? return .None
+    let phone = bloodline.json_member_text(doc, "phone") ?? return .None
+    if !admin.contact.valid_email(email) { return .None }
+    if !kept(first, NAME_MAX) || !kept(last, NAME_MAX) || !kept(phone, PHONE_MAX) { return .None }
+    .Some(Profile { email, first_name: first, last_name: last, phone })
+}
+
+pub fn valid_handle(id: str) -> bool {
+    if id.is_empty() || id.len() > HANDLE_LIMIT { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn kept(field: str, max: u64) -> bool {
+    (field.is_empty() || !field.trim().is_empty()) && field.len() <= max
+}
+
+test "the profile read guards the tenant inside the same statement" {
+    let read = profile_read("shop-a","cus_1").get()?
+    assert read.params.len() == 3
+    for field in ["customers","tenant","subject","has_account","address_document"] {
+        assert read.sql.contains(field)
+    }
+    assert !read.sql.contains("shop-a") && !read.sql.contains("cus_1")
+    assert profile_read("","cus_1").is_none()
+    assert profile_read("shop a","cus_1").is_none()
+    assert profile_read(std.text.repeat("t", 96+1),"cus_1").is_none()
+}
+
+test "the profile takes four bounded fields and refuses every other spelling" {
+    assert parse(r#"{"email":"a@b.co","first_name":"Al","last_name":"Lin","phone":"555"}"#).is_some()
+    assert parse(r#"{"email":"a@b.co","first_name":"Al","last_name":"Lin"}"#).is_none()
+    assert parse(r#"{"email":"a@b.co","first_name":"","last_name":"","phone":""}"#).is_some()
+    assert parse(r#"{"email":"a@b.co","first_name":" ","last_name":"","phone":""}"#).is_none()
+    assert parse(r#"{"email":"a@b.co","first_name":"x","last_name":"","phone":"","n":1}"#).is_none()
+    assert parse(r#"{"email":"a@b.co","first_name":1,"last_name":"","phone":""}"#).is_none()
+    assert parse(r#"{"email":"a@b","first_name":"","last_name":"","phone":""}"#).is_none()
+    assert parse(r#"{"email":"a@b.co x","first_name":"","last_name":"","phone":""}"#).is_none()
+}

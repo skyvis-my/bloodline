@@ -1,6 +1,4 @@
 #!/bin/sh
-# Use the same checkout, HTTP probe, job counts and test sequence for both
-# compilers. Alternate which one runs first between workloads.
 set -eu
 before=$(CDPATH='' cd -- "${1:?previous toolchain directory}" && pwd -P)
 after=$(CDPATH='' cd -- "${2:?candidate toolchain directory}" && pwd -P)

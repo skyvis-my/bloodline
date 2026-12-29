@@ -1,5 +1,4 @@
 #!/bin/sh
-# Prepare peer dependencies as described in the respective benchmark guides first.
 set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p "$1"

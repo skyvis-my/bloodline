@@ -1,0 +1,117 @@
+namespace critical
+
+// critical.evidence keeps one row per (command_id, field) and checks every stored value against the
+// JSON kind its field names, so a row spelled for the wrong kind aborts the checkout transaction the
+// evidence shares with the receipt. The field enum mirrors the closed CHECK list, the value layer only
+// carries the kinds it can spell exactly, and every value travels as a bound slot.
+
+pub const EVIDENCE_TARGET: str = "critical.evidence(tenant,command_id,field,before_value,after_value,reason,actor,correlation)"
+
+// The command row is the only source of the certified command_id, so the insert selects from it and
+// pins the command to all six identity slots the writer was handed. Building the correlation from the
+// numeric id keeps it inside the shape that column accepts without widening it to caller text.
+priv const EVIDENCE_SELECT: str = "$1,command_id,$7,$8::jsonb,$9::jsonb,$10,$2,'command-' || command_id"
+
+priv const EVIDENCE_COMMANDS: str = "critical.commands"
+
+priv const EVIDENCE_MATCH: str = "tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4 AND resource=$5 AND expected=$6::bigint"
+
+// The two text columns the writer controls: actor takes the subject limit the command was checked
+// against, and reason is checked as ^[a-z0-9_]+$ between one and sixty-four octets.
+priv const EVIDENCE_ACTOR_MAX: u64 = 150
+priv const EVIDENCE_REASON_MAX: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Boolean, Number, Text }
+
+@derive(Copy, Eq, Show)
+pub enum EvidenceField { Completed, Status, Stock, Quantity, UnitPrice, Amount, Currency, Email, Locale, Location }
+
+pub fn EvidenceField.column(field: EvidenceField) -> str {
+    match field {
+        .Completed => "completed", .Status => "status", .Stock => "stock",
+        .Quantity => "quantity", .UnitPrice => "unit_price", .Amount => "amount",
+        .Currency => "currency", .Email => "email", .Locale => "locale", .Location => "location",
+    }
+}
+
+pub fn EvidenceField.kind(field: EvidenceField) -> FieldKind {
+    match field {
+        .Completed => .Boolean,
+        .Stock | .Quantity | .UnitPrice | .Amount => .Number,
+        .Status | .Currency | .Email | .Locale | .Location => .Text,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvidenceFlag {
+    pub field: EvidenceField
+    pub before: bool
+    pub after: bool
+}
+
+// A bool only ever spells as the jsonb boolean a boolean field demands, and neither spelling nears the
+// width the value columns are checked against, so a row built here cannot be refused by evidence_value.
+pub fn EvidenceFlag.json(flag: EvidenceFlag) -> Option<(str, str)> {
+    if flag.field.kind() != .Boolean { return .None }
+    let before = if flag.before { "true" } else { "false" }
+    let after = if flag.after { "true" } else { "false" }
+    .Some((before,after))
+}
+
+pub fn evidence_reason_ok(reason: str) -> bool {
+    if reason.is_empty() || reason.len() > EVIDENCE_REASON_MAX { return false }
+    for at in 0..reason.len() {
+        let b = reason.byte(at)
+        let letter = b >= 'a' && b <= 'z'
+        if !letter && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+// The tenant holds the first slot and the predicates name the command row, so a row is only ever
+// written for the command this transaction reserved, under its own tenant. One row is required: the
+// unique (command_id, field) index forbids a second, and a command this writer does not recognize
+// yields none.
+pub fn evidence_row(cmd: Intent, flag: EvidenceFlag, reason: str) -> Option<bf_pg_tx.Action> {
+    let pair = flag.json() ?? return .None
+    if !evidence_reason_ok(reason) { return .None }
+    if !identity_shape_ok(cmd.subject,EVIDENCE_ACTOR_MAX) { return .None }
+    let statement = tenant_plan(cmd.tenant,bf_pg_tx.Plan { body: bf_pg_tx.Body {
+        operation:.Insert(EVIDENCE_TARGET),
+        clauses:[.Source(EVIDENCE_SELECT),.From(EVIDENCE_COMMANDS),.Filter(EVIDENCE_MATCH)]
+    } },[pg.Param.text(cmd.subject),pg.Param.text(cmd.operation),pg.Param.text(cmd.key),
+        pg.Param.text(cmd.resource),pg.Param.text("${cmd.expected}"),
+        pg.Param.text(flag.field.column()),pg.Param.text(pair.0),pg.Param.text(pair.1),
+        pg.Param.text(reason)]) ?? return .None
+    .Some(bf_pg_tx.Action { verb:.Create, stmt:move statement, expect:1 })
+}
+
+// The completion row for a checkout: the command's own operation is the reason, so the recorded text
+// is the constant rather than whatever the caller named.
+pub fn checkout_evidence(cmd: Intent) -> Option<bf_pg_tx.Action> {
+    if cmd.operation != CHECKOUT_OPERATION { return .None }
+    evidence_row(cmd,EvidenceFlag { field:.Completed, before:false, after:true },CHECKOUT_OPERATION)
+}
+
+// The statement is charged the shorter of the caller's whole span and the statement ceiling, so a
+// generous budget cannot outlive the transaction the receipt is being committed in.
+pub fn evidence_ceiling(total_ms: u64) -> u64 { std.num.min(total_ms,STATEMENT_CEILING_MS) }
+
+// Evidence is written inside the caller's checkout transaction under the caller's original deadline:
+// nothing here begins, commits or rolls back, and a span that is already spent is refused before the
+// connection is touched. An operation other than the checkout constant is refused outright, so the
+// completion row can only ever certify the command the caller reserved.
+pub fn record_checkout_evidence(mut db: pg.Conn, cmd: Intent, started: u64, total_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    if cmd.operation != CHECKOUT_OPERATION { return .Denied }
+    if remaining_budget(started,std.sys.Clock.now(),total_ms).is_none() { return .Unavailable }
+    let evidence = checkout_evidence(cmd) ?? return .Internal
+    let applied = bf_pg_tx.batch_with_budget(mut db,[evidence],started,evidence_ceiling(total_ms)) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => return .Unavailable,
+    }
+    if applied != .Applied { return .Unavailable }
+    .Applied
+}

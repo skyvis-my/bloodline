@@ -1,0 +1,190 @@
+namespace admin.reasons
+
+pub const VALUE_LIMIT: u64 = 64
+
+pub const LABEL_LIMIT: u64 = 128
+
+pub const DESCRIPTION_LIMIT: u64 = 1024
+
+pub struct Draft {
+    pub value: str,
+    pub label: str,
+    pub description: str,
+}
+
+pub fn stated(body: [u8]) -> Option<Draft> {
+    let doc = bloodline.exact_object(body, 3) ?? return .None
+    let value = bloodline.json_member_text(doc, "value") ?? return .None
+    let label = bloodline.json_member_text(doc, "label") ?? return .None
+    let description = bloodline.json_member_text(doc, "description") ?? return .None
+    if value.is_empty() || value.len() > VALUE_LIMIT || label.trim().is_empty() ||
+        label.len() > LABEL_LIMIT || description.len() > DESCRIPTION_LIMIT { return .None }
+    .Some(Draft { value, label, description })
+}
+
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let draft = stated(body) ?? return .None
+    if !lowercase(draft.value) { return .None }
+    .Some(draft)
+}
+
+priv fn lowercase(value: str) -> bool {
+    for at in 0..value.len() {
+        let b = value.byte(at)
+        if !bloodline.lower_ascii(b) && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let listing = bf_select.Select.new(bf_select.row6(
+            bf_select.column<str>("id"), bf_select.column<str>("value"),
+            bf_select.column<str>("label"), bf_select.column<str>("description"),
+            bf_select.column<str>("created_at"), bf_select.column<str>("updated_at")))
+        .from_table("market.reasons")
+        .r#where(critical.tenant_filter(tenant,[bf_select.is_null(bf_select.column<str>("deleted_at"))]) ?? fail .Invalid)
+    let envelope = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('return_reasons', COALESCE(json_agg(r ORDER BY r.value), '[]'::json))
+        """))
+    let statement = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(envelope))
+        .from_query(listing.into_query(),"r")) ?? fail .Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project("reasons",tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('return_reason', json_build_object(
+                'id', id, 'value', value, 'label', label, 'description', description, 'created_at', created_at, 'updated_at', updated_at))
+            """)), [
+            bf_select.is_null(bf_select.column<str>("deleted_at")),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(id.clone()))])?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema: .Some("market"), name: "reasons", columns: [
+        bf_mutations.Column { name: "tenant", kind: .Text },
+        bf_mutations.Column { name: "id", kind: .Text },
+        bf_mutations.Column { name: "value", kind: .Text },
+        bf_mutations.Column { name: "label", kind: .Text },
+        bf_mutations.Column { name: "description", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "created_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "updated_at", kind: .Text, has_default: true },
+        bf_mutations.Column { name: "deleted_at", kind: .Text, nullable: true }
+    ] }
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let id = critical.prefixed_id("reason_") ?? fail .Unavailable
+    let filed = bf_pg_tx.create(bf_mutations.Insert {
+        table: registry(),
+        cols: ["tenant","id","value","label","description"],
+        rows: [[.Text(tenant.clone()),.Text(id.clone()),.Text(draft.value.clone()),
+                .Text(draft.label.clone()),.Text(draft.description.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","value"])))
+    }, 1) ?? fail .Invalid
+    let landed = bf_pg_tx.batch(mut db,[filed]) catch {
+        pg.Error.Server(server) => fail pg.Error.Server(server),
+        _ => fail admin.db.Error.Unavailable,
+    }
+    match landed {
+        .Applied => {},
+        .Conflict => fail admin.db.Error.Conflict,
+        _ => fail admin.db.Error.Unavailable,
+    }
+    get(mut db, tenant, id)?
+}
+
+priv fn sent(value: str, label: str, description: str) -> str {
+    "{\"value\":\"$value\",\"label\":\"$label\",\"description\":\"$description\"}"
+}
+
+priv fn kept(value: str, label: str, description: str) -> bool {
+    match parse(sent(value, label, description)) {
+        .Some(read) => read.value == value && read.label == label && read.description == description,
+        .None => false,
+    }
+}
+
+priv fn refused(value: str, label: str, description: str) -> bool {
+    parse(sent(value, label, description)).is_none()
+}
+
+test "keeps a draft with the three members it was given" {
+    assert kept("no_longer_wants", "No longer want", "")
+    assert kept("defective_item", "Defective", "Arrived broken")
+    assert kept("a", "A", "x")
+}
+
+test "refuses anything but the three members" {
+    assert parse(r#"{"value":"a","label":"A"}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":"","id":"reason_a"}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":"","active":true}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":"","metadata":{"a":1}}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":"","parent_return_reason_id":"r"}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":null}"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":null,"metadata":null}"#).is_none()
+    assert parse(r#"{"value":1,"label":"A","description":""}"#).is_none()
+    assert parse(r#"{"value":"a","label":1,"description":""}"#).is_none()
+    assert parse(r#"{"value":"a","value":"b","label":"A","description":""}"#).is_none()
+    assert parse("{}").is_none()
+    assert parse("").is_none()
+    assert parse(r#"[{"value":"a","label":"A","description":""}]"#).is_none()
+    assert parse(r#"{"value":"a","label":"A","description":""#).is_none()
+}
+
+test "refuses a value that is not a lowercase name" {
+    assert refused("Missing_product", "L", "")
+    assert refused("missing item", "L", "")
+    assert refused("missing-product", "L", "")
+    assert refused("missing.item", "L", "")
+    assert refused("missing/", "L", "")
+    assert refused("日本", "L", "")
+    assert refused("", "L", "")
+    assert kept("missing_product_1", "L", "")
+}
+
+test "refuses a label with nothing to show" {
+    assert refused("ok", "", "")
+    assert refused("ok", " ", "")
+    assert refused("ok", "   ", "")
+}
+
+test "refuses any member past its width" {
+    assert kept(std.text.repeat("a", VALUE_LIMIT), "L", "")
+    assert refused(std.text.repeat("a", VALUE_LIMIT + 1), "L", "")
+    assert kept("ok", std.text.repeat("y", LABEL_LIMIT), "")
+    assert refused("ok", std.text.repeat("y", LABEL_LIMIT + 1), "")
+    assert kept("ok", "L", std.text.repeat("z", DESCRIPTION_LIMIT))
+    assert refused("ok", "L", std.text.repeat("z", DESCRIPTION_LIMIT + 1))
+}
+
+test "a reason the reasons schema cannot name or type is not filed" {
+    let filed = bf_pg_tx.create(bf_mutations.Insert {
+        table: registry(),
+        cols: ["tenant","id","value","label","description"],
+        rows: [[.Text("scope-value"),.Text("reason_x"),.Text("ok"),.Text("L"),.Text("Arrived broken")]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","value"])))
+    }, 1).get()?
+    assert filed.verb == .Create && filed.expect == 1
+    let stmt = filed.stmt
+    assert stmt.params.len() == 5
+    assert stmt.sql.contains("reasons") && stmt.sql.contains("tenant")
+    assert stmt.sql.contains("DO NOTHING")
+    for value in ["scope-value", "reason_x", "Arrived broken"] { assert !stmt.sql.contains(value) }
+    assert bf_pg_tx.create(bf_mutations.Insert {
+        table: registry(),
+        cols: ["tenant","id","value","label","name"],
+        rows: [[.Text("scope-value"),.Text("reason_x"),.Text("ok"),.Text("L"),.Text("x")]]
+    }, 1).is_none()
+    assert bf_pg_tx.create(bf_mutations.Insert {
+        table: registry(),
+        cols: ["tenant","id","value","label","description"],
+        rows: [[.Text("scope-value"),.Text("reason_x"),.Text("ok"),.Text("L"),.Null]]
+    }, 1).is_none()
+}

@@ -1,0 +1,268 @@
+namespace admin.discovery
+
+pub fn list(store: admin.Store) -> str {
+    "{\"currencies\":[{\"code\":${std.json.encode(store.currency)}}],\"count\":1}"
+}
+
+pub fn get(store: admin.Store, id: str) -> str fails { admin.db.Error } {
+    if id != store.currency { fail .Missing }
+    "{\"currency\":{\"code\":${std.json.encode(id)}}}"
+}
+
+pub fn providers(store: admin.Store) -> str {
+    r#"{"payment_providers":[{"id":"offline"}],"count":1}"#
+}
+
+priv const MAX_LIMIT: u64 = 100
+
+priv const MAX_OFFSET: u64 = 10_000
+
+priv fn columns() -> Vec<str> {
+    let public: Vec<str> = ["id", "title", "unit_price", "stock"]
+    public
+}
+
+priv struct Window { limit: u64, offset: u64, shown: Vec<str>, echoed: bool }
+
+priv struct Sought { terms: Vec<str>, legacy: bool, page: Window }
+
+pub fn find(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let sought = read(doc) ?? fail .Invalid
+    let terms = sought.terms
+    let legacy = sought.legacy
+    let page = sought.page
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"queries",
+                body:bf_pg_tx.Body {
+                    operation:.Select("term,idx,coalesce($8::jsonb->'queries'->(idx::int-1),$8::jsonb) AS spec"),
+                    clauses:[
+                        .From("jsonb_array_elements_text($2::jsonb) WITH ORDINALITY AS q(term,idx)")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"windows",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        term,idx,coalesce((spec#>>'{pagination,take}')::int,$4::bigint) AS take_rows,
+                        coalesce((spec#>>'{pagination,skip}')::int,$5::bigint) AS skip_rows,
+                        CASE WHEN jsonb_typeof(spec->'fields')='array' THEN spec->'fields' ELSE $6::jsonb END AS projection
+                    """),
+                    clauses:[
+                        .From("queries")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"pages",
+                body:bf_pg_tx.Body {
+                    operation:.Select("idx,take_rows,skip_rows,page.*"),
+                    clauses:[
+                        .From("""
+                            windows CROSS JOIN LATERAL (
+                                WITH matched AS (
+                                    SELECT id,jsonb_build_object('id',id,'title',title,'unit_price',unit_price,'stock',stock) AS hit
+                                    FROM market.store_products WHERE tenant=$1
+                                    AND strpos(lower(title||' '||id),lower(term))>0
+                                ), windowed AS (
+                                    SELECT id,(SELECT jsonb_object_agg(key,value) FROM jsonb_each(hit)
+                                        WHERE key IN (SELECT * FROM jsonb_array_elements_text(projection))) AS hit
+                                    FROM matched ORDER BY id LIMIT take_rows OFFSET skip_rows
+                                )
+                                SELECT coalesce(jsonb_agg(hit ORDER BY id),'[]') AS hits,(SELECT count(*) FROM matched) AS total
+                                FROM windowed
+                            ) page
+                        """)
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN $3::boolean THEN (SELECT jsonb_build_object('products',hits,'count',total) ||
+                CASE WHEN $7::boolean THEN jsonb_build_object('limit',take_rows,'offset',skip_rows)
+                ELSE '{}'::jsonb END FROM pages LIMIT 1)
+                ELSE jsonb_build_object('results',jsonb_agg(jsonb_build_object('hits',hits,'nbHits',total) ||
+                CASE WHEN $7::boolean THEN jsonb_build_object('limit',take_rows,'offset',skip_rows)
+                ELSE '{}'::jsonb END ORDER BY idx)) END
+            """),
+            clauses:[
+                .From("pages")
+            ]
+        }
+    }, [pg.Param.text(std.json.encode(terms)),
+                pg.Param.text(if legacy { "true" } else { "false" }),pg.Param.text("${page.limit}"),
+                pg.Param.text("${page.offset}"),pg.Param.text(std.json.encode(page.shown)),
+                pg.Param.text(if page.echoed { "true" } else { "false" }),pg.Param.text(doc.encode())]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn read(doc: std.json.Value) -> Option<Sought> {
+    if !doc.is_object() { return .None }
+    let known: u64 = 0
+    for name in ["q", "queries", "entity", "filters", "limit", "offset", "fields", "pagination"] {
+        if doc.get_view(name).is_some() { known += 1 }
+    }
+    if known != doc.len() { return .None }
+    let legacy = doc.get_view("q").is_some()
+    if doc.get_view("pagination").is_some() && (!doc.get_view("entity").is_some() ||
+        doc.get_view("limit").is_some() || doc.get_view("offset").is_some()) { return .None }
+    if !native_window(doc) { return .None }
+    let terms: Vec<str> = []
+    if legacy {
+        if doc.get_view("queries").is_some() || doc.get_view("entity").is_some() ||
+            doc.get_view("filters").is_some() { return .None }
+        terms.push(bloodline.json_member_text(doc, "q") ?? return .None)
+    } else if doc.get_view("queries").is_some() {
+        if doc.get_view("entity").is_some() || doc.get_view("filters").is_some() { return .None }
+        let queries = doc.get("queries") ?? return .None
+        if !queries.is_array() || queries.len() == 0 || queries.len() > 20 { return .None }
+        for at in 0..queries.len() {
+            terms.push(product_term(queries.at(at) ?? return .None) ?? return .None)
+        }
+    } else {
+        let entity = bloodline.json_member_text(doc, "entity") ?? return .None
+        let filters = doc.get_view("filters") ?? return .None
+        if entity != "product" || !filters.is_object() || filters.len() != 1 { return .None }
+        terms.push(bloodline.json_member_text(filters, "q") ?? return .None)
+    }
+    for q in terms { if q.trim().is_empty() || q.len() > 128 { return .None } }
+    let page = window(doc) ?? return .None
+    .Some(Sought { terms: move terms, legacy, page: move page })
+}
+
+priv fn window(doc: std.json.Value) -> Option<Window> {
+    let limit = MAX_LIMIT
+    let offset: u64 = 0
+    let shown = columns()
+    if doc.get_view("limit").is_some() {
+        let rows = bloodline.json_uint(doc, "limit") ?? return .None
+        if rows < 1 || rows > MAX_LIMIT { return .None }
+        limit = rows
+    }
+    if doc.get_view("offset").is_some() {
+        let past = bloodline.json_uint(doc, "offset") ?? return .None
+        if past > MAX_OFFSET { return .None }
+        offset = past
+    }
+    if doc.get_view("fields").is_some() && !(doc.get_view("fields") ?? return .None).is_array() {
+        let asked = bloodline.json_member_text(doc, "fields") ?? return .None
+        if asked.is_empty() { return .None }
+        shown = critical.projection(asked, columns(), columns()) ?? return .None
+    }
+    let paged = doc.get_view("limit").is_some() || doc.get_view("offset").is_some()
+    .Some(Window { limit, offset, shown: move shown, echoed: paged || doc.get_view("fields").is_some() })
+}
+
+priv fn native_window(doc: std.json.Value) -> bool {
+    if doc.get_view("pagination") is .Some(page) {
+        if !page.is_object() { return false }
+        let names = 0u64
+        for key in ["take","skip"] {
+            if page.get_view(key) is .Some(number) {
+                let n = number.as_u64() ?? return false
+                if n > MAX_OFFSET || (key=="take" && n>MAX_LIMIT) { return false }
+                names += 1
+            }
+        }
+        if names != page.len() { return false }
+    }
+    if doc.get_view("fields") is .Some(fields) {
+        if fields.is_array() {
+            if !doc.get_view("entity").is_some() || fields.len()==0 || fields.len()>4 { return false }
+            let seen: Vec<str> = []
+            for at in 0..fields.len() {
+                let key = (fields.at(at) ?? return false).as_str() ?? return false
+                if !columns().contains(key) || seen.contains(key) { return false }
+                seen.push(key.clone())
+            }
+        }
+    }
+    true
+}
+
+priv fn product_term(doc: std.json.Value) -> Option<str> {
+    let names = 2u64
+    if doc.get_view("pagination").is_some() { names += 1 }
+    if doc.get_view("fields") is .Some(fields) {
+        if !fields.is_array() { return .None }
+        names += 1
+    }
+    if !doc.is_object() || doc.len() != names || !native_window(doc) || (doc.get("entity") ?? return .None).as_str() != .Some("product") { return .None }
+    let filters = doc.get("filters") ?? return .None
+    if !filters.is_object() || filters.len() != 1 { return .None }
+    (filters.get("q") ?? return .None).as_str()
+}
+
+priv fn kept(raw: str, limit: u64, offset: u64, shown: u64, echoed: bool) -> bool {
+    match read(std.json.Value.parse(raw) ?? return false) {
+        .Some(found) => found.page.limit == limit && found.page.offset == offset &&
+            found.page.shown.len() == shown && found.page.echoed == echoed,
+        .None => false,
+    }
+}
+
+priv fn refused(raw: str) -> bool { read(std.json.Value.parse(raw) ?? return true).is_none() }
+
+priv fn carried(raw: str, joined: str, legacy: bool) -> bool {
+    match read(std.json.Value.parse(raw) ?? return false) {
+        .Some(found) => found.legacy == legacy && std.text.join(found.terms, ",") == joined,
+        .None => false,
+    }
+}
+
+test "a body that names no bound is the answer a buyer already read" {
+    assert kept(r#"{"q":"tea"}"#, MAX_LIMIT, 0, 4, false)
+    assert kept(r#"{"entity":"product","filters":{"q":"tea"}}"#, MAX_LIMIT, 0, 4, false)
+    assert kept(r#"{"queries":[{"entity":"product","filters":{"q":"tea"}}]}"#, MAX_LIMIT, 0, 4, false)
+    assert carried(r#"{"q":"tea"}"#, "tea", true)
+    assert carried(r#"{"queries":[{"entity":"product","filters":{"q":"tea"}},{"entity":"product","filters":{"q":"mug"}}]}"#, "tea,mug", false)
+    let widest = std.text.repeat("t", 128)
+    assert !refused("{\"q\":\"$widest\"}")
+    assert refused("{\"q\":\"${widest}x\"}")
+}
+
+test "a window is rows a page holds, inside one bound each" {
+    assert kept(r#"{"q":"tea","limit":1}"#, 1, 0, 4, true)
+    assert kept(r#"{"q":"tea","offset":5}"#, MAX_LIMIT, 5, 4, true)
+    assert kept(r#"{"q":"tea","limit":100,"offset":10000}"#, MAX_LIMIT, MAX_OFFSET, 4, true)
+    assert kept(r#"{"queries":[{"entity":"product","filters":{"q":"tea"}}],"limit":7,"offset":7}"#, 7, 7, 4, true)
+    for raw in [r#"{"q":"tea","limit":0}"#, r#"{"q":"tea","limit":101}"#, r#"{"q":"tea","limit":-1}"#,
+        r#"{"q":"tea","limit":"1"}"#, r#"{"q":"tea","limit":1.0}"#, r#"{"q":"tea","limit":1e2}"#,
+        r#"{"q":"tea","offset":-1}"#, r#"{"q":"tea","offset":10001}"#, r#"{"q":"tea","offset":"0"}"#] {
+        assert refused(raw)
+    }
+}
+
+test "a projection names columns this read may give, and no others" {
+    assert kept(r#"{"q":"tea","fields":"id"}"#, MAX_LIMIT, 0, 1, true)
+    assert kept(r#"{"q":"tea","fields":"title,unit_price"}"#, MAX_LIMIT, 0, 2, true)
+    assert kept(r#"{"q":"tea","fields":"+stock"}"#, MAX_LIMIT, 0, 4, true)
+    assert carried(r#"{"entity":"product","filters":{"q":"tea"},"fields":"id"}"#, "tea", false)
+    for raw in [r#"{"q":"tea","fields":""}"#, r#"{"q":"tea","fields":"*"}"#, r#"{"q":"tea","fields":"id,id"}"#,
+        r#"{"q":"tea","fields":"id,"}"#, r#"{"q":"tea","fields":",id"}"#, r#"{"q":"tea","fields":"metadata"}"#,
+        r#"{"q":"tea","fields":"variants"}"#, r#"{"q":"tea","fields":"+internal"}"#,
+        r#"{"q":"tea","fields":["id"]}"#] {
+        assert refused(raw)
+    }
+}
+
+test "one carrier, and nothing beside the names this read knows" {
+    for raw in ["{}", r#"{"limit":1}"#, r#"{"fields":"id"}"#, r#"{"q":"tea","sort":"price"}"#,
+        r#"{"q":"tea","q":"mug"}"#, r#"{"q":"tea","limit":1,"limit":2}"#, r#"{"q":5}"#, r#"{"q":" "}"#,
+        r#"{"q":"tea","queries":[{"entity":"product","filters":{"q":"mug"}}]}"#,
+        r#"{"q":"tea","entity":"product","filters":{"q":"mug"}}"#,
+        r#"{"q":"tea","filters":{"q":"mug"}}"#,
+        r#"{"queries":[{"entity":"product","filters":{"q":"tea"}}],"filters":{"q":"tea"}}"#,
+        r#"{"queries":[{"entity":"product","filters":{"q":"tea"}}],"entity":"product","filters":{"q":"tea"}}"#,
+        r#"{"queries":[]}"#, r#"{"queries":[{"entity":"product","filters":{"q":"tea"},"limit":1}]}"#,
+        r#"{"queries":[{"entity":"customer","filters":{"q":"tea"}}]}"#,
+        r#"{"entity":"product","limit":1}"#, r#"{"entity":"customer","filters":{"q":"tea"},"limit":1}"#,
+        r#"{"entity":"product","filters":{"q":"tea","sku":"t"}}"#, r#"[{"q":"tea"}]"#] {
+        assert refused(raw)
+    }
+}

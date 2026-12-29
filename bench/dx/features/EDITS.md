@@ -47,9 +47,9 @@ Five warm edits per mode on Darwin arm64 produced the following medians. The cha
 In the [paired rebuild run](reload-results/stock/startup.jsonl), Bloodline's median first health wait was 347.6 ms and the unchanged restart wait was 3.4 ms. The slow interval followed process creation. See the [full trials](reload-results/stock/runs.jsonl). The SDK and background tests are excluded from the timed workloads.
 
 ```sh
-BLOODLINE_HOT_BUDGET_MS=50 sh tests/hot_reload.sh /tmp/hot-edits
-sh tests/dev_reload.sh
-sh tests/resident_reload.sh --auto
+BLOODLINE_HOT_BUDGET_MS=50 sh tests/reload/hot_reload.sh /tmp/hot-edits
+sh tests/reload/dev_reload.sh
+sh tests/reload/resident_reload.sh --auto
 blood run bench/dx/features/edits.blood -- /tmp/isolated --logic
 ```
 
@@ -68,7 +68,7 @@ The optional budget checks the median after writing the individual samples. Host
 
 ### Save to live response
 
-Run `sh tests/hot_reload.sh /tmp/bloodline-hot` with a new output path. This tests literal handling, then runs the actual development watcher with `--hot` and requires six executable reuses across five numeric edits and one route edit. For separate HTTP connections, use `blood run bench/dx/features/edits.blood -- /tmp/bloodline-hot-fresh --hot --fresh`.
+Run `sh tests/reload/hot_reload.sh /tmp/bloodline-hot` with a new output path. This tests literal handling, then runs the actual development watcher with `--hot` and requires six executable reuses across five numeric edits and one route edit. For separate HTTP connections, use `blood run bench/dx/features/edits.blood -- /tmp/bloodline-hot-fresh --hot --fresh`.
 
 The initial build serves the original bound of 10 before timing. Each timer starts before writing the edited Blood source. It includes polling, settling, slot extraction, restart, waiting for the matching OpenAPI schema, health and all 18 protected checks. A previous worker cannot satisfy the new schema. The resulting `hot.jsonl` is separate from the full rebuild report. The watcher log records builds and reuse. The hot lane does not run the unchanged restart control.
 
@@ -85,9 +85,9 @@ blood run bench/dx/features/edits.blood -- /tmp/bloodline-resident-edits --resid
 blood run bench/dx/features/edits.blood -- /tmp/bloodline-logic-edits --logic
 ```
 
-The macOS resident run uses the [resident demo](../../../guides/DX_WORKFLOWS.md#reload-a-handler-in-a-resident-process) and the same five GET computations. Each timed interval includes compiling, publishing and loading the library, waiting for the changed response and checking all 19 cases. Outside the timer, the harness uses `lsof` to verify the listener PID is unchanged and checks OpenAPI. Run `sh tests/resident_reload.sh` separately for failed builds, recovery and host invalidation.
+The macOS resident run uses the [resident demo](../../../guides/DX_WORKFLOWS.md#reload-a-handler-in-a-resident-process) and the same five GET computations. Each timed interval includes compiling, publishing and loading the library, waiting for the changed response and checking all 19 cases. Outside the timer, the harness uses `lsof` to verify the listener PID is unchanged and checks OpenAPI. Run `sh tests/reload/resident_reload.sh` separately for failed builds, recovery and host invalidation.
 
-The `--logic` lane uses the same timer, expressions, listener and checks with only the typed lookup in a separate Blood workspace. The host owns HTTP and serialization. Run `sh tests/resident_reload.sh --logic` for recovery and invalidation.
+The `--logic` lane uses the same timer, expressions, listener and checks with only the typed lookup in a separate Blood workspace. The host owns HTTP and serialization. Run `sh tests/reload/resident_reload.sh --logic` for recovery and invalidation.
 
 The handler and resident lanes poll the edited GET over a native loopback socket, requiring status 200, the expected content length and the exact body. A connection error during a swap triggers another poll. The timer still includes the save, this probe, curl health verification and the full protected cases. Initial watcher setup has a separate 90-second limit. The first host and library builds are untimed. Cold trials retain their original timer. Earlier handler results used a curl process per poll, so use [compare.sh](../toolchain/compare.sh) to compare two compiler builds with the same probe.
 

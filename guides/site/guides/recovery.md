@@ -1,14 +1,14 @@
 # Recover a lost command response
 
-A client sends a project change and loses the connection. Did the server commit? The Critical starter stores a receipt alongside the change, audit record and outbox event. This exercise separates a confirmed result from an unresolved attempt.
+A client sends a project change and loses the connection. Did the server commit? The Critical example stores a receipt alongside the change, audit record and outbox event. This exercise separates a confirmed result from an unresolved attempt.
 
 ## Check the generated application
 
-Use Blood 0.0.25 and the [pinned Borm checkout](https://skyvis-my.github.io/bloodline/profiles.html). From the framework root run the following.
+Use Blood 0.0.26 and follow the [database starter guide](../../../extensions/borm/README.md) to install the matching Borm migration CLI. From the framework root run the following.
 
 ```sh
 cli="$PWD/bloodline-cli"
-"$cli" new ../ledger --with critical --db postgres
+sh examples/critical/setup.sh ../ledger
 cd ../ledger
 blood pkg fetch
 blood test hp
@@ -18,11 +18,11 @@ blood test critical
 blood build hp.main --release -o server
 ```
 
-Look for one public health route and four guarded operations. The tests cover transaction decisions with a recorder. Use a disposable PostgreSQL database for the following drill. The Borm lookup uses a different projects schema. Keep the databases separate.
+Look for one public health route and two guarded operations, the state write and its status lookup. The tests cover transaction decisions with a recorder. Use a disposable PostgreSQL database for the following drill. The Borm lookup uses a different projects schema. Keep the databases separate.
 
 ## Prepare the state command
 
-Apply the four migrations from this generated project in order using the [database runbook](https://skyvis-my.github.io/bloodline/starter.html). Check the version 3 capability and version 4 enforcement markers. Configure restricted runtime credentials. In `hp/main.blood` connect `identify` and `permit` to authenticated claims. Authorize the exact action and resource on each attempt.
+Apply the seven migrations from the example in order using the [database runbook](../../../examples/critical/README.md). Check the version 3 capability and version 4 enforcement markers. Configure restricted runtime credentials. In `hp/main.blood` connect `identify` and `permit` to authenticated claims. Authorize the exact action and resource on each attempt.
 
 For a synthetic principal with tenant `harbour` and subject `operator7`, have the fixture owner create the project, then have the provisioning role grant both permissions.
 
@@ -36,11 +36,11 @@ VALUES ('harbour', 'operator7', 'p1', 'project.state.write', true),
        ('harbour', 'operator7', 'p1', 'project.state.read', true);
 ```
 
-The API role must never provision its own grants. A caller also needs the corresponding application permission. The default starter requires stored grants for both state operations. The optional `--with-archive` routes use independent application permissions.
+The API role must never provision its own grants. A caller also needs the corresponding application permission. The default profile requires stored grants for both state operations. The optional `archive` routes use independent application permissions.
 
 ## Submit and reconcile
 
-Use a fresh opaque key for each logical change. The illustrative key below belongs to one disposable fixture. Supply credentials through the configured client. The starter ships with denial enabled.
+Use a fresh opaque key for each logical change. The illustrative key below belongs to one disposable fixture. Supply credentials through the configured client. The example denies access by default.
 
 ```http
 POST /projects/p1/state HTTP/1.1
@@ -78,7 +78,7 @@ Check that p1 is archived at version 2. Verify exactly one matching receipt, aud
 
 ## Distinguish delivery from commit
 
-A confirmed command can still have an unpublished event. Run the optional dispatcher separately. Simulate a worker exit after destination acknowledgement but before recording delivery. Deduplicate by event ID when the lease expires and the event is retried. Monitor exhausted attempts in quarantine. See [delivery details](https://skyvis-my.github.io/bloodline/starter.html) and [implementation guarantees](https://skyvis-my.github.io/bloodline/implementation.html).
+A confirmed command can still have an unpublished event. Run the optional dispatcher separately. Simulate a worker exit after destination acknowledgement but before recording delivery. Deduplicate by event ID when the lease expires and the event is retried. Monitor exhausted attempts in quarantine. See [delivery details](../../../examples/critical/README.md) and [implementation guarantees](https://skyvis-my.github.io/bloodline/implementation.html).
 
 ## Verified results
 

@@ -1,0 +1,339 @@
+namespace admin.zones
+
+
+pub const RATE_CEILING: u64 = 10_000
+
+pub const META_LIMIT: u64 = 1024
+
+priv const REGION_PREFIX: str = "txreg_"
+
+// A tax region and a priced destination are the same row read two ways: the first carries a
+// province, parent and provider, the second a currency and a rate. One document serves both.
+priv fn held(alias: str, kids: str) -> str {
+    """
+        json_build_object('id', ${alias}.id, 'name', ${alias}.name, 'country', ${alias}.country,
+        'currency', ${alias}.currency, 'rate', ${alias}.rate,
+        'created_at', ${alias}.created_at, 'updated_at', ${alias}.updated_at,
+        'country_code', ${alias}.country, 'province_code', ${alias}.province_code,
+        'provider_id', ${alias}.provider_id, 'metadata', ${alias}.metadata,
+        'parent_id', ${alias}.parent_id, 'children', ${kids})
+    """
+}
+
+priv fn carried() -> str {
+    let leaf = held("k", "'[]'::json")
+    """
+        COALESCE((SELECT json_agg(${leaf} ORDER BY k.province_code, k.id)
+        FROM market.zones k WHERE k.tenant = z.tenant AND k.parent_id = z.id), '[]'::json)
+    """
+}
+
+priv fn whole() -> str { held("z", carried()) }
+
+priv fn paired() -> str { "json_build_object('zone', ${whole()}, 'tax_region', ${whole()})" }
+
+// Members a priced destination carries that a tax region never names.
+pub fn priced(body: [u8]) -> bool {
+    let doc = std.json.Value.parse_bytes(body) ?? return false
+    if !doc.is_object() { return false }
+    doc.get_view("id").is_some() || doc.get_view("name").is_some() ||
+        doc.get_view("country").is_some() || doc.get_view("currency").is_some() ||
+        doc.get_view("rate").is_some()
+}
+
+priv fn given(doc: std.json.Value, key: str) -> bool {
+    match bloodline.json_member(doc, key) {
+        .Value(_) => true,
+        _ => false,
+    }
+}
+
+// The reason a country region is refused without a provider, for the error layer to quote when a
+// tax-region create fails validation. Empty for every other refusal.
+pub fn provider(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    let country = bloodline.json_member_text(doc, "country_code") ?? return ""
+    if country.trim().is_empty() { return "" }
+    if given(doc, "provider_id") || given(doc, "province_code") { return "" }
+    "Invalid request: Provider is required when creating a non-province tax region."
+}
+
+priv fn picked(tenant: str, field: bf_select.Projection<str>,
+    filters: Vec<bf_select.Fragment>) -> Option<bf_select.Select<str>> {
+    let scope = critical.tenant_filter(tenant, filters) ?? return .None
+    .Some(bf_select.Select.new(bf_select.row1(field))
+        .from_aliased("market.zones", "z").r#where(scope))
+}
+
+priv fn registry() -> bf_mutations.Table {
+    bf_mutations.Table { schema:.Some("market"), name:"zones", columns:[
+        bf_mutations.Column { name:"tenant", kind:.Text },
+        bf_mutations.Column { name:"id", kind:.Text },
+        bf_mutations.Column { name:"name", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"country", kind:.Text },
+        bf_mutations.Column { name:"currency", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"rate", kind:.Int, has_default:true },
+        bf_mutations.Column { name:"province_code", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"parent_id", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"provider_id", kind:.Text, nullable:true },
+        bf_mutations.Column { name:"metadata", kind:.Json, nullable:true },
+        bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+        bf_mutations.Column { name:"updated_at", kind:.Text, has_default:true } ] }
+}
+
+// A priced destination as the registry stores it: the rate is bound as a number, and a clash on any
+// unique key of the row answers with zero rows written rather than an error.
+priv fn stored(tenant: str, zone: Zone) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.insert(bf_mutations.Insert {
+        table: registry(),
+        cols:["tenant", "id", "name", "country", "currency", "rate"],
+        rows:[[.Text(tenant.clone()), .Text(zone.id.clone()),
+               .Text(zone.name.clone()), .Text(zone.country.clone()),
+               .Text(zone.currency.clone()), .Int(zone.rate.to_i64())]],
+        conflict:.Some(.DoNothing(.Any))
+    })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let rows = picked(tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql(whole())).aliased("d"), []) ?? fail .Invalid
+    let doc = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object('zones',
+            COALESCE(json_agg(d ORDER BY d->>'country', d->>'province_code', d->>'id'), '[]'::json),
+            'tax_regions',
+            COALESCE(json_agg(d ORDER BY d->>'country', d->>'province_code', d->>'id'), '[]'::json),
+            'count', count(*))
+        """))
+    let stmt = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(doc))
+        .from_query(rows.into_query(), "held")) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let query = picked(tenant, bf_select.expr<str>(bf_select.Fragment.sql(paired())),
+        [bf_select.compare(bf_select.qualified<str>("z","id"), .Eq, .Text(id.clone()))]) ?? fail .Invalid
+    let stmt = bf_pg_tx.read(query) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !priced(body) { return open(mut db, tenant, body)? }
+    let zone = parse(body) ?? fail .Invalid
+    let handle = zone.id.clone()
+    let creation = stored(tenant.clone(), zone) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, creation)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, handle)?
+}
+
+// Open a tax region: a country row names a registered provider, a province row hangs under a
+// region of the same country or stands alone. Shape settles before duplicates, so a malformed
+// body is refused rather than reported as a clash with the row that already holds the country.
+priv fn filed(tenant: str, body: [u8]) -> Option<bf_pg_tx.Bound> {
+    let raw = std.text.from_utf8_slice(body) ?? return .None
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"asked",materialized:true,
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        j,
+                        lower(btrim(j->>'country_code')) country,
+                        lower(btrim(NULLIF(j->>'province_code',''))) province,
+                        btrim(NULLIF(j->>'parent_id','')) parent,
+                        btrim(NULLIF(j->>'provider_id','')) provider,
+                        CASE WHEN jsonb_typeof(j->'metadata')='null' THEN NULL ELSE j->'metadata' END data,
+                        '${REGION_PREFIX}'||replace(gen_random_uuid()::text,'-','') mid
+                    """),
+                    clauses:[
+                        .From("(SELECT $2::jsonb j) seed")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"legal",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        CASE WHEN jsonb_typeof(j)='object' THEN
+                            j-ARRAY['country_code','provider_id','province_code','parent_id',
+                                'metadata']='{}'::jsonb ELSE false END
+                        AND jsonb_typeof(j->'country_code')='string'
+                        AND country ~ '^[a-z]{2}$'
+                        AND (province IS NULL OR jsonb_typeof(j->'province_code') IN ('string','null'))
+                        AND (province IS NULL OR province ~ '^[a-z][a-z0-9_-]{0,13}$')
+                        AND (provider IS NULL OR jsonb_typeof(j->'provider_id')='string')
+                        AND (provider IS NULL OR provider ~ '^[a-z][a-z0-9_-]{0,63}$')
+                        AND (parent IS NULL OR jsonb_typeof(j->'parent_id')='string')
+                        AND (parent IS NULL OR char_length(parent) BETWEEN 1 AND 64)
+                        AND (data IS NULL OR jsonb_typeof(j->'metadata') IN ('object','null'))
+                        AND (data IS NULL OR octet_length(data::text)<=${META_LIMIT})
+                        AND (province IS NOT NULL OR provider IS NOT NULL)
+                        AND (parent IS NULL OR (province IS NOT NULL AND provider IS NULL))
+                        AS ok
+                    """),
+                    clauses:[
+                        .From("asked")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"filed",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("""
+                        market.zones AS z(tenant,id,country,province_code,parent_id,provider_id,
+                            metadata,created_at,updated_at)
+                    """),
+                    clauses:[
+                        .Source("""
+                            $1,mid,country,province,parent,provider,data,
+                            CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+                        """),
+                        .From("asked a"),
+                        .Filter("""
+                            (SELECT ok FROM legal)
+                            AND (a.parent IS NULL OR EXISTS (SELECT 1 FROM market.zones p
+                                WHERE p.tenant=$1 AND p.id=a.parent AND p.currency IS NULL
+                                    AND p.country=a.country))
+                            AND (a.provider IS NULL OR EXISTS (SELECT 1 FROM market.capabilities c
+                                WHERE c.kind='provider' AND c.key=a.provider
+                                    AND market.capability_backed(c.requires)))
+                        """),
+                        .Conflict("DO NOTHING"),
+                        .Returning("${whole()} AS doc")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                COALESCE((SELECT doc::text FROM filed), CASE WHEN NOT (SELECT ok FROM legal)
+                        THEN 'invalid'
+                    WHEN EXISTS (SELECT 1 FROM market.zones z WHERE z.tenant=$1 AND z.currency IS NULL
+                        AND z.country=a.country AND coalesce(z.province_code,'')=coalesce(a.province,''))
+                        THEN 'conflict'
+                    WHEN a.parent IS NOT NULL AND NOT EXISTS (SELECT 1
+                        FROM market.zones q WHERE q.tenant=$1 AND q.id=a.parent)
+                        THEN 'missing' ELSE 'invalid' END)
+            """),
+            clauses:[
+                .From("asked a")
+            ]
+        }
+    }, [pg.Param.text(raw)])
+}
+
+priv fn open(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = filed(tenant, body) ?? fail .Invalid
+    // The command read turns the store's own refusal token into the fault the route reports, so
+    // the region names none of them here.
+    let reply = admin.db.command_row(mut db, statement)?
+    ("{\"zone\":$reply,\"tax_region\":$reply}")
+}
+
+priv struct Zone {
+    id: str
+    name: str
+    country: str
+    currency: str
+    rate: u64
+}
+
+priv fn parse(body: [u8]) -> Option<Zone> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let name = bloodline.json_member_text(doc, "name") ?? return .None
+    let country = bloodline.json_member_text(doc, "country") ?? return .None
+    let currency = bloodline.json_member_text(doc, "currency") ?? return .None
+    let rate = bloodline.json_uint(doc, "rate") ?? return .None
+    if !admin.region.valid_segment(id) || !admin.region.valid_name(name) ||
+        !admin.region.valid(country, currency) || rate > RATE_CEILING { return .None }
+    .Some(Zone { id, name, country, currency, rate })
+}
+
+priv fn zone(id: str, name: str, country: str, currency: str, rate: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"rate\":$rate}")
+}
+
+priv fn region_payload(country: str, rest: str) -> str { ("{\"country_code\":\"$country\"$rest}") }
+
+test "priced sends a destination to the legacy contract and a region to the tax one" {
+    assert priced(zone("home", "Home", "us", "usd", "600"))
+    assert !priced(region_payload("us", ",\"provider_id\":\"tp_system\""))
+    assert !priced("{}")
+    assert priced("{\"rate\":null}")
+    for text in ["[]", "null", "\"us\"", "", "{"] {
+        assert !priced(text)
+    }
+    assert !priced(region_payload("us", ",\"metadata\":{\"test\":\"created\"}"))
+    assert !priced("{\"parent_id\":\"txreg_1\"}")
+    assert priced("{\"province_code\":\"ny\",\"currency\":\"usd\"}")
+}
+
+test "held quotes both names for the codes a row carries once" {
+    let doc = whole()
+    for key in ["id", "name", "country", "currency", "rate", "created_at", "updated_at",
+        "country_code", "province_code", "provider_id", "metadata", "parent_id", "children"] {
+        assert doc.contains("'$key'")
+    }
+    assert doc.contains("COALESCE((SELECT json_agg(")
+    assert carried().contains("k.parent_id = z.id")
+    assert paired().contains("'zone'") && paired().contains("'tax_region'")
+}
+
+test "filed keeps a region in one statement and guards every shape rule" {
+    let statement = filed("shop-a", region_payload("US", ",\"provider_id\":\"tp_system\"")).get()?
+    assert statement.params.len() == 2
+    assert statement.sql.contains("INSERT INTO") && statement.sql.contains("ON CONFLICT DO NOTHING")
+    assert statement.sql.contains("legal AS (SELECT")
+    assert statement.sql.contains("(province IS NOT NULL OR provider IS NOT NULL)")
+    assert statement.sql.contains("(SELECT ok FROM legal)")
+    assert statement.sql.contains("a.provider IS NULL")
+    assert statement.sql.contains("market.capability_backed(c.requires)")
+    assert statement.sql.contains("NOT (SELECT ok FROM legal)")
+    assert statement.sql.contains("THEN 'conflict'") && statement.sql.contains("THEN 'missing'")
+    assert !statement.sql.contains("tp_system") && !statement.sql.contains("shop-a")
+    assert statement.sql.contains("'${REGION_PREFIX}'") && statement.sql.contains("gen_random_uuid()")
+    assert filed("shop-a", region_payload("us", ",\"provider_id\":\"tp_system\"")).is_some()
+    assert filed("shop-a", "[]").is_some()
+}
+
+test "provider names why a country region needs a provider" {
+    let reason = "Invalid request: Provider is required when creating a non-province tax region."
+    assert provider(region_payload("uk", "")) == reason
+    assert provider(region_payload("uk", ",\"provider_id\":null")) == reason
+    assert provider(region_payload("uk", ",\"parent_id\":null")) == reason
+    assert provider(region_payload("uk", ",\"metadata\":{\"a\":1}")) == reason
+    assert provider(region_payload("us", ",\"provider_id\":\"tp_system\"")).is_empty()
+    assert provider(region_payload("us", ",\"province_code\":\"tx\"")).is_empty()
+    assert provider(region_payload("us", ",\"province_code\":\"tx\",\"parent_id\":\"txreg_1\"")).is_empty()
+    assert provider(region_payload("us", ",\"parent_id\":\"txreg_1\"")) == reason
+    for text in ["{}", "[]", "\"uk\"", "", region_payload("", ""),
+        zone("home", "Home", "us", "usd", "600")] {
+        assert provider(text).is_empty()
+    }
+}
+
+test "filed narrows a child to a region of the same country" {
+    let statement = filed("shop-a", region_payload("us",
+        ",\"province_code\":\"tx\",\"parent_id\":\"txreg_1\"")).get()?
+    assert statement.sql.contains("p.tenant=$1 AND p.id=a.parent AND p.currency IS NULL")
+    assert statement.sql.contains("AND p.country=a.country")
+    assert statement.sql.contains("(province IS NOT NULL AND provider IS NULL)")
+    assert statement.sql.contains("coalesce(z.province_code,'')=coalesce(a.province,'')")
+    assert statement.sql.contains("THEN 'missing'")
+}
+
+test "stored binds the rate and lets any key of the row clash" {
+    let destination = parse(zone("home", "Home", "us", "usd", "600")).get()?
+    let creation = stored("shop-a", destination).get()?
+    assert creation.params.len() == 6
+    assert creation.sql.starts_with(
+        r#"INSERT INTO "market"."zones" ("tenant", "id", "name", "country", "currency", "rate")"#)
+    assert creation.sql.contains(r#"VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING"#)
+    assert !creation.sql.contains("shop-a") && !creation.sql.contains("600")
+    assert !creation.sql.contains(r#""metadata""#) && !creation.sql.contains(r#""parent_id""#)
+}

@@ -1,0 +1,84 @@
+namespace admin
+
+// Only registered routes choose operations. Query names and values stay bound data.
+priv fn admin_query(req: http.Request) -> str fails { admin.db.Error } {
+    if req.query().is_empty() { return "[]" }
+    let pairs = http.parse_query_pairs(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    if pairs.len() > 128 { fail .Invalid }
+    let rows: Vec<str> = []
+    for pair in pairs {
+        if pair.0.is_empty() { fail .Invalid }
+        rows.push("[${std.json.encode(pair.0)},${std.json.encode(pair.1)}]")
+    }
+    "[${std.text.join(rows,",")}]"
+}
+
+priv fn native_admin(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin && req.route_id != admin.routes.INVITE_ACCEPT { fail .Denied }
+    let version = 0u64
+    if req.header("If-Match").is_some() && admin.headers.single(req,"If-Match") != .Some("\"0\"") {
+        version = admin.headers.version(admin.headers.single(req,"If-Match") ?? fail .Invalid) ?? fail .Invalid
+    }
+    let last = "0"
+    if req.header("Last-Event-ID").is_some() {
+        last = admin.headers.single(req,"Last-Event-ID") ?? fail .Invalid
+    }
+    let input = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    admin_call(mut db,actor,req.route_id,req.param(0) ?? "",req.param(1) ?? "",req.param(2) ?? "",
+        input,admin_query(req)?,version,last)?
+}
+
+priv fn admin_call(mut db: pg.Conn, actor: admin.identity.Actor, route: u32, id: str, child: str,
+    third: str, input: str, query: str, version: u64, last: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.admin_request($1,$2,$3::integer,$4,$5,$6,$7,$8,$9,$10)"),
+            clauses: []
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text("$route"), pg.Param.text(id), pg.Param.text(child),
+        pg.Param.text(third), pg.Param.text(input), pg.Param.text(query), pg.Param.text("$version"),
+        pg.Param.text(last)]) ?? fail .Unavailable
+    checked_result(admin.db.query_row(mut db,stmt)?)?
+}
+
+priv fn receive_upload(mut db: pg.Conn, req: http.Request, started: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { pg.Error, admin.db.Error, critical.InputError } {
+    let pairs = bloodline.QuerySchema { allowed: ["token"], max_fields: 1 }.read(req) ?? fail .Invalid
+    if pairs.len() != 1 || pairs[0].1.len() != 36 || req.head.chunked || req.header("Cookie").is_some() {
+        fail admin.db.Error.Invalid
+    }
+    let media = admin.headers.single(req,"Content-Type") ?? fail admin.db.Error.Invalid
+    let content = std.text.from_utf8_slice(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    if !admin.artifacts.valid_content(content) { fail admin.db.Error.Invalid }
+    let input = "{\"mime_type\":${std.json.encode(media)},\"content\":${std.json.encode(content)}}"
+    // The single-use grant supplies the real tenant and owner inside the transaction.
+    let actor = admin.identity.Actor { tenant:"upload", subject:"upload", admin:false }
+    let cmd = critical.Intent { tenant:"upload",subject:"upload",operation:"PUT",resource:"/file-upload",
+        key:"",expected:0,semantic:"" }
+    errdefer { bf_pg_tx.rollback(mut db) }
+    if critical.begin_with_budget(mut db,cmd,.Write,admin.receipts.remaining(started)?)? != .Applied {
+        fail admin.db.Error.Unavailable
+    }
+    let result = admin_call(mut db,actor,admin.routes.FILE_UPLOAD,pairs[0].1,"","",input,"[]",0,"")?
+    let outcome = critical.finish_with_budget(mut db,cmd,.Write,started,admin.receipts.TOTAL_MS,.None,0)?
+    if outcome == .Unknown { fail admin.db.Error.Unknown }
+    if outcome != .Applied { fail admin.db.Error.Unavailable }
+    result
+}
+
+priv fn enter_scope(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let key = admin.scope.selector(req)?
+    let cart = admin.scope.cart_route(req.route_id)
+    if key.is_empty() && !cart { return }
+    if !req.pattern.starts_with("/store/") { fail .Denied }
+    let id = if cart { req.param(0) ?? fail .Missing } else { "" }
+    let stmt = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.enter_scope($1,$2,$3,$4)"), clauses: []
+        }
+    }, [pg.Param.text(actor.subject),pg.Param.text(key),pg.Param.text(id)]) ?? fail .Unavailable
+    let _ = checked_result(admin.db.query_row(mut db,stmt)?)?
+}

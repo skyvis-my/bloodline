@@ -1,0 +1,148 @@
+namespace admin.stocklevels
+
+priv const ID_LIMIT: u64 = 64
+priv const QUANTITY_LIMIT: u64 = admin.inventory.MAX_QUANTITY
+
+priv struct Level {
+    id: str,
+    product: str,
+    location: str,
+    available: u64,
+    reserved: u64,
+}
+
+priv fn parse(body: [u8]) -> Option<Level> {
+    let doc = bloodline.exact_object(body, 5) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let product = bloodline.json_member_text(doc, "product") ?? return .None
+    let location = bloodline.json_member_text(doc, "location") ?? return .None
+    let available = bloodline.json_uint(doc, "available") ?? return .None
+    let reserved = bloodline.json_uint(doc, "reserved") ?? return .None
+    if !bloodline.identifier_part(id, ID_LIMIT) || !bloodline.identifier_part(product, ID_LIMIT) || !bloodline.identifier_part(location, ID_LIMIT) { return .None }
+    if available > QUANTITY_LIMIT || reserved > QUANTITY_LIMIT { return .None }
+    .Some(Level { id, product, location, available, reserved })
+}
+
+// The list answers with one statement: the ledger rows stay a typed subquery and the envelope is the
+// projection over them, so the tenant predicate is the only scope the read needs.
+priv fn levels(tenant: str) -> bf_pg_tx.Bound fails { admin.db.Error } {
+    let alias = "levels"
+    let scope = critical.tenant_filter(tenant, []) ?? fail .Invalid
+    let rows = bf_select.Select.new(bf_select.row6(bf_select.column<str>("id"),
+        bf_select.column<str>("product"), bf_select.column<str>("location"),
+        bf_select.column<i64>("available"), bf_select.column<i64>("reserved"),
+        bf_select.column<str>("created_at")))
+        .from_table("market.stock_levels")
+        .r#where(scope)
+        .into_query()
+    let doc = bf_select.expr<str>(bf_select.Fragment.sql(
+        "json_build_object('stock_levels', COALESCE(json_agg($alias ORDER BY $alias.id), '[]'::json))"))
+        .aliased("doc")
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(doc)).from_query(rows,alias)) ?? fail .Unavailable
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let stmt = levels(tenant)?
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.by_id("stock_levels",tenant,id,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('stock_level', json_build_object(
+                'id', id, 'product', product, 'location', location,
+                'available', available, 'reserved', reserved,
+                'in_stock', available + reserved, 'created_at', created_at))
+            """)))?
+    admin.db.query_row(mut db, selection)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let level = parse(body) ?? fail .Invalid
+    // The whole ledger, declared as its migration carries it. This is the one level write that can
+    // afford the check: the counts arrive as whole numbers, and a fractional shelf count can only be
+    // bound as decimal text, which a declared numeric column would refuse.
+    let creation = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"stock_levels", columns:[
+            bf_mutations.Column { name:"tenant", kind:.Text },
+            bf_mutations.Column { name:"id", kind:.Text },
+            bf_mutations.Column { name:"product", kind:.Text },
+            bf_mutations.Column { name:"location", kind:.Text },
+            bf_mutations.Column { name:"available", kind:.Decimal },
+            bf_mutations.Column { name:"reserved", kind:.Decimal },
+            bf_mutations.Column { name:"created_at", kind:.Text, has_default:true },
+            bf_mutations.Column { name:"checkout_reserved", kind:.Decimal, has_default:true },
+            bf_mutations.Column { name:"incoming", kind:.Decimal, has_default:true } ] },
+        cols:["tenant", "id", "product", "location", "available", "reserved"],
+        rows:[[.Text(tenant.clone()), .Text(level.id.clone()),
+               .Text(level.product.clone()), .Text(level.location.clone()),
+               .Int(level.available.to_i64()), .Int(level.reserved.to_i64())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, creation)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, level.id)?
+}
+
+priv fn request(id: str, product: str, location: str, available: str, reserved: str) -> str {
+    ("{\"id\":\"$id\",\"product\":\"$product\",\"location\":\"$location\",\"available\":$available,\"reserved\":$reserved}")
+}
+
+test "parse reads a level at the widths the ledger stores" {
+    let level = parse(request("north-hub-crate", "crate-9", "north-hub", "0", "0")).get()?
+    assert level.id == "north-hub-crate"
+    assert level.product == "crate-9"
+    assert level.location == "north-hub"
+    assert level.available == 0
+    assert level.reserved == 0
+    assert parse(request("a_1", "sku_2", "hub_3", "7", "3")).is_some()
+    assert parse(request("a_1", "sku.2", "hub!", "7", "3")).is_none()
+}
+
+test "parse keeps every handle inside one path segment" {
+    for id in ["", "north hub", "north/hub", "North", "hub!", "-", "_"] {
+        assert parse(request(id, "crate", "hub", "0", "0")).is_none()
+        assert parse(request("level", id, "hub", "0", "0")).is_none()
+        assert parse(request("level", "crate", id, "0", "0")).is_none()
+    }
+    assert parse(request(std.text.repeat("a", ID_LIMIT), "crate", "hub", "0", "0")).is_some()
+    assert parse(request(std.text.repeat("a", ID_LIMIT + 1), "crate", "hub", "0", "0")).is_none()
+}
+
+test "parse takes quantities up to the ledger ceiling and no further" {
+    assert parse(request("level", "crate", "hub", "0", "${QUANTITY_LIMIT}")).is_some()
+    for quantity in ["${QUANTITY_LIMIT + 1}", "${QUANTITY_LIMIT * 2}", "${std.u64.MAX}",
+        "18446744073709551616"] {
+        assert parse(request("level", "crate", "hub", quantity, "0")).is_none()
+        assert parse(request("level", "crate", "hub", "0", quantity)).is_none()
+    }
+}
+
+test "parse refuses a quantity that is not a whole number" {
+    for quantity in ["-1", "1.5", "1e3", "null", "true", "\"0\"", "''", "0x10"] {
+        assert parse(request("level", "crate", "hub", quantity, "0")).is_none()
+        assert parse(request("level", "crate", "hub", "0", quantity)).is_none()
+    }
+}
+
+test "parse needs exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"level\"}",
+        "{\"id\":\"level\",\"product\":\"crate\",\"location\":\"hub\",\"available\":0}",
+        "{\"id\":\"level\",\"product\":\"crate\",\"location\":\"hub\",\"available\":0,\"reserved\":0,\"active\":true}",
+        "{\"id\":\"level\",\"product\":\"crate\",\"location\":\"hub\",\"available\":0,\"reserved\":0,\"id\":\"alt\"}",
+        "[]", "\"level\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"reserved\":1,\"available\":2,\"location\":\"hub\",\"product\":\"crate\",\"id\":\"level\"}")).is_some()
+}
+
+test "the level list keeps the tenant bound and the envelope in one statement" {
+    let stmt = levels("shop-a")?
+    assert stmt.params.len() == 1
+    assert !stmt.sql.contains("shop-a")
+    assert stmt.sql.contains(r#""market"."stock_levels""#) && stmt.sql.contains(r#""tenant" = $1"#)
+    assert stmt.sql.contains("json_build_object('stock_levels'") && stmt.sql.contains("FROM (SELECT")
+}

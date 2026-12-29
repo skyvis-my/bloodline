@@ -1,0 +1,243 @@
+namespace admin.featureinfo
+
+
+priv const KEY_LIMIT: u64 = 64
+
+priv const PAGE_DEFAULT: u64 = 20
+priv const PAGE_MAX: u64 = 100
+
+priv const OFFSET_MAX: u64 = 10_000
+
+priv const PAGE_DIGITS: u64 = 7
+
+priv const FILTER_LIMIT: u64 = 6
+
+// Upstream registers the dashboard table views as an operator switch that ships
+// off, so no schema probe proves it and FeatureInfo carries the default. A row for
+// the key in the capability registry wins, and the view routes ignore the switch.
+priv const SWITCH_KEY: str = "view_configurations"
+priv const SWITCH_OPEN: bool = false
+
+priv const QUERY_LIMIT: u64 = 512
+priv const FIELD_LIMIT: u64 = 9
+
+priv struct Page {
+    ids: str,
+    state: str,
+    limit: u64,
+    offset: u64,
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    match req.route_id {
+        admin.routes.FEATUREINFO_MODULES => modules(mut db, actor.tenant)?,
+        admin.routes.FEATUREINFO_PLUGINS => plugins(mut db, actor.tenant)?,
+        admin.routes.FEATUREINFO_FLAGS => flags(mut db, actor.tenant)?,
+        admin.routes.FEATUREINFO_TAX_PROVIDERS => providers(mut db, actor.tenant, req)?,
+        _ => fail .Missing,
+    }
+}
+
+priv fn sync(mut db: pg.Conn, tenant: str, kind: str) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"capability_sync",arguments:["$1", "$2"],as_text:true
+        } }
+    }, [pg.Param.text(kind)]) ?? fail admin.db.Error.Unavailable
+    let counted = admin.db.query(mut db, statement)?
+    admin.db.number(counted)?
+}
+
+priv fn claims(tenant: str, kind: str) -> Option<bf_select.Fragment> {
+    critical.tenant_filter(tenant,[
+        bf_select.compare(bf_select.column<str>("kind"),.Eq,.Text(kind.clone()))])
+}
+
+priv fn modules(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = sync(mut db, tenant.clone(), "module")?
+    if held == 0 { fail admin.db.Error.Unavailable }
+    let envelope = bf_select.Fragment.sql(r#"json_build_object('modules',COALESCE(json_agg(json_build_object('key',"key") ORDER BY "key"),'[]'::json))"#)
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_table("market.tenant_capabilities").r#where(claims(tenant,"module") ?? fail .Invalid)
+    let stmt = bf_pg_tx.read(query) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn plugins(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let _ = sync(mut db, tenant.clone(), "plugin")?
+    let envelope = bf_select.Fragment.sql(r#"json_build_object('plugins',COALESCE(json_agg(json_build_object('name',"label") ORDER BY "key"),'[]'::json))"#)
+    let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(move envelope)))
+        .from_table("market.tenant_capabilities").r#where(claims(tenant,"plugin") ?? fail .Invalid)
+    let stmt = bf_pg_tx.read(query) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+priv fn flags(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let _ = sync(mut db, tenant.clone(), "flag")?
+    let held = bf_select.Select.new(bf_select.row2(bf_select.column<str>("key"),
+        bf_select.column<str>("enabled"))).from_table("market.tenant_capabilities")
+        .r#where(claims(tenant,"flag") ?? fail .Invalid).into_query()
+    // Tenant settings override the shipped default, including an explicit false.
+    let defaults = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+        bf_select.Fragment.sql(r#"jsonb_build_object("key","enabled")"#))))
+        .from_query(seeded(),"defaults").into_query()
+    let envelope = bf_select.Fragment.sql("jsonb_build_object('feature_flags',")
+        .append(bf_select.Fragment.scalar(defaults))
+        .append(bf_select.Fragment.sql(r#" || COALESCE(jsonb_object_agg("key","enabled"),'{}'::jsonb))"#))
+    let folded = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(envelope)))
+        .from_query(held,"kept")
+    let stmt = bf_pg_tx.read(folded) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+pub fn public_flags() -> str {
+    "{\"feature_flags\":{\"${SWITCH_KEY}\":${switch_state()}}}"
+}
+
+priv fn switch_state() -> str { if SWITCH_OPEN { "true" } else { "false" } }
+
+priv fn seeded() -> bf_select.Query {
+    let key = bf_select.Projection.aliased(bf_select.expr<str>(
+        bf_select.Fragment.sql("'${SWITCH_KEY}'::text")),"key")
+    let open = bf_select.Projection.aliased(bf_select.expr<str>(
+        bf_select.Fragment.sql("${switch_state()}::boolean")),"enabled")
+    bf_select.Select.new(bf_select.row2(key, open)).into_query()
+}
+
+priv fn providers(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail .Invalid
+    let page = filter(raw) ?? fail .Invalid
+    let _ = sync(mut db, tenant.clone(), "provider")?
+    let statement = critical.page(critical.Listing {
+        tenant: tenant.clone(), key: "tax_providers", order: "id",
+        binds: [page.ids.clone(),page.state.clone()], limit: page.limit, offset: page.offset,
+        body: """
+            SELECT cap.tenant, cap.key AS id,
+                json_build_object('id', cap.key, 'name', cap.label, 'is_enabled', cap.enabled,
+                    'created_at', cap.registered_at, 'updated_at', cap.changed_at) AS doc
+            FROM market.tenant_capabilities cap
+            WHERE cap.tenant = $1 AND cap.kind = 'provider'
+              AND ($2::jsonb = '[]'::jsonb OR cap.key IN
+                  (SELECT f.id FROM jsonb_array_elements_text($2::jsonb) AS f (id)))
+              AND ($3 = '' OR cap.enabled = ($3 = 'true'))
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn handle(key: str) -> bool {
+    if key.is_empty() || key.len() > KEY_LIMIT { return false }
+    let head = key.byte(0)
+    if head < 'a' || head > 'z' { return false }
+    for at in 0..key.len() {
+        let b = key.byte(at)
+        if !bloodline.lower_ascii(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn filter(raw: str) -> Option<Page> {
+    let schema = bloodline.QuerySchema {
+        allowed: ["id", "is_enabled", "limit", "offset"],
+        repeated: ["id"],
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }
+    let pairs = schema.parse(raw) ?? return .None
+    // The split owns the paging pair and hands back the rest as filters, so the loop below reads
+    // only the names it validates. The ceilings are the ones the listing binds, the rest the ones
+    // the query schema admits.
+    let split = bloodline.PageRules {
+        default_limit: PAGE_DEFAULT,
+        min_limit: 1,
+        max_limit: PAGE_MAX,
+        max_offset: OFFSET_MAX,
+        max_digits: PAGE_DIGITS,
+        max_bytes: QUERY_LIMIT,
+        max_fields: FIELD_LIMIT,
+    }.split(pairs) ?? return .None
+    let page = split.page
+    let ids: Vec<str> = []
+    let state: str = ""
+    for pair in split.filters {
+        let name = pair.0
+        let value = pair.1
+        if value.is_empty() { return .None }
+        if name == "id" {
+            if !handle(value) || ids.len() >= FILTER_LIMIT || ids.contains(value) { return .None }
+            ids.push(value.clone())
+        } else if name == "is_enabled" {
+            if value != "true" && value != "false" { return .None }
+            state = value.clone()
+        }
+    }
+    .Some(Page { ids: std.json.encode(ids), state, limit: page.limit, offset: page.offset })
+}
+
+priv const KEPT: str = "tp_system"
+
+priv fn filled(width: u64) -> str { std.text.repeat("a", width) }
+
+test "a handle reads as the registry spells it" {
+    assert handle(KEPT)
+    assert handle("a")
+    assert handle("tax-provider-2")
+    assert handle(filled(KEY_LIMIT))
+    assert !handle(filled(KEY_LIMIT + 1))
+    for key in ["", "-", "_x", "1x", "X", "tp system", "tp.system", "tp.sys"] {
+        assert !handle(key)
+    }
+}
+
+test "the bare listing takes the default window" {
+    let page = filter("").get()?
+    assert page.ids == "[]"
+    assert page.state == ""
+    assert page.limit == PAGE_DEFAULT
+    assert page.offset == 0
+    let both = filter("offset=0").get()?
+    assert both.offset == 0
+    assert both.ids == "[]"
+}
+
+test "the two filters arrive as one bound each" {
+    let one = filter("id=tp_system&is_enabled=true").get()?
+    assert one.ids == r#"["tp_system"]"#
+    assert one.state == "true"
+    assert filter("is_enabled=false").get()?.state == "false"
+    let many = filter("id=tp_system&id=tp_manual&id=a").get()?
+    assert many.ids == r#"["tp_system","tp_manual","a"]"#
+    assert filter("id=a&id=a").is_none()
+    let widest = filter("limit=100&offset=10000").get()?
+    assert widest.limit == PAGE_MAX
+    assert widest.offset == OFFSET_MAX
+}
+
+test "a target the read cannot interpret is refused whole" {
+    for raw in ["limit=0", "limit=101", "limit=+5", "limit=-1", "limit=1.0", "limit=x", "limit=007&limit=8",
+        "offset=-1", "offset=10001", "offset=1e4", "is_enabled=maybe", "is_enabled=", "is_enabled=1",
+        "is_enabled=true&is_enabled=false", "id=", "id=TP_System", "id=tp%20system", "fields=id", "q=tax",
+        "order=-id", "with_deleted=true", "limit=20&offset=0&extra=1", "limit=1&limit=2", "%00=x",
+        "id=&limit=5", filled(QUERY_LIMIT + 1)] {
+        assert filter(raw).is_none()
+    }
+}
+
+test "the switch is a key the registry could carry" {
+    assert handle(SWITCH_KEY)
+    assert switch_state() == "false"
+}
+
+test "the seeded switch arrives as one key holding one switch" {
+    let seed = seeded().render(.Postgres)?
+    assert seed.sql.contains("'view_configurations'::text")
+    assert seed.sql.contains("false::boolean")
+    assert seed.binds.is_empty() && !seed.sql.contains("$")
+}

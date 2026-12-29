@@ -1,6 +1,6 @@
 # Testing API behavior across eleven applications
 
-Bloodline runs alongside Elysia, Express, Fastify, Hono, Koa, Polka, tinyhttp, itty-router, H3 and hapi. [Pinned versions](../package.json) and [runtime versions](../../../security/peers/environment.txt) identify the cohort. The five [additional adapters](peers.mjs) share validation, response construction and multipart handling. Their routers dispatch the requests. Results describe the fixtures and their configuration, not framework security rankings.
+Bloodline runs alongside Elysia, Express, Fastify, Hono, Koa, Polka, tinyhttp, itty-router, H3 and hapi. [Pinned versions](../package.json) and [runtime versions](../../../tests/security/peers/environment.txt) identify the cohort. The five [additional adapters](servers/peers.mjs) share validation, response construction and multipart handling. Their routers dispatch the requests. Results describe the fixtures and their configuration, not framework security rankings.
 
 Each fixture passes a health probe and [17 baseline requests](baseline.jsonl). A separate [31-request sequence](scenarios.jsonl) requires 27 common outcomes including guard precedence, identity transitions, path and query isolation, JSON shape and response filtering. Each checks status, JSON value, media type, no-store and nosniff. Bloodline also enforces four routing and media policies. The other 40 policy observations are informational.
 
@@ -18,9 +18,9 @@ Each fixture passes a health probe and [17 baseline requests](baseline.jsonl). A
 | h3 | 201 | 201 | 404 | 404 |
 | hapi | 201 | 201 | 404 | 404 |
 
-The [report](contracts.blood) checks completeness, duplicates and consistency with the scenarios. Bloodline also replays 27 OpenAPI-derived cases from the native contract generator. The original [response records](../../../security/peers/legacy/contracts.jsonl) predate the cohort change.
+The [report](contracts.blood) checks completeness, duplicates and consistency with the scenarios. Bloodline also replays 27 OpenAPI-derived cases from the native contract generator. The original [response records](../../../tests/security/peers/legacy/contracts.jsonl) predate the cohort change.
 
-[Run the comparison](README.md) · [Current observations](../../../security/peers/contracts.jsonl) · [Generated outcomes](../../../security/peers/generated.jsonl)
+[Run the comparison](README.md) · [Current observations](../../../tests/security/peers/contracts.jsonl) · [Generated outcomes](../../../tests/security/peers/generated.jsonl)
 
 ## Choosing shared cases
 

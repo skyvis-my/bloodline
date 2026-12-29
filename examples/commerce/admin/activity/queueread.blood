@@ -1,0 +1,165 @@
+namespace admin.queueread
+
+// The queue answers the front of the waiting backlog. A caller may narrow that front and step into
+// it, but never widen it: the width the handler has always answered with is both the default page
+// and the ceiling. The backlog is counted before the window cuts, so a page past the end still
+// reports what is waiting, and events are stepped in the queue's own order so pages cannot repeat
+// or drop one.
+
+pub const WINDOW: u64 = 100
+
+priv const SKIP_CAP: u64 = 1_000_000
+
+priv const DIGITS: u64 = 7
+
+priv const QUERY_MAX: u64 = 256
+
+priv const FIELDS: u64 = 2
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    match req.route_id {
+        admin.routes.GET_EVENTS_QUEUE => {
+            let page = window(req)?
+            queue(mut db, actor.tenant, page)?
+        },
+        admin.routes.GET_EVENTS_SUMMARY => summary(mut db, actor.tenant)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+// The queue read takes its window off the request line. Only the paging pair is admitted, so a
+// request naming anything else closes the read whole, and a line that names neither reads the front.
+priv fn window(req: http.Request) -> bloodline.PageWindow fails { admin.db.Error } {
+    let raw = bloodline.query_text(req) ?? fail admin.db.Error.Invalid
+    paged(raw) ?? fail admin.db.Error.Invalid
+}
+
+priv fn rules() -> bloodline.PageRules {
+    bloodline.PageRules {
+        default_limit: WINDOW,
+        min_limit: 0,
+        max_limit: WINDOW,
+        max_offset: SKIP_CAP,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: FIELDS,
+    }
+}
+
+priv fn queue(mut db: pg.Conn, tenant: str, page: bloodline.PageWindow) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = front(tenant, page) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// Both window numbers reach Postgres bound, never inlined, and the queue's own order is what the
+// step walks, so the next page starts where this one stopped.
+priv fn front(tenant: str, page: bloodline.PageWindow) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('limit', $2::bigint, 'offset', $3::bigint,
+                'count', totals.waiting, 'events', COALESCE(front.events, '[]'::json))
+            """),
+            clauses:[
+                .From("""
+                    (SELECT count(*) AS waiting FROM market.outbox WHERE tenant = $1) totals,
+                    (SELECT json_agg(json_build_object(
+                        'id', x.seq::text, 'name', x.kind, 'ordering_key', x.order_id,
+                        'created_at', x.created_at, 'due_at', x.created_at, 'state', 'ready',
+                        'attempts', 0, 'max_attempts', NULL) ORDER BY x.seq) AS events
+                     FROM (SELECT seq, order_id, kind, created_at FROM market.outbox
+                           WHERE tenant = $1 ORDER BY seq LIMIT $2 OFFSET $3) x) front
+                """)
+            ]
+        }
+    }, [pg.Param.text("${page.limit}"), pg.Param.text("${page.offset}")])
+}
+
+priv fn summary(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = rollup(tenant) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The summary answers for the whole backlog, so it binds the tenant and nothing else.
+priv fn rollup(tenant: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('summary', json_build_object(
+                'states', json_build_object('ready', waiting, 'delivering', 0, 'retrying', 0,
+                    'scheduled', 0, 'blocked', 0, 'held', 0),
+                'oldest_ready_ms', oldest_ms, 'failed', 0, 'failed_event_names', '[]'::json,
+                'delivered_retention_minutes', NULL))
+            """),
+            clauses:[
+                .From("""
+                    (SELECT count(*) AS waiting,
+                           (extract(epoch from CURRENT_TIMESTAMP - min(created_at)) * 1000)::bigint AS oldest_ms
+                    FROM market.outbox WHERE tenant = $1) aged
+                """)
+            ]
+        }
+    }, [])
+}
+
+priv fn paged(raw: str) -> Option<bloodline.PageWindow> { rules().parse(raw) }
+
+test "the queue front answers its whole window when the request line names nothing" {
+    let quiet = paged("").get()?
+    assert quiet.limit == WINDOW && quiet.offset == 0
+    assert paged("limit=20").get()?.limit == 20
+    assert paged("offset=40").get()?.offset == 40
+    let both = paged("offset=40&limit=5").get()?
+    assert both.limit == 5 && both.offset == 40
+    assert paged("limit=0").get()?.limit == 0
+    assert paged("limit=007").get()?.limit == 7
+}
+
+test "a queue page narrows and steps the front without widening past the handler's width" {
+    assert paged("limit=100").get()?.limit == WINDOW
+    assert paged("offset=1000000").get()?.offset == SKIP_CAP
+    for wide in ["limit=101", "limit=1000", "limit=9999999", "offset=1000001", "offset=99999999",
+        "limit=101&offset=0", "offset=0&limit=101"] {
+        assert paged(wide).is_none()
+    }
+}
+
+test "a queue count is digits and no other name opens the query" {
+    for bad in ["limit=", "offset=", "limit=x", "limit=-1", "limit=+1", "limit=1.0", "limit=0x1",
+        "limit= 1", "offset=-1", "limit=%z1", "LIMIT=1", "state=ready", "fields=id", "tenant=x",
+        "order=seq", "since=1", "page=1", "=2", "?limit=1", "limit[0]=1", "limit=1&limit=2",
+        "offset=1&offset=2"] {
+        assert paged(bad).is_none()
+    }
+    assert paged("limit=%35").get()?.limit == 5
+}
+
+test "the queue query holds its two names and closes on a third" {
+    assert paged("limit=5&offset=1").is_some()
+    assert paged("limit=5&offset=1&state=ready").is_none()
+    assert paged(std.text.repeat("offset=1&", 40)).is_none()
+}
+
+test "the queue window binds both numbers and counts the backlog before the cut" {
+    let first = front("shop-a", bloodline.PageWindow { offset: 0, limit: WINDOW }).get()?
+    assert first.sql.contains("WHERE tenant = $1 ORDER BY seq LIMIT $2 OFFSET $3")
+    assert first.sql.contains("'limit', $2::bigint") && first.sql.contains("'offset', $3::bigint")
+    assert first.sql.contains("'count', totals.waiting") && first.sql.contains("'events',")
+    assert first.params.len() == 3
+    let stepped = front("shop-a", bloodline.PageWindow { offset: 400, limit: 5 }).get()?
+    assert stepped.sql == first.sql && stepped.params.len() == 3
+    assert !stepped.sql.contains("shop-a") && !stepped.sql.contains("400")
+    assert !first.sql.contains("$4") && !first.sql.contains(";")
+}
+
+test "the summary reads the whole backlog and takes no window" {
+    let statement = rollup("shop-a").get()?
+    assert statement.sql.contains("json_build_object('summary'")
+    assert statement.sql.contains("FROM market.outbox WHERE tenant = $1")
+    assert statement.params.len() == 1
+    assert !statement.sql.contains("LIMIT") && !statement.sql.contains("$2")
+    assert !statement.sql.contains("shop-a")
+}

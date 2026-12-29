@@ -1,0 +1,601 @@
+namespace admin.shippingrules
+
+
+priv const OPTION_LIMIT: u64 = 64
+
+priv const ID_HEAD: str = "rule_"
+priv const ID_BYTES: u64 = 37
+
+priv const ATTRIBUTE_LIMIT: u64 = 12
+
+priv const VALUE_ITEMS: u64 = 4
+priv const COUNTRY_WIDTH: u64 = 2
+priv const CURRENCY_WIDTH: u64 = 3
+priv const TOTAL_DIGITS: u64 = 9
+
+priv const MAX_AMOUNT: u64 = 100_000_000
+
+priv const CREATE_FIELDS: u64 = 3
+priv const UPDATE_FIELDS: u64 = 4
+
+priv const CREATE_LIMIT: u64 = 6
+priv const UPDATE_LIMIT: u64 = 6
+priv const DELETE_LIMIT: u64 = 8
+priv const RULES_LIMIT: u64 = 12
+
+// The lanes are capped on their own, so the widest ceiling is the one the shared lane check applies
+// to every lane it reads, and `entries` keeps the create and update ceilings beside its own shape
+// check. The ask ceiling is the most the three lanes can name together, so it never bites on its own.
+priv const ASK_LIMIT: u64 = CREATE_LIMIT + UPDATE_LIMIT + DELETE_LIMIT
+
+priv struct Side {
+    filed: str,
+    ids: Vec<str>,
+    keys: Vec<str>,
+}
+
+priv struct Batch {
+    create: str,
+    update: str,
+    named: str,
+    dropping: str,
+}
+
+priv struct Field {
+    absent: u64,
+    foreign: u64,
+    clashes: u64,
+    room: u64,
+}
+
+priv fn digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+priv fn hex(byte: u8) -> bool { digit(byte) || (byte >= 'a' && byte <= 'f') }
+
+priv fn rule_id(id: str) -> bool {
+    if id.len() != ID_BYTES || !id.starts_with(ID_HEAD) { return false }
+    for at in ID_HEAD.len()..id.len() {
+        if !hex(id.byte(at)) { return false }
+    }
+    true
+}
+
+priv fn known(name: str) -> bool { name == "country" || name == "currency" || name == "item_total" }
+
+priv fn paired(name: str, operator: str) -> bool {
+    if operator == "EQ" { return true }
+    if name == "item_total" { return operator == "GT" || operator == "LT" }
+    operator == "NE" || operator == "IN" || operator == "NIN"
+}
+
+priv fn collects(operator: str) -> bool { operator == "IN" || operator == "NIN" }
+
+priv fn code(text: str, width: u64) -> bool {
+    if text.len() != width { return false }
+    for at in 0..width {
+        if !bloodline.lower_ascii(text.byte(at)) { return false }
+    }
+    true
+}
+
+priv fn amount(text: str) -> bool {
+    if text.is_empty() || text.len() > TOTAL_DIGITS { return false }
+    if text.byte(0) == '0' && text.len() > 1 { return false }
+    let total: u64 = 0
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if !digit(byte) { return false }
+        total = total * 10 + (byte - '0').to_u64()
+    }
+    total <= MAX_AMOUNT
+}
+
+priv fn shaped(name: str, text: str) -> bool {
+    match name {
+        "country" => code(text, COUNTRY_WIDTH),
+        "currency" => code(text, CURRENCY_WIDTH),
+        _ => amount(text),
+    }
+}
+
+priv fn spelled(name: str, operator: str, member: std.json.Value) -> Option<str> {
+    if member.is_str() {
+        if collects(operator) { return .None }
+        let code = member.as_str() ?? return .None
+        if !shaped(name, code) { return .None }
+        return .Some(std.json.encode(code))
+    }
+    if !member.is_array() || !collects(operator) || member.len() < 1 || member.len() > VALUE_ITEMS {
+        return .None
+    }
+    let listed: Vec<str> = []
+    for at in 0..member.len() {
+        let item = member.at_view(at) ?? return .None
+        let code = item.as_str() ?? return .None
+        if !shaped(name, code) { return .None }
+        listed.push(std.json.encode(code))
+    }
+    listed.sort()
+    for at in 1..listed.len() {
+        if listed[at - 1] == listed[at] { return .None }
+    }
+    .Some("[${std.text.join(listed, ",")}]")
+}
+
+priv fn condition(handle: str, name: str, operator: str, value: str) -> str {
+    if handle.is_empty() {
+        return "{\"attribute\":$name,\"operator\":$operator,\"value\":$value}"
+    }
+    "{\"id\":$handle,\"attribute\":$name,\"operator\":$operator,\"value\":$value}"
+}
+
+priv fn signature(name: str, operator: str, value: str) -> str { "$name$operator$value" }
+
+priv fn entries(listed: std.json.Value, keyed: bool, limit: u64) -> Option<Side> {
+    if listed.len() > limit { return .None }
+    let fields = if keyed { UPDATE_FIELDS } else { CREATE_FIELDS }
+    let filed: Vec<str> = []
+    let ids: Vec<str> = []
+    let keys: Vec<str> = []
+    for at in 0..listed.len() {
+        let entry = listed.at_view(at) ?? return .None
+        if !entry.is_object() || entry.len() != fields { return .None }
+        let attribute = bloodline.json_member_text(entry, "attribute") ?? return .None
+        let operator = bloodline.json_member_text(entry, "operator") ?? return .None
+        if !known(attribute) || attribute.len() > ATTRIBUTE_LIMIT || !paired(attribute, operator) {
+            return .None
+        }
+        let value = spelled(attribute, operator, entry.get_view("value") ?? return .None) ?? return .None
+        let name = std.json.encode(attribute)
+        let operator_text = std.json.encode(operator)
+        let handle = ""
+        if keyed {
+            let id = bloodline.json_member_text(entry, "id") ?? return .None
+            if !rule_id(id) { return .None }
+            ids.push(id.clone())
+            handle = std.json.encode(id)
+        }
+        filed.push(condition(handle, name, operator_text, value))
+        keys.push(signature(name, operator_text, value))
+    }
+    .Some(Side { filed: array(filed), ids, keys })
+}
+
+priv fn withdrawals(leaving: std.json.Value) -> Option<Vec<str>> {
+    let handles: Vec<str> = []
+    for at in 0..leaving.len() {
+        let member = leaving.at_view(at) ?? return .None
+        let id = member.as_str() ?? return .None
+        if !rule_id(id) { return .None }
+        handles.push(id.clone())
+    }
+    .Some(handles)
+}
+
+priv fn array(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+priv fn carried(batch: Batch) -> str { "{\"create\":${batch.create},\"update\":${batch.update}}" }
+
+priv fn parse(body: [u8]) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    let lanes = bloodline.partial_batch(doc, DELETE_LIMIT, ASK_LIMIT) ?? return .None
+    let creating = entries(lanes.create, false, CREATE_LIMIT) ?? return .None
+    let updating = entries(lanes.update, true, UPDATE_LIMIT) ?? return .None
+    let dropping = withdrawals(lanes.delete) ?? return .None
+    let handles: Vec<str> = []
+    let keys: Vec<str> = []
+    for at in 0..updating.ids.len() { handles.push(updating.ids[at].clone()) }
+    for at in 0..dropping.len() { handles.push(dropping[at].clone()) }
+    for at in 0..creating.keys.len() { keys.push(creating.keys[at].clone()) }
+    for at in 0..updating.keys.len() { keys.push(updating.keys[at].clone()) }
+    handles.sort()
+    keys.sort()
+    for at in 1..handles.len() {
+        if handles[at - 1] == handles[at] { return .None }
+    }
+    for at in 1..keys.len() {
+        if keys[at - 1] == keys[at] { return .None }
+    }
+    .Some(Batch { create: creating.filed, update: updating.filed, named: std.text.join(handles, ","),
+        dropping: std.text.join(dropping, ",") })
+}
+
+priv fn count(doc: std.json.Value, key: str) -> u64 fails { admin.db.Error } {
+    (doc.get_view(key) ?? fail admin.db.Error.Invalid).as_u64() ?? fail admin.db.Error.Invalid
+}
+
+priv fn survey(mut db: pg.Conn, tenant: str, option: str, batch: Batch) -> Field
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"proposed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        e.item ->> 'attribute' AS attribute, e.item ->> 'operator' AS operator,
+                        e.item -> 'value' AS value
+                    """),
+                    clauses:[
+                        .From("jsonb_array_elements($3::jsonb -> 'create') AS e (item)"),
+                        .Union("ALL"),
+                        .Source("e.item ->> 'attribute', e.item ->> 'operator', e.item -> 'value'"),
+                        .From("jsonb_array_elements($3::jsonb -> 'update') AS e (item)")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object(
+                    'absent', (SELECT count(*)::int FROM unnest(string_to_array($4::text, ',')) AS wanted (id)
+                        WHERE NOT EXISTS (SELECT 1 FROM market.shipping_rules r
+                            WHERE r.tenant = $1 AND r.shipping_option_id = $2 AND r.id = wanted.id)),
+                    'foreign', (SELECT count(*)::int FROM unnest(string_to_array($4::text, ',')) AS wanted (id)
+                        WHERE EXISTS (SELECT 1 FROM market.shipping_rules r
+                            WHERE r.tenant = $1 AND r.id = wanted.id)
+                          AND NOT EXISTS (SELECT 1 FROM market.shipping_rules r
+                            WHERE r.tenant = $1 AND r.shipping_option_id = $2 AND r.id = wanted.id)),
+                    'clashes', (SELECT count(*)::int FROM proposed p WHERE EXISTS (SELECT 1
+                        FROM market.shipping_rules r WHERE r.tenant = $1 AND r.shipping_option_id = $2
+                          AND r.attribute = p.attribute AND r.operator = p.operator AND r.value = p.value
+                          AND NOT (r.id = ANY (string_to_array($4::text, ','))))),
+                    'room', ((SELECT count(*)::int FROM market.shipping_rules
+                            WHERE tenant = $1 AND shipping_option_id = $2)
+                        + (SELECT jsonb_array_length($3::jsonb -> 'create'))
+                        - (SELECT count(*) FROM market.shipping_rules WHERE tenant=$1 AND shipping_option_id=$2 AND id=ANY(string_to_array($5::text, ','))))
+                )::text
+            """)
+        }
+    }, [pg.Param.text(option), pg.Param.text(carried(batch)),
+                  pg.Param.text(batch.named), pg.Param.text(batch.dropping)]) ?? fail admin.db.Error.Unavailable
+    let read = admin.db.query(mut db, statement)?
+    let doc = std.json.Value.parse_bytes(admin.db.row(read)?) ?? fail admin.db.Error.Invalid
+    Field { absent: count(doc, "absent")?, foreign: count(doc, "foreign")?,
+        clashes: count(doc, "clashes")?, room: count(doc, "room")? }
+}
+
+priv fn filed(mut db: pg.Conn, tenant: str, option: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"filed",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("""
+                        market.shipping_rules
+                        (tenant, shipping_option_id, id, attribute, operator, value)
+                    """),
+                    clauses:[
+                        .Source("""
+                            $1, $2, concat('rule_', replace(gen_random_uuid()::text, '-', '')),
+                            e.item ->> 'attribute', e.item ->> 'operator', e.item -> 'value'
+                        """),
+                        .From("jsonb_array_elements($3::jsonb -> 'create') AS e (item)"),
+                        .Returning("id, attribute, operator, value, created_at, updated_at")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("COALESCE(json_agg(f ORDER BY f.id), '[]'::json)::text"),
+            clauses:[
+                .From("filed AS f")
+            ]
+        }
+    }, [pg.Param.text(option), pg.Param.text(carried(batch))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn restated(mut db: pg.Conn, tenant: str, option: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"restated",
+                body:bf_pg_tx.Body {
+                    operation:.Update("market.shipping_rules r"),
+                    clauses:[
+                        .Set("""
+                            attribute = e.item ->> 'attribute', operator = e.item ->> 'operator',
+                            value = e.item -> 'value', updated_at = CURRENT_TIMESTAMP
+                        """),
+                        .From("jsonb_array_elements($3::jsonb -> 'update') AS e (item)"),
+                        .Filter("r.tenant = $1 AND r.shipping_option_id = $2 AND r.id = e.item ->> 'id'"),
+                        .Returning("r.id, r.attribute, r.operator, r.value, r.created_at, r.updated_at")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("COALESCE(json_agg(s ORDER BY s.id), '[]'::json)::text"),
+            clauses:[
+                .From("restated AS s")
+            ]
+        }
+    }, [pg.Param.text(option), pg.Param.text(carried(batch))]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn withdrawn(mut db: pg.Conn, tenant: str, option: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"withdrawn",
+                body:bf_pg_tx.Body {
+                    operation:.Delete("market.shipping_rules r"),
+                    clauses:[
+                        .Filter("""
+                            r.tenant = $1 AND r.shipping_option_id = $2
+                            AND r.id = ANY (string_to_array($3::text, ','))
+                        """),
+                        .Returning("r.id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("COALESCE(json_agg(d ORDER BY d.id), '[]'::json)::text"),
+            clauses:[
+                .From("withdrawn AS d")
+            ]
+        }
+    }, [pg.Param.text(option), pg.Param.text(batch.dropping)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn reply(created: str, updated: str, removed: str) -> str {
+    "{\"created\":$created,\"updated\":$updated,\"deleted\":{\"ids\":$removed,\"object\":\"shipping_option_rule\",\"deleted\":true}}"
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, option: str, batch: Batch) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "shipping_options", "id", tenant, "id", option, .Update)?
+    if held.rows.is_empty() { fail admin.db.Error.Missing }
+    // A deleted Medusa option keeps its row, and the lock above reads it. The
+    // batch answers as though the option were gone, so no rule is filed against
+    // an option the store no longer shows.
+    let standing = admin.db.project("shipping_options",tenant,bf_select.column<str>("id"),
+        [bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(option.clone())),
+         bf_select.is_null(bf_select.column<str>("deleted_at"))])?
+    let _ = admin.db.query_row(mut db, standing)?
+    let field = survey(mut db, tenant, option, batch)?
+    if field.absent > 0 {
+        if field.foreign > 0 { fail admin.db.Error.Conflict }
+        fail admin.db.Error.Missing
+    }
+    if field.clashes > 0 { fail admin.db.Error.Conflict }
+    if field.room > RULES_LIMIT { fail admin.db.Error.Invalid }
+    let gone = withdrawn(mut db, tenant, option, batch)?
+    let moved = restated(mut db, tenant, option, batch)?
+    reply(filed(mut db, tenant, option, batch)?, moved, gone)
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let option = req.param(0) ?? ""
+    if !bloodline.identifier(option, OPTION_LIMIT) { fail admin.db.Error.Invalid }
+    let batch = parse(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    match req.route_id {
+        admin.routes.SHIPPINGRULES_BATCH => apply(mut db, actor.tenant, option, batch)?,
+        _ => fail admin.db.Error.Missing,
+    }
+}
+
+priv fn sent(create: str, update: str, deleting: str) -> str {
+    "{\"create\":$create,\"update\":$update,\"delete\":$deleting}"
+}
+
+priv fn files(side: str) -> str { "{\"create\":[$side]}" }
+priv fn restates(side: str) -> str { "{\"update\":[$side]}" }
+priv fn drops(handles: str) -> str { "{\"delete\":$handles}" }
+
+priv fn entry(attribute: str, operator: str, value: str) -> str {
+    "{\"attribute\":\"$attribute\",\"operator\":\"$operator\",\"value\":$value}"
+}
+
+priv fn named(handle: str, attribute: str, operator: str, value: str) -> str {
+    "{\"id\":\"$handle\",\"attribute\":\"$attribute\",\"operator\":\"$operator\",\"value\":$value}"
+}
+
+priv fn handle(at: u64) -> str {
+    "$ID_HEAD${std.text.repeat("0", ID_BYTES - ID_HEAD.len() - 1)}$at"
+}
+
+priv fn listing(count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"${handle(at)}\"") }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn filling(count: u64, attribute: str, operator: str) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push(entry(attribute, operator, "\"${at + 1}\"")) }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn restating(count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push(named(handle(at), "item_total", "GT", "\"${at + 101}\"")) }
+    "[${std.text.join(items, ",")}]"
+}
+
+test "a batch is read into the text and the lists the writer takes" {
+    let country = entry("country", "EQ", "\"us\"")
+    let .Some(batch) = parse(sent("[${country}]", "[]", "[]")) else {
+        assert false
+        return
+    }
+    assert batch.create == "[{\"attribute\":\"country\",\"operator\":\"EQ\",\"value\":\"us\"}]"
+    assert batch.update == "[]"
+    assert batch.named == ""
+    assert batch.dropping == ""
+    assert carried(batch) == "{\"create\":[{\"attribute\":\"country\",\"operator\":\"EQ\",\"value\":\"us\"}],\"update\":[]}"
+    let id = handle(3)
+    let alone = handle(4)
+    let restated = parse(sent("[]", "[${named(id, "item_total", "GT", "\"1500\"")}]", "[]")).get()?
+    assert restated.named == id
+    assert restated.update.starts_with("[{\"id\":\"rule_")
+    assert !restated.create.starts_with("[{\"id\"")
+    let whole = parse(sent("[${country}]", "[${named(id, "item_total", "GT", "\"1500\"")}]",
+        "[\"$alone\"]")).get()?
+    assert whole.named == "${id},${alone}"
+    assert whole.dropping == alone
+    assert parse(files(country)).get()?.named == ""
+    assert parse(drops("[\"$id\"]")).get()?.create == "[]"
+    assert parse(sent("[]", "[]", "[]")).is_none()
+}
+
+test "the value a condition tests is one code, one amount, or a set of codes" {
+    for value in ["[\"us\"]", "[\"my\",\"nz\",\"sg\",\"us\"]"] {
+        assert parse(files(entry("country", "IN", value))).is_some()
+    }
+    for value in ["\"usa\"", "\"us \"", "\"US\"", "\"u\"", "\"\"", "[]", "[1]", "[\"us\",\"us\"]",
+        "[\"my\",\"nz\",\"sg\",\"us\",\"th\"]", "[\"us\",\"usa\"]", "{}", "null", "true", "[[\"us\"]]"] {
+        assert parse(files(entry("country", "IN", value))).is_none()
+    }
+    assert parse(files(entry("currency", "EQ", "\"usd\""))).is_some()
+    assert parse(files(entry("currency", "IN", "[\"eur\",\"jpy\",\"myr\",\"usd\"]"))).is_some()
+    assert parse(files(entry("currency", "IN", "[\"eur\",\"usd\",\"usd\"]"))).is_none()
+    assert parse(files(entry("currency", "EQ", "\"us\""))).is_none()
+    assert parse(files(entry("currency", "EQ", "\"dollar\""))).is_none()
+    assert parse(files(entry("country", "IN", "[\"us\",\"nz\"]"))).get()?.create
+        == "[{\"attribute\":\"country\",\"operator\":\"IN\",\"value\":[\"nz\",\"us\"]}]"
+    for value in ["\"0\"", "\"1\"", "\"5000\"", "\"100000000\""] {
+        assert parse(files(entry("item_total", "GT", value))).is_some()
+    }
+    for value in ["\"100000001\"", "\"9999999999\"", "\"05000\"", "\"+5000\"", "\"-1\"", "\"50.5\"", "\"5e3\"",
+        "\"\"", "\" 5000\"", "\"5000 \"", "5000", "[\"1000\",\"2000\"]"] {
+        assert parse(files(entry("item_total", "GT", value))).is_none()
+    }
+}
+
+test "the value shape follows the operator rather than the attribute" {
+    for body in [files(entry("country", "EQ", "\"us\"")), files(entry("currency", "NIN", "[\"eur\",\"usd\"]")),
+        files(entry("country", "IN", "[\"us\"]")), files(entry("item_total", "GT", "\"1500\""))] {
+        assert parse(body).is_some()
+    }
+    for body in [files(entry("country", "IN", "\"us\"")), files(entry("currency", "NIN", "\"usd\"")),
+        files(entry("country", "EQ", "[\"us\"]")), files(entry("currency", "NE", "[\"usd\",\"myr\"]")),
+        files(entry("item_total", "EQ", "[\"1500\"]"))] {
+        assert parse(body).is_none()
+    }
+    let id = handle(1)
+    for side in [named(id, "country", "EQ", "[\"us\"]"), named(id, "country", "IN", "\"us\"")] {
+        assert parse(restates(side)).is_none()
+    }
+    assert parse(restates(named(id, "currency", "IN", "[\"usd\",\"myr\"]"))).is_some()
+    assert parse(sent("[]", "[${named(id, "country", "NIN", "[\"us\",\"nz\"]")}]", "[]")).is_some()
+}
+
+test "an attribute is one of the three the store resolves, with the operators that test it" {
+    for body in [files(entry("weight", "EQ", "\"10\"")), files(entry("Organization_Id", "EQ", "\"us\"")),
+        files(entry("", "EQ", "\"us\"")), files(entry(std.text.repeat("a", ATTRIBUTE_LIMIT + 1), "EQ", "\"us\"")),
+        files(entry("country", "GT", "\"us\"")), files(entry("currency", "IN", "\"us\"")),
+        files(entry("item_total", "NIN", "[\"1000\"]")), files(entry("item_total", "NE", "\"1000\"")),
+        files(entry("country", "NIN", "\"us\"")), files(entry("country", "EQ", "1000"))] {
+        assert parse(body).is_none()
+    }
+    for body in [files(entry("country", "EQ", "\"us\"")), files(entry("country", "NE", "\"us\"")),
+        files(entry("country", "IN", "[\"us\",\"nz\"]")), files(entry("country", "NIN", "[\"us\",\"nz\"]")),
+        files(entry("currency", "IN", "[\"usd\"]")), files(entry("item_total", "EQ", "\"0\"")),
+        files(entry("item_total", "GT", "\"99999999\"")), files(entry("item_total", "LT", "\"100000000\""))] {
+        assert parse(body).is_some()
+    }
+}
+
+test "an entry carries its side and nothing beside it" {
+    let id = handle(1)
+    for body in [r#"{"create":[{}]}"#, r#"{"create":[{"attribute":"country"}]}"#,
+        r#"{"create":[{"attribute":"country","operator":"EQ"}]}"#,
+        "{\"create\":[{\"attribute\":\"country\",\"operator\":\"EQ\",\"value\":\"us\",\"shipping_option_id\":\"other\"}]}",
+        "{\"create\":[${named(id, "country", "EQ", "\"us\"")}]}",
+        r#"{"create":[{"operator":"EQ","value":"us"}]}"#, r#"{"create":["us"]}"#,
+        r#"{"create":[["country"]]}"#, r#"{"update":[{"attribute":"country","operator":"EQ","value":"us"}]}"#,
+        "{\"update\":[{\"id\":\"$id\",\"attribute\":\"country\",\"operator\":\"EQ\"}]}",
+        "{\"update\":[{\"id\":\"$id\",\"attribute\":\"country\",\"operator\":\"EQ\",\"value\":\"us\",\"note\":\"x\"}]}"] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"create":[{"value":"us","operator":"EQ","attribute":"country"}]}"#).is_some()
+    assert parse(sent("[]", "[]", "[\"$id\"]")).is_some()
+}
+
+test "a handle is the one the writer mints, and it is named once per call" {
+    assert rule_id(handle(1)) && rule_id(handle(9))
+    assert rule_id("$ID_HEAD${std.text.repeat("abcdef0123456789", 2)}")
+    for bad in ["", "rule_x", "dispatch", "$ID_HEAD${std.text.repeat("0", 31)}",
+        "$ID_HEAD${std.text.repeat("0", 33)}", "$ID_HEAD${std.text.repeat("A", 32)}",
+        "$ID_HEAD${std.text.repeat("g", 32)}", std.text.repeat("0", 32), "rule_"] {
+        assert !rule_id(bad)
+    }
+    assert parse(drops(listing(3))).is_some()
+    assert parse(restates(named(handle(2), "country", "EQ", "\"us\""))).is_some()
+    for bad in ["", "dispatch", "rule_x"] {
+        assert parse(drops("[\"$bad\"]")).is_none()
+        assert parse(restates(named(bad, "country", "EQ", "\"us\""))).is_none()
+    }
+    assert parse(drops("[\"${handle(1)}\",\"${handle(1)}\"]")).is_none()
+    for handles in ["[]", "[\"\"]", "[1]", "[null]", "[[\"${handle(1)}\"]]", r#"[{"id":"x"}]"#] {
+        assert parse(drops(handles)).is_none()
+    }
+    assert parse(sent("[]", "[${named(handle(5), "country", "EQ", "\"us\"")}]",
+        "[\"${handle(5)}\"]")).is_none()
+    assert parse(sent("[]", "[${named(handle(5), "country", "EQ", "\"us\"")}]",
+        "[\"${handle(6)}\"]")).is_some()
+}
+
+test "a batch that states one condition twice states no set to file" {
+    let id = handle(1)
+    let other = handle(2)
+    let country = entry("country", "EQ", "\"us\"")
+    let elsewhere = entry("country", "EQ", "\"nz\"")
+    assert parse(files(country)).is_some()
+    assert parse(sent("[${country},${country}]", "[]", "[]")).is_none()
+    assert parse(sent("[${country}]", "[${named(id, "country", "EQ", "\"us\"")}]", "[]")).is_none()
+    assert parse(sent("[]", "[${named(id, "country", "EQ", "\"us\"")},${named(other, "country", "EQ", "\"us\"")}]",
+        "[]")).is_none()
+    assert parse(sent("[${entry("country", "IN", "[\"us\",\"nz\"]")}]",
+        "[${named(id, "country", "IN", "[\"nz\",\"us\"]")}]", "[]")).is_none()
+    assert parse(sent("[${country}]", "[${named(id, "country", "EQ", "\"nz\"")}]", "[]")).is_some()
+    assert parse(sent("[${country}]", "[${named(id, "country", "NE", "\"us\"")}]", "[]")).is_some()
+    assert parse(sent("[${country},${elsewhere}]", "[]", "[]")).is_some()
+}
+
+test "the ceilings bind a whole batch rather than one entry" {
+    assert parse(sent(filling(CREATE_LIMIT, "item_total", "GT"), "[]", "[]")).is_some()
+    assert parse(sent(filling(CREATE_LIMIT + 1, "item_total", "GT"), "[]", "[]")).is_none()
+    assert parse(sent("[]", restating(UPDATE_LIMIT), "[]")).is_some()
+    assert parse(sent("[]", restating(UPDATE_LIMIT + 1), "[]")).is_none()
+    assert parse(drops(listing(DELETE_LIMIT))).is_some()
+    assert parse(drops(listing(DELETE_LIMIT + 1))).is_none()
+    assert parse(sent(filling(CREATE_LIMIT, "item_total", "GT"), restating(UPDATE_LIMIT),
+        "[]")).is_some()
+    assert RULES_LIMIT == CREATE_LIMIT + UPDATE_LIMIT
+    assert DELETE_LIMIT <= RULES_LIMIT
+}
+
+test "the body is the three sides and nothing beside them" {
+    let id = handle(1)
+    let country = entry("country", "EQ", "\"us\"")
+    for body in ["", " ", "null", "[]", "\"us\"", "not json", r#"{"create":{}}"#, r#"{"create":null}"#,
+        "{\"create\":\"$id\"}", r#"{"adds":["a"]}"#, r#"{"create":[$country,"$id"]}"#,
+        "{\"create\":[$country],\"settings\":{}}", "{\"create\":[$country]}x", "{\"delete\":\"$id\"}",
+        r#"{}"#, "{\"create\":[$country],\"create\":[]}",
+        "{\"create\":[$country],\"update\":[],\"delete\":[],\"shipping_option_id\":\"other\"}"] {
+        assert parse(body).is_none()
+    }
+    assert parse(files(country)).is_some()
+    assert parse(sent("[${country}]", "[]", "[\"$id\"]")).is_some()
+    assert parse(r#"{"delete":[],"update":[],"create":[{"attribute":"country","operator":"EQ","value":"us"}]}"#)
+        .is_some()
+}
+
+test "an option handle is one path segment, spelled the way the registry files it" {
+    for good in ["ground", "rules-air_1", "0", "a", std.text.repeat("a", OPTION_LIMIT)] {
+        assert bloodline.identifier(good, OPTION_LIMIT)
+    }
+    for bad in ["", "Ground", "north hub", "north/hub", "-hub", "_hub", "hub!", "húb", "hub%",
+        std.text.repeat("a", OPTION_LIMIT + 1)] {
+        assert !bloodline.identifier(bad, OPTION_LIMIT)
+    }
+    assert OPTION_LIMIT == 64 && bloodline.identifier("$ID_HEAD${std.text.repeat("0", 32)}", OPTION_LIMIT)
+}

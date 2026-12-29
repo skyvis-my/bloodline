@@ -7,9 +7,9 @@ The verifier in `hp/main.blood` denies access until you implement authentication
 and authorize the requested action. Resolve membership from trusted claims.
 Never accept a tenant from client input alone.
 
-The starter fetches Borm v0.3.0 and verifies its commit against `borm.rev`.
-Set `BORM_ROOT` only for development with a trusted local checkout.
-Generated projects include their own
+Generation uses a matching Borm checkout. Set `BORM_ROOT` or put the checkout
+beside Bloodline as `../borm`. A Borm installation on PATH with the repository
+tools beside its launcher also works. Generated projects include their own
 Borm and Bloodline sources and lockfile. The generator requires Python 3 with
 the standard library.
 
@@ -36,7 +36,9 @@ database and role. Keep that credential separate from the application.
 Apply `sql/01_projects.sql` as a migration role in a fresh database. Give the
 runtime role only schema usage and SELECT on `public.projects` for this lookup.
 Use a non-owner without superuser or BYPASSRLS privileges. Set `HP_DATABASE_URL`
-to its connection URI and run `blood run hp.main`. GET /projects/1 stays
+to its PostgreSQL URL with a host and run `blood run hp.main`.
+Startup settings in `hp/settings.blood` validate the URL, workers, pool limits
+and `HP_PORT` (default 18526) before opening the pool. GET /projects/1 stays
 forbidden until the verifier authorizes access. Do not give handlers a pool
 or unrestricted SQL.
 

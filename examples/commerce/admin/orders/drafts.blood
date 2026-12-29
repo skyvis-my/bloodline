@@ -1,0 +1,508 @@
+namespace admin.drafts
+
+
+priv const ID_MAX: u64 = 64
+
+pub const MAX_LINES: u64 = 20
+
+pub const WINDOW: u64 = 100
+
+priv const EMAIL_MAX: u64 = 320
+
+priv const NOTE_MAX: u64 = 512
+
+priv const TITLE_MAX: u64 = 256
+
+priv const LOCALE_MAX: u64 = 35
+
+priv const CURRENCY_MAX: u64 = 8
+
+priv const AMOUNT_MAX: u64 = 999_999_999
+
+priv const ADD_KEYS: [str; 1] = ["items"]
+
+priv const CODE_KEYS: [str; 1] = ["promo_codes"]
+
+priv const CREATE_KEYS: [str; 14] = ["region_id", "sales_channel_id", "email", "customer_id",
+    "shipping_address", "billing_address", "items", "promo_codes", "shipping_methods",
+    "currency_code", "locale", "metadata", "status", "no_notification_order"]
+
+priv const UPDATE_KEYS: [str; 7] = ["email", "customer_id", "sales_channel_id",
+    "shipping_address", "billing_address", "metadata", "locale"]
+
+// A line the admin adds resolves to one source: a catalogue variant, a product kept under
+// that id, or a titled custom item, and a short line only goes in with leave to backorder.
+priv const LINE_KEYS: [str; 9] = ["variant_id", "product_id", "title", "quantity",
+    "unit_price", "compare_at_unit_price", "internal_note", "allow_backorder", "metadata"]
+
+priv const ITEM_KEYS: [str; 5] = ["quantity", "unit_price", "compare_at_unit_price",
+    "internal_note", "metadata"]
+
+// An action writes the edit itself, so it carries no metadata: that belongs to the line the
+// action stands for.
+priv const ACTION_KEYS: [str; 4] = ["quantity", "unit_price", "compare_at_unit_price",
+    "internal_note"]
+
+priv const SHIP_KEYS: [str; 5] = ["shipping_option_id", "custom_amount", "description",
+    "internal_note", "metadata"]
+
+// A method already on the draft is priced by its option or a hand-written fee, and a note.
+priv const METHOD_KEYS: [str; 3] = ["shipping_option_id", "custom_amount", "internal_note"]
+
+pub struct Draft {
+    pub subject: str,
+    pub items: str
+}
+
+pub fn parse(body: [u8]) -> Option<Draft> {
+    let value = bloodline.exact_object(body, 2) ?? return .None
+    let subject = bloodline.json_member_text(value, "subject") ?? return .None
+    if !named(subject) { return .None }
+    let items = value.get("items") ?? return .None
+    if !items.is_array() || items.len() < 1 || items.len() > MAX_LINES { return .None }
+    for at in 0..items.len() {
+        let line = items.at(at) ?? return .None
+        if !line.is_object() || line.len() != 2 { return .None }
+        let sku = bloodline.json_member_text(line, "product_id") ?? return .None
+        let units = bloodline.json_uint(line, "quantity") ?? return .None
+        if !named(sku) || units < 1 || units > admin.lines.MAX_QUANTITY { return .None }
+        for later in at + 1..items.len() {
+            let other = items.at(later) ?? return .None
+            let wanted = bloodline.json_member_text(other, "product_id") ?? return .None
+            if wanted == sku { return .None }
+        }
+    }
+    .Some(Draft { subject, items: items.encode() })
+}
+
+priv fn named(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_MAX { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv struct Turn {
+    pub op: str,
+    pub target: bool,
+}
+
+// One route, one branch of the stored edit: the target flag says whether a further path
+// segment names the pending action or the committed line the edit applies to.
+priv fn turn(route: u32) -> Option<Turn> {
+    match route {
+        admin.routes.DRAFT_UPDATE => .Some(Turn { op: "update", target: false }),
+        admin.routes.DRAFT_DELETE => .Some(Turn { op: "delete", target: false }),
+        admin.routes.DRAFT_CONVERT => .Some(Turn { op: "convert", target: false }),
+        admin.routes.DRAFT_BEGIN => .Some(Turn { op: "begin", target: false }),
+        admin.routes.DRAFT_CANCEL => .Some(Turn { op: "cancel", target: false }),
+        admin.routes.DRAFT_REQUEST => .Some(Turn { op: "request", target: false }),
+        admin.routes.DRAFT_CONFIRM => .Some(Turn { op: "confirm", target: false }),
+        admin.routes.DRAFT_ADD_ITEM => .Some(Turn { op: "add_item", target: false }),
+        admin.routes.DRAFT_EDIT_ITEM => .Some(Turn { op: "edit_item", target: true }),
+        admin.routes.DRAFT_REMOVE_ITEM => .Some(Turn { op: "remove_item", target: true }),
+        admin.routes.DRAFT_SET_ITEM => .Some(Turn { op: "set_item", target: true }),
+        admin.routes.DRAFT_ADD_PROMO => .Some(Turn { op: "add_promo", target: false }),
+        admin.routes.DRAFT_REMOVE_PROMO => .Some(Turn { op: "remove_promo", target: false }),
+        admin.routes.DRAFT_ADD_SHIP => .Some(Turn { op: "add_ship", target: false }),
+        admin.routes.DRAFT_EDIT_SHIP => .Some(Turn { op: "edit_ship", target: true }),
+        admin.routes.DRAFT_REMOVE_SHIP => .Some(Turn { op: "remove_ship", target: true }),
+        admin.routes.DRAFT_SET_SHIP => .Some(Turn { op: "set_ship", target: true }),
+        admin.routes.DRAFT_DROP_SHIP => .Some(Turn { op: "drop_ship", target: true }),
+        _ => .None,
+    }
+}
+
+pub fn handles(route: u32) -> bool { turn(route).is_some() }
+
+pub fn operation(route: u32) -> str fails { admin.db.Error } {
+    let step = turn(route) ?? fail .Missing
+    step.op
+}
+
+// A stored edit is only as wide as its route: an action that names a line or a shipment
+// needs that name in the path, and the body has to carry what the operation changes.
+pub fn applies(route: u32, body: [u8], target: str) -> bool {
+    let .Some(step) = turn(route) else { return false }
+    if step.target {
+        if !named(target) { return false }
+    } else if !target.is_empty() { return false }
+    accepted(step.op, body)
+}
+
+priv fn wanted(doc: std.json.Value, name: str) -> bool {
+    let .Some(held) = doc.get_view(name) else { return false }
+    !held.is_null()
+}
+
+priv fn text(doc: std.json.Value, name: str, nullable: bool, cap: u64) -> bool {
+    let .Some(held) = doc.get_view(name) else { return true }
+    if held.is_null() { return nullable }
+    let value = held.as_str() ?? return false
+    !value.is_empty() && value.len() <= cap
+}
+
+// A member of a list has no name to look up, only a value to read.
+priv fn token(held: std.json.Value, cap: u64) -> bool {
+    let value = held.as_str() ?? return false
+    !value.is_empty() && value.len() <= cap
+}
+
+priv fn number(doc: std.json.Value, name: str, nullable: bool) -> bool {
+    let .Some(held) = doc.get_view(name) else { return true }
+    if held.is_null() { return nullable }
+    let value = held.as_u64() ?? return false
+    value <= AMOUNT_MAX
+}
+
+priv fn record(doc: std.json.Value, name: str, nullable: bool) -> bool {
+    let .Some(held) = doc.get_view(name) else { return true }
+    if held.is_null() { return nullable }
+    held.is_object()
+}
+
+// Leave to backorder is a permission the stored edit hands to the inventory lane, so it has
+// to be the yes or no that lane reads.
+priv fn flagged(doc: std.json.Value, name: str) -> bool {
+    let .Some(held) = doc.get_view(name) else { return true }
+    held.as_bool().is_some()
+}
+
+// An identifier reaches the database as a key, so it has to be shaped like one.
+priv fn handle(doc: std.json.Value, name: str) -> bool {
+    let .Some(held) = doc.get_view(name) else { return true }
+    if held.is_null() { return false }
+    let value = held.as_str() ?? return false
+    named(value)
+}
+
+// A promotion carries at most one code, since the stored edit adds or drops a single
+// name; an edit that writes promotions has to name one.
+priv fn coded(held: std.json.Value, exact: bool) -> bool {
+    if !held.is_array() || held.len() > 1 { return false }
+    if held.len() == 0 { return !exact }
+    let one = held.at(0) ?? return false
+    token(one, ID_MAX)
+}
+
+priv fn listed(doc: std.json.Value, key: str) -> bool {
+    let .Some(held) = doc.get_view(key) else { return true }
+    coded(held, false)
+}
+
+// A draft line resolves to exactly one source: a catalogue variant, a product the shop
+// keeps under that id, or a custom item the admin names. A custom item prices itself or is
+// written at nothing, but a catalogue line takes the price the shop charges for it.
+priv fn sourced(held: std.json.Value) -> bool {
+    let variant = held.get_view("variant_id").is_some()
+    let product = held.get_view("product_id").is_some()
+    if variant || product { return !variant || !product }
+    held.get_view("title").is_some()
+}
+
+priv fn line(held: std.json.Value) -> bool {
+    if !held.is_object() || !bloodline.json_keys_only(held, LINE_KEYS) { return false }
+    if !handle(held, "variant_id") || !handle(held, "product_id") { return false }
+    if !text(held, "title", true, TITLE_MAX) { return false }
+    if !number(held, "unit_price", true) { return false }
+    if !number(held, "compare_at_unit_price", true) { return false }
+    if !text(held, "internal_note", true, NOTE_MAX) { return false }
+    if held.get_view("allow_backorder") is .Some(flag) { if flag.as_bool().is_none() { return false } }
+    if !record(held, "metadata", true) { return false }
+    let written = held.get_view("quantity") ?? return false
+    let units = written.as_u64() ?? return false
+    units >= 1 && units <= admin.lines.MAX_QUANTITY
+}
+
+priv fn lines(doc: std.json.Value, creating: bool) -> bool {
+    let .Some(held) = doc.get_view("items") else { return false }
+    if !held.is_array() || held.len() < 1 || held.len() > MAX_LINES { return false }
+    for at in 0..held.len() {
+        let one = held.at(at) ?? return false
+        if !line(one) || !sourced(one) || (creating && !record(one, "metadata", false)) { return false }
+    }
+    true
+}
+
+// Which side of the edit a shipment sits on decides what may be written and whether a null
+// clears it: adding one and updating an action both have to name the option the fee is read
+// from, while a method already on the draft is only re-priced or noted.
+priv fn ship(doc: std.json.Value, kind: str) -> bool {
+    if !bloodline.json_keys_only(doc, SHIP_KEYS) || doc.len() < 1 { return false }
+    if kind == "method" {
+        if !bloodline.json_keys_only(doc, METHOD_KEYS) { return false }
+        if !handle(doc, "shipping_option_id") { return false }
+        if !text(doc, "internal_note", true, NOTE_MAX) { return false }
+        return number(doc, "custom_amount", false)
+    }
+    if !wanted(doc, "shipping_option_id") || !handle(doc, "shipping_option_id") { return false }
+    if !number(doc, "custom_amount", kind != "add") { return false }
+    if !text(doc, "description", kind != "add", TITLE_MAX) { return false }
+    if !text(doc, "internal_note", kind != "add", NOTE_MAX) { return false }
+    record(doc, "metadata", kind != "add")
+}
+
+// Every member of the creation document is written straight to the draft, so nothing in it
+// may be null, and the region has to be one the store answers for. A member the draft only
+// carries once it is built — the channel, a line's metadata — has to be shaped for it here.
+pub fn creation(doc: std.json.Value) -> bool {
+    if !doc.is_object() || !bloodline.json_keys_only(doc, CREATE_KEYS) { return false }
+    if !wanted(doc, "region_id") || !handle(doc, "region_id") { return false }
+    if !handle(doc, "sales_channel_id") || !handle(doc, "customer_id") { return false }
+    if !text(doc, "email", false, EMAIL_MAX) { return false }
+    if !text(doc, "currency_code", false, CURRENCY_MAX) { return false }
+    if !text(doc, "locale", false, LOCALE_MAX) { return false }
+    if !record(doc, "shipping_address", false) || !record(doc, "billing_address", false) {
+        return false
+    }
+    if !carried(doc) { return false }
+    if !flagged(doc, "no_notification_order") { return false }
+    if !ended(doc) { return false }
+    if doc.get_view("items").is_some() && !lines(doc, true) { return false }
+    match doc.get_view("shipping_methods") {
+        .None => {},
+        .Some(held) => {
+            if !held.is_array() || held.len() > 1 { return false }
+            for at in 0..held.len() {
+                let one = held.at(at) ?? return false
+                if !ship(one, "add") || !carried(one) { return false }
+            }
+        },
+    }
+    listed(doc, "promo_codes")
+}
+
+// A draft is built in the state the checkout core leaves it in, so the only completion the
+// creation document can ask for is the one it already reaches.
+priv fn ended(doc: std.json.Value) -> bool {
+    let .Some(held) = doc.get_view("status") else { return true }
+    let .Some(answer) = held.as_str() else { return false }
+    answer == "completed"
+}
+
+// Metadata and an internal note are stored documents and free text, and the checkout core
+// that refuses a null does not look inside them, so the handler reads them itself.
+priv fn carried(doc: std.json.Value) -> bool {
+    if doc.get_view("metadata").is_some() && !record(doc, "metadata", false) { return false }
+    text(doc, "internal_note", false, NOTE_MAX)
+}
+
+pub fn revision(doc: std.json.Value) -> bool {
+    if !doc.is_object() || !bloodline.json_keys_only(doc, UPDATE_KEYS) || doc.len() < 1 {
+        return false
+    }
+    if !text(doc, "email", false, EMAIL_MAX) { return false }
+    if !handle(doc, "customer_id") || !handle(doc, "sales_channel_id") { return false }
+    if !text(doc, "locale", false, LOCALE_MAX) { return false }
+    if !record(doc, "shipping_address", false) || !record(doc, "billing_address", false) {
+        return false
+    }
+    carried(doc)
+}
+
+// A stored line patch carries the units it wants, and zero is how the admin asks for the
+// line to be dropped rather than written with nothing on it. A null price hands the line back
+// to the catalogue, and only the line itself — not the action standing for it — takes notes
+// of its own.
+priv fn item(doc: std.json.Value, action: bool) -> bool {
+    if !doc.is_object() { return false }
+    if action {
+        if !bloodline.json_keys_only(doc, ACTION_KEYS) { return false }
+    } else if !bloodline.json_keys_only(doc, ITEM_KEYS) { return false }
+    if !number(doc, "unit_price", true) { return false }
+    if !number(doc, "compare_at_unit_price", true) { return false }
+    if !text(doc, "internal_note", false, NOTE_MAX) { return false }
+    if !action && !record(doc, "metadata", true) { return false }
+    let written = doc.get_view("quantity") ?? return false
+    let units = written.as_u64() ?? return false
+    units <= admin.lines.MAX_QUANTITY
+}
+
+priv fn promo(doc: std.json.Value) -> bool {
+    if !bloodline.json_keys_only(doc, CODE_KEYS) || doc.len() < 1 { return false }
+    let .Some(held) = doc.get_view("promo_codes") else { return false }
+    coded(held, true)
+}
+
+// These routes move the draft along or name their subject in the path, so Medusa reads no
+// payload. The raw body is still kept as command evidence and reaches the database as
+// jsonb, so whatever is sent has to be an object.
+priv fn silent(op: str) -> bool {
+    op == "begin" || op == "cancel" || op == "request" || op == "confirm" ||
+        op == "delete" || op == "convert" || op == "remove_item" ||
+        op == "remove_ship" || op == "drop_ship"
+}
+
+pub fn accepted(op: str, body: [u8]) -> bool {
+    if body.len == 0 { return silent(op) }
+    let doc = std.json.Value.parse_bytes(body) ?? return false
+    if !doc.is_object() { return false }
+    if silent(op) { return true }
+    match op {
+        "update" => revision(doc),
+        "add_item" => bloodline.json_keys_only(doc, ADD_KEYS) && lines(doc, false),
+        "edit_item" => item(doc, true),
+        "set_item" => item(doc, false),
+        "add_promo" | "remove_promo" => promo(doc),
+        "add_ship" => ship(doc, "add"),
+        "edit_ship" => ship(doc, "action"),
+        "set_ship" => ship(doc, "method"),
+        _ => false,
+    }
+}
+
+priv fn active() -> bf_select.Fragment {
+    bf_select.compare(bf_select.column<str>("status"), .Ne, .Text("cancelled"))
+}
+
+priv fn draft_id(id: str) -> bf_select.Fragment {
+    bf_select.compare(bf_select.column<str>("id"), .Eq, .Text(id.clone()))
+}
+
+pub struct Held {
+    pub version: i64,
+    pub status: str,
+    pub editing: bool
+}
+
+// A command acts on the state the draft is in now: where it stands and whether it carries
+// an open edit, read in the transaction that writes it.
+pub fn hold(mut db: pg.Conn, tenant: str, id: str) -> Option<Held>
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant, 96) { return .None }
+    let envelope = bf_select.Fragment.sql(
+        "jsonb_build_object('version',version,'status',status,'editing',pending IS NOT NULL)")
+    let scope = critical.tenant_filter(tenant, [draft_id(id), active()]) ?? return .None
+    let q = bf_select.builder()
+    let statement = bf_pg_tx.read(q.select1(q.expr<str>(envelope))
+        .from_table("market.drafts").r#where(scope)) ?? return .None
+    let raw = admin.db.query_row(mut db, statement)?
+    let doc = std.json.Value.parse_bytes(raw) ?? return .None
+    let status = (doc.get("status") ?? return .None).as_str() ?? return .None
+    let editing = (doc.get("editing") ?? return .None).as_bool() ?? return .None
+    let version = (doc.get("version") ?? fail .Unavailable).as_u64() ?? fail .Unavailable
+    if version > std.i64.MAX.to_u64() { fail .Unavailable }
+    .Some(Held { version: version.to_i64(), status: status.clone(), editing })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !critical.identity_shape_ok(tenant, 96) { fail .Invalid }
+    let q = bf_select.builder()
+    let scope = critical.tenant_filter(tenant, [active()]) ?? fail .Invalid
+    let document = bf_select.Fragment.sql("""
+        json_build_object('id',id,'subject',subject,'status',status,'version',version,
+            'subtotal',subtotal,'items',items,'shipping_methods',shipping_methods,
+            'promo_codes',promo_codes,'created_at',created_at,
+            'email',nullif(details->>'email',''),
+            'customer_id',coalesce(nullif(details->>'customer_id',''),
+                CASE WHEN left(subject,6) <> 'guest_' THEN subject END),
+            'region_id',nullif(details->>'region_id',''),
+            'currency_code',nullif(details->>'currency_code',''),
+            'locale',nullif(details->>'locale',''),
+            'sales_channel_id',nullif(details->>'sales_channel_id',''),
+            'metadata',coalesce(details->'metadata','{}'::jsonb))
+        """)
+    let visible = q.select3(q.column<str>("id"), q.column<str>("created_at"),
+            bf_select.Projection.aliased(q.expr<str>(document), "doc"))
+        .from_table("market.drafts").r#where(scope).into_query()
+    let window = q.select3(q.column<str>("id"), q.column<str>("created_at"), q.column<str>("doc"))
+        .from_table("visible")
+        .order(bf_select.Order.desc(q.column<str>("created_at")))
+        .order(bf_select.Order.asc(q.column<str>("id"))).limit(WINDOW)
+    let aggregated = bf_select.Fragment.sql(
+        "COALESCE(json_agg(doc ORDER BY created_at DESC, id), '[]'::json)")
+    let page = q.select1(bf_select.Projection.aliased(q.expr<str>(aggregated), "kept"))
+        .from_query(window.into_query(), "windowed").into_query()
+    let counted = q.select1(bf_select.count_star()).from_table("visible").into_query()
+    let envelope = bf_select.Fragment.sql("json_build_object('drafts',kept,'draft_orders',kept,'count',")
+        .append(bf_select.Fragment.scalar(move counted))
+        .append(bf_select.Fragment.sql(")"))
+    let statement = bf_pg_tx.read(q.select1(q.expr<str>(envelope))
+        .with_cte("visible", visible).from_query(page, "page")) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+priv fn visible(tenant: str, id: str) -> Option<bf_pg_tx.Bound> {
+    if !critical.identity_shape_ok(tenant, 96) { return .None }
+    let q = bf_select.builder()
+    let scope = critical.tenant_filter(tenant, [draft_id(id), active()]) ?? return .None
+    let visible = q.select12(
+            q.column<str>("id"), q.column<str>("subject"),
+            q.column<str>("status"), q.column<str>("items"),
+            q.column<str>("subtotal"), q.column<str>("created_at"),
+            q.column<str>("version"), q.column<str>("pending"),
+            q.column<str>("details"), q.column<str>("shipping_methods"),
+            q.column<str>("promo_codes"), q.column<str>("order_id"))
+        .from_table("market.drafts").r#where(scope)
+    let snapshot = bf_select.Fragment.sql("""
+        (to_jsonb(d)-'pending')||details||jsonb_strip_nulls(jsonb_build_object(
+            'email',nullif(details->>'email',''),
+            'customer_id',coalesce(nullif(details->>'customer_id',''),
+                CASE WHEN left(subject,6) <> 'guest_' THEN subject END),
+            'region_id',nullif(details->>'region_id',''),
+            'currency_code',nullif(details->>'currency_code',''),
+            'locale',nullif(details->>'locale',''),
+            'metadata',coalesce(details->'metadata','{}'::jsonb)))
+        """)
+    let kept = q.select2(bf_select.Projection.aliased(q.expr<str>(snapshot), "snapshot"),
+            q.column<str>("pending")).from_query(visible.into_query(), "d")
+    let envelope = bf_select.Fragment.sql("""
+        jsonb_build_object('draft',snapshot,'draft_order',snapshot,
+            'draft_order_preview',snapshot || COALESCE(pending,'{}'::jsonb))
+        """)
+    bf_pg_tx.read(q.select1(q.expr<str>(envelope)).from_query(kept.into_query(), "q"))
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = visible(tenant, id) ?? fail .Invalid
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn create(mut db: pg.Conn, store: admin.Store, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let id = critical.prefixed_id("draft_") ?? fail .Unavailable
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    let parsed = parse(body)
+    if parsed.is_none() {
+        if !creation(doc) { fail .Invalid }
+        let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+            body:bf_pg_tx.Body { operation:.Call {
+                schema:"market",name:"open_draft",arguments:["$1", "$2", "$3::jsonb", "$4", "$5"],as_text:false
+            } }
+        }, [pg.Param.text(id),pg.Param.text(doc.encode()),
+                     pg.Param.text(admin.regions.region_id(store.delivery.country)),pg.Param.text(store.currency)]) ?? fail admin.db.Error.Unavailable
+        match admin.db.query_row(mut db, statement)? {
+            "missing" => fail .Missing,
+            "conflict" => fail .Conflict,
+            "ok" => return get(mut db,tenant,id)?,
+            _ => fail .Invalid,
+        }
+    }
+    let draft = parsed ?? fail .Invalid
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body {
+            operation:.Insert("market.drafts (tenant, id, subject, items, subtotal)"),
+            clauses:[
+                .Source("$1, $2, $3, drafted.items, drafted.subtotal"),
+                .From("""
+                    (SELECT jsonb_agg(jsonb_build_object('id',p.id,'product_id', p.id, 'title', p.title,
+                            'unit_price', p.unit_price, 'quantity', l.quantity) ORDER BY p.id) AS items,
+                           COALESCE(sum(p.unit_price * l.quantity), 0)::bigint AS subtotal,
+                           count(*) AS taken,
+                           jsonb_array_length($4::jsonb) AS wanted
+                    FROM jsonb_to_recordset($4::jsonb) AS l(product_id text, quantity bigint)
+                    JOIN market.products p ON p.tenant = $1 AND p.id = l.product_id) drafted
+                """),
+                .Filter("drafted.taken = drafted.wanted")
+            ]
+        }
+    }, [pg.Param.text(id), pg.Param.text(draft.subject),
+                  pg.Param.text(draft.items)]) ?? fail admin.db.Error.Unavailable
+    let inserted = admin.db.exec(mut db, statement)?
+    if inserted != 1 { fail .Missing }
+    get(mut db, tenant, id)?
+}

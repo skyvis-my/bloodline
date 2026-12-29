@@ -1,0 +1,121 @@
+namespace admin.transfers
+
+
+pub fn request(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let to = parse(body) ?? fail admin.db.Error.Invalid
+    let wanted = admin.identity.Actor { tenant: actor.tenant.clone(), subject: to.clone(),
+        admin: false }
+    if !admin.identity.valid(wanted) || to == actor.subject { fail admin.db.Error.Invalid }
+    if admin.db.owned(mut db,actor,"orders","status",id,.Update)? == "cancelled" { fail admin.db.Error.Conflict }
+    let opened_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"transfers" },
+        cols:["tenant","order_id","from_subject","to_subject"],
+        rows:[[.Text(actor.tenant.clone()), .Text(id.clone()),
+               .Text(actor.subject.clone()), .Text(to.clone())]],
+        conflict:.Some(.DoUpdate {
+            target:.Columns(["tenant","order_id"]),
+            sets:[bf_mutations.Assignment.excluded("from_subject"),
+                  bf_mutations.Assignment.excluded("to_subject"),
+                  bf_mutations.Assignment.set("status",.Text("pending")),
+                  bf_mutations.Assignment.raw("created_at","CURRENT_TIMESTAMP")],
+            check:.Some(bf_mutations.Predicate.cmp(.Ne,"status",.Text("pending")))
+        })
+    }) ?? fail admin.db.Error.Unavailable
+    let opened = admin.db.exec(mut db, opened_row)?
+    if opened != 1 { fail admin.db.Error.Conflict }
+    evidence(mut db, actor, id, "transfer.requested")?
+    view(mut db, actor, id)?
+}
+
+pub fn accept(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if lock_order(mut db, actor, id)? == "cancelled" { fail admin.db.Error.Conflict }
+    let mutation = critical.tenant_update(actor.tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"transfers" },
+        sets:[bf_mutations.Assignment.set("status",.Text("accepted"))],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"order_id",.Text(id.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"to_subject",.Text(actor.subject.clone())),
+                 bf_mutations.Predicate.cmp(.Eq,"status",.Text("pending"))]
+    },1) ?? fail .Unavailable
+    let taken = admin.db.returning(mut db, mutation.stmt,
+        "from_subject")?
+    let from = admin.db.row(taken)?
+    let table = bf_mutations.Table { schema:.Some("market"), name:"orders" }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"subject",.Text(from.clone()))]
+    let handed = critical.tenant_update(actor.tenant,bf_mutations.Update { table,filters,
+        sets:[bf_mutations.Assignment.set("subject",.Text(actor.subject.clone()))] },1)
+        ?? fail admin.db.Error.Invalid
+    let moved = admin.db.exec(mut db, handed.stmt)?
+    if moved != 1 { fail admin.db.Error.Conflict }
+    evidence(mut db, actor, id, "transfer.accepted")?
+    view(mut db, actor, id)?
+}
+
+pub fn decline(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let _ = lock_order(mut db, actor, id)?
+    let table = bf_mutations.Table { schema:.Some("market"), name:"transfers" }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq,"order_id",.Text(id.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"to_subject",.Text(actor.subject.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"status",.Text("pending"))]
+    let closing = critical.tenant_update(actor.tenant,bf_mutations.Update { table,filters,
+        sets:[bf_mutations.Assignment.set("status",.Text("declined"))] },1)
+        ?? fail admin.db.Error.Invalid
+    let closed = admin.db.exec(mut db, closing.stmt)?
+    if closed != 1 { fail admin.db.Error.Missing }
+    evidence(mut db, actor, id, "transfer.declined")?
+    view(mut db, actor, id)?
+}
+
+pub fn cancel(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let _ = lock_order(mut db, actor, id)?
+    let table = bf_mutations.Table { schema:.Some("market"), name:"transfers" }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq,"order_id",.Text(id.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"from_subject",.Text(actor.subject.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"status",.Text("pending"))]
+    let closing = critical.tenant_update(actor.tenant,bf_mutations.Update { table,filters,
+        sets:[bf_mutations.Assignment.set("status",.Text("cancelled"))] },1)
+        ?? fail admin.db.Error.Invalid
+    let closed = admin.db.exec(mut db, closing.stmt)?
+    if closed != 1 { fail admin.db.Error.Missing }
+    evidence(mut db, actor, id, "transfer.cancelled")?
+    view(mut db, actor, id)?
+}
+
+priv fn parse(body: [u8]) -> Option<str> {
+    let value = bloodline.exact_object(body, 1) ?? return .None
+    let to = value.get_view("to_subject") ?? return .None
+    to.as_str()
+}
+
+priv fn lock_order(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "orders", "status", actor.tenant, "id", id, .Update)?
+    admin.db.row(held)?
+}
+
+priv fn evidence(mut db: pg.Conn, actor: admin.identity.Actor, id: str, action: str)
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    admin.audit.record(mut db, actor, id, action)?
+    admin.events.emit(mut db, actor.tenant, id, action)?
+}
+
+priv fn view(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let selection = admin.db.project("transfers",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("""
+            json_build_object('transfer', json_build_object(
+                'order_id', order_id, 'from_subject', from_subject, 'to_subject', to_subject,
+                'status', status, 'created_at', created_at))
+            """)), [
+            bf_select.compare(bf_select.column<str>("order_id"),.Eq,.Text(id.clone())),
+            bf_select.any_of([bf_select.compare(bf_select.column<str>("from_subject"),.Eq,.Text(actor.subject.clone())),
+                bf_select.compare(bf_select.column<str>("to_subject"),.Eq,.Text(actor.subject.clone()))])])?
+    admin.db.query_row(mut db, selection)?
+}

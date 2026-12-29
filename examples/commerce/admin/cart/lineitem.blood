@@ -1,0 +1,112 @@
+namespace admin.lineitem
+
+priv fn quantity(body: [u8]) -> Option<u64> {
+    let value = bloodline.exact_object(body, 1) ?? return .None
+    bloodline.json_count(value, "quantity", 0, admin.lines.MAX_QUANTITY)
+}
+
+pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, cart: str, sku: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let units = quantity(body) ?? fail .Invalid
+    change(mut db,actor,cart,sku,units)?
+}
+
+pub fn remove(mut db: pg.Conn, actor: admin.identity.Actor, cart: str, sku: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    change(mut db,actor,cart,sku,0)?
+}
+
+priv fn change(mut db: pg.Conn, actor: admin.identity.Actor, cart: str, key: str, units: u64) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !key.starts_with("item_") {
+        return admin.edit.set_line(mut db,actor,cart,admin.lines.Line { product_id:key.clone(), quantity:units })?
+    }
+    admin.carts.lock_open(mut db,actor,cart)?
+    let selection = admin.db.project("lines",actor.tenant,
+        bf_select.expr<str>(bf_select.Fragment.sql("market.cart_eligible(tenant,cart_id,product_id)::text")), [
+            bf_select.compare(bf_select.column<str>("cart_id"),.Eq,.Text(cart.clone())),
+            bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(key.clone()))])?
+    let addressed = admin.db.query(mut db, selection)?
+    if addressed.rows.is_empty() {
+        return admin.edit.set_line(mut db,actor,cart,admin.lines.Line { product_id:key.clone(), quantity:units })?
+    }
+    if units > 0 && admin.db.row(addressed)? != "true" { fail .Missing }
+    let table = bf_mutations.Table { schema:.Some("market"),name:"lines" }
+    let filters: Vec<bf_mutations.Predicate> = [
+        bf_mutations.Predicate.cmp(.Eq,"cart_id",.Text(cart.clone())),
+        bf_mutations.Predicate.cmp(.Eq,"id",.Text(key.clone()))]
+    let action = if units == 0 {
+        critical.tenant_delete(actor.tenant,bf_mutations.Delete { table,filters },1) ?? fail .Invalid
+    } else {
+        critical.tenant_update(actor.tenant,bf_mutations.Update { table,filters,
+            sets:[bf_mutations.Assignment.set("quantity",.Int(units.to_i64()))] },1) ?? fail .Invalid
+    }
+    let affected = admin.db.exec(mut db, action.stmt)?
+    if affected != 1 { fail .Missing }
+    if units>0 { admin.carts.check_stock(mut db,actor.tenant,cart)? }
+    admin.edit.invalidate_quote(mut db,actor.tenant,cart)?
+    admin.carts.get(mut db,actor,cart,false,if units == 0 { key.clone() } else { "" })?
+}
+
+pub fn add(mut db: pg.Conn, actor: admin.identity.Actor, cart: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if admin.lines.parse(body) is .Some(line) {
+        return admin.edit.set_line(mut db,actor,cart,line)?
+    }
+    let doc = std.json.Value.parse_bytes(body) ?? fail .Invalid
+    if !doc.is_object() || doc.len() < 2 || doc.len() > 3 { fail .Invalid }
+    let metadata = "{}"
+    if doc.len() == 3 {
+        let extra = doc.get("metadata") ?? fail .Invalid
+        if !extra.is_object() { fail .Invalid }
+        metadata = extra.encode()
+    }
+    let variant = bloodline.json_member_text(doc, "variant_id") ?? fail .Invalid
+    let count = bloodline.json_count(doc, "quantity", 1, admin.lines.MAX_QUANTITY) ?? fail .Invalid
+    if variant.is_empty() { fail .Invalid }
+    admin.carts.lock_open(mut db,actor,cart)?
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"candidate",
+                body:bf_pg_tx.Body {
+                    operation:.Select("tenant,product_id,id"),
+                    clauses:[
+                        .From("market.variants"),
+                        .Filter("tenant=$1 AND id=$3 AND market.cart_eligible(tenant,$2,product_id)")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"added",
+                body:bf_pg_tx.Body {
+                    operation:.Insert("market.lines(tenant,cart_id,product_id,variant_id,quantity,metadata)"),
+                    clauses:[
+                        .Source("tenant,$2,product_id,id,$4::integer,$5::jsonb"),
+                        .From("candidate"),
+                        .Filter("market.valid_line_metadata($5::jsonb)"),
+                        .Conflict("""
+                            (tenant,cart_id,product_id,variant_id,metadata) DO UPDATE
+                            SET quantity=market.lines.quantity+excluded.quantity
+                        """),
+                        .Filter("""
+                            market.lines.variant_id=excluded.variant_id
+                            AND market.lines.quantity+excluded.quantity<=${admin.lines.MAX_QUANTITY}
+                        """),
+                        .Returning("id")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                CASE WHEN NOT market.valid_line_metadata($5::jsonb) THEN 'invalid' WHEN EXISTS(SELECT FROM added) THEN 'ok'
+                WHEN EXISTS(SELECT FROM candidate) THEN 'conflict' ELSE 'missing' END
+            """)
+        }
+    }, [pg.Param.text(cart),pg.Param.text(variant),pg.Param.text("$count"),pg.Param.text(metadata)]) ?? fail admin.db.Error.Unavailable
+    let _ = admin.db.command_row(mut db, statement)?
+    admin.carts.check_stock(mut db,actor.tenant,cart)?
+    admin.edit.invalidate_quote(mut db,actor.tenant,cart)?
+    admin.carts.get(mut db,actor,cart)?
+}

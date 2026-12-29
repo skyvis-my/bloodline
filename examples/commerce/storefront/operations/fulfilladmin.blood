@@ -1,0 +1,276 @@
+namespace storefront.verify
+
+
+priv const ADMIN: str = "admin"
+
+priv const SHELF: str = "west"
+priv const CARRIER: str = "manual_manual"
+
+priv struct Dispatch { order: str, product: str, bought: u64 }
+
+priv fn fa_record(doc: std.json.Value) -> std.json.Value fails { Failure } { field(doc, "fulfillment")? }
+
+priv fn fa_pending(order: std.json.Value, prior: str) -> std.json.Value fails { Failure } {
+    let rows = field(order, "fulfillments")?
+    let standing = 0u64
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: order.encode() }
+        if (row.get("status") ?? fail Failure { detail: row.encode() }).as_str() == .Some("pending") { standing += 1 }
+    }
+    if standing != 2 { fail Failure { detail: "two open dispatches expected in ${order.encode()}" } }
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: order.encode() }
+        if field(row,"id")?.as_str() != .Some(prior.clone()) && (row.get("status") ?? fail Failure { detail: row.encode() }).as_str() == .Some("pending") { return row }
+    }
+    fail Failure { detail: order.encode() }
+}
+
+priv fn fa_open(rows: std.json.Value) -> Dispatch fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "order list shape" }
+        let status = (row.get("status") ?? fail Failure { detail: "order status" }).as_str() ?? fail Failure { detail: "order status" }
+        if status != "placed" && status != "shipped" { continue }
+        let lines = row.get("lines") ?? fail Failure { detail: "line snapshot" }
+        for line in 0..lines.len() {
+            let item = lines.at(line) ?? fail Failure { detail: "line shape" }
+            let units = (item.get("quantity") ?? fail Failure { detail: "line quantity" }).as_u64() ?? fail Failure { detail: "line quantity" }
+            if units < 2 { continue }
+            let product = (item.get("product_id") ?? fail Failure { detail: "line product" }).as_str() ?? fail Failure { detail: "line product" }
+            let order = (row.get("id") ?? fail Failure { detail: "order id" }).as_str() ?? fail Failure { detail: "order id" }
+            return Dispatch { order, product, bought: units }
+        }
+    }
+    fail Failure { detail: "no open order bought twice: this case has to run after admin_drafts" }
+}
+
+priv fn fa_listed(rows: std.json.Value, want: str) -> str fails { Failure } {
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "order list shape" }
+        let status = (row.get("status") ?? fail Failure { detail: "order status" }).as_str() ?? fail Failure { detail: "order status" }
+        if status != want { continue }
+        return (row.get("id") ?? fail Failure { detail: "order id" }).as_str() ?? fail Failure { detail: "order id" }
+    }
+    fail Failure { detail: "no order listed as $want" }
+}
+
+priv fn fa_file(order: str, location: str, carrier: str, product: str, units: u64) -> str {
+    "{\"order_id\":\"$order\",\"location_id\":\"$location\",\"provider_id\":\"$carrier\",\"items\":[{\"id\":\"$product\",\"quantity\":$units}]}"
+}
+
+priv fn fa_load(location: str, carrier: str, product: str, units: u64) -> str {
+    "{\"location_id\":\"$location\",\"provider_id\":\"$carrier\",\"items\":[{\"id\":\"$product\",\"quantity\":$units}]}"
+}
+
+priv fn fa_label(number: str, host: str) -> str {
+    "{\"labels\":[{\"tracking_number\":\"$number\",\"tracking_url\":\"https://$host/t\",\"label_url\":\"https://$host/l.png\"}]}"
+}
+
+priv fn fa_tally(row: std.json.Value, key: str, want: u64) fails { Failure } {
+    let member = row.get(key) ?? fail Failure { detail: "no $key in ${row.encode()}" }
+    if member.as_u64() != .Some(want) { fail Failure { detail: "$key is not $want in ${row.encode()}" } }
+}
+
+priv fn fa_stamped(row: std.json.Value, key: str) fails { Failure } {
+    let member = row.get(key) ?? fail Failure { detail: "no $key in ${row.encode()}" }
+    if member.as_str() == .None { fail Failure { detail: "$key was never set in ${row.encode()}" } }
+}
+
+priv fn fa_blank(row: std.json.Value, key: str) fails { Failure } {
+    let member = row.get(key) ?? fail Failure { detail: "no $key in ${row.encode()}" }
+    if member.as_str() != .None { fail Failure { detail: "$key was set in ${row.encode()}" } }
+}
+
+priv fn fa_line(row: std.json.Value, index: u64) -> std.json.Value fails { Failure } {
+    field(row, "items")?.at(index) ?? fail Failure { detail: row.encode() }
+}
+
+priv fn fa_parcel(row: std.json.Value, index: u64) -> std.json.Value fails { Failure } {
+    field(row, "shipments")?.at(index) ?? fail Failure { detail: row.encode() }
+}
+
+priv fn fa_track(row: std.json.Value, index: u64) -> std.json.Value fails { Failure } {
+    field(fa_parcel(row, index)?, "labels")?.at(0) ?? fail Failure { detail: row.encode() }
+}
+
+priv fn fulfilladmin() needs { http.Client } fails { Failure } {
+    let rows = field(call("admin", .Get, "/admin/orders", 200)?, "orders")?
+    let box = fa_open(rows)?
+    let sent = fa_listed(rows, "delivered")?
+    let gone = fa_listed(rows, "cancelled")?
+    let here = "/admin/orders/${box.order}"
+    let root = "/admin/fulfillments"
+
+    let catalog = call("admin", .Get, "/admin/fulfillment-providers", 200)?
+    if field(catalog, "fulfillment_providers")?.len() < 1 { fail Failure { detail: catalog.encode() } }
+    let _ = call("admin", .Post, "/admin/stock-locations/$SHELF/fulfillment-providers", 200,
+        "{\"add\":[\"$CARRIER\"],\"remove\":[]}", "fulfiladmin-link", 1)?
+    let south = call("admin", .Post, "/admin/stock-locations", 200,
+        "{\"id\":\"south\",\"name\":\"South\",\"country\":\"us\"}", "fulfiladmin-south", 1)?
+    check_text(field(south, "location")?, "id", "south")?
+
+    let _ = call("alice", .Post, root, 403, fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-buyer", 1)?
+    let _ = call("second-admin", .Post, root, 404, fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-foreign", 1)?
+    let _ = call("second-admin", .Post, "$here/fulfillments", 404, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-stranger", 1)?
+    let _ = call("alice", .Post, "$here/fulfillments", 403, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-line", 1)?
+
+    let _ = call("admin", .Post, "/admin/orders/order_not_here/fulfillments", 404,
+        fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-absent", 1)?
+    let _ = call("admin", .Post, root, 404, fa_file(box.order, "north", CARRIER, box.product, 1), "fulfiladmin-shelf", 1)?
+    let _ = call("admin", .Post, root, 404, fa_file(box.order, SHELF, "no_carrier", box.product, 1), "fulfiladmin-runoff", 1)?
+    let _ = call("admin", .Post, root, 404, fa_file(box.order, SHELF, CARRIER, "vase", 1), "fulfiladmin-foreign-line", 1)?
+    let _ = call("admin", .Post, root, 409, fa_file(box.order, "south", CARRIER, box.product, 1), "fulfiladmin-unlinked", 1)?
+    let _ = call("admin", .Post, "/admin/orders/$sent/fulfillments", 409, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-closed", 1)?
+    let _ = call("admin", .Post, "/admin/orders/$gone/fulfillments", 409, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-withdrawn", 1)?
+
+    for bad in ["", "{}", "[]", "null", "not json",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\"}",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":[]}",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":[{\"id\":\"${box.product}\",\"quantity\":0}]}",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":[{\"id\":\"${box.product}\",\"quantity\":1},{\"id\":\"${box.product}\",\"quantity\":1}]}",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":[{\"id\":\"${box.product}\",\"quantity\":1}],\"metadata\":{}}",
+        "{\"order_id\":\"${box.order}\",\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":{\"id\":\"${box.product}\",\"quantity\":1}}"] {
+        let _ = call("admin", .Post, root, 400, bad, "fulfiladmin-shape", 1)?
+    }
+    let _ = call("admin", .Post, "$here/fulfillments", 400,
+        "{\"location_id\":\"$SHELF\",\"provider_id\":\"$CARRIER\",\"items\":[{\"id\":\"${box.product}\",\"id\":\"${box.product}\",\"quantity\":1}]}", "fulfiladmin-twice-line", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments", 400, fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-doubled", 1)?
+
+    let raised = fa_record(call("admin", .Post, root, 200,
+        fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-first", 1)?)?
+    let one = field(raised, "id")?.as_str() ?? fail Failure { detail: raised.encode() }
+    check_text(raised, "id", one)?
+    check_text(raised, "order_id", box.order)?
+    check_text(raised, "status", "pending")?
+    check_text(raised, "location_id", SHELF)?
+    check_text(raised, "provider_id", CARRIER)?
+    check_text(raised, "created_by", ADMIN)?
+    fa_tally(raised, "version", 1)?
+    if field(raised, "shipments")?.len() != 0 { fail Failure { detail: raised.encode() } }
+    if field(raised, "items")?.len() != 1 { fail Failure { detail: raised.encode() } }
+    check_text(fa_line(raised, 0)?, "item_id", box.product)?
+    fa_tally(fa_line(raised, 0)?, "quantity", 1)?
+    fa_blank(raised, "shipped_at")?
+    fa_blank(raised, "delivered_at")?
+    fa_blank(raised, "canceled_at")?
+    fa_stamped(raised, "created_at")?
+
+    let replay = call("admin", .Post, root, 200,
+        fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-first", 1)?
+    if field(replay, "decision")?.as_str() != .Some("replayed") { fail Failure { detail: replay.encode() } }
+    let _ = call("admin", .Post, root, 409, fa_file(box.order, SHELF, CARRIER, box.product, 2), "fulfiladmin-first", 1)?
+
+    let pair = fa_record(call("admin", .Post, root, 200,
+        fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-pair", 1)?)?
+    let two = field(pair, "id")?.as_str() ?? fail Failure { detail: pair.encode() }
+    let _ = call("admin", .Post, root, 409, fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-over", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments", 409, fa_load(SHELF, CARRIER, box.product, box.bought), "fulfiladmin-wholesale", 1)?
+
+    let back = fa_record(call("admin", .Post, "$root/$two/cancel", 200, "", "fulfiladmin-give-back", 1)?)?
+    check_text(back, "status", "cancelled")?
+    check_text(back, "canceled_by", ADMIN)?
+    check_text(back, "order_id", box.order)?
+    fa_stamped(back, "canceled_at")?
+    fa_blank(back, "shipped_at")?
+    fa_blank(back, "delivered_at")?
+    fa_tally(back, "version", 2)?
+    if field(back, "shipments")?.len() != 0 { fail Failure { detail: back.encode() } }
+    let _ = call("admin", .Post, "$root/$two/cancel", 409, "", "fulfiladmin-gone-twice", 1)?
+    let _ = call("admin", .Post, "$root/$two/shipment", 409, fa_label("TN-1", "track.test"), "fulfiladmin-cancelled-load", 1)?
+    let _ = call("admin", .Post, "/admin/orders/${box.order}/fulfillments/$two/mark-as-delivered", 409, "", "fulfiladmin-cancelled-arrival", 1)?
+    let _ = call("admin", .Post, "$root/$two/cancel", 400, "{\"status\":\"cancelled\"}", "fulfiladmin-worded", 1)?
+    let _ = call("admin", .Post, "$root/fulfil_not_a_key/cancel", 404, "", "fulfiladmin-nothing", 1)?
+
+    let held = fa_record(call("admin", .Post, root, 200,
+        fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-released", 1)?)?
+    let three = field(held, "id")?.as_str() ?? fail Failure { detail: held.encode() }
+    check_text(held, "status", "pending")?
+    let _ = call("admin", .Post, root, 409, fa_file(box.order, SHELF, CARRIER, box.product, 1), "fulfiladmin-full", 1)?
+
+    let dropped = fa_record(call("admin", .Post, "$here/fulfillments/$three/cancel", 200, "", "fulfiladmin-drop", 1)?)?
+    check_text(dropped, "status", "cancelled")?
+    check_text(dropped, "id", three)?
+    let _ = call("admin", .Post, "/admin/orders/$sent/fulfillments/$one/cancel", 404, "", "fulfiladmin-misparented", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments/fulfil_not_a_key/cancel", 404, "", "fulfiladmin-lost", 1)?
+
+    let listed = shown_order(call("admin", .Post, "$here/fulfillments", 200,
+        fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-listed", 1)?)?
+    check_text(listed, "id", box.order)?
+    check_text(listed, "status", "placed")?
+    if field(listed, "fulfillments")?.len() != 4 { fail Failure { detail: listed.encode() } }
+    let four = fa_pending(listed, one)?
+    let next = field(four, "id")?.as_str() ?? fail Failure { detail: listed.encode() }
+    check_text(four, "order_id", box.order)?
+    check_text(four, "provider_id", CARRIER)?
+    fa_tally(four, "version", 1)?
+    let closed = 0u64
+    for at in 0..field(listed, "fulfillments")?.len() {
+        let row = field(listed, "fulfillments")?.at(at) ?? fail Failure { detail: listed.encode() }
+        if (row.get("status") ?? fail Failure { detail: row.encode() }).as_str() == .Some("cancelled") { closed += 1 }
+    }
+    if closed != 2 { fail Failure { detail: listed.encode() } }
+    let _ = call("admin", .Post, "$here/fulfillments", 409, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-still-full", 1)?
+
+    let left = fa_record(call("admin", .Post, "$root/$one/shipment", 200, fa_label("TN-2", "track.test"), "fulfiladmin-left", 1)?)?
+    check_text(left, "status", "shipped")?
+    check_text(left, "shipped_by", ADMIN)?
+    fa_stamped(left, "shipped_at")?
+    fa_blank(left, "delivered_at")?
+    fa_tally(left, "version", 2)?
+    if field(left, "shipments")?.len() != 1 { fail Failure { detail: left.encode() } }
+    check_text(fa_parcel(left, 0)?, "created_by", ADMIN)?
+    fa_stamped(fa_parcel(left, 0)?, "id")?
+    check_text(fa_track(left, 0)?, "tracking_number", "TN-2")?
+    check_text(fa_track(left, 0)?, "tracking_url", "https://track.test/t")?
+    check_text(shown_order(call("admin", .Get, here, 200)?)?, "status", "shipped")?
+
+    let later = fa_record(call("admin", .Post, "$root/$one/shipment", 200, fa_label("TN-3", "track.test"), "fulfiladmin-later", 1)?)?
+    if field(later, "shipments")?.len() != 2 { fail Failure { detail: later.encode() } }
+    check_text(fa_track(later, 1)?, "tracking_number", "TN-3")?
+    check_text(later, "status", "shipped")?
+    fa_tally(later, "version", 3)?
+
+    for bad in ["{}", "[]", "null", "not json", "{\"labels\":{}}", "{\"labels\":[\"TN-4\"]}",
+        "{\"labels\":[{\"tracking_number\":\"TN-4\"}]}", "{\"tracking_number\":\"TN-4\"}",
+        "{\"labels\":[{\"tracking_number\":\"TN-4\",\"tracking_url\":\"ftp://track.test/t\",\"label_url\":\"https://track.test/l\"}]}"] {
+        let _ = call("admin", .Post, "$root/$one/shipment", 400, bad, "fulfiladmin-bad-label", 1)?
+    }
+    let _ = call("admin", .Post, "$root/fulfil_not_a_key/shipment", 404, fa_label("TN-5", "track.test"), "fulfiladmin-lost-label", 1)?
+    let _ = call("admin", .Post, "$root/$one/cancel", 409, "", "fulfiladmin-too-late", 1)?
+
+    let _ = call("admin", .Post, "$here/fulfillments/$next/mark-as-delivered", 409, "", "fulfiladmin-ahead", 1)?
+    let carried = fa_record(call("admin", .Post, "$here/fulfillments/$next/shipments", 200,
+        fa_label("TN-6", "track.test"), "fulfiladmin-carried", 1)?)?
+    check_text(carried, "status", "shipped")?
+    check_text(carried, "id", next)?
+    if field(carried, "shipments")?.len() != 1 { fail Failure { detail: carried.encode() } }
+    let _ = call("admin", .Post, "$here/fulfillments/$next/shipments", 200, "{\"labels\":[]}", "fulfiladmin-untracked", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments/ship_not_a_key/shipments", 404, fa_label("TN-7", "track.test"), "fulfiladmin-lost-parcel", 1)?
+    let _ = call("admin", .Post, "/admin/orders/$sent/fulfillments/$one/shipments", 404, fa_label("TN-8", "track.test"), "fulfiladmin-not-parent", 1)?
+
+    let arrived = fa_record(call("admin", .Post, "$here/fulfillments/$one/mark-as-delivered", 200, "", "fulfiladmin-arrived", 1)?)?
+    check_text(arrived, "status", "delivered")?
+    check_text(arrived, "delivered_by", ADMIN)?
+    fa_stamped(arrived, "delivered_at")?
+    fa_blank(arrived, "canceled_at")?
+    fa_tally(arrived, "version", 4)?
+    if field(arrived, "shipments")?.len() != 2 { fail Failure { detail: arrived.encode() } }
+    check_text(shown_order(call("admin", .Get, here, 200)?)?, "status", "shipped")?
+    let _ = call("admin", .Post, "$here/fulfillments/$one/mark-as-delivered", 409, "", "fulfiladmin-arrived-twice", 1)?
+    let _ = call("admin", .Post, "$root/$one/mark-as-delivered", 404, "", "fulfiladmin-no-arrival-route", 1)?
+    let _ = call("admin", .Post, "/admin/orders/$sent/fulfillments/$next/mark-as-delivered", 404, "", "fulfiladmin-not-yours", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments/$one/mark-as-delivered", 400, "{\"status\":\"delivered\"}", "fulfiladmin-worded-arrival", 1)?
+    let _ = call("admin", .Post, "$here/fulfillments", 409, fa_load(SHELF, CARRIER, box.product, 1), "fulfiladmin-arrived-full", 1)?
+    let _ = call("admin", .Post, "$root/$next/cancel", 409, "", "fulfiladmin-sent-away", 1)?
+
+    let _ = call("admin", .Delete, "/admin/stock-locations/south", 200, "", "fulfiladmin-unsouth", 1)?
+}
+
+test "the two create bodies differ by exactly the member the path states" {
+    let file = "{\"order_id\":\"order_1\",\"location_id\":\"west\",\"provider_id\":\"manual_manual\",\"items\":[{\"id\":\"tea\",\"quantity\":2}]}"
+    assert fa_file("order_1", "west", "manual_manual", "tea", 2) == file
+    let load = fa_load("west", "manual_manual", "tea", 2)
+    assert load == "{\"location_id\":\"west\",\"provider_id\":\"manual_manual\",\"items\":[{\"id\":\"tea\",\"quantity\":2}]}"
+    assert !file.contains(load)
+    assert fa_label("TN-1", "track.test") ==
+        "{\"labels\":[{\"tracking_number\":\"TN-1\",\"tracking_url\":\"https://track.test/t\",\"label_url\":\"https://track.test/l.png\"}]}"
+}

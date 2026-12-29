@@ -1,0 +1,111 @@
+namespace admin.currencyread
+
+priv const CODES_MAX: u64 = 200
+
+priv const QUERY_MAX: u64 = 8192
+
+priv fn limits() -> admin.readwindow.Limits {
+    admin.readwindow.Limits { codes_max: CODES_MAX, query_max: QUERY_MAX }
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let single = req.route_id==admin.routes.GET_CURRENCIES_ID
+    if !single && req.route_id!=admin.routes.GET_CURRENCIES { fail .Missing }
+    let fields = ""
+    let order = ""
+    let search = ""
+    let codes: Vec<str> = []
+    let pairs = admin.readwindow.read(limits(), req, single) ?? fail .Invalid
+    let page = admin.readwindow.paging(limits(), pairs) ?? fail .Invalid
+    for pair in pairs {
+        if pair.1.is_empty() { fail .Invalid }
+        if pair.0 == "code" {
+            if codes.len() >= CODES_MAX || pair.1.len() != 3 { fail .Invalid }
+            codes.push(critical.alpha_key(pair.1,3) ?? fail .Invalid)
+            continue
+        }
+        // The paging names belong to the window, not the filter loop.
+        if pair.0 == "limit" || pair.0 == "offset" { continue }
+        match pair.0 {
+            "fields" => fields=pair.1.clone(),
+            "q" => search=pair.1.clone(),
+            "order" => order=pair.1.clone(),
+            _ => fail .Invalid,
+        }
+    }
+    let public_fields: Vec<str> = ["code","name","symbol","symbol_native","decimal_digits","rounding"]
+    let allowed = public_fields.clone()
+    allowed.push("raw_rounding")
+    let selected = critical.projection(fields,public_fields.clone(),allowed) ?? fail .Invalid
+    let keys = std.json.encode(selected)
+    let source = if selected.contains("raw_rounding") {
+        "to_jsonb(c) || jsonb_build_object('raw_rounding',jsonb_build_object('value',c.rounding::text,'precision',20))"
+    } else { "to_jsonb(c)" }
+    let keyed = "(SELECT jsonb_object_agg(key,value) FROM jsonb_each(${source}) WHERE "
+    let row = "${keyed}$2::jsonb ? key)"
+    if single {
+        let code = critical.alpha_key(req.param(0) ?? "",3) ?? fail .MissingCurrency
+        // `??` is the jsonb key-exists operator; the single `?` is the field-set bind the
+        // renderer numbers alongside the code filter.
+        let doc = bf_select.Fragment.from_sql("${keyed}?::jsonb ?? key)",
+            [.Text(keys.clone())]) ?? fail .Invalid
+        let query = bf_select.Select.new(bf_select.row1(bf_select.expr<str>(
+            bf_select.Fragment.sql("json_build_object('currency',").append(doc)
+                .append(bf_select.Fragment.sql(")")))))
+            .from_aliased("market.currency_catalog","c")
+            .r#where(bf_select.compare(bf_select.column<str>("code"),.Eq,.Text(code)))
+        let stmt = bf_pg_tx.read(query) ?? fail .Unavailable
+        let result = admin.db.query(mut db, stmt)?
+        if result.rows.is_empty() { fail .MissingCurrency }
+        return admin.db.row(result)?
+    }
+    let sort = critical.stable_order(order,public_fields,"code") ?? fail .Invalid
+    let stmt = critical.page(critical.Listing {
+        tenant:actor.tenant.clone(), key:"currencies",order:"position",limit:page.limit,offset:page.offset,
+        binds:[keys,search,std.json.encode(codes)],
+        body:"""
+            SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,${row} AS doc
+            FROM market.currency_catalog c
+            WHERE (strpos(lower(c.name),lower($3))>0 OR strpos(c.code,lower($3))>0)
+              AND ($4::jsonb='[]'::jsonb OR $4::jsonb ? c.code)
+            """
+    }) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+test "the currency window reads every code spelling and holds its other names single" {
+    let listed = admin.readwindow.window(limits(), false)
+    assert listed.parse("code[]=jpy&code[]=usd&order=-code&fields=code&limit=1") is .Some(_)
+    assert listed.parse("code=jpy&code[199]=usd") is .Some(_)
+    assert listed.parse("") is .Some(_)
+    let filler = std.text.repeat("x", QUERY_MAX)
+    for bad in ["code=jpy&q=one&q=two", "code[200]=jpy", "fields=code&fields=name", "code=jpy&tenant=1",
+        ("q=$filler")] {
+        assert listed.parse(bad).is_none()
+    }
+    assert admin.readwindow.window(limits(), true).parse("fields=code") is .Some(_)
+    assert admin.readwindow.window(limits(), true).parse("fields=code&limit=1").is_none()
+    assert admin.readwindow.window(limits(), true).parse("code=jpy").is_none()
+}
+
+priv fn paged(raw: str) -> Option<bloodline.PageWindow> {
+    let pairs = admin.readwindow.window(limits(), false).parse(raw) ?? return .None
+    admin.readwindow.paging(limits(), pairs)
+}
+
+test "the currency listing takes its own paging bounds and skips the filters" {
+    let quiet = paged("").get()?
+    assert quiet.limit == admin.readwindow.DEFAULT_TAKE && quiet.offset == 0
+    let read = paged("limit=5&offset=5&q=tea&code=jpy").get()?
+    assert read.limit == 5 && read.offset == 5
+    assert paged("limit=0").get()?.limit == 0
+    assert paged("limit=1000").get()?.limit == admin.readwindow.TAKE_CAP
+    assert paged("offset=1000000").get()?.offset == admin.readwindow.SKIP_CAP
+    for raw in ["limit=1001", "offset=1000001", "limit=", "offset=", "limit=x", "limit=-1", "limit=+1",
+        "limit=1.0", "limit=0x1", "limit=1e3", "limit= 1", "offset=1_0", "limit=10000000",
+        "offset=10000000", "limit=1&limit=2", "offset=1&offset=2"] {
+        assert paged(raw).is_none()
+    }
+}

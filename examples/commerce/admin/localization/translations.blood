@@ -1,0 +1,632 @@
+namespace admin.translations
+
+priv const ID_LIMIT: u64 = 64
+priv const VALUE_LIMIT: u64 = 1024
+priv const PAGE: u64 = 20
+priv const WINDOW: u64 = 100
+priv const OFFSET_MAX: u64 = 10_000
+priv const DIGITS: u64 = 7
+priv const QUERY_MAX: u64 = 512
+priv const PAIRS: u64 = 10
+priv const TERMS: u64 = 8
+priv const TERM_MAX: u64 = 64
+priv const KIND_MAX: u64 = 32
+priv const ITEM_MAX: u64 = 64
+priv const HANDLE_MAX: u64 = 96
+
+priv const PREFIX: str = "trans_"
+priv const GAP: str = "--"
+
+priv struct Translation {
+    id: str,
+    locale: str,
+    value: str,
+}
+
+// A Medusa translation record is one (reference, reference_id, locale_code) address with a
+// field map. Admin keeps no json column, so each field is stored as its own row keyed
+// `<reference>-<reference_id>-<field>-<lowercase locale>`, the shape the entity reads join on.
+pub struct Mark {
+    pub kind: str,
+    pub item: str,
+    pub locale: str,
+    pub key: str,
+    pub stem: str,
+    pub head: str,
+    pub tail: str,
+    pub handle: str,
+}
+
+priv struct Sift {
+    kinds: Vec<str>,
+    items: Vec<str>,
+    locales: Vec<str>,
+    term: str,
+    limit: u64,
+    offset: u64,
+}
+
+priv fn valid_id(id: str) -> bool { bloodline.identifier_part(id, ID_LIMIT) }
+
+pub fn kind_ok(kind: str) -> bool {
+    if kind.is_empty() || kind.len() > KIND_MAX { return false }
+    for at in 0..kind.len() {
+        let b = kind.byte(at)
+        if at == 0 {
+            if b < 'a' || b > 'z' { return false }
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn item_ok(item: str) -> bool {
+    if item.is_empty() || item.len() > ITEM_MAX { return false }
+    if item.byte(0) == '-' { return false }
+    for at in 0..item.len() {
+        let b = item.byte(at)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    !item.contains(GAP)
+}
+
+pub fn word_ok(word: str) -> bool { kind_ok(word) }
+
+pub fn mark_of(kind: str, item: str, given: str) -> Option<Mark> {
+    if !kind_ok(kind) || !item_ok(item) { return .None }
+    let locale = admin.localegrammar.canonical_locale(given)
+    if !admin.localegrammar.valid_locale(locale) { return .None }
+    let key = std.text.ascii_lower_str(locale)
+    let stem = "${kind}-${item}"
+    let handle = "$PREFIX${stem}$GAP${key}"
+    if handle.len() > HANDLE_MAX { return .None }
+    .Some(Mark {
+        kind:kind.clone(), item:item.clone(), locale, key, stem,
+        head: "${stem}-", tail: "-${key}", handle
+    })
+}
+
+pub fn mark_read(handle: str) -> Option<Mark> {
+    let body = std.text.strip_prefix(handle, PREFIX) ?? return .None
+    let split = std.text.rsplit_once(body, GAP) ?? return .None
+    if split.before.contains(GAP) { return .None }
+    let parts = std.text.split_once(split.before, "-") ?? return .None
+    mark_of(parts.before, parts.after, split.after)
+}
+
+pub fn row_key(mark: Mark, word: str) -> Option<str> {
+    if !word_ok(word) { return .None }
+    let id = "${mark.stem}-${word}-${mark.key}"
+    if !valid_id(id) { return .None }
+    .Some(id)
+}
+
+pub fn row_word(mark: Mark, id: str) -> Option<str> {
+    let body = std.text.strip_prefix(id, mark.head) ?? return .None
+    let word = std.text.strip_suffix(body, mark.tail) ?? return .None
+    if !word_ok(word) { return .None }
+    .Some(word)
+}
+
+priv fn parse(body: [u8]) -> Option<Translation> {
+    let doc = bloodline.exact_object(body, 3) ?? return .None
+    let id = bloodline.json_member_text(doc, "id") ?? return .None
+    let given = bloodline.json_member_text(doc, "locale") ?? return .None
+    let locale = admin.localegrammar.canonical_locale(given)
+    let value = bloodline.json_member_text(doc, "value") ?? return .None
+    if !valid_id(id) || !admin.localegrammar.valid_locale(locale) || value.trim().is_empty() || value.len() > VALUE_LIMIT {
+        return .None
+    }
+    .Some(Translation { id, locale, value })
+}
+
+priv fn amend(body: [u8]) -> Option<Translation> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let given = bloodline.json_member_text(doc, "locale") ?? return .None
+    let locale = admin.localegrammar.canonical_locale(given)
+    let value = bloodline.json_member_text(doc, "value") ?? return .None
+    if !admin.localegrammar.valid_locale(locale) || value.trim().is_empty() || value.len() > VALUE_LIMIT { return .None }
+    .Some(Translation { id: "", locale, value })
+}
+
+priv fn listing() -> bloodline.QuerySchema {
+    bloodline.QuerySchema {
+        allowed: ["q", "limit", "offset"],
+        repeated: ["reference", "reference_id", "locale_code"],
+        max_bytes: QUERY_MAX,
+        max_fields: PAIRS
+    }
+}
+
+// The list carries its own filters, so the window reads the paging pair out of the parsed query.
+priv fn paging(pairs: Vec<(str, str)>) -> Option<bloodline.PageWindow> {
+    bloodline.PageRules {
+        default_limit: PAGE,
+        min_limit: 1,
+        max_limit: WINDOW,
+        max_offset: OFFSET_MAX,
+        max_digits: DIGITS,
+        max_bytes: QUERY_MAX,
+        max_fields: PAIRS,
+    }.window(pairs)
+}
+
+priv fn sifting(raw: str) -> Option<Sift> {
+    let listed = listing().parse(raw) ?? return .None
+    let page = paging(listed) ?? return .None
+    let kinds: Vec<str> = []
+    let items: Vec<str> = []
+    let locales: Vec<str> = []
+    let term: str = ""
+    for pair in listed {
+        let name = pair.0
+        let value = pair.1
+        // The paging names belong to the window, not the filter loop.
+        if name == "limit" || name == "offset" { continue }
+        if name == "reference" {
+            if kinds.len() >= TERMS || !kind_ok(value) { return .None }
+            kinds.push(value.clone())
+        } else if name == "reference_id" {
+            if items.len() >= TERMS || !item_ok(value) { return .None }
+            items.push(value.clone())
+        } else if name == "locale_code" {
+            if locales.len() >= TERMS { return .None }
+            let locale = admin.localegrammar.canonical_locale(value)
+            if !admin.localegrammar.valid_locale(locale) { return .None }
+            locales.push(locale.clone())
+        } else if name == "q" {
+            if value.is_empty() || value.len() > TERM_MAX { return .None }
+            term = value.clone()
+        } else {
+            return .None
+        }
+    }
+    let typed = bloodline.sorted_unique(move kinds) ?? return .None
+    let rows = bloodline.sorted_unique(move items) ?? return .None
+    let spoken = bloodline.sorted_unique(move locales) ?? return .None
+    .Some(Sift { kinds: typed, items: rows, locales: spoken, term, limit: page.limit, offset: page.offset })
+}
+
+priv fn browse(mut db: pg.Conn, tenant: str, sift: Sift) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"spine",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        t.id, t.value, t.locale, t.created_at, t.updated_at,
+                        left(t.id, length(t.id) - length(lower(t.locale)) - 1) AS stem
+                    """),
+                    clauses:[
+                        .From("market.translations t"),
+                        .Filter("""
+                            t.tenant = $1 AND length(t.id) > length(lower(t.locale)) + 1
+                            AND right(t.id, length(lower(t.locale)) + 1) = '-' || lower(t.locale)
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"worded",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*, substring(stem, '[^-]+$') AS word"),
+                    clauses:[
+                        .From("spine"),
+                        .Filter("length(stem) > 1")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"named",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        *, left(stem, length(stem) - length(word) - 1) AS grp,
+                        split_part(stem, '-', 1) AS kind
+                    """),
+                    clauses:[
+                        .From("worded"),
+                        .Filter("""
+                            word ~ '^[a-z][a-z0-9_]{0,31}$' AND length(word) < length(stem)
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"placed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*, substr(grp, length(kind) + 2) AS item"),
+                    clauses:[
+                        .From("named"),
+                        .Filter("""
+                            kind ~ '^[a-z][a-z0-9_]{0,31}$' AND kind <> grp AND position('--' in grp) = 0
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"aimed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*"),
+                    clauses:[
+                        .From("placed"),
+                        .Filter("""
+                            item ~ '^[a-z0-9][a-z0-9_-]{0,63}$'
+                            AND ($2::jsonb = '[]'::jsonb
+                                OR kind IN (SELECT v FROM jsonb_array_elements_text($2::jsonb) AS v))
+                            AND ($3::jsonb = '[]'::jsonb
+                                OR item IN (SELECT v FROM jsonb_array_elements_text($3::jsonb) AS v))
+                            AND ($4::jsonb = '[]'::jsonb
+                                OR locale IN (SELECT v FROM jsonb_array_elements_text($4::jsonb) AS v))
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"grouped",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        grp, locale, lower(locale) AS key, kind, item,
+                        jsonb_object_agg(word, value ORDER BY word) AS words,
+                        min(created_at) AS made, max(updated_at) AS moved
+                    """),
+                    clauses:[
+                        .From("aimed"),
+                        .Group("grp, locale, kind, item")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"matched",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*"),
+                    clauses:[
+                        .From("grouped"),
+                        .Filter("$5::text = '' OR words::text ILIKE '%' || $5 || '%'")
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"windowed",
+                body:bf_pg_tx.Body {
+                    operation:.Select("grp, kind, item, locale, key, words, made, moved"),
+                    clauses:[
+                        .From("matched"),
+                        .Order("kind, item, locale, grp"),
+                        .Limit("$6::bigint"),
+                        .Offset("$7::bigint")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('translations', COALESCE((SELECT jsonb_agg(json_build_object(
+                    'id', 'trans_' || w.grp || '--' || w.key, 'reference', w.kind, 'reference_id', w.item,
+                    'locale_code', w.locale, 'translations', w.words,
+                    'created_at', w.made, 'updated_at', w.moved)
+                    ORDER BY w.kind, w.item, w.locale, w.grp) FROM windowed w), '[]'::jsonb),
+                'count', (SELECT count(*) FROM matched), 'offset', $7::bigint, 'limit', $6::bigint)
+            """)
+        }
+    }, [pg.Param.text(std.json.encode(sift.kinds)),
+                  pg.Param.text(std.json.encode(sift.items)),
+                  pg.Param.text(std.json.encode(sift.locales)),
+                  pg.Param.text(sift.term),
+                  pg.Param.text("${sift.limit}"),
+                  pg.Param.text("${sift.offset}")]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+// The mounted list route reads the default page. Callers that can pass the request use `page`.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    browse(mut db, tenant, Sift { kinds:[], items:[], locales:[], term:"", limit:PAGE, offset:0 })?
+}
+
+pub fn page(mut db: pg.Conn, tenant: str, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let sift = sifting(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+    browse(mut db, tenant, sift)?
+}
+
+priv fn shown(mut db: pg.Conn, tenant: str, mark: Mark) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage {
+                name:"spine",
+                body:bf_pg_tx.Body {
+                    operation:.Select("""
+                        t.id, t.value, t.locale, t.created_at, t.updated_at,
+                        left(t.id, length(t.id) - length(lower(t.locale)) - 1) AS stem
+                    """),
+                    clauses:[
+                        .From("market.translations t"),
+                        .Filter("""
+                            t.tenant = $1 AND lower(t.locale) = $2
+                            AND substr(t.id, 1, char_length($3)) = $3
+                            AND right(t.id, char_length($4)) = $4
+                        """)
+                    ]
+                }
+            },
+            bf_pg_tx.Stage {
+                name:"worded",
+                body:bf_pg_tx.Body {
+                    operation:.Select("*, substring(stem, '[^-]+$') AS word"),
+                    clauses:[
+                        .From("spine")
+                    ]
+                }
+            }
+        ],
+        body:bf_pg_tx.Body {
+            operation:.Select("""
+                json_build_object('translation', json_build_object(
+                    'id', $5, 'reference', $6, 'reference_id', $7, 'locale_code', max(locale),
+                    'translations', COALESCE(jsonb_object_agg(word, value ORDER BY word), '{}'::jsonb),
+                    'created_at', min(created_at), 'updated_at', max(updated_at)))
+            """),
+            clauses:[
+                .From("worded"),
+                .Filter("""
+                    word ~ '^[a-z][a-z0-9_]{0,31}$' AND length(word) < length(stem)
+                    AND left(stem, length(stem) - length(word) - 1) = $8
+                """),
+                .Having("count(*) > 0")
+            ]
+        }
+    }, [pg.Param.text(mark.key), pg.Param.text(mark.head), pg.Param.text(mark.tail),
+                  pg.Param.text(mark.handle), pg.Param.text(mark.kind),
+                  pg.Param.text(mark.item), pg.Param.text(mark.stem)]) ?? fail admin.db.Error.Unavailable
+    admin.db.query_row(mut db, statement)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    match mark_read(id) {
+        .Some(mark) => shown(mut db, tenant, mark)?,
+        .None => {
+            let selection = admin.db.by_id("translations",tenant,id,
+                bf_select.expr<str>(bf_select.Fragment.sql("""
+                    json_build_object('translation', json_build_object(
+                        'id', id, 'locale', locale, 'value', value, 'created_at', created_at, 'updated_at', updated_at))
+                    """)))?
+            admin.db.query_row(mut db, selection)?
+        },
+    }
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let create_row = bf_pg_tx.insert(bf_mutations.Insert {
+        table:bf_mutations.Table { schema:.Some("market"),name:"translations" },
+        cols:["tenant", "id", "locale", "value"],
+        rows:[[.Text(tenant.clone()), .Text(draft.id.clone()),
+               .Text(draft.locale.clone()), .Text(draft.value.clone())]],
+        conflict:.Some(.DoNothing(.Columns(["tenant","id"])))
+    }) ?? fail .Unavailable
+    let inserted = admin.db.exec(mut db, create_row)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, draft.id)?
+}
+
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let draft = amend(body) ?? fail .Invalid
+    let mutation = critical.tenant_update(tenant,bf_mutations.Update {
+        table:bf_mutations.Table { schema:.Some("market"),name:"translations" },
+        sets:[bf_mutations.Assignment.set("locale",.Text(draft.locale.clone())),
+              bf_mutations.Assignment.set("value",.Text(draft.value.clone())),
+              bf_mutations.Assignment.raw("updated_at","CURRENT_TIMESTAMP")],
+        filters:[bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Unavailable
+    let result = admin.db.returning(mut db, mutation.stmt,
+        "json_build_object('translation', json_build_object( 'id', id, 'locale', locale, 'value', value, 'created_at', created_at, 'updated_at', updated_at))")?
+    admin.db.row(result)?
+}
+
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("translations",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('translation', json_build_object('id', id, 'deleted', true))")?
+    admin.db.row(result)?
+}
+
+priv fn filing(id: str, locale: str, value: str) -> str {
+    ("{\"id\":\"$id\",\"locale\":\"$locale\",\"value\":\"$value\"}")
+}
+
+test "parse reads a string at the widths the registry stores" {
+    let filed = parse(filing("cart_title", "en-US", "Cart")).get()?
+    assert filed.id == "cart_title"
+    assert filed.locale == "en-US"
+    assert filed.value == "Cart"
+    assert parse(filing("a_1", "zho", "Troli")).is_some()
+    assert parse(filing("z9", "ms", "  Baucar  ")).is_some()
+}
+
+test "parse keeps a handle inside one path segment" {
+    for id in ["", "cart title", "cart/title", "cart.title", "Cart", "c!", "cúb", "-", "_", "a%"] {
+        assert parse(filing(id, "en", "Cart")).is_none()
+    }
+    assert parse(filing(std.text.repeat("a", ID_LIMIT), "en", "Cart")).is_some()
+    assert parse(filing(std.text.repeat("a", ID_LIMIT + 1), "en", "Cart")).is_none()
+}
+
+test "parse takes a locale in one spelling once the casing is canonical" {
+    for locale in ["en", "zho", "en-US", "ms-MY", "zho-419"] {
+        assert parse(filing("x", locale, "Cart")).is_some()
+    }
+    for locale in ["", "e", "engi", "en-USA", "en-12", "en-1234", "en--US", "-en",
+        "en-", "en-US-NZ", "zh-Hans", "en_Latn_US", "én", "日本", "en US"] {
+        assert parse(filing("x", locale, "Cart")).is_none()
+    }
+    assert parse(filing("x", "zho-419", "Cart")).is_some()
+    assert parse(filing("x", std.text.repeat("a", admin.localegrammar.LOCALE_MAX + 1), "Cart")).is_none()
+}
+
+test "parse files a locale in the spelling the rows keep" {
+    for tag in ["EN", "En", "eN", "en"] {
+        let filed = parse(filing("x", tag, "Cart")).get()?
+        assert filed.locale == "en"
+    }
+    for tag in ["en-us", "EN-US", "En-Us", "en-US"] {
+        let filed = parse(filing("x", tag, "Cart")).get()?
+        assert filed.locale == "en-US"
+    }
+    let short = parse(filing("x", "ms-my", "Troli")).get()?
+    assert short.locale == "ms-MY"
+    let numeric = parse(filing("x", "ZHO-419", "Troli")).get()?
+    assert numeric.locale == "zho-419"
+    let moved = amend("{\"locale\":\"ms-my\",\"value\":\"Troli\"}").get()?
+    assert moved.locale == "ms-MY"
+    let alone = amend("{\"locale\":\"EN\",\"value\":\"Troli\"}").get()?
+    assert alone.locale == "en"
+}
+
+test "parse needs a string that says something" {
+    for value in ["", " ", "  ", "\t", "\n"] {
+        assert parse(filing("x", "en", value)).is_none()
+    }
+    assert parse(filing("x", "en", std.text.repeat("W", VALUE_LIMIT))).is_some()
+    assert parse(filing("x", "en", std.text.repeat("W", VALUE_LIMIT + 1))).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"x\"}", "{\"id\":\"x\",\"locale\":\"en\"}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":\"Cart\",\"active\":true}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":\"Cart\",\"id\":\"y\"}",
+        "[]", "\"x\"", "null", "",
+        "{\"id\":1,\"locale\":\"en\",\"value\":\"Cart\"}",
+        "{\"id\":\"x\",\"locale\":1,\"value\":\"Cart\"}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":null}"] {
+        assert parse((body)).is_none()
+    }
+    assert parse(("{\"value\":\"Cart\",\"locale\":\"en\",\"id\":\"x\"}")).is_some()
+}
+
+test "amend moves the locale and the string and refuses a handle in the body" {
+    let edit = amend("{\"locale\":\"ms\",\"value\":\"Troli\"}").get()?
+    assert edit.id == ""
+    assert edit.locale == "ms"
+    assert edit.value == "Troli"
+    assert amend("{\"locale\":\"ms\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"Troli\",\"id\":\"x\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"  \"}").is_none()
+    assert amend("{\"locale\":\"ms-msy\",\"value\":\"Troli\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"Troli\",\"extra\":1}").is_none()
+    assert amend("{}").is_none()
+}
+
+test "a record handle names a reference, a row and a locale in one spelling" {
+    let mark = mark_of("product", "prod_1", "fr-fr").get()?
+    assert mark.locale == "fr-FR"
+    assert mark.key == "fr-fr"
+    assert mark.stem == "product-prod_1"
+    assert mark.head == "product-prod_1-"
+    assert mark.tail == "-fr-fr"
+    assert mark.handle == "trans_product-prod_1--fr-fr"
+    let back = mark_read(mark.handle.clone()).get()?
+    assert back.kind == "product"
+    assert back.item == "prod_1"
+    assert back.locale == "fr-FR"
+    assert back.handle == mark.handle
+    let crossed = mark_of("product", "prod-2", "en-US").get()?
+    let hyphen = mark_read(crossed.handle).get()?
+    assert hyphen.item == "prod-2"
+    assert hyphen.head == "product-prod-2-"
+    let wide = mark_of("collection", std.text.repeat("a", ITEM_MAX), "zho-419").get()?
+    let backwide = mark_read(wide.handle.clone()).get()?
+    assert backwide.handle == wide.handle
+    assert backwide.item.len() == ITEM_MAX
+}
+
+test "a record handle only reads back what a row could hold" {
+    for kind in ["", "Product", "1x", "a-b", "x!", "-", std.text.repeat("a", KIND_MAX + 1)] {
+        assert mark_of(kind, "prod_1", "en").is_none()
+    }
+    for item in ["", "-a", "--", "a--b", "Prod", "a.b", "a b", std.text.repeat("a", ITEM_MAX + 1)] {
+        assert mark_of("product", item, "en").is_none()
+    }
+    for locale in ["", "e", "en-USA", "en--US", "zh-Hans", "en_US"] {
+        assert mark_of("product", "prod_1", locale).is_none()
+    }
+    for handle in ["product-prod_1--en", "trans_--en", "trans_product--en", "trans_product-prod_1",
+        "trans_product-prod_1--en-", "trans_product-prod_1--en-us-x", "trans_product--prod_1--en",
+        PREFIX, ""] {
+        assert mark_read(handle).is_none()
+    }
+    assert mark_read("trans_product-prod_1--fr-fr").is_some()
+    let eased = mark_read("trans_product-prod_1--EN").get()?
+    assert eased.locale == "en"
+    assert mark_read("trans_a-b--en").get()?.item == "b"
+}
+
+test "a row key puts the field between the record and the locale" {
+    let mark = mark_of("product", "prod_1", "en-US").get()?
+    let id = row_key(mark, "title").get()?
+    assert id == "product-prod_1-title-en-us"
+    assert row_word(mark, id).get()? == "title"
+    assert row_key(mark, "Title").is_none()
+    assert row_key(mark, "a-b").is_none()
+    assert row_key(mark, std.text.repeat("a", KIND_MAX + 1)).is_none()
+    let deep = mark_of("product", std.text.repeat("a", 50), "en").get()?
+    assert row_key(deep, "title").is_none()
+    // A longer reference id can spell the same row key, so a foreign row is never read back.
+    assert row_word(mark, "product-prod-1-title-title-en-us").is_none()
+    assert row_word(mark, "product-prod_1-title-en").is_none()
+    assert row_word(mark, "welcome").is_none()
+}
+
+test "the list takes the filters Medusa spells, bounded" {
+    let quiet = sifting("").get()?
+    assert quiet.limit == PAGE
+    assert quiet.offset == 0
+    assert quiet.kinds.is_empty() && quiet.items.is_empty() && quiet.locales.is_empty()
+    assert quiet.term == ""
+    let tight = sifting("reference=product&reference_id=prod_1&locale_code=fr-fr").get()?
+    assert tight.kinds[0] == "product"
+    assert tight.items[0] == "prod_1"
+    assert tight.locales[0] == "fr-FR"
+    let many = sifting("reference_id=prod_2&reference=product&reference_id=prod_1").get()?
+    assert many.items.len() == 2
+    assert many.items[0] == "prod_1"
+    let paged = sifting("limit=2&offset=2&q=chaussures").get()?
+    assert paged.limit == 2
+    assert paged.offset == 2
+    assert paged.term == "chaussures"
+    let long_term = std.text.repeat("a", TERM_MAX + 1)
+    let long_item = std.text.repeat("a", ITEM_MAX + 1)
+    let wide_term = std.text.repeat("a", TERM_MAX)
+    let wide_item = std.text.repeat("a", ITEM_MAX)
+    let pad = std.text.repeat("a", QUERY_MAX + 1)
+    for raw in ["bogus=1", "reference_id=prod_1&reference_id=prod_1", "reference=Product",
+        "reference_id=", "reference_id=Prod", "locale_code=en-USA", "locale_code=zh-Hans",
+        "q=", "limit=0", "limit=101", "limit=x", "offset=10001", "offset=-1", "q=x&fields=title",
+        "reference=product&order=created_at", ("q=$long_term"), ("reference_id=$long_item"),
+        ("q=$pad")] {
+        assert sifting(raw).is_none()
+    }
+    assert sifting(("q=$wide_term")).is_some()
+    assert sifting(("reference_id=$wide_item")).is_some()
+    assert sifting("limit=${WINDOW}&offset=0").is_some()
+    assert sifting("reference=product&reference=collection&locale_code=zho-419").is_some()
+}
+
+test "the list reads its window past the filters it spells" {
+    let read = sifting("reference=product&limit=3&offset=4&locale_code=fr-FR").get()?
+    assert read.limit == 3 && read.offset == 4
+    assert read.kinds.len() == 1 && read.kinds[0] == "product"
+    assert read.locales[0] == "fr-FR"
+    assert sifting("limit=${WINDOW}&offset=${OFFSET_MAX}").is_some()
+    for raw in ["reference=product&limit=0", "reference=product&offset=10001",
+        "reference=product&limit=10000000", "reference=product&limit=1&limit=2",
+        "reference=product&offset=1&offset=2"] {
+        assert sifting(raw).is_none()
+    }
+}

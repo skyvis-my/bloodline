@@ -1,0 +1,100 @@
+namespace storefront.verify
+
+priv fn edits_exchange_order() -> str needs { http.Client } fails { Failure } {
+    let orders = array_field(call("alice", .Get, "/store/orders", 200)?, "orders")?
+    for at in 0..orders.len() {
+        let row = orders.at(at) ?? fail Failure { detail: "exchange order missing from history" }
+        if !bloodline.expect_text(row, "status", "shipped") { continue }
+        let id = field(row, "id")?.as_str() ?? fail Failure { detail: "missing exchange order ID" }
+        let order = field(call("alice", .Get, "/store/orders/$id", 200)?, "order")?
+        let items = array_field(order, "items")?
+        for line in 0..items.len() {
+            let item = items.at(line) ?? fail Failure { detail: "missing exchange order line" }
+            if bloodline.expect_text(item, "product_id", "tea") &&
+                bloodline.expect_uint(item, "quantity", 2) { return id }
+        }
+    }
+    fail Failure { detail: "no shipped order with two teas in Alice's history" }
+}
+
+priv fn edits_exchange_state(reply: std.json.Value, state: str, version: u64) -> str fails { Failure } {
+    let exchange = field(reply, "exchange")?
+    let id = field(exchange, "id")?.as_str() ?? fail Failure { detail: "missing exchange ID" }
+    if id.is_empty() || !bloodline.expect_text(exchange, "status", state) ||
+        !bloodline.expect_uint(exchange, "version", version) ||
+        array_field(exchange, "actions")?.len() != 0 {
+        fail Failure { detail: "expected empty $state exchange at version $version: ${reply.encode()}" }
+    }
+    id
+}
+
+priv fn edits_exchanges() needs { http.Client } fails { Failure } {
+    let base = "/admin/exchanges"
+    let order = edits_exchange_order()?
+    let note = "Wrong flavour"
+    let body = "{\"order_id\":\"$order\",\"product_id\":\"tea\",\"replacement\":\"mug\",\"quantity\":2,\"note\":\"$note\"}"
+    let oversized = "{\"order_id\":\"$order\",\"product_id\":\"tea\",\"replacement\":\"mug\",\"quantity\":3,\"note\":\"$note\"}"
+
+    let _ = call("alice", .Get, base, 403)?
+    let _ = call("admin", .Post, base, 400, "{}")?
+    let _ = call("admin", .Post, base, 409, oversized)?
+    let _ = call("second-admin", .Post, base, 404, body)?
+
+    let filed = call("admin", .Post, base, 200, body)?
+    let id = edits_exchange_state(filed, "draft", 1)?
+    let saved = field(filed, "exchange")?
+    let preview = field(filed, "order_preview")?
+    if !bloodline.expect_text(saved, "order_id", order) ||
+        !bloodline.expect_text(saved, "product_id", "tea") ||
+        !bloodline.expect_text(saved, "replacement", "mug") ||
+        !bloodline.expect_uint(saved, "quantity", 2) ||
+        !bloodline.expect_text(saved, "note", note) ||
+        !bloodline.expect_text(preview, "id", order) ||
+        !bloodline.expect_text(preview, "currency_code", "usd") ||
+        array_field(preview, "items")?.len() == 0 || array_field(preview, "actions")?.len() != 0 {
+        fail Failure { detail: "exchange intent or order preview differs: ${filed.encode()}" }
+    }
+
+    let path = "$base/$id"
+    let _ = call("second-admin", .Get, path, 404)?
+    let _ = call("second-admin", .Post, "$path/request", 404, "", "exchange-foreign", 1)?
+    let _ = call("admin", .Post, "$path/cancel", 409, "", "exchange-early-cancel", 1)?
+    let _ = call("admin", .Post, "$path/request", 412, "", "exchange-stale", 9)?
+    let requested = call("admin", .Post, "$path/request", 200, "", "exchange-request", 1)?
+    if edits_exchange_state(requested, "requested", 2)? != id {
+        fail Failure { detail: "request changed exchange identity" }
+    }
+    let _ = call("admin", .Delete, "$path/request", 409, "", "exchange-late-withdraw", 2)?
+    let cancelled = call("admin", .Post, "$path/cancel", 200, "", "exchange-cancel", 2)?
+    if edits_exchange_state(cancelled, "cancelled", 3)? != id {
+        fail Failure { detail: "cancellation changed exchange identity" }
+    }
+
+    let draft = edits_exchange_state(call("admin", .Post, base, 200, body)?, "draft", 1)?
+    let dropped = call("admin", .Delete, "$base/$draft/request", 200, "", "exchange-withdraw", 1)?
+    if edits_exchange_state(dropped, "withdrawn", 2)? != draft {
+        fail Failure { detail: "withdrawal changed exchange identity" }
+    }
+    let _ = call("admin", .Post, "$base/$draft/request", 409, "", "exchange-request-withdrawn", 2)?
+    if call("admin", .Get, path, 200)?.encode() != cancelled.encode() ||
+        call("admin", .Get, "$base/$draft", 200)?.encode() != dropped.encode() {
+        fail Failure { detail: "exchange detail did not preserve the terminal states" }
+    }
+
+    let rows = array_field(call("admin", .Get, base, 200)?, "exchanges")?
+    let cancelled_listed = false
+    let withdrawn_listed = false
+    for at in 0..rows.len() {
+        let row = rows.at(at) ?? fail Failure { detail: "missing exchange list row" }
+        if bloodline.expect_text(row, "id", id) && bloodline.expect_text(row, "status", "cancelled") {
+            cancelled_listed = true
+        }
+        if bloodline.expect_text(row, "id", draft) && bloodline.expect_text(row, "status", "withdrawn") {
+            withdrawn_listed = true
+        }
+    }
+    if !cancelled_listed || !withdrawn_listed ||
+        array_field(call("second-admin", .Get, base, 200)?, "exchanges")?.len() != 0 {
+        fail Failure { detail: "exchange list lost a tenant record or disclosed a foreign exchange" }
+    }
+}

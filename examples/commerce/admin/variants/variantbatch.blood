@@ -1,0 +1,330 @@
+namespace admin.variantbatch
+
+
+priv const MAX_PRICES: u64 = 4
+priv const CURRENCY_BYTES: u64 = 3
+
+priv const LANES: Vec<str> = ["create", "update", "delete"]
+priv const FIELDS: u64 = 6
+
+priv const BATCH_LIMIT: u64 = 8
+
+priv struct Filing {
+    id: str,
+    sku: str,
+    body: str,
+}
+
+priv struct Batch {
+    create: Vec<Filing>,
+    update: Vec<Filing>,
+    remove: Vec<str>,
+}
+
+priv fn currency(code: str) -> bool {
+    let folded = critical.alpha_key(code, CURRENCY_BYTES) ?? return false
+    folded == code
+}
+
+priv fn choices(node: std.json.Value) -> Option<str> {
+    let map = node.get("options") ?? return .None
+    let rule = bloodline.JsonMap.new().count(1, admin.variants.MAX_OPTIONS)
+        .bytes(admin.variants.MAX_OPTIONS_BYTES)
+    let .Ok(encoded) = rule.check(map) else { return .None }
+    .Some(encoded)
+}
+
+priv fn amounts(node: std.json.Value) -> Option<str> {
+    let list = node.get("prices") ?? return .None
+    if !list.is_array() || list.len() > MAX_PRICES { return .None }
+    let bits: Vec<str> = []
+    let codes: Vec<str> = []
+    for at in 0..list.len() {
+        let row = list.at(at) ?? return .None
+        if !row.is_object() || row.len() != 2 { return .None }
+        let code = bloodline.json_member_text(row, "currency_code") ?? return .None
+        let amount = bloodline.json_uint(row, "amount") ?? return .None
+        if !currency(code) || amount > admin.variants.MAX_PRICE || codes.contains(code) { return .None }
+        codes.push(code.clone())
+        bits.push("{\"currency_code\":${std.json.encode(code)},\"amount\":${amount}}")
+    }
+    .Some("[${std.text.join(bits, ",")}]")
+}
+
+priv fn entry(node: std.json.Value) -> Option<Filing> {
+    if !node.is_object() || node.len() != FIELDS { return .None }
+    let id = bloodline.json_member_text(node, "id") ?? return .None
+    let sku = bloodline.json_member_text(node, "sku") ?? return .None
+    let title = bloodline.json_member_text(node, "title") ?? return .None
+    let price = bloodline.json_uint(node, "unit_price") ?? return .None
+    let options = choices(node)?
+    let costs = amounts(node)?
+    if !admin.variants.segment(id) || !admin.variants.label(sku) || title.trim().is_empty() ||
+        title.len() > admin.variants.MAX_TITLE_BYTES || price > admin.variants.MAX_PRICE { return .None }
+    let filed = std.json.encode(id.clone())
+    let tagged = std.json.encode(sku.clone())
+    let named = std.json.encode(title.clone())
+    let parts: Vec<str> = [
+        "\"id\":$filed",
+        "\"sku\":$tagged",
+        "\"title\":$named",
+        "\"unit_price\":${price}",
+        "\"options\":${options}",
+        "\"prices\":${costs}",
+    ]
+    let body = "{${std.text.join(parts, ",")}}"
+    .Some(Filing { id, sku, body })
+}
+
+priv fn entries(doc: std.json.Value, key: str) -> Option<Vec<Filing>> {
+    let listed = doc.get(key) ?? return .Some([])
+    if !listed.is_array() || listed.len() > BATCH_LIMIT { return .None }
+    let rows: Vec<Filing> = []
+    for at in 0..listed.len() {
+        let node = listed.at(at) ?? return .None
+        let row = entry(node) ?? return .None
+        rows.push(row)
+    }
+    .Some(rows)
+}
+
+priv fn names(doc: std.json.Value, key: str) -> Option<Vec<str>> {
+    if doc.get_view(key).is_none() { return .Some([]) }
+    bloodline.unique_strings(doc, key, BATCH_LIMIT, admin.variants.segment)
+}
+
+priv fn parse(body: [u8]) -> Option<Batch> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() { return .None }
+    let create = entries(doc, "create") ?? return .None
+    let update = entries(doc, "update") ?? return .None
+    let remove = names(doc, "delete") ?? return .None
+    let sides = 0u64
+    for key in LANES {
+        if doc.get_view(key).is_some() { sides += 1 }
+    }
+    if doc.len() != sides { return .None }
+    let asked = create.len() + update.len() + remove.len()
+    if asked < 1 || asked > BATCH_LIMIT { return .None }
+    let named: Vec<str> = []
+    let labels: Vec<str> = []
+    for at in 0..create.len() {
+        let id = create[at].id.clone()
+        let sku = create[at].sku.clone()
+        if named.contains(id) || labels.contains(sku) { return .None }
+        named.push(id)
+        labels.push(sku)
+    }
+    for at in 0..update.len() {
+        let id = update[at].id.clone()
+        let sku = update[at].sku.clone()
+        if named.contains(id) || labels.contains(sku) { return .None }
+        named.push(id)
+        labels.push(sku)
+    }
+    let held: Vec<str> = []
+    for at in 0..remove.len() {
+        let id = remove[at].clone()
+        if named.contains(id) || held.contains(id) { return .None }
+        held.push(id)
+    }
+    .Some(Batch { create, update, remove })
+}
+
+priv fn payload(batch: Batch) -> str {
+    let made: Vec<str> = []
+    let kept: Vec<str> = []
+    let gone: Vec<str> = []
+    for at in 0..batch.create.len() { made.push(batch.create[at].body.clone()) }
+    for at in 0..batch.update.len() { kept.push(batch.update[at].body.clone()) }
+    for at in 0..batch.remove.len() { gone.push("\"${batch.remove[at]}\"") }
+    let create = std.text.join(made, ",")
+    let update = std.text.join(kept, ",")
+    let remove = std.text.join(gone, ",")
+    ("{\"create\":[$create],\"update\":[$update],\"delete\":[$remove]}")
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if req.route_id != admin.routes.VARIANTBATCH_POST_PRODUCTS_ID_VARIANTS_BATCH {
+        fail admin.db.Error.Missing
+    }
+    if !actor.admin { fail admin.db.Error.Denied }
+    let product = req.param(0) ?? ""
+    if !admin.variants.segment(product) { fail admin.db.Error.Missing }
+    let batch = parse(req.body_bytes()) ?? fail admin.db.Error.Invalid
+    let sent = payload(batch)
+    let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body:bf_pg_tx.Body { operation:.Call {
+            schema:"market",name:"variant_batch",arguments:["$1", "$2", "$3::jsonb"],as_text:false
+        } }
+    }, [pg.Param.text(product), pg.Param.text(sent)]) ?? fail admin.db.Error.Unavailable
+    let answer = admin.db.query_row(mut db, statement)?
+    match answer {
+        "\"missing\"" => fail .Missing,
+        "\"conflict\"" => fail .Conflict,
+        "\"invalid\"" => fail .Invalid,
+        _ => {},
+    }
+    answer
+}
+
+priv fn variant(id: str, sku: str, title: str, price: u64, costs: str) -> str {
+    "{\"id\":\"$id\",\"sku\":\"$sku\",\"title\":\"$title\",\"unit_price\":$price,\"options\":{\"size\":\"s\"},\"prices\":$costs}"
+}
+
+priv fn cost_row(code: str, amount: u64) -> str { "{\"currency_code\":\"$code\",\"amount\":$amount}" }
+priv fn money(code: str, amount: u64) -> str {
+    ("[{\"currency_code\":\"$code\",\"amount\":$amount}]")
+}
+
+priv fn lanes(create: str, update: str, remove: str) -> str {
+    ("{\"create\":$create,\"update\":$update,\"delete\":$remove}")
+}
+
+priv fn pair(first: str, second: str) -> str { "[$first,$second]" }
+
+priv fn filed(one: str) -> str { lanes("[$one]", "[]", "[]") }
+
+priv fn amended(one: str) -> str { lanes("[]", "[$one]", "[]") }
+
+priv fn released(one: str) -> str { lanes("[]", "[]", "[\"$one\"]") }
+
+priv fn rows(tag: str, count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count {
+        parts.push(variant("${tag}${at}", "SKU-${tag}-${at}", "Tea ${at}", 100, money("usd", 100)))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn handles(count: u64) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("\"n${at}\"") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn members(count: u64, twin: bool) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count {
+        let name = if twin && at + 1 == count { "o0" } else { "o${at}" }
+        parts.push("\"${name}\":\"v${at}\"")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn padded(count: u64) -> str {
+    let parts: Vec<str> = []
+    let blob = std.text.repeat("v", 200)
+    for at in 0..count { parts.push("\"o${at}\":\"${blob}\"") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn mapped(options: str) -> str {
+    filed("{\"id\":\"tea-s\",\"sku\":\"TEA-S\",\"title\":\"S\",\"unit_price\":1,\"options\":${options},\"prices\":[]}")
+}
+
+priv const SAMPLE: str = r#"{"id":"tea-s","sku":"TEA-S","title":"Small","unit_price":1500,"options":{"size":"s"},"prices":[{"currency_code":"usd","amount":1500}]}"#
+priv const STRAY: str = r#"{"create":[{"id":"a0","sku":"SKU-a-0","title":"Tea 0","unit_price":100,"options":{"size":"s"},"prices":[]}],"stock":1}"#
+
+test "one batch files a row, rewrites a row and withdraws a row" {
+    let made = variant("tea-s", "TEA-S", "Small", 1500, money("usd", 1500))
+    let kept = variant("tea-l", "TEA-L", "Large", 1600, "[]")
+    let batch = parse(lanes("[$made]", "[$kept]", r#"["tea-m"]"#)).get()?
+    assert batch.create.len() == 1 && batch.update.len() == 1 && batch.remove.len() == 1
+    assert batch.remove[0] == "tea-m"
+    let only = parse(released("tea-m")).get()?
+    assert only.create.is_empty() && only.update.is_empty() && only.remove.len() == 1
+    assert payload(only) == "{\"create\":[],\"update\":[],\"delete\":[\"tea-m\"]}"
+    let sent = payload(batch)
+    assert sent.starts_with("{\"create\":[{\"id\":\"tea-s\"")
+    assert sent.ends_with(",\"delete\":[\"tea-m\"]}")
+}
+
+test "an entry is the whole row, rebuilt in one order" {
+    let typed = r#"{"prices":[{"amount":1500,"currency_code":"usd"}],"options":{"size":"s"},"unit_price":1500,"title":"Small","sku":"TEA-S","id":"tea-s"}"#
+    let batch = parse(filed(typed)).get()?
+    assert batch.create[0].body == variant("tea-s", "TEA-S", "Small", 1500, money("usd", 1500))
+    assert parse(amended(r#"{"id":"tea-s","sku":"TEA-S","title":"S","unit_price":1,"options":{"size":"s"}}"#)).is_none()
+    assert parse(filed(r#"{"id":"tea-s","sku":"TEA-S","title":"S","unit_price":1,"options":{"size":"s"},"prices":[],"stock":4}"#)).is_none()
+    assert parse(filed(r#"{"id":"tea-s","sku":"TEA-S","title":"S","unit_price":1,"options":{},"prices":[]}"#)).is_none()
+    assert parse(filed(r#"{"id":"tea-s","sku":"TEA-S","title":"S","unit_price":1,"options":"s","prices":[]}"#)).is_none()
+    assert parse(r#"{"delete":[{"id":"tea-s"}]}"#).is_none()
+    assert parse(r#"{"delete":[42]}"#).is_none()
+}
+
+test "an option map keeps its limits and refuses a repeated member" {
+    assert parse(mapped(members(3, false))).is_some()
+    assert parse(mapped(members(admin.variants.MAX_OPTIONS, false))).is_some()
+    assert parse(mapped(members(admin.variants.MAX_OPTIONS + 1, false))).is_none()
+    assert parse(mapped(members(2, true))).is_none()
+    assert parse(mapped(members(admin.variants.MAX_OPTIONS, true))).is_none()
+    assert parse(mapped(r#"{"size":"s","size":"s"}"#)).is_none()
+    assert parse(mapped(r#"{"size":"s","colour":"blue","size":"m"}"#)).is_none()
+    assert parse(mapped(padded(4))).is_some()
+    assert parse(mapped(padded(5))).is_none()
+}
+
+test "a price is a whole minor unit in three letters" {
+    assert parse(filed(SAMPLE)).is_some()
+    let withdrawn = parse(amended(variant("tea-l", "TEA-L", "L", 1600, "[]"))).get()?
+    assert withdrawn.update[0].body.ends_with("\"prices\":[]}")
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, "[${cost_row("usd", 1)},${cost_row("usd", 2)}]"))).is_none()
+    let four = "${cost_row("usd", 1)},${cost_row("myr", 2)},${cost_row("eur", 3)},${cost_row("gbp", 4)}"
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, "[$four]"))).is_some()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, "[${four},${cost_row("jpy", 5)}]"))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, money("USD", 1500)))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, money("us", 1500)))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, r#"[{"currency_code":"usd","amount":"15"}]"#))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, r#"[{"currency_code":"usd","amount":100000001}]"#))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, r#"[{"currency_code":"usd","amount":1,"taxes":[]}]"#))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 1500, r#"{"currency_code":"usd","amount":1}"#))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", "S", 100000001, "[]"))).is_none()
+}
+
+test "one name is one intent" {
+    let one = variant("tea-s", "TEA-S", "S", 1500, "[]")
+    let twin = variant("tea-s", "TEA-M", "M", 1600, "[]")
+    let copy = variant("tea-m", "TEA-S", "S", 1500, "[]")
+    assert parse(lanes(pair(one, copy), "[]", "[]")).is_none()
+    assert parse(lanes("[$one]", "[$twin]", "[]")).is_none()
+    assert parse(lanes("[$one]", "[]", r#"["tea-s"]"#)).is_none()
+    assert parse(lanes("[]", "[$one]", r#"["tea-s"]"#)).is_none()
+    assert parse(r#"{"delete":["tea-s","tea-s"]}"#).is_none()
+    assert parse(lanes(pair(one, twin), "[]", "[]")).is_none()
+    assert parse(lanes("[$one]", "[$copy]", "[]")).is_none()
+    assert parse(lanes("[$copy]", "[]", r#"["tea-s"]"#)).is_some()
+    assert parse(lanes("[$copy]", "[$twin]", "[]")).is_some()
+}
+
+test "a batch stays inside the set one call settles" {
+    assert parse(lanes(rows("a", BATCH_LIMIT), "[]", "[]")).is_some()
+    assert parse(lanes(rows("a", BATCH_LIMIT + 1), "[]", "[]")).is_none()
+    assert parse(lanes(rows("a", BATCH_LIMIT / 2), rows("b", BATCH_LIMIT / 2), "[]")).is_some()
+    assert parse(lanes(rows("a", 5), rows("b", 4), "[]")).is_none()
+    assert parse(lanes(rows("a", 4), "[]", handles(4))).is_some()
+    assert parse(lanes(rows("a", 5), "[]", handles(4))).is_none()
+    assert parse("{}").is_none()
+    assert parse(lanes("[]", "[]", "[]")).is_none()
+    assert parse("").is_none()
+    assert parse(r#"{"stock":1}"#).is_none()
+    assert parse(STRAY).is_none()
+    assert parse(r#"[{"id":"tea-s","sku":"TEA-S","title":"S","unit_price":1,"options":{"size":"s"},"prices":[]}]"#).is_none()
+}
+
+test "an identifier is one path segment" {
+    assert parse(released(std.text.repeat("t", admin.variants.MAX_ID_BYTES))).is_some()
+    assert parse(released(std.text.repeat("t", admin.variants.MAX_ID_BYTES + 1))).is_none()
+    for id in ["Tea", "tea s", "tea/s", "tea%20s", "", "日本", "..", std.text.repeat("t", admin.variants.MAX_ID_BYTES + 1)] {
+        assert parse(filed(variant(id, "TEA-S", "S", 1500, "[]"))).is_none()
+        assert parse(released(id)).is_none()
+    }
+    for sku in ["", " ", "\t", "tea\ts", std.text.repeat("s", admin.variants.MAX_SKU_BYTES + 1)] {
+        assert parse(filed(variant("tea-s", sku, "S", 1500, "[]"))).is_none()
+    }
+    assert parse(filed(variant("tea-s", "TEA-S", "  ", 1500, "[]"))).is_none()
+    let over = std.text.repeat("t", admin.variants.MAX_TITLE_BYTES + 1)
+    let ceiling = std.text.repeat("t", admin.variants.MAX_TITLE_BYTES)
+    assert parse(filed(variant("tea-s", "TEA-S", over, 1500, "[]"))).is_none()
+    assert parse(filed(variant("tea-s", "TEA-S", ceiling, 1500, "[]"))).is_some()
+}

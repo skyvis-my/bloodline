@@ -1,0 +1,191 @@
+namespace admin.taxrules
+
+
+priv const REF_LIMIT: u64 = 64
+
+priv const TARGET_LIMIT: u64 = 128
+
+pub const RULES_CEILING: u64 = 32
+
+priv const RULE_PREFIX: str = "tax_rate_rule_"
+
+priv const RULE_OBJECT: str = "tax_rate_rule"
+
+priv struct Rule {
+    reference: str,
+    reference_id: str,
+}
+
+priv fn valid_reference(reference: str) -> bool {
+    bloodline.identifier(reference, REF_LIMIT) && bloodline.lower_ascii(reference.byte(0))
+}
+
+priv fn valid_target(target: str) -> bool {
+    if target.is_empty() || target.len() > TARGET_LIMIT || target != target.trim() { return false }
+    for at in 0..target.len() {
+        let b = target.byte(at)
+        if b < ' ' || b == 127 { return false }
+    }
+    true
+}
+
+priv fn parse(body: [u8]) -> Option<Rule> {
+    let doc = bloodline.exact_object(body, 2) ?? return .None
+    let reference = bloodline.json_member_text(doc, "reference") ?? return .None
+    let reference_id = bloodline.json_member_text(doc, "reference_id") ?? return .None
+    if !valid_reference(reference) || !valid_target(reference_id) { return .None }
+    .Some(Rule { reference, reference_id })
+}
+
+priv fn render(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let doc = bf_select.expr<str>(bf_select.Fragment.sql("""
+        json_build_object(
+            'id', r.id, 'name', r.name, 'code', r.code, 'country', r.country, 'rate', r.rate,
+            'created_at', r.created_at, 'updated_at', r.updated_at,
+            'rules', COALESCE((SELECT json_agg(json_build_object(
+                    'id', x.id, 'reference', x.reference, 'reference_id', x.reference_id,
+                    'tax_rate_id', x.rate_id) ORDER BY x.created_at, x.id)
+                FROM market.tax_rate_rules x WHERE x.tenant = r.tenant AND x.rate_id = r.id), '[]'::json))
+        """))
+    let query = bf_select.Select.new(bf_select.row1(doc)).from_aliased("market.taxrates", "r")
+        .r#where(bf_select.compare(bf_select.qualified<str>("r", "id"), .Eq, .Text(id.clone())))
+    let stmt = critical.tenant_read(tenant, "r", move query) ?? fail .Invalid
+    admin.db.query_row(mut db, stmt)?
+}
+
+// How many rules a rate already carries, counted in the tenant's own rows.
+priv fn ruled(tenant: str, rate: str) -> Option<bf_pg_tx.Bound> {
+    let scope = critical.tenant_filter(tenant, [
+        bf_select.compare(bf_select.column<str>("rate_id"), .Eq, .Text(rate.clone()))]) ?? return .None
+    bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.count_star()))
+        .from_table("market.tax_rate_rules").r#where(scope))
+}
+
+priv fn attach(mut db: pg.Conn, tenant: str, rate: str, rule: Rule) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "taxrates", "id", tenant, "id", rate, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    let id = critical.prefixed_id(RULE_PREFIX) ?? fail .Unavailable
+    let filing = bf_pg_tx.insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("market"), name: "tax_rate_rules", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "rate_id", kind: .Text },
+            bf_mutations.Column { name: "reference", kind: .Text },
+            bf_mutations.Column { name: "reference_id", kind: .Text }
+        ] },
+        cols: ["tenant","id","rate_id","reference","reference_id"],
+        rows: [[.Text(tenant.clone()), .Text(id.clone()), .Text(rate.clone()),
+                .Text(rule.reference.clone()), .Text(rule.reference_id.clone())]],
+        conflict: .Some(.DoNothing(.Columns(["tenant","rate_id","reference","reference_id"])))
+    }) ?? fail .Invalid
+    if admin.db.exec(mut db, filing)? != 1 { fail .Conflict }
+    let ceiling = ruled(tenant, rate) ?? fail .Invalid
+    let carried = admin.db.query(mut db, ceiling)?
+    if admin.db.number(carried)? > RULES_CEILING { fail .Invalid }
+    let body = render(mut db, tenant, rate)?
+    ("{\"tax_rate\":$body}")
+}
+
+priv fn detach(mut db: pg.Conn, tenant: str, rate: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let held = admin.db.lookup(mut db, "taxrates", "id", tenant, "id", rate, .Update)?
+    if held.rows.is_empty() { fail .Missing }
+    let forgotten = critical.tenant_delete(tenant,bf_mutations.Delete {
+        table: bf_mutations.Table { schema: .Some("market"), name: "tax_rate_rules", columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "rate_id", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text }
+        ] },
+        filters: [bf_mutations.Predicate.cmp(.Eq,"rate_id",.Text(rate.clone())),
+                  bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone()))]
+    },1) ?? fail .Invalid
+    if admin.db.exec(mut db, forgotten.stmt)? != forgotten.expect.to_i64() { fail .Missing }
+    let parent = render(mut db, tenant, rate)?
+    ("{\"id\":${std.json.encode(id)},\"object\":\"$RULE_OBJECT\",\"deleted\":true,\"parent\":$parent}")
+}
+
+priv fn forget(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let removal = admin.db.delete_id("zones",tenant,id)?
+    let result = admin.db.returning(mut db, removal,
+        "json_build_object('id', id, 'object', 'tax_region', 'deleted', true)")?
+    admin.db.row(result)?
+}
+
+pub fn run(mut db: pg.Conn, actor: admin.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if !actor.admin { fail .Denied }
+    let rate = req.param(0) ?? ""
+    match req.route_id {
+        admin.routes.TAXRULES_POST_TAX_RATES_ID_RULES =>
+            attach(mut db, actor.tenant, rate, parse(req.body_bytes()) ?? fail .Invalid)?,
+        admin.routes.TAXRULES_DELETE_TAX_RATES_ID_RULES_CHILD =>
+            detach(mut db, actor.tenant, rate, req.param(1) ?? "")?,
+        admin.routes.TAXRULES_DELETE_TAX_REGIONS_ID => forget(mut db, actor.tenant, rate)?,
+        _ => fail .Missing,
+    }
+}
+
+priv fn fill(width: u64) -> str { std.text.repeat("a", width) }
+
+priv fn sent(reference: str, reference_id: str) -> str {
+    ("{\"reference\":\"$reference\",\"reference_id\":\"$reference_id\"}")
+}
+
+test "parse reads the pair a filing carries" {
+    let rule = parse(sent("tax_region", "rt_01HGTX")).get()?
+    assert rule.reference == "tax_region"
+    assert rule.reference_id == "rt_01HGTX"
+    assert parse(sent("product-collection_9", "prod teal/25")).is_some()
+    assert parse(sent("cart", "x")).is_some()
+}
+
+test "parse keeps a classification inside one bounded name" {
+    for reference in ["", " ", "Tax_Region", "TAX", "9tax", "_tax", "-tax", "tax region", "tax.reg",
+        "tax/reg", "tax%", "tax\\u0001", "t\\u00e1z", "tax\\u007f", "-"] {
+        assert parse(sent(reference, "rt_1")).is_none()
+    }
+    assert parse(sent(fill(REF_LIMIT), "rt_1")).is_some()
+    assert parse(sent("${fill(REF_LIMIT)}x", "rt_1")).is_none()
+}
+
+test "parse refuses a target no response could carry" {
+    for target in ["", " ", " rt", "rt ", "rt\\t", "rt\\n", "rt\\u0001t", "rt\\u0007t", "rt\\u007f"] {
+        assert parse(sent("tax_region", target)).is_none()
+    }
+    assert parse(sent("tax_region", "日本")).is_some()
+    assert parse(sent("tax_region", "rt 1")).is_some()
+    assert parse(sent("tax_region", fill(TARGET_LIMIT))).is_some()
+    assert parse(sent("tax_region", "${fill(TARGET_LIMIT)}x")).is_none()
+}
+
+test "parse takes exactly the pair it stores and nothing else" {
+    for body in ["{}", "[]", "null", "\"tax_region\"", "",
+        r#"{"reference":"tax_region"}"#,
+        r#"{"reference_id":"rt_1"}"#,
+        r#"{"reference":"tax_region","reference_id":"rt_1","operator":"eq"}"#,
+        r#"{"reference":"tax_region","reference_id":"rt_1","reference":"cart"}"#,
+        r#"{"reference":1,"reference_id":"rt_1"}"#,
+        r#"{"reference":"tax_region","reference_id":null}"#,
+        r#"{"reference":"tax_region","reference_id":{}}"#,
+        r#"{"reference":["tax_region"],"reference_id":"rt_1"}"#] {
+        assert parse(body).is_none()
+    }
+    assert parse(r#"{"reference_id":"rt_1","reference":"tax_region"}"#).is_some()
+}
+
+test "a minted handle stays inside the column that stores it" {
+    assert RULE_PREFIX.len() + 32 <= 64
+    assert valid_reference("tax_rate_rule")
+}
+
+test "the ceiling counts inside the tenant and never names the rate" {
+    let counted = ruled("shop-a", "tax_1").get()?
+    assert counted.sql.contains("COUNT(*)") && counted.sql.contains(r#"FROM "market"."tax_rate_rules""#)
+    assert counted.sql.contains(r#""tenant" = $1"#) && counted.sql.contains(r#""rate_id" = $2"#)
+    assert counted.params.len() == 2
+    assert !counted.sql.contains("shop-a") && !counted.sql.contains("tax_1")
+    assert ruled("", "tax_1").is_none()
+}
