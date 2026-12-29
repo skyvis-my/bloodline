@@ -1,0 +1,100 @@
+namespace hp
+
+pub struct Member { pub identity: bloodline_borm.VerifiedIdentity }
+
+@derive(std.Json)
+priv struct PreparedLookup { actor: str, workspace: str, tenant: str, id: i64 }
+
+priv fn verify(req: http.Request) -> Result<Member, bloodline.Fault> { .Err(.Denied) }
+
+priv fn prepare(req: http.Request, who: Member) -> Result<str, bloodline.Fault> {
+    let id = std.num.parse_i64(bloodline.param(req, "id")?) ?? return .Err(.Invalid)
+    .Ok(std.json.encode(PreparedLookup { actor: who.identity.actor_id(), workspace: who.identity.workspace_id(),
+        tenant: who.identity.tenant_id(), id }))
+}
+
+test "project lookup denies access without verified membership" {
+    provide { bloodline.Unconfigured, ProjectApp(application()) } {
+        assert http.call_req(http.TestReq.get("/projects/1")).status == 403
+    }
+}
+
+pub fn application() -> bloodline.Locked<Member> { application_with(verify) }
+
+priv fn application_with(verifier: fn(http.Request) -> Result<Member, bloodline.Fault>) -> bloodline.Locked<Member> {
+    let feature = bloodline.guarded<Member>("projects", "/projects", verifier)
+    feature.service_route(.Get, "/{id}", prepare)
+    bloodline.locked(move feature)
+}
+
+priv layer ProjectApp(move site: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn tenant_handler(command: str) -> http.Response needs { borm.TenantDb, Savepoints } fails { borm.Error } {
+    let id = std.num.parse_i64(command) ?? return http.Response.text(400, "invalid project id")
+    provide { BormProjects } { project_handler(id)? }
+}
+
+priv fn project_lookup(ctx: bloodline_borm.RequestContext, id: i64) -> TenantReply needs { sql.Db, std.sys.Clock } {
+    dispatch_tenant(ctx, TenantPolicy { column: "tenant_id", tables: ["projects"] }, "$id")
+}
+
+priv layer ProjectBackend: bloodline.Backend needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let lookup = std.json.decode<PreparedLookup>(key) ?? return .Err(.Internal)
+        let identity = bloodline_borm.VerifiedIdentity.from_verified(lookup.actor, lookup.workspace, lookup.tenant)
+            ?? return .Err(.Internal)
+        let .Ok(trace) = bloodline.Trace.begin(false) else { return .Ok(http.Response.text(503, "unavailable")) }
+        let ctx = bloodline_borm.RequestContext.from_verified(identity, trace.ctx.span_id.to_hex(), .Some(trace.ctx), .Some(std.sys.Clock.now() + 5000000000u64))
+            ?? return .Err(.Internal)
+        let reply = project_lookup(ctx, lookup.id)
+        std.sys.Stdio.eprintln("{\"event\":\"projects.lookup\",\"request_id\":\"${ctx.request_id()}\",\"trace_id\":\"${trace.ctx.trace_id.to_hex()}\",\"statements\":${reply.events.len()},\"dropped\":${reply.dropped}}")
+        let response = reply.response?
+        bloodline.header(mut response, "X-Request-Id", ctx.request_id())
+        .Ok(move response)
+    }
+}
+
+priv layer ProjectWorkers(pool: bloodline_borm.Pool): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        provide { bloodline_borm.Session(pool) } {
+            provide { ProjectBackend, ProjectApp(application()) } {
+                http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+            }
+        }
+    }
+}
+
+// Verify the target resolved by generated SQL before accepting traffic.
+// Each request independently checks RLS again on its pinned connection.
+priv fn preflight_projects() needs { sql.Db } fails { sql.Error } {
+    let ready = sql.scalar<bool>("""
+        SELECT COALESCE(
+            pg_catalog.to_regclass('projects') = 'public.projects'::regclass
+            AND pg_catalog.row_security_active('public.projects'::regclass)
+            AND pg_catalog.has_table_privilege('public.projects', 'SELECT')
+            AND NULLIF(pg_catalog.current_setting('app.tenant_id', true), '') IS NULL
+            AND EXISTS (
+                SELECT 1 FROM pg_catalog.pg_policy
+                WHERE polrelid = 'public.projects'::regclass
+                  AND polname = 'borm_tenant_boundary' AND NOT polpermissive
+                  AND polcmd = '*' AND polqual IS NOT NULL AND polwithcheck IS NOT NULL
+            ), false)
+        """, [])?
+    if !ready { fail sql.Error.Usage }
+}
+
+pub fn main() fails { sql.Error, NotFound, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = runtime_pool(std.os.env("HP_DATABASE_URL")?)?
+        defer pool.close()
+        provide { bloodline_borm.Session(pool) } { preflight_projects()? }
+        provide { ProjectWorkers(pool) } {
+            bloodline.serve_parallel(runtime_port()?, runtime_workers()?, bloodline.StopRequest.new())?
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Bloodline with Borm
 
-Use Blood 0.0.26 and Borm. Fetch packages with `blood pkg fetch`, then run `blood test hp` and `blood build hp.main --release -o server`. Bloodline is included locally. Blood fetches the Borm v0.2.0 packages from GitHub using `package.lock`. Use the matching migration CLI built by `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the Bloodline checkout. Add `/tmp/borm-cli/bin` to PATH. No credentials or database are needed for these steps.
+Use Blood 0.0.26 and Borm. Fetch packages with `blood pkg fetch`, then run `blood test hp` and `blood build hp.main --release -o server`. Bloodline is included locally. Blood fetches the Borm v0.3.0 packages from GitHub using `package.lock`. Use the matching migration CLI built by `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the Bloodline checkout. Add `/tmp/borm-cli/bin` to PATH. No credentials or database are needed for these steps.
 
 Run `bloodline-cli routes`, `bloodline-cli openapi` and `bloodline-cli policy check` from this directory to inspect the registered application. Only health is public.
 
@@ -179,10 +179,10 @@ Only successful titles are cached. The key includes the verified tenant and proj
 
 ## Generate typed queries and writes
 
-The starter includes the Borm v0.2.0 facade. Put public `@derive(sql.Row)`
+The starter includes the Borm v0.3.0 facade. Put public `@derive(sql.Row)`
 models in `hp/models.blood`. With the matching checkout launcher on PATH,
 run `borm codegen hp/models.blood` and commit the generated file. Verify it
 with `borm codegen hp/models.blood --check` and `blood check`. Reuse the
 application's existing `bloodline_borm.Session(pool)`. Generated patch and
 delete methods filter by key alone. Keep tenant restrictions explicit.
-See the [model guide](https://github.com/skyvis-my/borm/blob/v0.2.0/apps/cli/README.md#generate-typed-table-handles).
+See the [model guide](https://github.com/skyvis-my/borm/blob/v0.3.0/apps/cli/README.md#generate-typed-table-handles).

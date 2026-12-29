@@ -7,6 +7,8 @@ fail() { echo "bloodline-cli: $*" >&2; exit 2; }
 dry=no
 profile=
 cache=no
+repositories=no
+tenant=no
 critical=no
 modules=
 archive=no
@@ -18,6 +20,8 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         new) [ -z "$dest" ] || fail "unexpected new" ;;
         --dry-run) dry=yes ;;
+        --with-borm) repositories=yes; profile=borm ;;
+        --tenant) tenant=yes ;;
         --with-cache) cache=yes ;;
         --crud) crud=yes ;;
         --with-archive) archive=yes ;;
@@ -38,7 +42,12 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$dest" ] || fail "expected a destination"
 [ "$db" = postgres ] || fail "only --db postgres is supported"
-if [ "$critical" = yes ]; then
+if [ "$tenant" = yes ] && [ "$repositories" != yes ]; then fail "--tenant requires --with-borm"; fi
+if [ "$repositories" = yes ]; then
+    [ "$critical$cache$archive$state_only$crud$modules" = nonononono ] || fail "incompatible repository starter options"
+    profile=borm-repo
+    if [ "$tenant" = yes ]; then profile=borm-tenant; fi
+elif [ "$critical" = yes ]; then
     [ "$cache" = no ] || fail "--with-cache is only supported with --with borm"
     profile=critical
 else
@@ -68,6 +77,12 @@ trap 'exit 1' INT TERM
 mkdir "$dest/hp" "$dest/sql"
 cp -R "$src/runtime" "$root/bloodline" "$src/borm.rev" "$src/workspace.blood" "$src/package.lock" "$src/borm.json" "$root/LICENSE" "$dest/"
 cp "$src/hp/package.blood" "$src/hp/pool.blood" "$dest/hp/"
+if [ "$repositories" = yes ]; then
+    rm "$dest/package.lock"
+    sh "$src/context/render.sh" "$root" "$dest" "$profile"
+    trap - EXIT
+    exit 0
+fi
 cp "$src/starter/inventory.in" "$dest/hp/inventory.blood"
 if [ "$critical" = yes ]; then
     mkdir "$dest/critical"

@@ -1,0 +1,56 @@
+namespace hp
+
+/// Only the request boundary owns the enclosing transaction. A nested action
+/// can roll back its own work without receiving a database or transaction ID.
+pub service Savepoints {
+    priv fn open() -> u64 fails { borm.Error }
+    priv fn finish(seq: u64, undo: bool) fails { borm.Error }
+    priv fn healthy() -> bool
+}
+
+priv layer RequestSavepoints: Savepoints needs { sql.Db, borm.TransactionPin } {
+    let sequence: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let failed: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn healthy() -> bool { failed.with({ (mut flag: bool) -> bool => !flag }) }
+
+    fn open() -> u64 fails { borm.Error } {
+        if failed.with({ (mut flag: bool) -> bool => flag }) { fail .Database(.Transaction) }
+        let seq = sequence.with({ (mut n: u64) -> u64 =>
+            if n < std.u64.MAX { n += 1u64 }
+            n
+        })
+        if seq == std.u64.MAX { fail .Database(.Transaction) }
+        sql.Db.run_savepoint(borm.TransactionPin.id(), .Save, seq) catch { e => {
+            failed.with({ (mut flag: bool) -> () => flag = true })
+            fail borm.Error.Database(e)
+        } }
+        seq
+    }
+
+    fn finish(seq: u64, undo: bool) fails { borm.Error } {
+        let id = borm.TransactionPin.id()
+        if undo {
+            sql.Db.run_savepoint(id, .Rollback, seq) catch { e => {
+                failed.with({ (mut flag: bool) -> () => flag = true })
+                fail borm.Error.Database(e)
+            } }
+        }
+        sql.Db.run_savepoint(id, .Release, seq) catch { e => {
+            failed.with({ (mut flag: bool) -> () => flag = true })
+            fail borm.Error.Database(e)
+        } }
+    }
+}
+
+@inline
+pub fn nested<T>(body: || -> T from { body } fails E) -> T
+    needs { Savepoints } fails { borm.Error, E } {
+    let seq = Savepoints.open()?
+    let completed = false
+    defer { if !completed { let _ = (try Savepoints.finish(seq, true)).ok() } }
+    let value: T = body()?
+    completed = true
+    Savepoints.finish(seq, false)?
+    value
+}

@@ -10,6 +10,13 @@
 
 Core starts with HTTP alone. The Borm-backed starters use the external Borm packages pinned in [borm.rev](borm.rev). This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. Choose Critical for guarded versioned commands. These are experimental local starters for synthetic data.
 
+## Borm repository starters
+
+Run `./bloodline-cli new shop --with-borm` for PostgreSQL. Append `--tenant`
+for tenant isolation. Both starters deny requests until you implement the
+verifier. Git fetches Borm v0.3.0 and the generator checks the pinned commit.
+See the [starter guide](context/project.md) for prerequisites and verification.
+
 ## Generate an application
 
 Run one of these commands from the Bloodline checkout. Each requires a fresh destination.
@@ -22,7 +29,7 @@ Run one of these commands from the Bloodline checkout. Each requires a fresh des
 ./bloodline-cli --dry-run new preview --with critical
 ```
 
-The PostgreSQL starters use Blood 0.0.26. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.2.0](https://github.com/skyvis-my/borm/releases/tag/v0.2.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
+The PostgreSQL starters use Blood 0.0.26. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.3.0](https://github.com/skyvis-my/borm/releases/tag/v0.3.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
 
 For migrations, run `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the framework root with a fresh destination. The script checks the release against [borm.rev](borm.rev) and builds the CLI. Run `/tmp/borm-cli/bin/borm` from your generated project. To upgrade, change both manifests, refresh the plain and Redis lockfiles, update the CLI tag and revision together, and run `sh extensions/borm/verify.sh --starters`.
 

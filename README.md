@@ -11,6 +11,13 @@ Experimental 0.3.0 development build · [Blood 0.0.26](https://github.com/anomal
 - [Find code and contribution checks](#find-code-by-task)
 - [Read the benchmark results](#performance)
 
+## Borm repository starters
+
+Run `./bloodline-cli new shop --with-borm` for PostgreSQL. Append `--tenant`
+for tenant isolation. Both starters deny requests until you implement the
+verifier. Git fetches Borm v0.3.0 and the generator checks the pinned commit.
+See the [starter guide](extensions/borm/context/project.md) for prerequisites and verification.
+
 ## One route, one access policy
 
 A project preview should only accept a small draft from someone who owns the project. Here’s the registration from the [starter](tools/skills/bloodline/assets/starter/api/projects.blood).

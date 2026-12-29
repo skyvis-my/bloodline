@@ -13,6 +13,7 @@ priv struct Workspace {
     members: Vec<str>,
     toolchain: str,
     port: u16,
+    borm_profile: str,
 }
 
 priv struct Arguments {
@@ -44,6 +45,8 @@ priv const HELP: str = """
 Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
 
   new DESTINATION [--template minimal|rest|managed]
+  new DESTINATION --with-borm [--tenant]
+  test isolation               Check a tenant starter on disposable PostgreSQL
   new DESTINATION (--with borm [--with-cache] | --with critical [--state-only|--with-archive|--crud]) [--db postgres]
   critical check               Print the generated Critical enforcement report
   client generate|check --lang typescript|blood [--out FILE]
@@ -64,6 +67,7 @@ Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
   doctor [--full]               Check the compiler, workspace, entry points, and ports
   routes [SLICE] [--explain]    Print registered routes
   inspect [NAME | SLICE | METHOD PATH] Inspect a slice or resolve an HTTP route
+  explain Projects.find         Explain the generated Borm repository query
   openapi [diff BASELINE]       Print OpenAPI or compare a baseline
   policy check [--allowlist FILE]
                                 Check the current route allowlist
@@ -117,7 +121,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
                 break
             }
             if !includes(["new", "extensions", "auth", "dev", "make", "add", "doctor", "routes", "openapi", "inspect",
-                 "policy", "size", "model", "test", "bench", "client", "check", "feedback"], part) {
+                 "explain", "policy", "size", "model", "test", "bench", "client", "check", "feedback"], part) {
                 fail .Usage { message: "Unknown command $part. Run bloodline-cli --help." }
             }
             config.make = part == "make"
@@ -178,7 +182,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
             fail .Usage { message: "Unexpected argument $part. Run bloodline-cli new --help." }
         }
         let capacity: u64 = match verb {
-            "new" | "policy" | "routes" => 1,
+            "new" | "explain" | "policy" | "routes" => 1,
             "openapi" | "inspect" => 2,
             "add" | "extensions" | "test" => std.u64.MAX,
             _ => 0,
@@ -258,7 +262,7 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     stat.kind is .File
 }
 
-priv fn discover(start: str) -> Workspace needs { std.sys.Fs } fails { CliError } {
+priv fn discover(start: str) -> Workspace needs { std.sys.Fs, std.sys.Env } fails { CliError } {
     let root = start.clone()
     while !is_file(std.path.join(root, "workspace.blood")) {
         root = std.path.parent(root) ?? ""
@@ -312,7 +316,16 @@ priv fn discover(start: str) -> Workspace needs { std.sys.Fs } fails { CliError 
     }
     let app_dir = if repository { "examples/sample" } else { app.clone() }
     let main = std.sys.Fs.read_text(std.path.join(root, "$app_dir/main.blood")) ?? ""
-    Workspace { root, app, app_dir, repository, members, toolchain, port: port_of(main) }
+    let profile = (std.sys.Fs.read_text(std.path.join(root, ".bloodline-profile")) ?? "").trim()
+    let borm_profile = if includes(["borm-repo", "borm-tenant"], profile) { profile.clone() } else { "" }
+    let port = port_of(main)
+    let database = includes(["borm", "borm-cache", "borm-repo", "borm-tenant", "critical"], profile)
+    if database || main.contains("startup_port(") {
+        if database { port = 18526 }
+        let configured = std.sys.Env.var_strict("HP_PORT") ?? .Some("")
+        if configured is .Some(raw) { port = std.num.parse_u16(raw) ?? 0 }
+    }
+    Workspace { root, app, app_dir, repository, members, toolchain, port, borm_profile }
 }
 
 priv fn quote(part: str) -> str {
@@ -600,6 +613,53 @@ priv fn stream_contract(argv: Vec<str>, cwd: str, bytes: Vec<u8>) -> u8
         },
     }
     status(std.sys.PipeChild.close_exit(move child)?)
+}
+
+priv fn borm_command(args: Arguments, ws: Workspace) -> Option<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError, std.sys.IoError } {
+    let argv: Vec<str> = []
+    match args.verb {
+        "explain" => {
+            if args.words.len() != 1 || !args.forward.is_empty() {
+                fail .Usage { message: "Use bloodline-cli explain Projects.find." }
+            }
+            if ws.borm_profile.is_empty() {
+                fail .Blocked {
+                    message: "This workspace does not have a generated Borm repository.",
+                    remedy: "Run the command in a project created with bloodline-cli new DESTINATION --with-borm.",
+                }
+            }
+            argv = ["sh", "tools/repository", "explain", args.words[0].clone()]
+        },
+        "policy" if !ws.borm_profile.is_empty() => {
+            if !args.allowlist.is_empty() {
+                fail .Usage { message: "--allowlist applies to route exposure checks. This profile checks the Borm repository." }
+            }
+            if !args.forward.is_empty() {
+                fail .Usage { message: "Use bloodline-cli policy check for the generated Borm repository." }
+            }
+            argv = ["sh", "tools/repository", "check"]
+        },
+        "test" if !ws.borm_profile.is_empty() && !args.contracts &&
+                  args.words.len() == 1 && args.words[0] == "isolation" => {
+            if !args.forward.is_empty() {
+                fail .Usage { message: "Use bloodline-cli test isolation without extra arguments." }
+            }
+            if ws.borm_profile != "borm-tenant" {
+                fail .Usage { message: "test isolation requires a project created with bloodline-cli new DESTINATION --with-borm --tenant." }
+            }
+            argv = ["sh", "isolation/run"]
+        },
+        _ => { return .None },
+    }
+    let script = argv[1]
+    if !is_file(std.path.join(ws.root, script)) {
+        fail .Blocked {
+            message: "$script is missing from the ${ws.borm_profile} workspace.",
+            remedy: "Restore the generated script before running this command.",
+        }
+    }
+    .Some(execute(argv, ws.root, args.dry)?)
 }
 
 priv fn diagnostics(args: Arguments, ctx: Context, ws: Workspace) -> Option<u8>
@@ -975,7 +1035,7 @@ priv fn doctor(args: Arguments, ctx: Context, ws: Workspace) -> u8
             }
         }
     }
-    let kind = if ws.repository { "repository" } else { "starter" }
+    let kind = if ws.repository { "repository" } else if !ws.borm_profile.is_empty() { ws.borm_profile.clone() } else { "starter" }
     let members = if ws.members.is_empty() { "none" } else { std.text.join(ws.members, ", ") }
     let shown = short_path(ws.root, ctx.here)
     add_row(mut rows, "PASS", "workspace", "$shown · $kind · ${ws.app} · members $members", "")
@@ -1012,13 +1072,15 @@ priv fn doctor(args: Arguments, ctx: Context, ws: Workspace) -> u8
                 if unresolved.is_empty() { "${names.len()} locked packages resolve" } else { "not locked: ${std.text.join(unresolved, ", ")}" },
                 "Run blood pkg fetch.")
     }
-    for verb in ["routes", "openapi"] {
-        let name = if verb == "routes" { "inventory" } else { "contract" }
-        let path = "${ws.app_dir}/$name.blood"
-        let present = is_file(std.path.join(ws.root, path))
-        add_row(mut rows, if present { "PASS" } else { "WARN" }, verb,
-                if present { "$path found" } else { "$path is missing" },
-                "bloodline-cli $verb needs a main that prints the document. Regenerate with bloodline-cli new.")
+    if ws.borm_profile.is_empty() {
+        for verb in ["routes", "openapi"] {
+            let name = if verb == "routes" { "inventory" } else { "contract" }
+            let path = "${ws.app_dir}/$name.blood"
+            let present = is_file(std.path.join(ws.root, path))
+            add_row(mut rows, if present { "PASS" } else { "WARN" }, verb,
+                    if present { "$path found" } else { "$path is missing" },
+                    "bloodline-cli $verb needs a main that prints the document. Regenerate with bloodline-cli new.")
+        }
     }
     for name in ["new", "dev", "add", "slice", "inspect_slices", "extensions"] {
         let file = "$name.blood"
@@ -1042,6 +1104,16 @@ priv fn doctor(args: Arguments, ctx: Context, ws: Workspace) -> u8
         add_row(mut rows, if vendored { "PASS" } else { "FAIL" }, "snapshot",
                 if vendored { "bloodline/ is vendored" } else { "bloodline/ was not vendored into this workspace" },
                 "Regenerate with bloodline-cli new, or copy a matching Bloodline library in.")
+    }
+    if !ws.borm_profile.is_empty() {
+        let paths: Vec<str> = ["tools/repository"]
+        if ws.borm_profile == "borm-tenant" { paths.push("isolation/run") }
+        for path in paths {
+            let present = is_file(std.path.join(ws.root, path))
+            add_row(mut rows, if present { "PASS" } else { "FAIL" }, path,
+                    if present { "generated entry point found" } else { "generated entry point is missing" },
+                    "Restore the generated script for this profile.")
+        }
     }
     let port = ws.port
     if port == 0 {
@@ -1282,6 +1354,9 @@ priv fn run(args: Arguments, ctx: Context) -> u8
     let ws = discover(ctx.here)?
     if args.verb == "doctor" {
         return doctor(args, ctx, ws)?
+    }
+    if borm_command(args, ws)? is .Some(code) {
+        return code
     }
     if args.verb == "client" ||
         (args.verb == "dev" && args.forward.contains("--playground")) ||
