@@ -131,7 +131,7 @@ On 30 December 2026, Bloodline and Blust served **166,899** and **171,269** JSON
 
 [![Median JSON requests per second on an M4 Pro. Blust 171,269, Bloodline 166,899, Axum 146,403, Gin 108,671, Fastify 92,503, Hono 82,771, Express 71,833.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **1.03 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+Each ratio divides the framework’s throughput by Bloodline’s throughput (1.00×). The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **1.03 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
 

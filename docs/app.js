@@ -47,7 +47,7 @@ for (const button of all('[data-mode]')) {
     const rows = all('.bar').sort((a,b) => rate(b) - rate(a));
     const reference = rate(chart.querySelector('.ours'));
     for (const row of rows) {
-      row.querySelector('small').textContent = (reference / rate(row)).toFixed(2) + '×';
+      row.querySelector('small').textContent = (rate(row) / reference).toFixed(2) + '×';
       row.querySelector('strong').textContent = rate(row).toLocaleString('en-US');
       row.querySelector('b').style.width = 100 * rate(row) / rate(rows[0]) + '%';
       chart.append(row);
