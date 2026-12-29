@@ -142,16 +142,24 @@ priv fn held(mut db: pg.Conn, tenant: str, id: str, order: str) -> str
     admin.db.row(admin.db.locked(mut db, selection, .Update)?)?
 }
 
+priv struct Advancement {
+    from: str,
+    to: str,
+    tenant: str,
+    id: str,
+}
+
 // The leg `admin.states` carries between the state a row was locked in and the one the command leaves
 // it in, written under the version that read returned. No leg is the command arriving too early or too
 // late for the record; a step the store refused answers with the class the store named. The state the
 // record landed on is returned so the stamping write beside it guards on the same word, not a copy.
-priv fn advance(mut db: pg.Conn, from: str, to: str, tenant: str, id: str, revision: u64) -> str
+priv fn advance(mut db: pg.Conn, args: Advancement, revision: u64) -> str
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+    let Advancement { from, to, tenant, id } = args
     let machine = admin.states.Machine.Fulfillments
     let leg = admin.states.Machine.path(machine,from,to) ?? fail .Conflict
     let landed = leg.to.clone()
-    let change = leg.change("market",machine.table(),tenant,id) ?? fail .Unavailable
+    let change = leg.change(schema: "market", table: machine.table(), tenant: tenant.clone(), id: id.clone()) ?? fail .Unavailable
     let step = critical.transition(mut db,change,revision.to_i64())?
     admin.db.applied(step)?
     landed
@@ -242,7 +250,8 @@ priv fn cancel(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str
     if !unwritten(body) { fail .Invalid }
     let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
     let standing = word(doc, "status")?
-    let landed = advance(mut db, standing, "cancelled", actor.tenant, id, count(doc, "version")?)?
+    let landed = advance(mut db, .{ from: standing.clone(), to: "cancelled", tenant: actor.tenant.clone(),
+        id: id.clone() }, count(doc, "version")?)?
     let action = critical.tenant_update(actor.tenant,bf_mutations.Update {
         table:fulfillments(),
         sets:[bf_mutations.Assignment.raw("canceled_at","CURRENT_TIMESTAMP"),
@@ -261,7 +270,8 @@ priv fn ship(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str, 
     let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
     let owner = word(doc, "order_id")?
     let current = word(doc, "status")?
-    let landed = advance(mut db, current, "shipped", actor.tenant, id, count(doc, "version")?)?
+    let landed = advance(mut db, .{ from: current.clone(), to: "shipped", tenant: actor.tenant.clone(),
+        id: id.clone() }, count(doc, "version")?)?
     let shipment = critical.prefixed_id(SHIP_PREFIX) ?? fail .Unavailable
     let statement = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
         body:bf_pg_tx.Body {
@@ -280,14 +290,16 @@ priv fn ship(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: str, 
                   pg.Param.text(landed)]) ?? fail admin.db.Error.Unavailable
     let written = admin.db.exec(mut db, statement)?
     if written != 1 { fail .Conflict }
-    let card = admin.db.lookup(mut db, "orders", "status", actor.tenant, "id", owner, .Update)?
+    let card = admin.db.lookup(mut db, .{ table: "orders", column: "status", tenant: actor.tenant.clone(),
+        key: "id", value: owner.clone() }, .Update)?
     let where = admin.db.row(card)?
     // The order takes another parcel only while the machine still moves it on, and it reaches
     // "shipped" on its own single leg, so an order already shipped keeps its status here.
     if !admin.states.Machine.open(.Orders, where) { fail .Conflict }
     admin.reserve.shippable(mut db,actor.tenant,owner)?
     if admin.states.Machine.path(.Orders,where,"shipped") is .Some(leg) {
-        let change = leg.change("market",admin.states.Machine.table(.Orders),actor.tenant,owner) ?? fail .Unavailable
+        let change = leg.change(schema: "market", table: admin.states.Machine.table(.Orders),
+            tenant: actor.tenant.clone(), id: owner.clone()) ?? fail .Unavailable
         let shipped = bf_pg_tx.update(critical.status_change(change)) ?? fail .Unavailable
         let _ = admin.db.exec(mut db, shipped)?
     }
@@ -301,7 +313,8 @@ priv fn deliver(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: st
     let doc = std.json.Value.parse_bytes(held(mut db, actor.tenant, id, order)?) ?? fail .Unavailable
     let owner = word(doc, "order_id")?
     let standing = word(doc, "status")?
-    let landed = advance(mut db, standing, "delivered", actor.tenant, id, count(doc, "version")?)?
+    let landed = advance(mut db, .{ from: standing.clone(), to: "delivered", tenant: actor.tenant.clone(),
+        id: id.clone() }, count(doc, "version")?)?
     let change_row = critical.tenant_update(actor.tenant,bf_mutations.Update {
         table:fulfillments(),
         sets:[bf_mutations.Assignment.raw("delivered_at","CURRENT_TIMESTAMP"),
@@ -311,7 +324,8 @@ priv fn deliver(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: st
     },1) ?? fail .Unavailable
     let written = admin.db.exec(mut db, change_row.stmt)?
     if written != 1 { fail .Conflict }
-    let card = admin.db.lookup(mut db, "orders", "status", actor.tenant, "id", owner, .Update)?
+    let card = admin.db.lookup(mut db, .{ table: "orders", column: "status", tenant: actor.tenant.clone(),
+        key: "id", value: owner.clone() }, .Update)?
     let leg = admin.states.Machine.path(.Orders, admin.db.row(card)?, "delivered") ?? fail .Conflict
     // Both order states the delivery write binds are the leg's own ends. The parcels it waits on stay a
     // data condition, kept level with the fulfillment machine's open states by the test beside them.
@@ -327,7 +341,7 @@ priv fn deliver(mut db: pg.Conn, actor: admin.identity.Actor, id: str, order: st
                 """)
             ]
         }
-    }, [pg.Param.text(owner), pg.Param.text(leg.to.clone()), pg.Param.text(leg.from.clone())]) ?? fail admin.db.Error.Unavailable
+    }, [pg.Param.text(owner), pg.Param.text(leg.to), pg.Param.text(leg.from)]) ?? fail admin.db.Error.Unavailable
     let _ = admin.db.exec(mut db, statement)?
     get(mut db, actor.tenant, id)?
 }
@@ -450,7 +464,8 @@ test "each command lands on a leg the fulfillment machine carries, and on no oth
     for case in LANDINGS {
         let leg = admin.states.Machine.path(.Fulfillments,case.from,case.to).get()?
         assert leg.action == case.action && leg.from == case.from && leg.to == case.to
-        let change = leg.change("market",admin.states.Machine.table(.Fulfillments),"tenant-value",KEY).get()?
+        let change = leg.change(schema: "market", table: admin.states.Machine.table(.Fulfillments),
+            tenant: "tenant-value", id: KEY).get()?
         assert change.name == "fulfillments" && change.previous == case.from && change.next == case.to
         assert admin.states.Machine.open(.Fulfillments,case.from)
     }
@@ -469,7 +484,8 @@ test "an order is open to a parcel until its own machine closes it" {
     assert !admin.states.Machine.open(.Orders,"delivered") && !admin.states.Machine.open(.Orders,"cancelled")
     assert !admin.states.Machine.open(.Orders,"") && !admin.states.Machine.open(.Orders,"placed ")
     let ship = admin.states.Machine.path(.Orders,"placed","shipped").get()?
-    assert ship.action == "ship" && ship.change("market",admin.states.Machine.table(.Orders),"tenant-value",ORDER).get()?.previous == "placed"
+    assert ship.action == "ship" && ship.change(schema: "market", table: admin.states.Machine.table(.Orders),
+        tenant: "tenant-value", id: ORDER).get()?.previous == "placed"
     assert admin.states.Machine.path(.Orders,"shipped","shipped").is_none()
     let arrive = admin.states.Machine.path(.Orders,"shipped","delivered").get()?
     assert arrive.action == "deliver" && arrive.from == "shipped" && arrive.to == "delivered"
