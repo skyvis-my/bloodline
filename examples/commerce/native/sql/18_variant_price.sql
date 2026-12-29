@@ -7,7 +7,17 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
     JOIN public.price_set prices ON prices.id = link.price_set_id AND prices.deleted_at IS NULL
     JOIN public.price price ON price.price_set_id = prices.id AND price.deleted_at IS NULL
         AND price.currency_code = currency AND price.price_list_id IS NULL
-        AND price.id = 'price_' || CASE WHEN v.id = 'variant_' || v.product_id
-                                       THEN v.product_id ELSE v.id END
-    WHERE v.id = variant_key AND v.deleted_at IS NULL;
+        AND coalesce(price.min_quantity, 1) = 1 AND price.max_quantity IS NULL
+        AND coalesce(price.rules_count, 0) = 0
+        AND price.amount BETWEEN 0 AND 92233720368547758.07
+        AND price.amount = trunc(price.amount, 2)
+    WHERE v.id = variant_key AND v.deleted_at IS NULL
+      AND NOT EXISTS (
+          SELECT FROM public.price_rule rule
+          WHERE rule.price_id = price.id AND rule.deleted_at IS NULL
+      )
+    ORDER BY (price.id = 'price_' || CASE WHEN v.id = 'variant_' || v.product_id
+                                         THEN v.product_id ELSE v.id END) DESC,
+        price.amount, price.id
+    LIMIT 1;
 $$;

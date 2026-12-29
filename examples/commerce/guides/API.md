@@ -24,6 +24,12 @@ All endpoints require a verified identity. Staff routes also require the admin f
 | POST /admin/orders/{id}/fulfillment | Set `{"status":"shipped"}`, then delivered, or cancel a placed order |
 | GET /admin/events | Read the latest 100 outbox entries for this tenant |
 
+## Native fulfillment and cancellation
+
+For split shipments, create a fulfillment with `POST /admin/orders/{id}/fulfillments`. Delivering the first shipment leaves the order in `shipped` while any line has undelivered units. You can then create the next fulfillment for the remaining quantities.
+
+Cancelling a placed order restores the inventory consumed by its current version and refunds the outstanding offline capture once. Active item-level fulfillments or an external payment in progress can block cancellation with HTTP 409. See the [native order checks](../native/admin/orders/ops.blood) for examples.
+
 ## Quote and commit
 
 A line edit clears the quote. Quote with `{"email":"alice@example.test","address":"1 Main St","country":"us","coupon":"SAVE10"}`. Use an empty coupon string for regular pricing. Two teas cost 2,400 cents. The example deducts 240, computes 108 tax on the discounted goods and adds 300 delivery, for a total of 2,568 cents. The promotion caps savings at 500 cents and preserves a minimum payable goods value of 1,000 cents. Standard shipping is free from 3,000 discounted cents.
@@ -188,6 +194,10 @@ Create an address with `POST /store/customers/me/addresses` and a payload such a
 The list supports `q`, `city`, `postal_code`, `country_code`, `offset` and `limit`. The default page size is 50. Filters apply before counting, and the count includes every matching address before pagination. See the [paired HTTP checks](../upstream/store/store-profile.test.mjs).
 
 ## Store payment sessions
+
+The default native profile returns amounts in minor units throughout the storefront payment flow. A USD quote of 2568 represents $25.68. Collection creation, session creation and session updates all return 2568 in the corresponding `amount` fields, including the nested sessions. See the [native payment guide](../native/payments/README.md) for external authorization.
+
+### Legacy comparison profile
 
 Enable `pp_system_default` on a region, quote its cart, create a collection with `POST /store/payment-collections` and send `{"provider_id":"pp_system_default"}` to `/store/payment-collections/{id}/payment-sessions`. Admin checks the region again when completing the cart. A disabled provider returns HTTP 400. The existing `{"provider_id":"offline","offline":true}` request remains available for the host’s offline flow. Each collection can have only one current payment promise. Regional Store collections expose `amount` in major units, while legacy carts without a region keep their minor-unit `amount`. The Store collection creation response includes `amount_minor` in both cases.
 

@@ -1,38 +1,97 @@
-// Match the registered operation IDs against the actual requests observed by
-// the server. No URLs, credentials, request bodies or headers enter the trace.
-priv fn coverage(trace: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let seen: Set<str> = Set.new()
-    let log = std.sys.Fs.read_text(trace)?
-    for line in log.lines() {
-        if line.starts_with("ROUTE ") { seen.insert(line[6..line.len()].trim().clone()) }
+// Keep the source checks ahead of staging and PostgreSQL startup. Only the
+// later HTTP trial can establish that each operation received a request.
+priv fn bindings() -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bound: Set<str> = Set.new()
+    for file in ["native/storage.blood", "native/admin_bridge.blood"] {
+        let source = std.sys.Fs.read_text(file)?
+        let direct = ""
+        for line in source.lines() {
+            let arm = line.trim()
+            // These commands build typed plans before the generic action lookup.
+            if arm == "if req.route_id == admin.routes.STOCK {" { direct = "STOCK" }
+            if arm == "if req.route_id == admin.routes.COMPLETE {" { direct = "COMPLETE" }
+            if line == "    }" { direct = "" }
+            if (direct == "STOCK" && arm.starts_with("let stmt = restock_plan(")) ||
+                (direct == "COMPLETE" && arm.starts_with("let stmt = checkout_plan(")) {
+                bound.insert(direct.clone())
+            }
+            if !arm.starts_with("admin.routes.") { continue }
+            let at = arm.find_from(" => ", 13) ?? continue
+            let action = arm[at+4..arm.len()]
+            if action.starts_with(".Some(\"") || action.starts_with("\"") {
+                bound.insert(arm[13..at].clone())
+            }
+        }
     }
-    let bridge = std.sys.Fs.read_text("native/storage.blood")?
-    let dispatch = std.sys.Fs.read_text("native/sql/91_admin.sql")?
-    let count = 0u64
+    bound
+}
+
+priv fn coverage(input: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let preflight = input == "--preflight"
+    let seen: Set<str> = Set.new()
+    let bound: Set<str> = Set.new()
+    let dispatch: Set<str> = Set.new()
+    if preflight {
+        bound = bindings()?
+        let sql = std.sys.Fs.read_text("native/sql/91_admin.sql")?
+        for line in sql.lines() {
+            let arm = line.trim()
+            if !arm.starts_with("WHEN ") { continue }
+            let at = arm.find_from("(", 5) ?? continue
+            dispatch.insert(arm[0..at].clone())
+        }
+    } else {
+        let log = std.sys.Fs.read_text(input)?
+        for line in log.lines() {
+            if line.starts_with("ROUTE ") { seen.insert(line[6..line.len()].trim().clone()) }
+        }
+    }
+    let declared: Map<str, str> = Map.new()
     let errors = 0u64
     for file in ["admin/routes.blood", "admin/admin/adminroutes.blood"] {
         let source = std.sys.Fs.read_text(file)?
         for line in source.lines() {
-            if !line.starts_with("pub const ") { continue }
-            let at = line.find_from(": u32 = ", 10) ?? continue
-            let name = line[10..at].clone()
-            let id = line[at + 8..line.len()].trim()
-            count += 1
-            if !seen.contains(id) {
-                std.sys.Stdio.eprintln("No HTTP request for $name ($id)")
+            let declaration = line.trim()
+            if !declaration.starts_with("pub const ") { continue }
+            let at = declaration.find_from(": u32 = ", 10) ?? continue
+            let name = declaration[10..at].clone()
+            let raw = declaration[at + 8..declaration.len()].trim()
+            let number = std.num.parse_u64(raw) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("Invalid operation ID for $name ($raw)")
+                    return 1
+                },
+            }
+            let id = "$number"
+            if declared.get_view(id) is .Some(first) {
+                std.sys.Stdio.eprintln("Duplicate operation ID $id for $first and $name")
                 errors += 1
+                continue
+            }
+            declared.insert(id.clone(), name.clone())
+            if !preflight {
+                if !seen.contains(id) {
+                    std.sys.Stdio.eprintln("No HTTP request for $name ($id)")
+                    errors += 1
+                }
+                continue
             }
             if name == "STATUS" || name == "COMMAND_STATUS" || name == "COMMAND_VERIFY" { continue }
             let symbol = std.text.ascii_lower_str(name)
-            if !bridge.contains("admin.routes.$name => .Some(") &&
-                !dispatch.contains("WHEN $id THEN result := shop.api_$symbol(") {
+            if !bound.contains(name) && !dispatch.contains("WHEN $id THEN result := shop.api_$symbol") {
                 std.sys.Stdio.eprintln("Unbound native operation $name ($id)")
                 errors += 1
             }
         }
     }
-    if errors > 0 || count == 0 || count != seen.len() { return 1 }
-    std.sys.Stdio.write_out("Verified HTTP dispatch for all $count commerce operations.\n")?
+    let count = declared.len()
+    if errors > 0 || count == 0 { return 1 }
+    if preflight {
+        std.sys.Stdio.write_out("Verified unique IDs and native bindings for $count commerce operations.\n")?
+    } else {
+        if count != seen.len() { return 1 }
+        std.sys.Stdio.write_out("Verified HTTP dispatch for all $count commerce operations.\n")?
+    }
     0
 }
 

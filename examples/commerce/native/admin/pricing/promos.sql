@@ -83,7 +83,7 @@ BEGIN
         SELECT FROM unnest(string_to_array(fields,',')) AS f GROUP BY f HAVING count(*) > 1
     ) THEN PERFORM shop.reject(400); END IF;
     FOREACH key IN ARRAY string_to_array(fields,',') LOOP
-        IF key !~ '^(id|code|is_automatic|is_tax_inclusive|type|status|limit|used|metadata|created_at|updated_at|deleted_at|object|\*?(campaign|application_method|rules)|\*application_method\.(buy_rules|target_rules)|campaign\.(id|name|description|campaign_identifier|starts_at|ends_at|created_at|updated_at|currency|budget(\.(id|type|limit|used|remaining|currency_code|created_at|updated_at))?)|application_method\.(id|type|target_type|allocation|target_selection_strategy|value|currency_code|description|max_quantity|line_item_min_quantity|apply_to_quantity|buy_rules_min_quantity)|((application_method\.(buy_rules|target_rules))|rules)(\.(id|attribute|operator|description|values(\.value)?))?)$' THEN
+        IF key !~ '^(id|code|is_automatic|is_tax_inclusive|type|status|limit|used|metadata|created_at|updated_at|deleted_at|object|\*?(campaign|application_method|rules)|\*application_method\.(buy_rules|target_rules)|campaign\.(id|name|description|campaign_identifier|starts_at|ends_at|created_at|updated_at|currency|budget(\.(id|type|limit|used|remaining|currency_code|attribute|created_at|updated_at))?)|application_method\.(id|type|target_type|allocation|target_selection_strategy|value|currency_code|description|max_quantity|line_item_min_quantity|apply_to_quantity|buy_rules_min_quantity)|((application_method\.(buy_rules|target_rules))|rules)(\.(id|attribute|operator|description|values(\.value)?))?)$' THEN
             PERFORM shop.reject(400);
         END IF;
     END LOOP;
@@ -122,7 +122,7 @@ BEGIN
         WHERE campaign_id = p.campaign_id AND deleted_at IS NULL;
         IF FOUND THEN
             campaign := campaign || jsonb_build_object('budget',(campaign->'budget') || jsonb_build_object(
-                'remaining',budget."limit" - budget.used,'created_at',shop.pricing_promos_clock(budget.created_at),
+                'remaining',CASE WHEN budget.type IN ('usage','spend') THEN budget."limit" - budget.used END,'created_at',shop.pricing_promos_clock(budget.created_at),
                 'updated_at',shop.pricing_promos_clock(budget.updated_at)));
         END IF;
     END IF;

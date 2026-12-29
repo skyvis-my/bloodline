@@ -1,8 +1,8 @@
 DO $$
 DECLARE
     mapped text[] := ARRAY['products','taxonomy','catalog_links','customers','addresses',
-        'groups','group_members','variants','variant_prices','locations','stock_levels',
-        'pricelists','quantity_prices','carts','lines','orders','payment_collections',
+        'groups','group_members','variants','variant_inventory','variant_prices','locations','stock_levels','checkout_holds',
+        'pricelists','quantity_prices','price_rules','carts','lines','orders','payment_collections',
         'payment_sessions','payment_captures','refunds'];
     history text[] := ARRAY['audit','audit_logs','outbox','event_deliveries','event_attempts','event_discards',
         'event_payloads','indexjobs_changes'];

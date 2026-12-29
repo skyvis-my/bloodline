@@ -11,7 +11,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.refund(t text, who text, rid text, body jsonb) RETURNS jsonb
+CREATE FUNCTION shop.refund(t text, who text, rid text, body jsonb, OUT document jsonb, OUT pending boolean)
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     ordered public."order";
@@ -109,7 +109,8 @@ BEGIN
     ELSE
         PERFORM shop.record_refund(ordered.id, collected, saved);
     END IF;
-    RETURN jsonb_build_object('refund', jsonb_build_object('id', saved.id, 'order_id', ordered.id,
+    pending := saved.status = 'pending';
+    document := jsonb_build_object('refund', jsonb_build_object('id', saved.id, 'order_id', ordered.id,
         'amount', trim_scale(saved.amount * 100), 'currency', collected.currency_code,
         'reason', saved.note, 'created_at', saved.created_at) ||
         CASE WHEN provider = 'pp_external' THEN jsonb_build_object('status', saved.status) ELSE '{}'::jsonb END);

@@ -38,6 +38,7 @@ DECLARE
     dollars numeric;
     current_price numeric;
     cart_ids text[];
+    quoted_cart_ids text[];
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
     IF body - 'unit_price' <> '{}' OR jsonb_typeof(body->'unit_price') IS DISTINCT FROM 'number'
@@ -67,12 +68,15 @@ BEGIN
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
 
     IF dollars <> current_price THEN
+        quoted_cart_ids := ARRAY(SELECT c.id FROM public.cart c WHERE c.id = ANY(cart_ids)
+            AND c.metadata->'quote' <> 'null'::jsonb);
+        PERFORM provider_payment.protect_authorization_quote(t, quoted_cart_ids);
         UPDATE public.price SET amount = dollars, raw_amount = shop.raw(dollars), updated_at = now()
         WHERE id = 'price_' || internal_id;
         UPDATE public.cart c
         SET metadata = c.metadata || jsonb_build_object('quote', NULL, 'version', (c.metadata->>'version')::bigint + 1),
             updated_at = now()
-        WHERE c.id = ANY(cart_ids) AND c.metadata->'quote' <> 'null'::jsonb;
+        WHERE c.id = ANY(quoted_cart_ids);
     END IF;
 
     RETURN shop.product_get(t, who, rid, '{}');

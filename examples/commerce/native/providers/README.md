@@ -8,11 +8,17 @@ The native worker can call three operator-configured HTTP adapters. Each is disa
 | Order email | `MARKET_EMAIL_PROVIDER_URL` | `MARKET_EMAIL_PROVIDER_TOKEN` |
 | Inventory webhook | `MARKET_WEBHOOK_PROVIDER_URL` | `MARKET_WEBHOOK_PROVIDER_TOKEN` |
 
-Use a trusted sandbox adapter and synthetic data with this disposable example. Supply the pairs through the worker environment and run `sh examples/commerce/run.sh serve`. There is no vendor-specific SDK or credential in the example. These are application-defined protocols. A provider that uses its own wire format needs an adapter.
+Use a trusted sandbox adapter and synthetic data with this disposable example. Supply the pairs through the worker environment and run `sh examples/commerce/run.sh serve`. The default mode for each channel is `generic`. Use the application-defined protocols below with your own endpoints, or choose [Stripe](../payments/README.md) for payments and Resend for email. The runner clears inherited provider settings during verification. Never connect public demo identities to real accounts.
 
-The [transport](transport.blood) posts JSON to the exact endpoint with `Authorization: Bearer …` and `Idempotency-Key`. It requires HTTPS and a public address, skips redirects, applies a ten-second deadline and caps responses at 64 KiB. Do not embed credentials or query strings in URLs. Explicit `MARKET_PROVIDER_TEST=true` restricts configured URLs to HTTP on literal `127.0.0.1` with a port and path. All integrations in one worker must use the same mode.
+The generic [transport](transport.blood) posts JSON to the exact endpoint with `Authorization: Bearer …` and `Idempotency-Key`. It requires HTTPS and a public address, skips redirects, applies a ten-second deadline and caps responses at 64 KiB. Do not embed credentials or query strings in URLs. Explicit `MARKET_PROVIDER_TEST=true` restricts configured URLs to HTTP on literal `127.0.0.1` with a port. All integrations in one worker must use the same mode.
 
-## Payments
+## Resend order email
+
+For a verified sandbox sender, set `MARKET_EMAIL_PROVIDER_KIND=resend`, `MARKET_EMAIL_PROVIDER_URL=https://api.resend.com/emails`, `MARKET_EMAIL_FROM` to a single sender address, and `MARKET_EMAIL_PROVIDER_TOKEN` to a sandbox API key through the worker environment. The worker pins the endpoint, validates a single recipient and sends a plain-text order acknowledgment. An account handle without an address fails locally. Successful delivery here means that [Resend accepted the request](https://resend.com/docs/api-reference/emails/send-email) and returned a message ID. It does not track inbox delivery or bounces.
+
+The [adapter](resend.blood) retries ambiguous responses and concurrent requests using the same dispatch key. After 23 hours from the first attempt the worker marks the notification failed locally with status 410 to avoid resending beyond the [24-hour deduplication period](https://resend.com/docs/dashboard/emails/idempotency-keys). Inspect the provider's delivery log before manually sending again. Keep the adapter, sender and account stable while notifications are outstanding.
+
+## Generic payments
 
 An enabled payment adapter adds `external` to the US payment providers. Create a payment session with the existing storefront endpoint and a provider-issued reference.
 
@@ -32,7 +38,7 @@ A fresh pending admin command returns HTTP 202. Read the payment session to obse
 
 Reserve 422 for a definitive no-effect decision. Treat 202 as pending. The provider must durably deduplicate the key, reject different payloads under the same key and return the original outcome on replay. Keep the same merchant account across retries. A timeout or local commit failure can occur after the remote operation succeeded. Inspect persistent pending operations before changing account configuration. This example provides no real authorization UI or bank reconciliation.
 
-## Notifications
+## Generic notifications
 
 The local worker records the [handoff](../worker/provider.sql) before sending. A delivered event in the admin event feed means that local step committed. The Medusa notification status tracks external delivery separately. A disabled channel leaves its notifications pending.
 
@@ -40,4 +46,4 @@ The document includes `channel`, `to`, `template`, `kind`, `resource_id` and `da
 
 ## Checks
 
-`sh examples/commerce/run.sh verify` tests opt-in, disabled providers, declines, retries and recovery against a local receiver. The [wire checks](checks/run.sh) force a database error after the receiver acknowledges each payment operation. They verify repeated request keys at the receiver and a single USD 25.68 capture and USD 5.68 refund in the ledger. These checks do not exercise a live merchant, email or webhook service.
+`sh examples/commerce/run.sh verify` tests opt-in, disabled providers, declines, retries and recovery against a local receiver. The [wire checks](checks/run.sh) force a database error after the receiver acknowledges each payment operation. The [Stripe trial](checks/stripe.sh) verifies one authorization across two sends, then recovers the original intent after a simulated 25-hour interruption. The ledger records a single USD 25.68 capture and USD 5.68 refund. These checks do not exercise a live merchant, email or webhook service.

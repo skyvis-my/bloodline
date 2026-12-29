@@ -1,3 +1,92 @@
+GRANT INSERT ON public.order_credit_line TO shop;
+GRANT UPDATE (canceled_at, updated_at) ON public.payment TO shop;
+
+CREATE FUNCTION shop.cancel_payments(placed public."order", who text) RETURNS void
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    collection public.payment_collection;
+    payment record;
+    refund_id text;
+    refund_amount numeric;
+    new_refunds numeric;
+BEGIN
+    -- Capture and refund take the order lock first. Take the same collection lock
+    -- here before comparing captured and refunded amounts.
+    FOR collection IN
+        SELECT c.* FROM public.order_payment_collection link
+        JOIN public.payment_collection c ON c.id = link.payment_collection_id
+        WHERE link.order_id = placed.id AND link.deleted_at IS NULL
+          AND c.deleted_at IS NULL AND c.metadata->>'tenant' = placed.metadata->>'tenant'
+          AND c.metadata->>'cart_id' = placed.id
+          AND c.metadata->>'subject' = coalesce(placed.metadata->>'payment_subject', placed.metadata->>'subject')
+          AND c.currency_code = placed.currency_code
+        ORDER BY c.id FOR UPDATE OF c
+    LOOP
+        new_refunds := 0;
+        FOR payment IN
+            SELECT p.id, p.provider_id, captured.amount AS captured,
+                   refunded.amount AS refunded, refunded.pending
+            FROM public.payment p
+            CROSS JOIN LATERAL (
+                SELECT coalesce(sum(c.amount), 0) AS amount
+                FROM public.capture c WHERE c.payment_id = p.id AND c.deleted_at IS NULL
+            ) captured
+            CROSS JOIN LATERAL (
+                SELECT coalesce(sum(r.amount), 0) AS amount,
+                       coalesce(bool_or(r.status = 'pending'), false) AS pending
+                FROM public.refund r WHERE r.payment_id = p.id AND r.deleted_at IS NULL
+                  AND r.status IN ('pending', 'succeeded')
+            ) refunded
+            WHERE p.payment_collection_id = collection.id AND p.deleted_at IS NULL
+              AND p.currency_code = collection.currency_code AND p.canceled_at IS NULL
+            ORDER BY p.id FOR UPDATE OF p
+        LOOP
+            IF payment.provider_id <> 'pp_system_default' OR payment.pending
+               OR payment.refunded > payment.captured THEN
+                PERFORM shop.reject(409);
+            END IF;
+            refund_amount := payment.captured - payment.refunded;
+            IF payment.captured = 0 THEN
+                UPDATE public.payment SET canceled_at = now(), updated_at = now() WHERE id = payment.id;
+            ELSIF refund_amount > 0 THEN
+                refund_id := shop.uid('refund_');
+                INSERT INTO public.refund (id, payment_id, amount, raw_amount, status, note, created_by)
+                VALUES (refund_id, payment.id, refund_amount, shop.raw(refund_amount), 'succeeded', 'Order canceled', who);
+                PERFORM shop.settle(placed.id, 'refund', refund_id, refund_amount);
+                new_refunds := new_refunds + refund_amount;
+            END IF;
+
+            -- Native refunds recorded before cancellation may lack a credit line.
+            -- Reconcile each succeeded refund once, including the refund above.
+            INSERT INTO public.order_credit_line (id, order_id, amount, raw_amount, reference, reference_id, version)
+            SELECT shop.uid('ordercl_'), placed.id, r.amount, r.raw_amount, 'refund', r.id, placed.version
+            FROM public.refund r
+            WHERE r.payment_id = payment.id AND r.deleted_at IS NULL AND r.status = 'succeeded'
+              AND NOT EXISTS (
+                  SELECT FROM public.order_credit_line c WHERE c.order_id = placed.id AND c.deleted_at IS NULL
+                    AND c.reference = 'refund' AND c.reference_id = r.id
+              );
+        END LOOP;
+
+        UPDATE public.payment_session s SET status = 'canceled', updated_at = now()
+        WHERE s.payment_collection_id = collection.id AND s.deleted_at IS NULL
+          AND s.status NOT IN ('canceled', 'captured', 'error')
+          AND NOT EXISTS (
+              SELECT FROM public.payment p
+              JOIN public.capture c ON c.payment_id = p.id AND c.deleted_at IS NULL
+              WHERE p.payment_session_id = s.id AND p.payment_collection_id = collection.id
+                AND p.deleted_at IS NULL
+          );
+        UPDATE public.payment_collection c SET status = 'canceled', updated_at = now(),
+            refunded_amount = coalesce(c.refunded_amount, 0) + new_refunds,
+            raw_refunded_amount = shop.raw(coalesce(c.refunded_amount, 0) + new_refunds)
+        WHERE c.id = collection.id;
+    END LOOP;
+
+    PERFORM shop.refresh_order_summary(placed.id);
+END;
+$$;
+
 CREATE FUNCTION shop.fulfill(t text, who text, rid text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
@@ -84,7 +173,9 @@ BEGIN
         updated_at = now()
     WHERE o.id = rid;
 
-    IF next_status IN ('shipped', 'delivered') THEN
+    IF next_status = 'cancelled' THEN
+        PERFORM shop.cancel_payments(placed, who);
+    ELSE
         PERFORM shop.ship(rid, next_status);
     END IF;
     PERFORM shop.event(t, who, rid, 'order.' || next_status);

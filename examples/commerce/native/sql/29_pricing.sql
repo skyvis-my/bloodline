@@ -25,17 +25,18 @@ RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
 $$;
 
 CREATE FUNCTION shop.pricing_budget_allows(
-    budget public.promotion_campaign_budget, currency text, discount numeric, attribute_value text
+    budget public.promotion_campaign_budget, currency text, discount numeric, attribute_value text,
+    pending numeric DEFAULT 0
 ) RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT (shop.pricing_budget_cost(budget.type, discount) IS NOT NULL
         AND (budget.currency_code IS NULL OR budget.currency_code = currency)
         AND CASE WHEN budget.type IN ('use_by_attribute','spend_by_attribute') THEN
             attribute_value IS NOT NULL AND (budget."limit" IS NULL OR budget."limit" >=
-                shop.pricing_budget_cost(budget.type, discount) + coalesce((
+                pending + shop.pricing_budget_cost(budget.type, discount) + coalesce((
                     SELECT usage.used FROM public.promotion_campaign_budget_usage usage
                     WHERE usage.budget_id = budget.id AND usage.attribute_value = $4 AND usage.deleted_at IS NULL
                 ), 0))
-        ELSE budget."limit" IS NULL OR budget.used + shop.pricing_budget_cost(budget.type, discount) <= budget."limit"
+        ELSE budget."limit" IS NULL OR budget.used + pending + shop.pricing_budget_cost(budget.type, discount) <= budget."limit"
         END) IS TRUE
 $$;
 

@@ -39,3 +39,34 @@ SELECT 'price_mgtier_' || md5(jsonb_build_array(p.tenant,p.list_id,p.variant_id,
 FROM market.quantity_prices p
 JOIN list_map l ON l.tenant=p.tenant AND l.id=p.list_id
 JOIN variant_map v ON v.tenant=p.tenant AND v.id=p.variant_id;
+
+SELECT pg_temp.require(NOT EXISTS (
+    SELECT FROM market.price_rules r
+    WHERE r.id COLLATE "C" !~ '^[A-Za-z0-9_-]{1,32}$'
+       OR r.tenant COLLATE "C" !~ '^[A-Za-z0-9._@~-]{1,96}$'
+       OR r.minimum > 100000000 OR r.cap > 100000000
+       OR r.buy_product IS NOT NULL OR r.gift_product IS NOT NULL OR r.application_method IS NOT NULL
+       OR r.promotion_code IS NOT NULL OR r.promotion_type IS NOT NULL OR r.promotion_status IS NOT NULL
+       OR r.is_automatic IS NOT NULL OR r.is_tax_inclusive IS NOT NULL
+       OR r.promotion_limit IS NOT NULL OR r.promotion_used <> 0 OR r.promotion_method IS NOT NULL
+       OR r.promotion_rules_doc IS NOT NULL OR r.promotion_metadata IS NOT NULL
+), 'Unsupported legacy coupon or promotion configuration');
+
+CREATE TEMP TABLE coupon_map ON COMMIT DROP AS
+SELECT tenant,id,shop.pid(tenant,id) AS target_id FROM market.price_rules;
+ALTER TABLE coupon_map ADD PRIMARY KEY (tenant,id), ADD UNIQUE (target_id);
+
+DO $$
+DECLARE
+    rule record;
+BEGIN
+    FOR rule IN SELECT r.*,m.target_id FROM market.price_rules r JOIN coupon_map m USING (tenant,id)
+                ORDER BY tenant,id LOOP
+        PERFORM shop.api_pricerules_create(rule.tenant,'legacy-import','','','',jsonb_build_object(
+            'id',rule.id,'rate_bps',rule.rate_bps,'minimum',rule.minimum,'cap',rule.cap,'active',rule.active));
+        UPDATE public.promotion
+        SET created_at=rule.created_at,updated_at=rule.updated_at WHERE id=rule.target_id;
+        UPDATE public.promotion_application_method
+        SET created_at=rule.created_at,updated_at=rule.updated_at WHERE promotion_id=rule.target_id;
+    END LOOP;
+END $$;

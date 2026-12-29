@@ -10,9 +10,9 @@ CREATE FUNCTION shop.pricing_prorate(lines jsonb, discount numeric)
 RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     WITH totals AS (
         SELECT l.id,
-            sum(l.amount * l.quantity) OVER (ORDER BY l.id COLLATE "C") AS running,
-            sum(l.amount * l.quantity) OVER () AS basis
-        FROM jsonb_to_recordset(lines) l(id text, amount numeric, quantity numeric)
+            sum(coalesce(l.remaining, l.amount * l.quantity)) OVER (ORDER BY l.id COLLATE "C") AS running,
+            sum(coalesce(l.remaining, l.amount * l.quantity)) OVER () AS basis
+        FROM jsonb_to_recordset(lines) l(id text, amount numeric, quantity numeric, remaining numeric)
     ), shares AS (
         SELECT id, round(discount * running / nullif(basis, 0)) AS share
         FROM totals
@@ -40,22 +40,24 @@ DECLARE
     line record;
     qty numeric;
     amount numeric;
+    basis numeric;
 BEGIN
     WITH qualified AS MATERIALIZED (
-        SELECT l.id, l.quantity, l.amount,
+        SELECT l.id, l.quantity, l.amount, coalesce(l.remaining, l.amount * l.quantity) AS balance,
             CASE WHEN kind = 'buyget' THEN
                 shop.pricing_rules_match(method.promotion_id, method.id, 'buy_rules', 'items', l.facts)
             ELSE false END AS buys,
-            l.discountable AND l.amount > 0 AND l.quantity >= coalesce(method.line_item_min_quantity, 1)
+            l.discountable AND coalesce(l.remaining, l.amount * l.quantity) > 0
+                AND l.quantity >= coalesce(method.line_item_min_quantity, 1)
                 AND shop.pricing_rules_match(method.promotion_id, method.id, 'target_rules', 'items', l.facts) AS receives
         FROM jsonb_to_recordset(lines)
-             l(id text, quantity numeric, amount numeric, discountable boolean, facts jsonb)
+             l(id text, quantity numeric, amount numeric, discountable boolean, facts jsonb, remaining numeric)
     )
-    SELECT coalesce(jsonb_agg(to_jsonb(q)) FILTER (WHERE receives), '[]'::jsonb),
+    SELECT coalesce(jsonb_agg(to_jsonb(q) || jsonb_build_object('remaining', q.balance)) FILTER (WHERE receives), '[]'::jsonb),
         coalesce(sum(quantity) FILTER (WHERE buys), 0),
         coalesce(sum(quantity) FILTER (WHERE receives), 0),
         coalesce(sum(quantity) FILTER (WHERE buys AND receives), 0),
-        coalesce(sum(amount * quantity) FILTER (WHERE receives), 0)
+        coalesce(sum(q.balance) FILTER (WHERE q.receives), 0)
     INTO targets, buy_quantity, target_quantity, overlap_quantity, target_total
     FROM qualified q;
 
@@ -78,14 +80,22 @@ BEGIN
     END IF;
 
     FOR line IN
-        SELECT * FROM jsonb_to_recordset(targets) l(id text, amount numeric, quantity numeric, buys boolean)
-        ORDER BY CASE WHEN method.target_selection_strategy = 'cheapest_first' THEN amount ELSE -amount END,
-                 id COLLATE "C"
+        SELECT * FROM jsonb_to_recordset(targets) l(id text, amount numeric, quantity numeric, buys boolean, balance numeric)
+        ORDER BY CASE WHEN method.target_selection_strategy = 'cheapest_first'
+                      THEN l.balance / l.quantity ELSE -l.balance / l.quantity END,
+                 l.id COLLATE "C"
     LOOP
         EXIT WHEN remaining <= 0;
         qty := least(line.quantity, remaining, CASE WHEN line.buys THEN available END);
         CONTINUE WHEN qty <= 0;
-        amount := qty * shop.pricing_discount(method, line.amount);
+        basis := trunc(line.balance * qty / line.quantity);
+        IF method.type = 'fixed' THEN
+            amount := least(basis, qty * trunc(method.value));
+        ELSIF line.balance = line.amount * line.quantity THEN
+            amount := qty * shop.pricing_discount(method, line.amount);
+        ELSE
+            amount := shop.pricing_discount(method, basis);
+        END IF;
         IF amount > 0 THEN
             result := result || jsonb_build_object(line.id, amount);
         END IF;
@@ -99,7 +109,8 @@ $$;
 
 CREATE FUNCTION shop.pricing_offer(
     t text, promotion public.promotion, currency text, facts jsonb,
-    identity jsonb, lines jsonb, subtotal numeric, delivery text
+    identity jsonb, lines jsonb, subtotal numeric, delivery text, shipping numeric,
+    pending jsonb DEFAULT '{}'::jsonb, allow_zero_item boolean DEFAULT false
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     method public.promotion_application_method;
@@ -159,9 +170,9 @@ BEGIN
             OR EXISTS (SELECT FROM shop.pricing_rules_rows(promotion.id, method.id, 'target_rules')) THEN
             RETURN NULL;
         END IF;
-        SELECT coalesce(jsonb_agg(l), '[]'::jsonb), coalesce(sum(l.quantity * l.amount), 0)
+        SELECT coalesce(jsonb_agg(l), '[]'::jsonb), coalesce(sum(coalesce(l.remaining, l.quantity * l.amount)), 0)
         INTO eligible_lines, eligible_total
-        FROM jsonb_to_recordset(lines) l(id text, quantity numeric, amount numeric, discountable boolean)
+        FROM jsonb_to_recordset(lines) l(id text, quantity numeric, amount numeric, discountable boolean, remaining numeric)
         WHERE l.discountable;
         IF config->>'legacy_method' = 'true' THEN
             rate := (config->>'rate_bps')::numeric;
@@ -176,7 +187,14 @@ BEGIN
         savings := shop.pricing_prorate(eligible_lines, merchandise_discount);
     ELSIF method.target_type = 'items' THEN
         savings := shop.pricing_item_discounts(method, promotion.type, lines);
-        IF savings = '{}'::jsonb THEN RETURN NULL; END IF;
+        IF savings = '{}'::jsonb THEN
+            -- An explicit item offer can still qualify after preceding offers
+            -- exhaust its discountable balance. It has no redemption then.
+            IF NOT allow_zero_item OR shop.pricing_item_discounts(method, promotion.type,
+                (SELECT jsonb_agg(line - 'remaining') FROM jsonb_array_elements(lines) AS items(line))) = '{}'::jsonb THEN
+                RETURN NULL;
+            END IF;
+        END IF;
     ELSIF method.target_type = 'shipping_methods' THEN
         SELECT jsonb_build_object('shipping_option_type',
             jsonb_build_array(kind.id, shop.pricing_rules_external(t, kind.id)))
@@ -188,7 +206,7 @@ BEGIN
                 'shipping-methods', coalesce(shipping_facts, '{}'::jsonb)) THEN
             RETURN NULL;
         END IF;
-        shipping_discount := shop.pricing_discount(method, CASE WHEN subtotal >= 3000 THEN 0 ELSE 300 END);
+        shipping_discount := shop.pricing_discount(method, shipping);
     END IF;
 
     SELECT coalesce(sum(amount::numeric), 0) + shipping_discount INTO discount
@@ -199,17 +217,19 @@ BEGIN
         IF budget.type IN ('use_by_attribute', 'spend_by_attribute') THEN
             budget_key := identity->>shop.pricing_budget_attribute(budget.attribute);
         END IF;
-        IF NOT shop.pricing_budget_allows(budget, currency, discount, budget_key) THEN RETURN NULL; END IF;
+        IF NOT shop.pricing_budget_allows(budget, currency, discount, budget_key,
+            coalesce((pending->>budget.id)::numeric, 0)) THEN RETURN NULL; END IF;
     END IF;
 
     RETURN jsonb_build_object('promotion_id', promotion.id, 'code', config->>'code', 'discount', discount,
         'budget_key', budget_key, 'budget_id', budget.id, 'campaign_id', promotion.campaign_id,
-        'line_discounts', savings, 'shipping_discount', shipping_discount);
+        'line_discounts', savings, 'shipping_discount', shipping_discount,
+        'budget_cost', shop.pricing_budget_cost(budget.type, discount));
 END
 $$;
 
 CREATE FUNCTION shop.pricing_coupon(
-    t text, coupon text, subtotal numeric, currency text, facts jsonb, identity jsonb, lines jsonb, delivery text
+    t text, coupon text, subtotal numeric, currency text, facts jsonb, identity jsonb, lines jsonb, delivery text, shipping numeric
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     promotion public.promotion;
@@ -224,7 +244,7 @@ BEGIN
         -- Code order breaks ties consistently across equivalent storage layouts.
         SELECT offer.applied INTO applied
         FROM public.promotion p
-        CROSS JOIN LATERAL (SELECT shop.pricing_offer(t, p, currency, facts, identity, lines, subtotal, delivery)
+        CROSS JOIN LATERAL (SELECT shop.pricing_offer(t, p, currency, facts, identity, lines, subtotal, delivery, shipping)
             AS applied OFFSET 0) offer
         WHERE p.is_automatic AND p.status = 'active' AND p.deleted_at IS NULL
             AND p.metadata #>> '{_bloodline,tenant}' = t AND (offer.applied->>'discount')::numeric > 0
@@ -235,7 +255,7 @@ BEGIN
         WHERE p.code = t || ':' || coupon AND p.metadata #>> '{_bloodline,tenant}' = t AND p.deleted_at IS NULL;
         IF FOUND THEN
             IF promotion.is_automatic THEN PERFORM shop.reject(400); END IF;
-            applied := shop.pricing_offer(t, promotion, currency, facts, identity, lines, subtotal, delivery);
+            applied := shop.pricing_offer(t, promotion, currency, facts, identity, lines, subtotal, delivery, shipping);
             IF applied IS NULL THEN PERFORM shop.reject(400); END IF;
         ELSE
             IF coupon <> 'SAVE10' OR subtotal < 1000 THEN PERFORM shop.reject(400); END IF;
@@ -243,7 +263,133 @@ BEGIN
         END IF;
     END IF;
 
-    RETURN coalesce(applied, jsonb_build_object('code', coupon, 'discount', discount,
+    RETURN coalesce(applied - 'budget_cost', jsonb_build_object('code', coupon, 'discount', discount,
         'line_discounts', shop.pricing_prorate(lines, discount), 'shipping_discount', 0));
+END
+$$;
+
+CREATE FUNCTION shop.pricing_coupon_codes(details jsonb) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+DECLARE
+    codes jsonb := details->'coupons';
+BEGIN
+    IF codes IS NULL THEN
+        IF jsonb_typeof(details->'coupon') IS DISTINCT FROM 'string'
+            OR octet_length(details->>'coupon') > 255 THEN
+            PERFORM shop.reject(400);
+        END IF;
+        RETURN NULL;
+    END IF;
+
+    IF details ? 'coupon' OR jsonb_typeof(codes) IS DISTINCT FROM 'array' THEN
+        PERFORM shop.reject(400);
+    END IF;
+    IF jsonb_array_length(codes) > 16 OR EXISTS (
+        SELECT FROM jsonb_array_elements(codes) AS code(value)
+        WHERE jsonb_typeof(value) <> 'string' OR octet_length(value #>> '{}') NOT BETWEEN 1 AND 255
+    ) OR (SELECT count(DISTINCT value) FROM jsonb_array_elements(codes)) <> jsonb_array_length(codes) THEN
+        PERFORM shop.reject(400);
+    END IF;
+    RETURN codes;
+END
+$$;
+
+CREATE FUNCTION shop.pricing_stack(
+    held public.cart, details jsonb, area text, codes jsonb, facts jsonb,
+    identity jsonb, lines jsonb, subtotal numeric
+) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
+DECLARE
+    t text := held.metadata->>'tenant';
+    candidate record;
+    applied jsonb;
+    offers jsonb := '[]'::jsonb;
+    pending jsonb := '{}'::jsonb;
+    line_discounts jsonb := '{}'::jsonb;
+    remaining_lines jsonb := lines;
+    delivery jsonb;
+    shipping_discount numeric := 0;
+    merchandise_discount numeric := 0;
+    savings numeric;
+    eligible_lines jsonb;
+    budget_id text;
+BEGIN
+    SELECT jsonb_agg(line || jsonb_build_object('original', gross.amount, 'remaining', gross.amount))
+    INTO remaining_lines
+    FROM jsonb_array_elements(lines) AS items(line)
+    CROSS JOIN LATERAL (SELECT (line->>'amount')::numeric * (line->>'quantity')::numeric AS amount) gross;
+
+    -- Explicit codes run in request order within each phase. Automatic codes
+    -- follow in code order. Delivery fees are resolved after merchandise.
+    FOR candidate IN
+        WITH choices AS (
+            SELECT code, position
+            FROM jsonb_array_elements_text(codes) WITH ORDINALITY AS manual(code, position)
+            UNION ALL
+            SELECT p.metadata #>> '{_bloodline,code}', NULL::bigint
+            FROM public.promotion p
+            WHERE p.is_automatic AND p.status = 'active' AND p.deleted_at IS NULL
+              AND p.metadata #>> '{_bloodline,tenant}' = t
+              AND NOT codes ? (p.metadata #>> '{_bloodline,code}')
+        )
+        SELECT p AS promotion, choices.code, choices.position,
+            coalesce(m.target_type = 'shipping_methods', false) AS ships
+        FROM choices
+        LEFT JOIN public.promotion p ON p.code = t || ':' || choices.code AND p.deleted_at IS NULL
+            AND p.metadata #>> '{_bloodline,tenant}' = t
+        LEFT JOIN public.promotion_application_method m ON m.promotion_id = p.id AND m.deleted_at IS NULL
+        ORDER BY ships, choices.position NULLS LAST, choices.code COLLATE "C"
+    LOOP
+        IF candidate.position IS NOT NULL AND (candidate.promotion).is_automatic THEN
+            PERFORM shop.reject(400);
+        END IF;
+        IF candidate.ships AND delivery IS NULL THEN
+            delivery := shop.delivery_option(held, details, subtotal, subtotal - merchandise_discount, area);
+        END IF;
+
+        IF (candidate.promotion).id IS NOT NULL THEN
+            applied := shop.pricing_offer(t, candidate.promotion, held.currency_code, facts, identity, remaining_lines,
+                subtotal, CASE WHEN delivery ? 'name' THEN delivery->>'id' END,
+                (delivery->>'amount')::numeric - shipping_discount, pending, candidate.position IS NOT NULL);
+        ELSIF candidate.code = 'SAVE10' AND subtotal >= 1000 THEN
+            SELECT coalesce(jsonb_agg(line), '[]'::jsonb),
+                least(trunc((subtotal - merchandise_discount) / 10), 500,
+                    greatest(subtotal - merchandise_discount - 1000, 0),
+                    coalesce(sum((line->>'remaining')::numeric), 0))
+            INTO eligible_lines, savings
+            FROM jsonb_array_elements(remaining_lines) AS items(line)
+            WHERE (line->>'discountable')::boolean;
+            applied := jsonb_build_object('code', candidate.code, 'discount', savings, 'shipping_discount', 0,
+                'line_discounts', shop.pricing_prorate(eligible_lines, savings));
+        ELSE
+            applied := NULL;
+        END IF;
+        IF applied IS NULL THEN
+            IF candidate.position IS NOT NULL THEN PERFORM shop.reject(400); END IF;
+            CONTINUE;
+        END IF;
+        savings := (applied->>'discount')::numeric;
+        CONTINUE WHEN savings <= 0;
+
+        offers := offers || jsonb_build_array(applied);
+        budget_id := applied->>'budget_id';
+        IF budget_id IS NOT NULL THEN
+            pending := pending || jsonb_build_object(budget_id,
+                coalesce((pending->>budget_id)::numeric, 0) + (applied->>'budget_cost')::numeric);
+        END IF;
+        IF candidate.ships THEN
+            shipping_discount := shipping_discount + savings;
+        ELSE
+            merchandise_discount := merchandise_discount + savings;
+            SELECT jsonb_agg(line || jsonb_build_object('remaining', (line->>'remaining')::numeric
+                - coalesce((applied->'line_discounts'->>(line->>'id'))::numeric, 0)))
+            INTO remaining_lines FROM jsonb_array_elements(remaining_lines) AS items(line);
+        END IF;
+    END LOOP;
+
+    SELECT coalesce(jsonb_object_agg(line->>'id', (line->>'original')::numeric - (line->>'remaining')::numeric)
+        FILTER (WHERE (line->>'original')::numeric > (line->>'remaining')::numeric), '{}'::jsonb)
+    INTO line_discounts FROM jsonb_array_elements(remaining_lines) AS items(line);
+    RETURN jsonb_build_object('offers', offers, 'line_discounts', line_discounts,
+        'discount', merchandise_discount + shipping_discount, 'shipping_discount', shipping_discount);
 END
 $$;

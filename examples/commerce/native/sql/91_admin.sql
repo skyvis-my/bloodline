@@ -35,6 +35,11 @@ BEGIN
             set_config('shop.has_body',(payload <> '')::text,true),
             set_config('shop.expected',expected,true),
             set_config('shop.last_event_id',last_event,true);
+    -- Shipping eligibility spans options, zone coverage, location links, and regions.
+    IF route IN (328, 329, 330, 343, 344, 345, 373, 374, 375, 378, 379, 380, 413, 414, 417, 418, 419, 420,
+                 544, 545, 546, 802, 803, 804, 820) THEN
+        PERFORM shop.lock_delivery_policy(t, true);
+    END IF;
     CASE route
         -- catalog
         WHEN 146 THEN result := shop.api_variants_create(t,who,rid,sub_id,third_id,body);

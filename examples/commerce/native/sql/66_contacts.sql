@@ -129,12 +129,14 @@ BEGIN
     END IF;
 
     IF email_address IS DISTINCT FROM locked_cart.email OR shipping_changed OR billing_changed THEN
+        PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
         details := coalesce(nullif(locked_cart.metadata->'details', 'null'::jsonb), '{}'::jsonb);
         IF body ? 'email' THEN
             details := details || jsonb_build_object('email', email_address);
         END IF;
         IF shipping_changed THEN
-            SELECT jsonb_build_object('coupon', '') || (details - 'province') ||
+            SELECT (CASE WHEN details ? 'coupons' THEN '{}'::jsonb ELSE jsonb_build_object('coupon', '') END)
+                || (details - 'province') ||
                 jsonb_build_object('country', a.country_code, 'address', a.address_1)
                 || jsonb_strip_nulls(jsonb_build_object('province', shop.tax_province(a.province)))
             INTO details
@@ -162,6 +164,7 @@ BEGIN
     linked_customer := shop.address_owner(t, who);
 
     IF locked_cart.customer_id IS DISTINCT FROM linked_customer THEN
+        PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
         UPDATE public.cart SET customer_id = linked_customer,
             metadata = locked_cart.metadata || jsonb_build_object(
                 'version', (locked_cart.metadata->>'version')::bigint + 1, 'quote', NULL),

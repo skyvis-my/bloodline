@@ -40,7 +40,9 @@ Critical journals committed writes, including uploads. Checkout, credit grants, 
 
 For non-checkout writes the tenant, subject, HTTP method and key identify the receipt. The path and JSON content must match. New receipts ignore whitespace and object field order, preserve array order and reject duplicate fields. Existing receipts keep bytewise matching. By default a duplicate returns `{"decision":"replayed"}` without repeating the mutation or returning the original response. Unkeyed writes have no replay protection.
 
-For keyed `POST /store/carts`, send `Prefer: return=representation` on both attempts to retain the original empty cart for 24 hours. A matching retry includes `Idempotent-Replayed: true`, the legacy `Idempotent-Replay: true` and the original generated cart ID. The response is a snapshot. Read the cart to get its current contents. Missing or expired snapshots fall back to the replay decision. No other operation opts in.
+For keyed `POST /store/carts`, send `Prefer: return=representation` on both attempts to retain the original empty cart for 24 hours. A matching retry includes `Idempotent-Replayed: true`, the legacy `Idempotent-Replay: true` and the original generated cart ID. The response is a snapshot. Read the cart to get its current contents. Missing or expired snapshots fall back to the replay decision.
+
+Native payment capture and refund support the same 24-hour opt-in. Send the same key and `Prefer: return=representation` on both requests. An original 202 remains 202 after settlement. Read the payment for its current status. Without the preference, the retry returns the decision alone.
 
 The database owner can run `SELECT critical.purge_responses(200)` to delete expired bodies, `SELECT * FROM critical.receipt_retention_archive(30,100)` to archive up to 100 checkout receipts older than 30 days, and `SELECT * FROM critical.receipt_retention_storage(0)` for estimated counts and storage. The permanent key ledger keeps archived keys reserved. Receipt lookups include both live and archived records.
 

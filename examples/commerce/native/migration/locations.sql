@@ -1,9 +1,14 @@
+SELECT pg_temp.require(:'inventory_disjoint'::boolean OR NOT EXISTS (
+    SELECT FROM market.stock_levels l JOIN market.products p ON p.tenant=l.tenant AND p.id=l.product
+    WHERE p.stock > 0 AND l.available > 0
+), 'A product has counter and warehouse stock. Verify disjoint physical balances and set inventory_disjoint=true.');
+
 SELECT pg_temp.require(NOT EXISTS (
     SELECT FROM market.locations l
     WHERE l.id COLLATE "C" !~ '^[a-z0-9_-]{1,64}$' OR l.id IN ('-','_')
        OR l.address IS NOT NULL AND NOT shop.catalog_location_address(l.address-'id')
 ) AND NOT EXISTS (
-    SELECT FROM market.stock_levels l WHERE l.reserved <> 0 OR l.checkout_reserved <> 0
+    SELECT FROM market.stock_levels l WHERE l.available < 0 OR l.reserved <> l.checkout_reserved
        OR l.id COLLATE "C" !~ '^[a-z0-9_-]{1,64}$' OR l.id IN ('-','_')
 ), 'Unsupported stock location, level identifier or unreconciled inventory reservations');
 

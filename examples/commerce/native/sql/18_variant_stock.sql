@@ -54,29 +54,99 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
     WHERE line.cart_id = cart_key AND line.deleted_at IS NULL;
 $$;
 
-CREATE FUNCTION shop.allocate_cart_stock(t text, cart_key text, channel text)
+CREATE FUNCTION shop.order_stock(placed public."order")
+RETURNS TABLE (line_id text, item_id text, level_id text, required numeric, consumed numeric)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT stock.line_id, stock.item_id, stock.level_id, stock.required, stock.consumed
+    FROM jsonb_to_recordset(placed.metadata->'checkout_inventory')
+        AS stock(line_id text, item_id text, level_id text, required numeric, consumed numeric)
+    UNION ALL
+    -- Orders placed before inventory snapshots consumed one default item per unit.
+    SELECT line.id, 'iitem_' || p.id, 'ilevel_' || p.id, i.quantity, i.quantity
+    FROM public.order_item i
+    JOIN public.order_line_item line ON line.id = i.item_id AND line.deleted_at IS NULL
+    JOIN public.product p ON p.id = line.product_id AND p.metadata->>'tenant' = placed.metadata->>'tenant'
+    WHERE NOT (placed.metadata ? 'checkout_inventory')
+        AND i.order_id = placed.id AND i.version = placed.version AND i.deleted_at IS NULL;
+$$;
+
+CREATE TYPE shop.stock_demand AS (line_id text, item_id text, required numeric, allow_backorder boolean);
+CREATE TYPE shop.stock_credit AS (level_id text, item_id text, quantity numeric);
+
+CREATE FUNCTION shop.order_stock_demand(t text, order_key text, order_version integer,
+    draft_conversion boolean DEFAULT false)
+RETURNS shop.stock_demand[] LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    demand shop.stock_demand[];
+    invalid_line boolean;
+BEGIN
+    -- Catalog mutations take the same parent product lock before changing variants and components.
+    PERFORM p.id FROM public.product p
+    WHERE p.metadata->>'tenant' = t AND p.deleted_at IS NULL AND EXISTS (
+        SELECT FROM public.order_item i
+        JOIN public.order_line_item l ON l.id = i.item_id AND l.deleted_at IS NULL
+        WHERE i.order_id = order_key AND i.version = order_version AND i.deleted_at IS NULL
+          AND l.product_id = p.id
+    )
+    ORDER BY p.id COLLATE "C" FOR SHARE OF p;
+
+    SELECT array_agg(ROW(l.id, component.item_id, i.quantity * component.required,
+        CASE WHEN draft_conversion THEN coalesce((i.metadata->>'allow_backorder')::boolean, false)
+            ELSE v.allow_backorder END)::shop.stock_demand) FILTER (WHERE v.manage_inventory),
+        bool_or(((l.product_id IS NOT NULL OR l.variant_id IS NOT NULL) AND v.id IS NULL)
+            OR (draft_conversion AND p.status IS DISTINCT FROM 'published')
+            OR (v.manage_inventory AND component.item_id IS NULL
+                AND (draft_conversion OR component.required IS NOT NULL)))
+    INTO demand, invalid_line
+    FROM public.order_item i
+    JOIN public.order_line_item l ON l.id = i.item_id AND l.deleted_at IS NULL
+    LEFT JOIN public.product p ON p.id = l.product_id AND p.metadata->>'tenant' = t AND p.deleted_at IS NULL
+    LEFT JOIN public.product_variant v ON v.id = coalesce(l.variant_id, 'variant_' || p.id)
+        AND v.product_id = p.id AND v.deleted_at IS NULL
+    LEFT JOIN LATERAL shop.variant_components(t, v.id) component ON v.manage_inventory
+    WHERE i.order_id = order_key AND i.version = order_version AND i.deleted_at IS NULL;
+    IF invalid_line THEN PERFORM shop.reject(409); END IF;
+    RETURN demand;
+END;
+$$;
+
+CREATE FUNCTION shop.allocate_stock(t text, channel text, demand_rows shop.stock_demand[],
+    previous public."order" DEFAULT NULL, only_location text DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     channels text[] := CASE WHEN channel IS NOT NULL THEN ARRAY[channel] END;
     locked_locations text[];
+    eligible_locations text[];
+    previous_rows shop.stock_credit[];
+    credit shop.stock_credit;
     inventory jsonb;
     shortage boolean;
 BEGIN
+    SELECT ARRAY(
+        SELECT ROW(s.level_id, s.item_id, sum(s.consumed))::shop.stock_credit
+        FROM shop.order_stock(previous) s
+        WHERE s.consumed > 0
+        GROUP BY s.level_id, s.item_id
+    ) INTO previous_rows;
+
     -- Item locks serialize level creation and reservation changes. Location locks
-    -- serialize channel assignment changes. Take level locks before reading quantities.
+    -- serialize channel assignment changes. Lock the union of the original and
+    -- eligible levels in one order before restoring or reading quantities.
     PERFORM i.id FROM public.inventory_item i
-    WHERE i.deleted_at IS NULL AND EXISTS (
-        SELECT FROM shop.cart_stock(t, cart_key) d WHERE d.item_id = i.id
+    WHERE i.deleted_at IS NULL AND (
+        EXISTS (SELECT FROM unnest(demand_rows) d WHERE d.item_id = i.id)
+        OR EXISTS (SELECT FROM unnest(previous_rows) s WHERE s.item_id = i.id)
     )
     ORDER BY i.id COLLATE "C" FOR NO KEY UPDATE OF i;
 
     SELECT ARRAY(
         SELECT l.id FROM public.stock_location l
-        JOIN shop.stock_locations(t, channels) site ON site.location_id = l.id
-        WHERE EXISTS (
-            SELECT FROM public.inventory_level lev JOIN shop.cart_stock(t, cart_key) d
-                ON d.item_id = lev.inventory_item_id
-            WHERE lev.location_id = l.id AND lev.deleted_at IS NULL
+        WHERE shop.catalog_location_owned(l, t) AND EXISTS (
+            SELECT FROM public.inventory_level lev WHERE lev.location_id = l.id AND lev.deleted_at IS NULL
+              AND (EXISTS (SELECT FROM unnest(previous_rows) s WHERE s.level_id = lev.id)
+                  OR ((only_location IS NULL OR l.id = only_location)
+                      AND EXISTS (SELECT FROM shop.stock_locations(t, channels) site WHERE site.location_id = l.id)
+                      AND EXISTS (SELECT FROM unnest(demand_rows) d WHERE d.item_id = lev.inventory_item_id)))
         )
         ORDER BY l.id COLLATE "C" FOR SHARE OF l
     ) INTO locked_locations;
@@ -88,32 +158,47 @@ BEGIN
         IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
     END IF;
 
-    locked_locations := ARRAY(
+    eligible_locations := ARRAY(
         SELECT site.location_id FROM shop.stock_locations(t, channels) site
         WHERE site.location_id = ANY(locked_locations)
+          AND (only_location IS NULL OR site.location_id = only_location)
     );
 
     PERFORM l.id FROM public.inventory_level l
-    WHERE l.deleted_at IS NULL AND l.location_id = ANY(locked_locations) AND EXISTS (
-        SELECT FROM shop.cart_stock(t, cart_key) d WHERE d.item_id = l.inventory_item_id
+    WHERE l.deleted_at IS NULL AND l.location_id = ANY(locked_locations) AND (
+        EXISTS (SELECT FROM unnest(previous_rows) s WHERE s.level_id = l.id)
+        OR (l.location_id = ANY(eligible_locations)
+            AND EXISTS (SELECT FROM unnest(demand_rows) d WHERE d.item_id = l.inventory_item_id))
     )
     ORDER BY l.id COLLATE "C" FOR UPDATE OF l;
 
     IF EXISTS (
-        SELECT FROM shop.cart_stock(t, cart_key) d
+        SELECT FROM unnest(demand_rows) d
         WHERE d.required <= 0 OR (d.item_id IS NULL AND NOT d.allow_backorder)
     ) THEN PERFORM shop.reject(409); END IF;
+
+    -- The original location can receive its allocation back even if the
+    -- channel no longer uses it. Only current channel locations can supply stock.
+    FOREACH credit IN ARRAY previous_rows LOOP
+        UPDATE public.inventory_level l
+        SET stocked_quantity = l.stocked_quantity + credit.quantity,
+            raw_stocked_quantity = shop.raw(l.stocked_quantity + credit.quantity), updated_at = now()
+        WHERE l.id = credit.level_id AND l.inventory_item_id = credit.item_id
+          AND l.location_id = ANY(locked_locations) AND l.deleted_at IS NULL
+          AND l.stocked_quantity <= 9223372036854775807 - credit.quantity;
+        IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+    END LOOP;
 
     -- Match cumulative demand to cumulative supply per component. Strict
     -- lines take stock first, and the default location is depleted first.
     WITH demand AS (
         SELECT d.*, sum(d.required) OVER (PARTITION BY d.item_id
             ORDER BY d.allow_backorder, d.line_id COLLATE "C") AS end_at
-        FROM shop.cart_stock(t, cart_key) d WHERE d.item_id IS NOT NULL
+        FROM unnest(demand_rows) d WHERE d.item_id IS NOT NULL
     ), supply AS (
         SELECT l.*, sum(l.available) OVER (PARTITION BY l.item_id
             ORDER BY (l.location_id = 'loc_' || t) DESC, l.location_id COLLATE "C") AS end_at
-        FROM shop.stock_levels(locked_locations) l
+        FROM shop.stock_levels(eligible_locations) l
         WHERE l.available > 0 AND EXISTS (SELECT FROM demand d WHERE d.item_id = l.item_id)
     ), matched AS (
         SELECT d.line_id, d.item_id, s.level_id, s.location_id,
@@ -131,7 +216,7 @@ BEGIN
         SELECT r.line_id, r.item_id, NULL, NULL, r.quantity, 0
         FROM remaining r WHERE r.quantity > 0
     )
-    SELECT coalesce(jsonb_agg(jsonb_build_object('line_id', 'line_' || s.line_id, 'item_id', s.item_id,
+    SELECT coalesce(jsonb_agg(jsonb_build_object('line_id', s.line_id, 'item_id', s.item_id,
         'level_id', s.level_id, 'location_id', s.location_id, 'required', s.required, 'consumed', s.consumed)
         ORDER BY s.line_id COLLATE "C", s.item_id COLLATE "C",
             (s.location_id = 'loc_' || t) DESC NULLS LAST, s.location_id COLLATE "C"), '[]'::jsonb),
@@ -152,20 +237,12 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.order_stock(placed public."order")
-RETURNS TABLE (line_id text, item_id text, level_id text, required numeric, consumed numeric)
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT stock.line_id, stock.item_id, stock.level_id, stock.required, stock.consumed
-    FROM jsonb_to_recordset(placed.metadata->'checkout_inventory')
-        AS stock(line_id text, item_id text, level_id text, required numeric, consumed numeric)
-    UNION ALL
-    -- Orders placed before inventory snapshots consumed one default item per unit.
-    SELECT line.id, 'iitem_' || p.id, 'ilevel_' || p.id, i.quantity, i.quantity
-    FROM public.order_item i
-    JOIN public.order_line_item line ON line.id = i.item_id AND line.deleted_at IS NULL
-    JOIN public.product p ON p.id = line.product_id AND p.metadata->>'tenant' = placed.metadata->>'tenant'
-    WHERE NOT (placed.metadata ? 'checkout_inventory')
-        AND i.order_id = placed.id AND i.version = placed.version AND i.deleted_at IS NULL;
+CREATE FUNCTION shop.allocate_cart_stock(t text, cart_key text, channel text)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT shop.allocate_stock(t, channel, ARRAY(
+        SELECT ROW('line_' || d.line_id, d.item_id, d.required, d.allow_backorder)::shop.stock_demand
+        FROM shop.cart_stock(t, cart_key) d
+    ));
 $$;
 
 CREATE FUNCTION shop.order_components(placed public."order")

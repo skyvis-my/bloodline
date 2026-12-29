@@ -11,7 +11,6 @@ priv fn operation(route: u32) -> Option<str> {
         admin.routes.PRODUCT => .Some("product_get"),
         admin.routes.GET_PRODUCTS_ONE => .Some("product_get"),
         admin.routes.PUBLISH => .Some("publish"),
-        admin.routes.STOCK => .Some("restock"),
         admin.routes.CATALOG_EDIT => .Some("reprice"),
         admin.routes.CREATE => .Some("cart_create"),
         admin.routes.CART => .Some("cart_get"),
@@ -19,7 +18,6 @@ priv fn operation(route: u32) -> Option<str> {
         admin.routes.LINEITEM_UPDATE => .Some("edit_line"),
         admin.routes.LINEITEM_REMOVE => .Some("delete_line"),
         admin.routes.QUOTE => .Some("quote"),
-        admin.routes.COMPLETE => .Some("checkout"),
         admin.routes.ORDER => .Some("order_get"),
         admin.routes.BACKOFFICE_GET => .Some("order_get"),
         admin.routes.HISTORY_LIST => .Some("order_list"),
@@ -27,8 +25,6 @@ priv fn operation(route: u32) -> Option<str> {
         admin.routes.PAYMENTS_CREATE => .Some("collection"),
         admin.routes.PAYMENTS_SESSION => .Some("session"),
         admin.routes.GET_PAYMENTS_ONE => .Some("payment_get"),
-        admin.routes.POST_PAYMENTS_ONE_CAPTURE => .Some("capture"),
-        admin.routes.POST_PAYMENTS_ID_REFUND => .Some("refund"),
         admin.routes.FULFILL => .Some("fulfill"),
         admin.routes.EVENTS => .Some("events"),
         admin.routes.CUSTOMERS_GET => .Some("customer_get"),
@@ -81,18 +77,15 @@ priv fn operation(route: u32) -> Option<str> {
     }
 }
 
-priv fn payload(req: http.Request, actor: admin.identity.Actor, store: Store) -> str fails { admin.db.Error } {
-    if req.route_id == admin.routes.COMPLETE {
-        let _ = critical.empty_command(req.body_bytes()) ?? fail .Invalid
-        let tag = admin.headers.single(req,"If-Match") ?? fail .Invalid
-        let version = admin.headers.version(tag) ?? fail .Invalid
-        let cmd = trade.checkout(actor.tenant,actor.subject,req.param(0) ?? fail .Missing,store.currency,version) ?? fail .Invalid
-        return "{\"version\":${cmd.version}}"
-    }
+priv fn payload(req: http.Request) -> str fails { admin.db.Error } {
     if !req.query().is_empty() {
         if req.body_bytes().len != 0 { fail .Invalid }
-        let pairs = bloodline.QuerySchema { allowed: ["q","limit","offset","fields"], max_fields: 4 }
-            .parse(bloodline.query_text(req) ?? fail .Invalid) ?? fail .Invalid
+        let query = bloodline.query_text(req) ?? fail .Invalid
+        let pairs = if req.route_id == admin.routes.OPTIONS_LIST {
+            bloodline.QuerySchema { allowed: ["cart_id"], max_fields: 1 }.parse(query)
+        } else {
+            bloodline.QuerySchema { allowed: ["q","limit","offset","fields"], max_fields: 4 }.parse(query)
+        } ?? fail .Invalid
         let doc = "{"
         for pair in pairs {
             if doc.len() > 1 { doc = "$doc," }
@@ -106,25 +99,66 @@ priv fn payload(req: http.Request, actor: admin.identity.Actor, store: Store) ->
 
 priv fn execute(handler: admin.routes.Handler, mut db: pg.Conn, store: Store, actor: admin.identity.Actor, req: http.Request) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, admin.db.Error } {
+    if req.route_id == admin.routes.STOCK {
+        if !actor.admin { fail .Denied }
+        if !req.query().is_empty() { fail .Invalid }
+        let quantity = admin.inventory.parse(req.body_bytes()) ?? fail .Invalid
+        let cmd = trade.restock(req.param(0) ?? fail .Missing, quantity) ?? fail .Invalid
+        let stmt = restock_plan(actor,cmd) ?? fail .Unavailable
+        return checked_result(admin.db.query_row(mut db,stmt)?)?
+    }
+    if req.route_id == admin.routes.COMPLETE {
+        let expand = critical.empty_command(req.body_bytes()) ?? fail .Invalid
+        let tag = admin.headers.single(req,"If-Match") ?? fail .Invalid
+        let version = admin.headers.version(tag) ?? fail .Invalid
+        let cmd = trade.checkout(actor.tenant,actor.subject,req.param(0) ?? fail .Missing,store.currency,version) ?? fail .Invalid
+        let stmt = checkout_plan(cmd) ?? fail .Unavailable
+        let result = checked_result(admin.db.query_row(mut db,stmt)?)?
+        if expand { return checkout_result(mut db,actor,cmd.cart)? }
+        return result
+    }
     let .Some(action) = operation(req.route_id) else { return native_admin(mut db,actor,req)? }
     if req.route_id == admin.routes.CREDIT_ISSUE {
         let _ = admin.credit.parse(req.body_bytes()) ?? fail .Invalid
     }
-    if req.route_id == admin.routes.STOCK {
-        let quantity = admin.inventory.parse(req.body_bytes()) ?? fail .Invalid
-        let _ = trade.restock(req.param(0) ?? fail .Missing, quantity) ?? fail .Invalid
-    }
-    let input = payload(req,actor,store)?
+    let input = payload(req)?
     let route = req.route_id
     let privileged = route == admin.routes.BACKOFFICE_GET || route == admin.routes.BACKOFFICE_LIST ||
         route == admin.routes.GET_PRODUCTS || route == admin.routes.GET_PRODUCTS_ONE
     let flag = if privileged && actor.admin { "true" } else { "false" }
     let id = req.param(0) ?? ""
-    let result = invoke(mut db,actor,id,action,input,req.param(1) ?? "",flag)?
-    if route == admin.routes.COMPLETE && critical.empty_command(req.body_bytes()) == .Some(true) {
-        return checkout_result(mut db,actor,id)?
-    }
-    result
+    invoke(mut db,actor,id,action,input,req.param(1) ?? "",flag)?
+}
+
+priv fn restock_plan(actor: admin.identity.Actor, cmd: trade.Restock) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.request($1,$2,$3,'restock',jsonb_build_object('quantity',$4::bigint)::text,'',false)"),
+            clauses: []
+        }
+    }, [pg.Param.text(actor.subject), pg.Param.text(cmd.product), pg.Param.text("${cmd.quantity}")])
+}
+
+priv fn checkout_plan(cmd: trade.Checkout) -> Option<bf_pg_tx.Bound> {
+    // The locked cart and its quote determine the currency, including for regional carts.
+    critical.tenant_plan(cmd.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.request($1,$2,$3,'checkout',jsonb_build_object('version',$4::bigint)::text,'',false)"),
+            clauses: []
+        }
+    }, [pg.Param.text(cmd.subject), pg.Param.text(cmd.cart), pg.Param.text("${cmd.version}")])
+}
+
+test "native stock and checkout bind command values outside the SQL text" {
+    let actor = admin.identity.Actor { tenant: "west", subject: "staff", admin: true }
+    let restock = trade.restock("green_tea", 9247).get()?
+    let stock = restock_plan(actor,restock).get()?
+    assert stock.params.len() == 4 && stock.sql.contains("'quantity',$4::bigint")
+    assert !stock.sql.contains("green_tea") && !stock.sql.contains("9247")
+    let order = trade.checkout("east","customer","cart_123","myr",9876).get()?
+    let checkout = checkout_plan(order).get()?
+    assert checkout.params.len() == 4 && checkout.sql.contains("'version',$4::bigint")
+    assert !checkout.sql.contains("cart_123") && !checkout.sql.contains("9876")
 }
 
 priv fn checkout_result(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str

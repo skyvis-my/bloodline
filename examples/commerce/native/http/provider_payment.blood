@@ -21,7 +21,6 @@ priv fn external_session(reference: str) -> str {
 priv fn prepare_provider(reference: str) needs { http.Client } fails { Failure } {
     let fixture = provider_fixture()?
     let collection = fixture.collection
-    let order = fixture.order
     let path = "/store/payment-collections/$collection/payment-sessions"
     let body = external_session(reference)
     let _ = call("bob", .Post, path, 404, body)?
@@ -31,15 +30,22 @@ priv fn prepare_provider(reference: str) needs { http.Client } fails { Failure }
     check_text(opened, "status", "pending")?
     if field(opened, "data")?.len() != 0 { fail Failure { detail: "external reference leaked in session data" } }
     let _ = call("alice", .Post, path, 409, external_session("changed"))?
+    place_and_capture(fixture,id,reference)?
+}
+
+priv fn place_and_capture(fixture: ProviderFixture, id: str, reference: str)
+    needs { http.Client } fails { Failure } {
+    let order = fixture.order
+    let collection = fixture.collection
     let cart = "/store/carts/$order"
     let _ = call("alice", .Post, "$cart/complete", 200, "{}", "provider-place-$reference", fixture.version)?
     let capture = "/admin/payments/$id/capture"
-    let _ = call("alice", .Post, capture, 403, "", "provider-capture-$reference")?
-    let _ = call("second-admin", .Post, capture, 404, "", "provider-capture-$reference")?
-    let pending = field(call("admin", .Post, capture, 202, "", "provider-capture-$reference")?, "payment_session")?
+    let _ = call("alice", .Post, capture, 403, "", "provider-capture-$id")?
+    let _ = call("second-admin", .Post, capture, 404, "", "provider-capture-$id")?
+    let pending = field(call("admin", .Post, capture, 202, "", "provider-capture-$id", 0, true)?, "payment_session")?
     check_text(pending, "capture_status", "pending")?
     if !field(pending, "capture")?.is_null() { fail Failure { detail: "unconfirmed capture appeared in commerce" } }
-    let replay = call("admin", .Post, capture, 200, "", "provider-capture-$reference", 0, false, true)?
+    let replay = call("admin", .Post, capture, 200, "", "provider-capture-$id", 0, false, true)?
     expect_replayed_only(replay, "external capture replay")?
     let _ = call("admin", .Post, capture, 202, "", "provider-repeat-$reference")?
     let admin_collection = "/admin/payment-collections/$collection"
@@ -51,6 +57,40 @@ priv fn prepare_provider(reference: str) needs { http.Client } fails { Failure }
         r#"{"status":"cancelled"}"#, "provider-fulfill-cancel-$reference")?
 }
 
+priv const STRIPE_SESSION: str = r#"{"provider_id":"external","data":{"payment_method":"pm_card_visa"}}"#
+
+priv fn stripe_session_status(collection: str, status: str) -> str needs { http.Client } fails { Failure } {
+    let path = "/store/payment-collections/$collection/payment-sessions"
+    let opened = field(call("alice", .Post, path, 200, STRIPE_SESSION)?, "payment_session")?
+    check_text(opened,"provider","external")?
+    check_text(opened,"status",status)?
+    check_text(opened,"currency","usd")?
+    if field(opened,"data")?.len() != 0 || !bloodline.expect_uint(opened,"amount",2568) {
+        fail Failure { detail: "authorization exposed private data or changed quote amount" }
+    }
+    field(opened,"id")?.as_str() ?? fail Failure { detail: "missing authorization session ID" }
+}
+
+priv fn prepare_authorization() needs { http.Client } fails { Failure } {
+    let fixture = provider_fixture()?
+    let collection = fixture.collection
+    let path = "/store/payment-collections/$collection/payment-sessions"
+    let _ = call("bob", .Post, path, 404, STRIPE_SESSION)?
+    let _ = call("alice", .Post, path, 400,
+        r#"{"provider_id":"external","data":{"payment_method":"pi_id_secret_token"}}"#)?
+    let _ = call("alice", .Post, path, 400,
+        r#"{"provider_id":"external","data":{"payment_method":"pm_card_visa","amount":1}}"#)?
+    let id = stripe_session_status(collection,"pending_authorization")?
+    if stripe_session_status(collection,"pending_authorization")? != id {
+        fail Failure { detail: "authorization replay changed the session ID" }
+    }
+    let _ = call("alice", .Post, path, 409, external_session("pi_Injected"))?
+    let _ = call("alice", .Post, path, 409,
+        r#"{"provider_id":"external","data":{"payment_method":"pm_card_visa_debit"}}"#)?
+    let _ = call("alice", .Post, "/store/carts/${fixture.order}/complete",
+        409, "{}", "stripe-before-authorization", fixture.version)?
+}
+
 priv fn observed_provider(id: str, status: str, captures: u64) -> std.json.Value needs { http.Client } fails { Failure } {
     let doc = field(call("admin", .Get, "/admin/payments/$id", 200)?, "payment_session")?
     check_text(doc, "capture_status", status)?
@@ -60,23 +100,25 @@ priv fn observed_provider(id: str, status: str, captures: u64) -> std.json.Value
     doc
 }
 
+priv const PROVIDER_REFUND: str = r#"{"amount":568,"reason":"provider adjustment"}"#
+
 priv fn request_provider_refund(id: str) needs { http.Client } fails { Failure } {
     let payment = observed_provider(id, "succeeded", 1)?
     if !bloodline.expect_uint(field(payment, "capture")?, "amount", 2568) {
         fail Failure { detail: "external capture amount differs from the placed order" }
     }
     let path = "/admin/payments/$id/refund"
-    let body = r#"{"amount":568,"reason":"provider adjustment"}"#
-    let _ = call("second-admin", .Post, path, 404, body, "provider-refund")?
-    let refund = field(call("admin", .Post, path, 202, body, "provider-refund")?, "refund")?
+    let body = PROVIDER_REFUND
+    let _ = call("second-admin", .Post, path, 404, body, "provider-refund-$id")?
+    let refund = field(call("admin", .Post, path, 202, body, "provider-refund-$id", 0, true)?, "refund")?
     check_text(refund, "status", "pending")?
     let order = field(refund, "order_id")?.as_str() ?? fail Failure { detail: "missing provider refund order" }
     let reason = "local refund must not bypass provider"
     let local_body = "{\"order_id\":\"$order\",\"amount\":568,\"reason\":\"$reason\"}"
-    let _ = call("admin", .Post, "/admin/refunds", 409, local_body, "provider-local-refund")?
-    let replay = call("admin", .Post, path, 200, body, "provider-refund", 0, false, true)?
+    let _ = call("admin", .Post, "/admin/refunds", 409, local_body, "provider-local-refund-$id")?
+    let replay = call("admin", .Post, path, 200, body, "provider-refund-$id", 0, false, true)?
     expect_replayed_only(replay, "external refund replay")?
-    let _ = call("admin", .Post, path, 409, r#"{"amount":2001,"reason":"over balance"}"#, "provider-over-refund")?
+    let _ = call("admin", .Post, path, 409, r#"{"amount":2001,"reason":"over balance"}"#, "provider-over-refund-$id")?
     let doc = observed_provider(id, "succeeded", 1)?
     let refunds = array_field(doc, "refunds")?
     let pending = refunds.at(0) ?? fail Failure { detail: "missing pending refund" }
@@ -84,17 +126,68 @@ priv fn request_provider_refund(id: str) needs { http.Client } fails { Failure }
     check_text(pending, "status", "pending")?
 }
 
+// A stored representation describes acceptance even after the live ledger has settled.
+priv fn replay_settled_payment(id: str) -> std.json.Value needs { http.Client } fails { Failure } {
+    let path = "/admin/payments/$id"
+    let capture = call("admin", .Post, "$path/capture", 202, "", "provider-capture-$id", 0, true, true)?
+    let session = field(capture, "payment_session")?
+    check_text(session, "id", id)?
+    check_text(session, "capture_status", "pending")?
+    if !field(session, "capture")?.is_null() || array_field(session, "refunds")?.len() != 0 {
+        fail Failure { detail: "capture replay included later settlement effects" }
+    }
+    let key = "provider-refund-$id"
+    let reply = call("admin", .Post, "$path/refund", 202, PROVIDER_REFUND, key, 0, true, true)?
+    let refund = field(reply, "refund")?
+    check_text(refund, "status", "pending")?
+    let _ = call("admin", .Post, "$path/refund", 409,
+        r#"{"amount":569,"reason":"provider adjustment"}"#, key)?
+    refund
+}
+
 priv fn exercise_provider(phase: str, recover: str, decline: str, retry: str)
-    needs { http.Client } fails { Failure } {
+    needs { http.Client, std.sys.Env, std.sys.Stdio } fails { Failure } {
     if phase == "disabled" {
         let fixture = provider_fixture()?
         let collection = fixture.collection
         let _ = call("alice", .Post, "/store/payment-collections/$collection/payment-sessions",
             409, external_session("fixture"))?
+        let _ = call("alice", .Post, "/store/payment-collections/$collection/payment-sessions", 409, STRIPE_SESSION)?
         return
     }
     if phase == "prepare" {
         for reference in ["recover", "decline", "retry"] { prepare_provider(reference)? }
+        return
+    }
+    if phase == "stripe-prepare" {
+        for reference in ["pi_Decline", "pi_Retry", "pi_Attempt_secret_fixture"] {
+            prepare_provider(reference)?
+        }
+        prepare_authorization()?
+        return
+    }
+    if phase == "stripe-disabled" {
+        let fixture = provider_fixture()?
+        let _ = call("alice", .Post, "/store/payment-collections/${fixture.collection}/payment-sessions",
+            409, STRIPE_SESSION)?
+        return
+    }
+    if phase == "stripe-authorized" || phase == "stripe-pending" {
+        let env = bloodline.EnvConfig.new()
+        let order = env.text("MARKET_STRIPE_ORDER",.None,1,40)
+        let collection = env.text("MARKET_STRIPE_COLLECTION",.None,1,40)
+        let _ = storefront.finish_settings(move env,true) catch {
+            _ => fail Failure { detail: "missing authorization checkout fixture" }
+        }
+        let current = field(call("alice", .Get, "/store/carts/$order", 200)?, "cart")?
+        let version = field(current,"version")?.as_u64() ?? fail Failure { detail: "missing authorization quote version" }
+        let status = if phase == "stripe-authorized" { "authorized" } else { "pending_authorization" }
+        let id = stripe_session_status(collection,status)?
+        if phase == "stripe-authorized" { place_and_capture(ProviderFixture { order, collection, version },id,"pi_Recover")? }
+        else {
+            let _ = call("alice", .Post, "/store/carts/$order/complete",
+                409, "{}", "stripe-reclaim-pending", version)?
+        }
         return
     }
     let _ = observed_provider(decline, "failed", 0)?
@@ -107,11 +200,16 @@ priv fn exercise_provider(phase: str, recover: str, decline: str, retry: str)
         request_provider_refund(recover)?
         return
     }
+    let replayed: Option<std.json.Value> = if phase == "settled" { .Some(replay_settled_payment(recover)?) } else { .None }
     let document = observed_provider(recover, "succeeded", 1)?
     let refunds = array_field(document, "refunds")?
     let refund = refunds.at(0) ?? fail Failure { detail: "missing settled external refund" }
     let state = if phase == "refund-interrupted" { "pending" } else { "succeeded" }
     check_text(refund, "status", state)?
+    if replayed is .Some(original) {
+        let keys = ["id", "amount", "currency", "reason"]
+        expect_state_holds(members(refund, keys)?, members(original, keys)?, "settled refund replay")?
+    }
     if refunds.len() != 1 || !bloodline.expect_uint(refund, "amount", 568) {
         fail Failure { detail: "external refund did not retain exactly one original amount" }
     }
@@ -120,7 +218,8 @@ priv fn exercise_provider(phase: str, recover: str, decline: str, retry: str)
 pub fn provider_payment_study() -> u8 needs { http.Client, std.sys.Env, std.sys.Stdio } {
     let env = bloodline.EnvConfig.new()
     let phase = env.one_of("MARKET_PAYMENT_PHASE", .None,
-        ["disabled", "prepare", "interrupted", "capture", "refund-interrupted", "settled"])
+        ["disabled", "prepare", "stripe-disabled", "stripe-prepare", "stripe-pending", "stripe-authorized",
+         "interrupted", "capture", "refund-interrupted", "settled"])
     let recover = env.text("MARKET_PAYMENT_RECOVER_SESSION", .Some(""), 0, 40)
     let decline = env.text("MARKET_PAYMENT_DECLINE_SESSION", .Some(""), 0, 40)
     let retry = env.text("MARKET_PAYMENT_RETRY_SESSION", .Some(""), 0, 40)

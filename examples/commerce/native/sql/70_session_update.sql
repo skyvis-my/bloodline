@@ -7,7 +7,6 @@ DECLARE
     cart public.cart;
     collected public.payment_collection;
     opened public.payment_session;
-    session_doc jsonb;
 BEGIN
     IF rid IS NULL OR rid !~ '^paycol_[0-9a-f]{32}$'
        OR session_id IS NULL OR session_id !~ '^paysess_[0-9a-f]{32}$' THEN
@@ -67,14 +66,7 @@ BEGIN
     WHERE s.id = opened.id
     RETURNING s.* INTO opened;
 
-    session_doc := jsonb_build_object('id', opened.id, 'provider_id', 'offline', 'status', opened.status,
-        'currency_code', opened.currency_code, 'amount', opened.amount,
-        'data', jsonb_build_object('client', opened.data->'client'));
-    RETURN jsonb_build_object(
-        'payment_collection', jsonb_build_object('id', collected.id, 'amount', collected.amount,
-            'currency_code', collected.currency_code, 'payment_sessions', jsonb_build_array(session_doc)),
-        'payment_session', session_doc || jsonb_build_object('collection_id', collected.id,
-            'provider', 'offline', 'version', collected.metadata->'version', 'currency', opened.currency_code,
-            'amount', trim_scale(opened.amount * 100)));
+    RETURN shop.session_response(collected, opened, 'offline', cart.metadata#>'{quote,total}',
+        jsonb_build_object('client', opened.data->'client'));
 END;
 $$;

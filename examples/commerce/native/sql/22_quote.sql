@@ -9,27 +9,35 @@ BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN
         PERFORM shop.reject(400);
     END IF;
-    IF body - ARRAY['email', 'country', 'province', 'address', 'coupon'] <> '{}'::jsonb
+    IF body - ARRAY['email', 'country', 'province', 'address', 'coupon', 'coupons', 'option_id'] <> '{}'::jsonb
         OR jsonb_typeof(body->'email') IS DISTINCT FROM 'string'
         OR jsonb_typeof(body->'country') IS DISTINCT FROM 'string'
         OR jsonb_typeof(body->'address') IS DISTINCT FROM 'string'
         OR (body ? 'province' AND jsonb_typeof(body->'province') <> 'string')
-        OR jsonb_typeof(body->'coupon') IS DISTINCT FROM 'string'
+        OR (body ? 'option_id' AND (jsonb_typeof(body->'option_id') <> 'string'
+            OR octet_length(body->>'option_id') NOT BETWEEN 1 AND 255))
         OR octet_length(guest_email) > 254
         OR guest_email !~ '^[^@ ]+@[^@ ]*[.][^@ ]*$'
         OR (body->>'country') COLLATE "C" !~ '^[a-z]{2}$'
         OR octet_length(guest_address) > 512
-        OR guest_address !~ '[^[:space:]]'
-        OR octet_length(body->>'coupon') > 255 THEN
+        OR guest_address !~ '[^[:space:]]' THEN
         PERFORM shop.reject(400);
     END IF;
 
     held := shop.owned(t, who, rid);
+    PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
+    IF NOT body ? 'option_id' AND held.metadata->'details' ? 'option_id' THEN
+        body := body || jsonb_build_object('option_id', held.metadata->'details'->'option_id');
+    END IF;
     body := shop.quote_destination(held, body);
     prices := shop.pricing_snapshot(held, body);
+    IF prices->'quote' ? 'delivery_name' THEN
+        body := body || jsonb_build_object('option_id', prices->'quote'->'delivery');
+    END IF;
     UPDATE public.cart_line_item AS line
     SET unit_price = (prices->'units'->>line.id)::numeric,
         raw_unit_price = shop.raw((prices->'units'->>line.id)::numeric),
+        is_tax_inclusive = (prices->>'tax_inclusive')::boolean,
         updated_at = now()
     WHERE line.cart_id = rid AND line.deleted_at IS NULL;
 

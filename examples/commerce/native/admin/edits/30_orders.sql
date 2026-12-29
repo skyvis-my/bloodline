@@ -263,6 +263,7 @@ BEGIN
         ORDER BY pc.id FOR UPDATE OF pc
     LOOP
         IF collection.metadata->>'tenant' IS DISTINCT FROM t
+           OR collection.currency_code IS DISTINCT FROM placed.currency_code
            OR collection.metadata->>'cart_id' IS DISTINCT FROM placed.id
            OR collection.metadata->>'subject' IS DISTINCT FROM
                 coalesce(placed.metadata->>'payment_subject', placed.metadata->>'subject')
@@ -272,7 +273,8 @@ BEGIN
            OR EXISTS (
                SELECT FROM public.payment_session s
                WHERE s.payment_collection_id = collection.id AND s.deleted_at IS NULL
-                 AND (s.provider_id <> 'pp_system_default' OR s.status <> 'pending')
+                 AND (s.provider_id <> 'pp_system_default' OR s.status <> 'pending'
+                      OR s.currency_code IS DISTINCT FROM placed.currency_code)
            ) THEN PERFORM shop.reject(409); END IF;
 
         UPDATE public.payment_collection pc
@@ -281,39 +283,6 @@ BEGIN
         UPDATE public.payment_session s
         SET amount = repriced, raw_amount = shop.raw(repriced), updated_at = now()
         WHERE s.payment_collection_id = collection.id AND s.deleted_at IS NULL;
-    END LOOP;
-END;
-$$;
-
-CREATE FUNCTION shop.edit_write_adjustments(placed public."order", subtotal numeric, discount numeric, tax numeric)
-RETURNS void LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
-DECLARE
-    tax_rate numeric := CASE WHEN tax > 0 THEN 100 * tax / (subtotal - discount) END;
-    allocated_discount numeric(24, 2) := 0;
-    cumulative_discount numeric(24, 2);
-    line_discount numeric(24, 2);
-    line record;
-BEGIN
-    FOR line IN
-        SELECT i.item_id, sum(i.unit_price * i.quantity * 100) OVER (ORDER BY i.item_id) AS cumulative
-        FROM public.order_item i
-        WHERE i.order_id = placed.id AND i.version = placed.version AND i.deleted_at IS NULL
-        ORDER BY i.item_id
-    LOOP
-        IF discount > 0 THEN
-            cumulative_discount := round(discount * line.cumulative / subtotal / 100, 2);
-            line_discount := cumulative_discount - allocated_discount;
-            allocated_discount := cumulative_discount;
-            IF line_discount > 0 THEN
-                INSERT INTO public.order_line_item_adjustment (id, item_id, code, amount, raw_amount, version)
-                VALUES ('adj_' || line.item_id, line.item_id, placed.metadata#>>'{details,coupon}',
-                        line_discount, shop.raw(line_discount), placed.version);
-            END IF;
-        END IF;
-        IF tax > 0 THEN
-            INSERT INTO public.order_line_item_tax_line (id, item_id, code, rate, raw_rate)
-            VALUES ('tax_' || line.item_id, line.item_id, 'sales', tax_rate, shop.raw(tax_rate));
-        END IF;
     END LOOP;
 END;
 $$;
@@ -328,17 +297,50 @@ DECLARE
     shipping public.order_shipping_method;
     ship_action public.order_change_action;
     input record;
-    demand record;
+    quote jsonb := placed.metadata->'quote';
+    sources jsonb := '{}'::jsonb;
+    amounts jsonb;
+    applied jsonb;
+    line_discounts jsonb;
+    taxes jsonb;
     subtotal numeric;
-    discount numeric := (placed.metadata#>>'{quote,discount}')::numeric;
+    discount numeric;
     shipping_minor numeric := (placed.metadata#>>'{quote,shipping}')::numeric;
+    shipping_discount numeric;
+    keep_shipping_discount boolean := true;
     tax numeric;
     next_total numeric;
     line_count bigint;
 BEGIN
     IF placed.metadata->>'status' IS DISTINCT FROM 'placed' OR placed.status = 'canceled'
-       OR shop.order_payment(placed) IS DISTINCT FROM 'pending' OR discount IS NULL
+       OR shop.order_payment(placed) IS DISTINCT FROM 'pending' OR quote->>'discount' IS NULL
        OR shipping_minor IS NULL THEN PERFORM shop.reject(409); END IF;
+
+    -- Mixed merchandise and freight offers can depend on the same delivery
+    -- eligibility. Keep that redeemed combination outside the edit path.
+    shipping_discount := coalesce((placed.metadata->>'pricing_shipping_discount')::numeric, 0);
+    IF shipping_discount > 0 AND (quote->>'discount')::numeric > shipping_discount THEN
+        PERFORM shop.reject(409);
+    END IF;
+
+    -- Replacing order lines would invalidate active item-level fulfillment links.
+    IF EXISTS (
+        SELECT FROM public.order_fulfillment link
+        JOIN public.fulfillment f ON f.id = link.fulfillment_id
+        WHERE link.order_id = placed.id AND link.deleted_at IS NULL
+          AND f.canceled_at IS NULL AND f.deleted_at IS NULL
+    ) THEN PERFORM shop.reject(409); END IF;
+
+    -- Older draft conversions and edits could leave the current version without a matching allocation.
+    IF (placed.metadata @> '{"draft_converted":true}' AND NOT (placed.metadata ? 'checkout_inventory'))
+       OR EXISTS (
+           SELECT FROM shop.order_stock(placed) s
+           WHERE NOT EXISTS (
+               SELECT FROM public.order_item i
+               WHERE i.order_id = placed.id AND i.version = old_version AND i.deleted_at IS NULL
+                 AND i.item_id = s.line_id
+           )
+       ) THEN PERFORM shop.reject(409); END IF;
 
     -- First construct the next version under the order lock. Any refusal rolls
     -- back these rows along with stock, payment, and change mutations.
@@ -417,30 +419,22 @@ BEGIN
         INSERT INTO public.order_line_item SELECT (line).*;
         INSERT INTO public.order_item SELECT (item).*;
         UPDATE public.order_line_item l SET totals_id = item.id WHERE l.id = line.id;
+        IF input.line_id IS NOT NULL THEN
+            sources := sources || jsonb_build_object(line.id, input.line_id);
+        END IF;
     END LOOP;
 
-    SELECT count(*), sum(i.unit_price * i.quantity * 100) INTO line_count, subtotal
+    SELECT count(*), sum(i.unit_price * i.quantity * 100),
+        jsonb_agg(jsonb_build_object('id', l.id, 'product_id', l.product_id, 'gross', i.unit_price * i.quantity * 100))
+    INTO line_count, subtotal, amounts
     FROM public.order_item i
+    JOIN public.order_line_item l ON l.id = i.item_id AND l.deleted_at IS NULL
     WHERE i.order_id = placed.id AND i.version = next_version AND i.deleted_at IS NULL;
-    IF line_count NOT BETWEEN 1 AND 20 OR subtotal < discount THEN PERFORM shop.reject(409); END IF;
+    IF line_count NOT BETWEEN 1 AND 20 THEN PERFORM shop.reject(409); END IF;
 
-    FOR demand IN
-        SELECT l.product_id, sum(CASE i.version WHEN next_version THEN i.quantity ELSE -i.quantity END) AS amount
-        FROM public.order_item i JOIN public.order_line_item l ON l.id = i.item_id AND l.deleted_at IS NULL
-        WHERE i.order_id = placed.id AND i.version IN (old_version, next_version) AND i.deleted_at IS NULL
-        GROUP BY l.product_id ORDER BY l.product_id
-    LOOP
-        IF demand.amount = 0 THEN CONTINUE; END IF;
-        UPDATE public.inventory_level level SET stocked_quantity = level.stocked_quantity - demand.amount,
-            raw_stocked_quantity = shop.raw(level.stocked_quantity - demand.amount), updated_at = now()
-        FROM public.product p
-        WHERE p.id = demand.product_id AND p.metadata->>'tenant' = t
-          AND level.id = 'ilevel_' || p.id AND level.inventory_item_id = 'iitem_' || p.id
-          AND level.location_id = 'loc_' || t AND level.deleted_at IS NULL
-          AND (demand.amount < 0 OR level.stocked_quantity - level.reserved_quantity >= demand.amount)
-          AND level.stocked_quantity - demand.amount <= 9223372036854775807;
-        IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
-    END LOOP;
+    placed.metadata := placed.metadata || jsonb_build_object('checkout_inventory',
+        shop.allocate_stock(t, placed.sales_channel_id,
+            shop.order_stock_demand(t, placed.id, next_version), placed));
 
     SELECT a.* INTO ship_action FROM public.order_change_action a
     WHERE a.order_change_id = change.id AND a.order_id = placed.id AND a.deleted_at IS NULL
@@ -452,6 +446,14 @@ BEGIN
         WHERE s.id = ship_action.reference_id AND s.metadata->>'tenant' = t AND s.deleted_at IS NULL;
         IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
 
+        SELECT EXISTS (
+            SELECT FROM public.order_shipping s
+            JOIN public.order_shipping_method method ON method.id = s.shipping_method_id AND method.deleted_at IS NULL
+            WHERE s.order_id = placed.id AND s.version = old_version AND s.deleted_at IS NULL
+              AND s.return_id IS NULL AND s.claim_id IS NULL AND s.exchange_id IS NULL
+              AND method.shipping_option_id = shipping.shipping_option_id
+        ) INTO keep_shipping_discount;
+
         shipping.id := ship_action.details->>'method_id';
         shipping_minor := (ship_action.details->>'amount')::numeric;
         shipping.amount := trim_scale(shipping_minor / 100);
@@ -460,6 +462,8 @@ BEGIN
         VALUES (shipping.id, shipping.name, shipping.amount, shipping.raw_amount, shipping.shipping_option_id);
         INSERT INTO public.order_shipping (id, order_id, version, shipping_method_id)
         VALUES (shop.uid('os_'), placed.id, next_version, shipping.id);
+        quote := quote || jsonb_build_object('delivery', ship_action.details->>'shipping_option_id',
+            'delivery_name', shipping.name);
     ELSE
         INSERT INTO public.order_shipping (id, order_id, version, shipping_method_id)
         SELECT shop.uid('os_'), s.order_id, next_version, s.shipping_method_id
@@ -468,25 +472,54 @@ BEGIN
           AND s.return_id IS NULL AND s.claim_id IS NULL AND s.exchange_id IS NULL;
     END IF;
 
-    tax := round((subtotal - discount) * 0.05);
+    applied := shop.edit_discounts(placed, amounts, sources, CASE WHEN keep_shipping_discount THEN shipping_minor ELSE 0 END);
+    discount := (applied->>'discount')::numeric;
+    shipping_discount := (applied->>'shipping_discount')::numeric;
+    line_discounts := applied->'line_discounts';
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('pricing:tax:' || t, 0));
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('pricing:preference:' || t, 0));
+    taxes := shop.edit_tax(placed, amounts, subtotal, discount - shipping_discount, line_discounts);
+    tax := (taxes->>'total')::numeric;
     next_total := subtotal - discount + tax + shipping_minor;
-    IF next_total IS DISTINCT FROM (placed.metadata#>>'{quote,total}')::numeric THEN
+    IF next_total IS DISTINCT FROM (quote->>'total')::numeric THEN
         PERFORM shop.edit_reprice_payment(t, placed, next_total);
     END IF;
-    placed.metadata := placed.metadata || jsonb_build_object('quote', jsonb_build_object(
+
+    FOR input IN SELECT * FROM jsonb_to_recordset(amounts) AS priced(id text, gross numeric) LOOP
+        UPDATE public.order_line_item l SET is_tax_inclusive = (taxes->>'inclusive')::boolean
+        WHERE l.id = input.id;
+        PERFORM shop.write_order_line_charges(input.id, next_version, input.gross / 100,
+            coalesce((line_discounts->>input.id)::numeric, 0) / 100, taxes->'lines'->input.id,
+            applied->'offers', input.id, applied->>'code');
+    END LOOP;
+    IF shipping_discount > 0 AND shipping.id IS NULL THEN
+        SELECT s.shipping_method_id INTO STRICT shipping.id FROM public.order_shipping s
+        WHERE s.order_id = placed.id AND s.version = next_version AND s.deleted_at IS NULL
+          AND s.return_id IS NULL AND s.claim_id IS NULL AND s.exchange_id IS NULL;
+    END IF;
+    PERFORM shop.write_order_shipping_discount(shipping.id, next_version, shipping_discount / 100,
+        applied->'offers', applied->>'code');
+
+    IF applied ? 'offers' THEN
+        SELECT quote || jsonb_build_object('promotions', coalesce(jsonb_agg(
+            jsonb_build_object('code', offer->'code', 'discount', trim_scale((offer->>'discount')::numeric),
+                'shipping_discount', trim_scale((offer->>'shipping_discount')::numeric)) ORDER BY position), '[]'::jsonb))
+        INTO quote FROM jsonb_array_elements(applied->'offers') WITH ORDINALITY AS entry(offer, position);
+    END IF;
+    quote := quote || jsonb_build_object(
         'subtotal', trim_scale(subtotal), 'discount', trim_scale(discount), 'tax', trim_scale(tax),
-        'shipping', trim_scale(shipping_minor), 'total', trim_scale(next_total), 'currency', placed.currency_code,
-        'delivery', coalesce(ship_action.details->>'shipping_option_id', placed.metadata#>>'{quote,delivery}')
-    ));
+        'shipping', trim_scale(shipping_minor), 'total', trim_scale(next_total), 'currency', placed.currency_code);
+    placed.metadata := placed.metadata || jsonb_build_object('quote', quote,
+        'pricing_applied', applied, 'pricing_line_discounts', line_discounts,
+        'pricing_shipping_discount', shipping_discount, 'pricing_line_taxes', taxes->'lines');
     placed.version := next_version;
     UPDATE public."order" o SET metadata = placed.metadata, version = next_version, updated_at = now()
     WHERE o.id = placed.id;
-    UPDATE public.order_summary s SET version = next_version, totals = shop.summary(next_total / 100, 0, 0),
-        updated_at = now()
-    WHERE s.id = 'ordsum_' || placed.id AND s.order_id = placed.id AND s.deleted_at IS NULL;
+    UPDATE public.order_summary s SET version = next_version
+    WHERE s.id = 'ordsum_' || placed.id AND s.order_id = placed.id AND s.version = old_version AND s.deleted_at IS NULL;
     IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+    PERFORM shop.refresh_order_summary(placed.id);
 
-    PERFORM shop.edit_write_adjustments(placed, subtotal, discount, tax);
     RETURN placed;
 END;
 $$;

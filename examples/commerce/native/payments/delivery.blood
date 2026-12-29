@@ -1,32 +1,199 @@
 namespace storefront.payment_provider
 
+@derive(Copy, Eq)
+priv enum PaymentOperation { Authorize, Capture, Refund }
+
+priv enum PaymentOutcome {
+    Confirmed { status: u16, reference: Option<str> },
+    Declined,
+    Retry { status: u16 },
+}
+
+priv fn generic_outcome(status: u16) -> PaymentOutcome {
+    match status {
+        200 | 204 => .Confirmed { status, reference:.None },
+        422 => .Declined,
+        _ => .Retry { status },
+    }
+}
+
+// Only this boundary encodes a domain outcome for the existing SQL settlement API.
+priv fn settlement(operation: PaymentOperation, result: PaymentOutcome) -> (u16, pg.Param)
+    fails { critical.InputError } {
+    match result {
+        .Confirmed { status, reference } => {
+            if status != 200 && status != 204 { fail .InvalidIntent }
+            match operation {
+                .Authorize => {
+                    let id = reference ?? fail .InvalidIntent
+                    if !stripe_id(id,"pi_") { fail .InvalidIntent }
+                    (status, pg.Param.text(id))
+                },
+                .Capture | .Refund => {
+                    if reference.is_some() { fail .InvalidIntent }
+                    (status, pg.Param.null())
+                },
+            }
+        },
+        .Declined => (422u16, pg.Param.null()),
+        .Retry { status } => {
+            if status == 200 || status == 204 || status == 422 { fail .InvalidIntent }
+            let code = if status < 100 || status > 599 { 0u16 } else { status }
+            (code, pg.Param.null())
+        },
+    }
+}
+
+priv struct PaymentJob {
+    id: str,
+    lease: str,
+    document: str,
+    payload: std.json.Value,
+    collection: str,
+    first_attempt: bool,
+    may_write: bool,
+    capture_key: str,
+    operation: PaymentOperation,
+}
+
 pub fn dispatch_next(mut db: pg.Conn, config: storefront.provider.Config) -> bool
-    needs { std.sys.Net, std.sys.Poll, http.Client } fails { pg.Error, critical.InputError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, http.Client } fails { pg.Error, critical.InputError } {
     if config.url.is_empty() { return false }
     let take = bf_pg_tx.Bound {
         sql: "SELECT * FROM provider_payment.take($1)",
         params: [pg.Param.text(config.kind)]
     }
-    let jobs = admin.db.query(mut db, take)?
-    if jobs.rows.is_empty() { return false }
-    let id = column(jobs, 0)?
-    let lease = column(jobs, 1)?
-    let document = column(jobs, 2)?
-    let status = if config.kind == "stripe" {
-        stripe(config, id, document, column(jobs, 3)?, column(jobs, 4)? == "true",
-            column(jobs, 5)? == "true", column(jobs, 6)?)
-    } else { storefront.provider.post(config.url, config.token, id, document) }
+    let claimed = admin.db.query(mut db, take)?
+    let job = decode_job(claimed.rows)? ?? return false
+    let outcome = match job.operation {
+        .Authorize => stripe_authorize(config, job.id, job.payload, job.collection, job.may_write),
+        .Capture | .Refund => {
+            if config.kind == "stripe" { stripe(config, job) }
+            else { generic_outcome(storefront.provider.post(config.url, config.token, job.id, job.document)) }
+        },
+    }
+    let (status, reference) = settlement(job.operation, outcome)?
     let finish = bf_pg_tx.Bound {
-        sql: "SELECT provider_payment.finish($1,$2::uuid,$3::integer)",
-        params: [pg.Param.text(id), pg.Param.text(lease), pg.Param.text("${status}")]
+        sql: "SELECT provider_payment.finish($1,$2::uuid,$3::integer,$4)",
+        params: [pg.Param.text(job.id), pg.Param.text(job.lease), pg.Param.text("${status}"), move reference]
     }
     // A failed commit leaves the lease reclaimable with the same provider key.
-    let _ = admin.db.query(mut db, finish) catch { _ => return true }
+    let _ = admin.db.query(mut db, finish) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Payment settlement could not be confirmed. The worker will reconcile after lease expiry.")
+            return true
+        },
+    }
     true
 }
 
-priv fn column(result: pg.QueryResult, index: u64) -> str fails { critical.InputError } {
-    if result.rows.len() != 1 || index >= result.rows[0].len() { fail .InvalidIntent }
-    let bytes = result.rows[0][index] ?? fail .InvalidIntent
+priv fn decode_job(rows: Vec<Vec<Option<Vec<u8>>>>) -> Option<PaymentJob> fails { critical.InputError } {
+    if rows.is_empty() { return .None }
+    if rows.len() != 1 || rows[0].len() != 8 { fail .InvalidIntent }
+    let row = rows[0]
+    let name = column(row, 7)?
+    let document = column(row, 2)?
+    let payload = std.json.Value.parse(document) ?? fail .InvalidIntent
+    if text_value(payload,"operation") != name { fail .InvalidIntent }
+    let operation: PaymentOperation = match name {
+        "authorize" => .Authorize,
+        "capture" => .Capture,
+        "refund" => .Refund,
+        _ => fail .InvalidIntent,
+    }
+    .Some(PaymentJob {
+        id: column(row, 0)?,
+        lease: column(row, 1)?,
+        document,
+        payload,
+        collection: column(row, 3)?,
+        first_attempt: flag(column(row, 4)?)?,
+        may_write: flag(column(row, 5)?)?,
+        capture_key: column(row, 6)?,
+        operation,
+    })
+}
+
+priv fn column(row: Vec<Option<Vec<u8>>>, index: u64) -> str fails { critical.InputError } {
+    let bytes = row[index] ?? fail .InvalidIntent
     std.text.from_utf8(bytes) ?? fail .InvalidIntent
+}
+
+priv fn flag(value: str) -> bool fails { critical.InputError } {
+    match value {
+        "true" => true,
+        "false" => false,
+        _ => fail .InvalidIntent,
+    }
+}
+
+priv fn claimed_row(operation: str, may_write: str) -> Vec<Option<Vec<u8>>> {
+    let row: Vec<Option<Vec<u8>>> = []
+    for value in ["intent", "lease", "{\"operation\":\"$operation\"}", "collection", "true", may_write.clone(), "capture-key", operation.clone()] {
+        row.push(.Some(std.bytes.of_str(value)))
+    }
+    row
+}
+
+test "payment claims decode their operation, lease, and retry flags" {
+    let operations: Vec<PaymentOperation> = [.Authorize, .Capture, .Refund]
+    let names = ["authorize", "capture", "refund"]
+    for index in 0..names.len() {
+        match decode_job([claimed_row(names[index], "false")])? {
+            .Some(job) => {
+                assert job.operation == operations[index]
+                assert job.id == "intent" && job.lease == "lease"
+                assert job.collection == "collection"
+                assert job.first_attempt && !job.may_write && job.capture_key == "capture-key"
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "payment claims distinguish idle from malformed rows" {
+    assert decode_job([])?.is_none()
+    assert (try decode_job([[]])).is_err()
+    assert (try decode_job([claimed_row("capture", "true"), claimed_row("refund", "true")])).is_err()
+    assert (try decode_job([claimed_row("unknown", "true")])).is_err()
+    assert (try decode_job([claimed_row("authorize", "invalid")])).is_err()
+
+    let missing_lease = claimed_row("capture", "true")
+    missing_lease[1] = .None
+    assert (try decode_job([move missing_lease])).is_err()
+
+    let invalid_document = claimed_row("refund", "false")
+    invalid_document[2] = .Some([255u8])
+    assert (try decode_job([move invalid_document])).is_err()
+}
+
+test "payment claim refuses a missing or conflicting payload operation before delivery" {
+    for payload in [r#"{"operation":"refund"}"#, "{}", "invalid"] {
+        let claim = claimed_row("capture", "true")
+        claim[2] = .Some(std.bytes.of_str(payload))
+        assert (try decode_job([move claim])).is_err()
+    }
+}
+
+test "generic settlement preserves provider statuses and rejects contradictory outcomes" {
+    for status in [0u16, 200u16, 202u16, 204u16, 422u16, 503u16] {
+        let (stored, _) = settlement(.Refund, generic_outcome(status))?
+        assert stored == status
+    }
+    assert (try settlement(.Authorize, generic_outcome(200))).is_err()
+    assert (try settlement(.Capture, .Confirmed { status:200, reference:.Some("pi_123") })).is_err()
+    for status in [200u16, 204u16, 422u16] {
+        assert (try settlement(.Refund, .Retry { status })).is_err()
+    }
+}
+
+test "settlement treats an out-of-range retry status as an ambiguous failure" {
+    for status in [99u16, 600u16, 999u16] {
+        let (stored, _) = settlement(.Refund, .Retry { status })?
+        assert stored == 0
+    }
+    for status in [100u16, 599u16] {
+        let (stored, _) = settlement(.Refund, .Retry { status })?
+        assert stored == status
+    }
 }

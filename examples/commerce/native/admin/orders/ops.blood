@@ -32,6 +32,13 @@ priv fn orders_ops() needs { http.Client } fails { Failure } {
     if lines.len() != 1 || !bloodline.expect_uint(line, "amount", opened.total) {
         fail Failure { detail: "could not read the order credit in minor units" }
     }
+    let summary = field(credited, "summary")?
+    if !bloodline.expect_uint(summary, "current_order_total", 0) ||
+        !bloodline.expect_uint(summary, "accounting_total", 0) ||
+        !bloodline.expect_uint(summary, "pending_difference", 0) ||
+        field(summary, "credit_line_total")?.encode() != field(summary, "original_order_total")?.encode() {
+        fail Failure { detail: "full order credit did not clear the amount due" }
+    }
     let _ = call("admin", .Post, "$path/credit-lines", 200, credit, "native-ops-credit", 1, false, true)?
     let _ = call("admin", .Post, "$path/credit-lines", 409, credit, "native-ops-credit-duplicate", 1)?
     let _ = call("admin", .Post, "$path/credit-lines", 409,
@@ -73,9 +80,76 @@ priv fn orders_ops() needs { http.Client } fails { Failure } {
         let refunded = refunds.at(at) ?? fail Failure { detail: "missing cancellation credit" }
         credit_total += field(refunded, "amount")?.as_u64() ?? fail Failure { detail: "cancellation credit amount" }
     }
+    let canceled_summary = field(canceled, "summary")?
     if refunds.len() != 2 || credit_total != paid.total ||
+        !bloodline.expect_uint(canceled_summary, "current_order_total", 0) ||
+        !bloodline.expect_uint(canceled_summary, "transaction_total", 0) ||
+        !bloodline.expect_uint(canceled_summary, "pending_difference", 0) ||
+        field(canceled_summary, "credit_line_total")?.encode() != field(canceled_summary, "refunded_total")?.encode() ||
         field(canceled, "canceled_at")?.as_str().is_none() {
         fail Failure { detail: "order cancellation did not reconcile the prior and remaining refunds" }
     }
     let _ = call("admin", .Post, "$paid_path/cancel", 400, "{}", "native-ops-cancel-again")?
+
+    orders_ops_credit_settlement()?
+    orders_ops_cancel_status("fulfillment")?
+    orders_ops_cancel_status("edit")?
+}
+
+priv fn orders_ops_credit_settlement() needs { http.Client } fails { Failure } {
+    let fixture = orders_fixture("native-ops-credit-settlement-place", true)?
+    let path = "/admin/orders/${fixture.id}"
+    let payment = "/admin/payments/${fixture.session}"
+    let credited = field(call("admin", .Post, "$path/credit-lines", 200,
+        r#"{"amount":100,"reference":"claim","reference_id":"partial-credit"}"#,
+        "native-ops-credit-settlement-line", 1)?, "order")?
+    let before = field(credited, "summary")?
+    let _ = call("admin", .Post, "$payment/capture", 200, "", "native-ops-credit-settlement-capture")?
+    let captured = field(call("admin", .Get, "$path/preview", 200)?, "order")?
+    let captured_summary = field(captured, "summary")?
+    if !bloodline.expect_uint(captured_summary, "credit_line_total", 1) ||
+        !bloodline.expect_text(field(captured_summary, "raw_pending_difference")?, "value", "-1") {
+        fail Failure { detail: "capture did not preserve the partial order credit" }
+    }
+
+    let _ = call("admin", .Post, "$payment/refund", 200,
+        r#"{"amount":200,"reason":"partial"}"#, "native-ops-credit-settlement-refund")?
+    let settled = field(call("admin", .Get, "$path/preview", 200)?, "order")?
+    let summary = field(settled, "summary")?
+    let current = field(summary, "current_order_total")?.encode()
+    if !bloodline.expect_uint(summary, "credit_line_total", 1) ||
+        !bloodline.expect_uint(summary, "refunded_total", 2) ||
+        !bloodline.expect_uint(summary, "pending_difference", 1) ||
+        !bloodline.expect_text(field(summary, "raw_pending_difference")?, "value", "1") ||
+        current != field(before, "current_order_total")?.encode() ||
+        current != field(summary, "accounting_total")?.encode() ||
+        field(summary, "original_order_total")?.encode() != field(before, "original_order_total")?.encode() {
+        fail Failure { detail: "refund did not preserve the partial order credit and update the balance" }
+    }
+}
+
+priv fn orders_ops_cancel_status(route: str) needs { http.Client } fails { Failure } {
+    let key = "native-ops-cancel-$route"
+    let paid = orders_fixture("$key-place", true)?
+    let payment = "/admin/payments/${paid.session}"
+    let _ = call("admin", .Post, "$payment/capture", 200, "", "$key-capture")?
+
+    if route == "fulfillment" {
+        let path = "/admin/orders/${paid.id}/fulfillment"
+        let body = r#"{"status":"cancelled"}"#
+        let _ = call("admin", .Post, path, 200, body, key)?
+        let _ = call("admin", .Post, path, 200, body, key, 0, false, true)?
+    } else {
+        let edit = edits_order_create(paid.id.clone(), key.clone(), "cancelled")?
+        edits_order_state(call("admin", .Post, "$edit/confirm", 200, "", "$key-confirm")?, "applied", 1)?
+    }
+
+    let order = field(call("alice", .Get, "/store/orders/${paid.id}", 200)?, "order")?
+    check_text(order, "status", "cancelled")?
+    let settled = field(call("admin", .Get, payment, 200)?, "payment_session")?
+    let refunds = array_field(settled, "refunds")?
+    let refund = refunds.at(0) ?? fail Failure { detail: "missing refund after $route cancellation" }
+    if refunds.len() != 1 || !bloodline.expect_uint(refund, "amount", paid.total) {
+        fail Failure { detail: "$route cancellation did not refund the captured total once" }
+    }
 }

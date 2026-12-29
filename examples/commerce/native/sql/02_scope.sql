@@ -35,6 +35,6 @@ RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
         SELECT FROM public.product_sales_channel link
         WHERE link.product_id=product_key AND link.deleted_at IS NULL
           AND (chosen IS NULL OR link.sales_channel_id=chosen)
-          AND current_setting('shop.channels',true)::jsonb ? link.sales_channel_id
+          AND nullif(current_setting('shop.channels',true),'')::jsonb ? link.sales_channel_id
     )
 $$;

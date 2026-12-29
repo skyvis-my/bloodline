@@ -37,6 +37,7 @@ $$;
 CREATE FUNCTION shop.line_changed(t text, who text, rid text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
+    PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
     UPDATE public.cart
     SET metadata = metadata || jsonb_build_object('version', (metadata->>'version')::bigint + 1,
                                                   'quote', NULL),
@@ -112,7 +113,8 @@ BEGIN
         IF product_key IS NULL THEN units := units + line.quantity; END IF;
         IF units > 99 THEN PERFORM shop.reject(409); END IF;
         UPDATE public.cart_line_item
-        SET quantity = units, updated_at = statement_timestamp()
+        SET quantity = units, unit_price = amount, raw_unit_price = shop.raw(amount),
+            updated_at = statement_timestamp()
         WHERE id = line.id;
     ELSE
         INSERT INTO public.cart_line_item (
@@ -158,12 +160,12 @@ BEGIN
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
 
     UPDATE public.cart_line_item l
-    SET quantity = units, updated_at = statement_timestamp()
+    SET quantity = units, unit_price = price.amount, raw_unit_price = shop.raw(price.amount),
+        updated_at = statement_timestamp()
+    FROM public.product_variant v
+    CROSS JOIN LATERAL shop.variant_base_price(v.id, held.currency_code) price
     WHERE l.cart_id = rid AND l.id = line_key AND l.deleted_at IS NULL
-      AND EXISTS (
-          SELECT FROM public.product_variant v
-          WHERE v.id = l.variant_id AND v.product_id = l.product_id AND v.deleted_at IS NULL
-      )
+      AND v.id = l.variant_id AND v.product_id = l.product_id AND v.deleted_at IS NULL
     RETURNING l.variant_id INTO variant_key;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
     PERFORM shop.check_line_stock(t, rid, variant_key);

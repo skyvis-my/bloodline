@@ -1,6 +1,6 @@
 -- A STABLE calculation keeps all policy reads on the same statement snapshot.
 -- Quote and checkout both hold the cart lock before asking for this calculation.
-CREATE FUNCTION shop.pricing_snapshot(held public.cart, details jsonb)
+CREATE FUNCTION shop.pricing_snapshot(held public.cart, details jsonb, shipping_preview boolean DEFAULT false)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     t text := held.metadata->>'tenant';
@@ -14,7 +14,12 @@ DECLARE
     units jsonb;
     lines jsonb;
     coupon jsonb;
-    delivery text := 'ground';
+    codes jsonb;
+    facts jsonb;
+    identity jsonb;
+    delivery jsonb;
+    public_offers jsonb;
+    quote jsonb;
     line_discounts jsonb;
     shipping_discount numeric;
     subtotal numeric;
@@ -25,16 +30,10 @@ DECLARE
     shipping numeric;
     total numeric;
 BEGIN
-    SELECT r.id, jsonb_build_array(r.id, r.metadata->>'external_id') INTO area, region_aliases
-    FROM public.region r
-    WHERE r.metadata->>'tenant' = t AND r.deleted_at IS NULL
-      AND r.currency_code = held.currency_code
-      AND (r.metadata->>'country' = destination OR (r.metadata->'countries') ? destination)
-    ORDER BY (r.id = held.region_id) DESC NULLS LAST, r.updated_at DESC, r.id LIMIT 1;
-    IF area IS NULL AND destination = 'us' THEN
-        area := 'reg_us';
-        region_aliases := jsonb_build_array(area);
-    END IF;
+    area := shop.cart_pricing_region(held, destination);
+    SELECT jsonb_build_array(r.id, r.metadata->>'external_id') INTO region_aliases
+    FROM public.region r WHERE r.id = area AND r.metadata->>'tenant' = t AND r.deleted_at IS NULL;
+    region_aliases := coalesce(region_aliases, CASE WHEN area IS NOT NULL THEN jsonb_build_array(area) END);
 
     SELECT jsonb_build_array(c.id, c.metadata->>'subject', shop.pricing_rules_external(t, c.id)), c.email
     INTO customer_aliases, customer_email
@@ -62,39 +61,59 @@ BEGIN
     )
     SELECT jsonb_object_agg(id, amount), sum(quantity * amount * 100),
         jsonb_agg(jsonb_build_object('id', id, 'quantity', quantity, 'amount', amount * 100,
-            'discountable', is_discountable, 'facts', facts))
+            'discountable', is_discountable, 'facts', priced.facts))
     INTO units, subtotal, lines FROM priced
     HAVING count(amount) = (
         SELECT count(*) FROM public.cart_line_item WHERE cart_id = held.id AND deleted_at IS NULL
     );
     IF subtotal IS NULL THEN PERFORM shop.reject(400); END IF;
+    IF shipping_preview THEN RETURN jsonb_build_object('subtotal', subtotal); END IF;
 
-    coupon := shop.pricing_coupon(t, details->>'coupon', subtotal, held.currency_code,
-        jsonb_strip_nulls(jsonb_build_object(
-            'customer', customer_aliases,
-            'customer_group', CASE WHEN customer_aliases IS NOT NULL THEN audiences END,
-            'region', region_aliases, 'sales_channel', channel_aliases,
-            'country', jsonb_build_array(destination),
-            'currency_code', jsonb_build_array(held.currency_code)
-        )), jsonb_build_object('customer_id', customer_aliases->>0,
-            'email', lower(btrim(coalesce(customer_email, details->>'email')))), lines, delivery);
+    codes := shop.pricing_coupon_codes(details);
+    facts := jsonb_strip_nulls(jsonb_build_object(
+        'customer', customer_aliases,
+        'customer_group', CASE WHEN customer_aliases IS NOT NULL THEN audiences END,
+        'region', region_aliases, 'sales_channel', channel_aliases,
+        'country', jsonb_build_array(destination),
+        'currency_code', jsonb_build_array(held.currency_code)
+    ));
+    identity := jsonb_build_object('customer_id', customer_aliases->>0,
+        'email', lower(btrim(coalesce(customer_email, details->>'email'))));
+    IF codes IS NULL THEN
+        delivery := shop.delivery_option(held, details, subtotal, subtotal, area);
+        coupon := shop.pricing_coupon(t, details->>'coupon', subtotal, held.currency_code,
+            facts, identity, lines, CASE WHEN delivery ? 'name' THEN delivery->>'id' END,
+            (delivery->>'amount')::numeric);
+    ELSE
+        coupon := shop.pricing_stack(held, details, area, codes, facts, identity, lines, subtotal);
+        SELECT coalesce(jsonb_agg(jsonb_build_object('code', offer->>'code',
+            'discount', (offer->>'discount')::bigint, 'shipping_discount', (offer->>'shipping_discount')::bigint)
+            ORDER BY position), '[]'::jsonb)
+        INTO public_offers FROM jsonb_array_elements(coupon->'offers') WITH ORDINALITY AS applied(offer, position);
+    END IF;
     discount := (coupon->>'discount')::numeric;
     line_discounts := coupon->'line_discounts';
     shipping_discount := (coupon->>'shipping_discount')::numeric;
     net := subtotal - (discount - shipping_discount);
     taxes := shop.pricing_tax(held, destination, details->>'province', area, units, subtotal, net, line_discounts);
     tax := (taxes->>'total')::numeric;
-    shipping := CASE WHEN net >= 3000 THEN 0 ELSE 300 END;
+    delivery := shop.delivery_option(held, details, subtotal, net, area);
+    shipping := (delivery->>'amount')::numeric;
     total := net + tax + shipping - shipping_discount;
     IF total IS NULL OR net NOT BETWEEN 0 AND subtotal OR shipping_discount NOT BETWEEN 0 AND shipping
        OR tax < 0 OR greatest(subtotal, total) > 9223372036854775807 THEN
         PERFORM shop.reject(400);
     END IF;
-    RETURN jsonb_build_object('units', units, 'promotion_id', coupon->>'promotion_id', 'applied', coupon,
-        'line_taxes', taxes->'lines', 'quote', jsonb_build_object(
-        'subtotal', subtotal::bigint, 'discount', discount::bigint, 'tax', tax::bigint,
+    quote := jsonb_build_object('subtotal', subtotal::bigint, 'discount', discount::bigint, 'tax', tax::bigint,
         'shipping', shipping::bigint, 'total', total::bigint, 'currency', held.currency_code,
-        'delivery', delivery
-    ));
+        'delivery', delivery->>'id');
+    IF delivery ? 'name' THEN
+        quote := quote || jsonb_build_object('delivery_name', delivery->>'name');
+    END IF;
+    IF codes IS NOT NULL THEN
+        quote := quote || jsonb_build_object('promotions', public_offers);
+    END IF;
+    RETURN jsonb_build_object('units', units, 'promotion_id', coupon->>'promotion_id',
+        'applied', coupon, 'line_taxes', taxes->'lines', 'tax_inclusive', taxes->'inclusive', 'quote', quote);
 END;
 $$;

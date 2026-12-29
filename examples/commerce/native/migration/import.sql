@@ -7,6 +7,10 @@
 \else
 \set source_fenced false
 \endif
+\if :{?inventory_disjoint}
+\else
+\set inventory_disjoint false
+\endif
 \if :source_fenced
 \else
 DO $$ BEGIN RAISE EXCEPTION 'Freeze and check the legacy source, then set source_fenced=true'; END $$;

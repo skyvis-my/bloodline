@@ -333,6 +333,10 @@ BEGIN
         WHERE o.id = oid;
         PERFORM shop.event(t, who, oid, 'order.shipped');
     ELSIF action = 'deliver' AND NOT EXISTS (
+        SELECT FROM public.order_item i
+        WHERE i.order_id = oid AND i.version = placed.version AND i.deleted_at IS NULL
+          AND i.delivered_quantity < i.quantity
+    ) AND NOT EXISTS (
         SELECT FROM public.order_fulfillment link
         JOIN public.fulfillment f ON f.id = link.fulfillment_id AND f.deleted_at IS NULL
         WHERE link.order_id = oid AND link.deleted_at IS NULL AND f.canceled_at IS NULL AND f.delivered_at IS NULL

@@ -8,14 +8,15 @@ models=false
 case ${1:-verify} in
     legacy) shift ;;
     migration) shift; exec sh native/migration/verify.sh "$@" ;;
-    serve|verify|models|blood) set -- native "$@" ;;
+    preflight|serve|verify|models|blood) set -- native "$@" ;;
 esac
 if [ "${1:-}" = native ]; then
     shift
     case "${1:-verify}" in
+        preflight) exec blood run checks/coverage.blood -- --preflight ;;
         verify) set -- prototype trial ;;
         models|serve|blood) set -- prototype "$@" ;;
-        *) echo 'Usage: sh run.sh native [verify|models|serve|blood COMMAND...]' >&2; exit 2 ;;
+        *) echo 'Usage: sh run.sh native [preflight|verify|models|serve|blood COMMAND...]' >&2; exit 2 ;;
     esac
 fi
 if [ "${1:-}" = prototype ]; then
@@ -68,6 +69,9 @@ check_port() {
 }
 check_port SHOP_PORT "$shop_port"
 check_port PGPORT "$db_port"
+if [ "$prototype" = true ] && [ "$1" != blood ]; then
+    blood run checks/coverage.blood -- --preflight
+fi
 case ${1:-verify} in
     verify|boundary|trial)
         blood run checks/boundary.blood
@@ -109,7 +113,7 @@ if [ "${1:-}" = trial ]; then
     cp -R prototype/checks "$build/storefront/trials"
     if [ "$prototype" = true ]; then
         sed 's/^priv const TRACE_ROUTES: bool = false/priv const TRACE_ROUTES: bool = true/' admin/server.blood > "$build/admin/server.blood"
-        cp native/providers/checks/mock.blood "$build/storefront/"
+        cp native/providers/checks/*mock.blood "$build/storefront/"
         cp native/http/*.blood "$build/storefront/trials/"
         for suite in native/admin/*; do
             for source in "$suite"/*.blood; do
@@ -188,7 +192,9 @@ if [ "$prototype" = true ] && [ "${1:-}" = serve ]; then
     commerce_blood build storefront.worker.main --release -o "$work/worker"
     (serving_worker validate)
     if [ -n "$payment_url" ]; then
-        psql -Xq -v ON_ERROR_STOP=1 -c 'SELECT provider_payment.enable()'
+        psql -Xq -v ON_ERROR_STOP=1 -v adapter="$payment_kind" <<'SQL'
+SELECT provider_payment.enable(:'adapter');
+SQL
     fi
 fi
 if curl -s --max-time 2 -o /dev/null "$shop_base/"; then echo "SHOP_PORT $shop_port already has an HTTP listener" >&2; exit 1; fi
@@ -211,6 +217,7 @@ case ${1:-verify} in
             if [ "$models" = true ]; then . ./prototype/medusa/read.sh; fi
             psql -Xq -v ON_ERROR_STOP=1 -f native/admin/ops/checks/fixtures.sql
             commerce_blood run storefront.aftersales.main --release
+            psql -Xq -v ON_ERROR_STOP=1 -f native/admin/pricing/checks/combined.sql
             blood run checks/coverage.blood -- "$work/operations"
             commerce_blood build storefront.worker.main --release -o "$work/worker"
             psql -Xq -v ON_ERROR_STOP=1 -f native/worker/checks/leases.sql
@@ -271,5 +278,5 @@ SQL
         export BLOOD_STORE_PROFILE=market
         . ./compare.sh
         psql -Xq -v ON_ERROR_STOP=1 -f ../../../examples/commerce/storefront/sql/benchmark.sql ;;
-    *) echo 'Usage: sh run.sh [verify|models|migration|native|legacy|prototype|blood COMMAND...|metrics|serve|verify|boundary|upstream|confirmed|parity|collections|buyget|variant-reads|tier-reads|group-membership|customer-profile|store-addresses|payment-sessions|pending-checkout|session-switch|locations|providers|currencies|region-admin|region-reads|compare]' >&2; exit 2 ;;
+    *) echo 'Usage: sh run.sh [preflight|verify|models|migration|native|legacy|prototype|blood COMMAND...|metrics|serve|verify|boundary|upstream|confirmed|parity|collections|buyget|variant-reads|tier-reads|group-membership|customer-profile|store-addresses|payment-sessions|pending-checkout|session-switch|locations|providers|currencies|region-admin|region-reads|compare]' >&2; exit 2 ;;
 esac

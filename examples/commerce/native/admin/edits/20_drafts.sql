@@ -625,7 +625,7 @@ DECLARE
     shipping numeric;
     tax numeric;
     total numeric;
-    demand record;
+    inventory jsonb;
     charge record;
     cumulative_discount numeric;
     applied_discount numeric := 0;
@@ -641,39 +641,8 @@ BEGIN
     IF EXISTS (SELECT FROM jsonb_array_elements(snapshot->'items') a WHERE a->>'_product' IS NULL) THEN
         PERFORM shop.reject(400);
     END IF;
-    IF EXISTS (
-        SELECT FROM jsonb_array_elements(snapshot->'items') a
-        WHERE NOT EXISTS (
-            SELECT FROM public.product p JOIN public.product_variant v ON v.product_id = p.id
-            WHERE p.id = a->>'_product' AND p.metadata->>'tenant' = t AND p.deleted_at IS NULL
-              AND p.status = 'published' AND v.id = a->>'_variant' AND v.deleted_at IS NULL
-        )
-    ) THEN PERFORM shop.reject(409); END IF;
-
-    -- Match checkout's inventory lock order. Demand is counted in inventory units, so
-    -- multiple variants sharing a stock item cannot consume more than its available stock.
-    FOR demand IN
-        SELECT link.inventory_item_id,
-            sum(link.required_quantity * (a->>'quantity')::numeric) AS total_units,
-            sum(CASE WHEN coalesce((a->>'allow_backorder')::boolean, false) THEN 0
-                ELSE link.required_quantity * (a->>'quantity')::numeric END) AS required_units
-        FROM jsonb_array_elements(snapshot->'items') a
-        JOIN public.product_variant v ON v.id = a->>'_variant' AND v.manage_inventory AND v.deleted_at IS NULL
-        LEFT JOIN public.product_variant_inventory_item link ON link.variant_id = v.id AND link.deleted_at IS NULL
-        GROUP BY link.inventory_item_id
-        ORDER BY link.inventory_item_id
-    LOOP
-        IF demand.total_units IS NULL THEN PERFORM shop.reject(409); END IF;
-        UPDATE public.inventory_level l SET
-            stocked_quantity = l.stocked_quantity - least(demand.total_units,
-                greatest(l.stocked_quantity - l.reserved_quantity, 0)),
-            raw_stocked_quantity = shop.raw(l.stocked_quantity - least(demand.total_units,
-                greatest(l.stocked_quantity - l.reserved_quantity, 0))),
-            updated_at = now()
-        WHERE l.inventory_item_id = demand.inventory_item_id AND l.location_id = 'loc_' || t
-          AND l.deleted_at IS NULL AND l.stocked_quantity - l.reserved_quantity >= demand.required_units;
-        IF NOT FOUND AND demand.required_units > 0 THEN PERFORM shop.reject(409); END IF;
-    END LOOP;
+    inventory := shop.allocate_stock(t, NULL, shop.order_stock_demand(t, placed.id, placed.version, true),
+        only_location => 'loc_' || t);
 
     subtotal := shop.draft_amount(snapshot);
     shipping := coalesce((snapshot->'shipping_methods'->0->>'amount')::numeric, 0);
@@ -701,6 +670,7 @@ BEGIN
         metadata = o.metadata || jsonb_build_object('status', 'placed', 'draft_converted', true,
             'draft_revision', shop.draft_revision(placed) + 1,
             'details', jsonb_build_object('coupon', coupon),
+            'checkout_inventory', inventory,
             'quote', jsonb_build_object('subtotal', subtotal, 'discount', discount, 'tax', tax,
                 'shipping', shipping, 'total', total, 'currency', o.currency_code,
                 'delivery', snapshot->'shipping_methods'->0->>'shipping_option_id')),

@@ -39,6 +39,7 @@ SELECT o.tenant,o.id AS cart_id,p.target_id AS product_id,
     item->>'variant_id' AS variant_key, v.target_id AS variant_id,
     item->>'id' AS line_key,item->>'subtitle' AS subtitle,
     item->'quantity' AS quantity,item->'unit_price' AS unit_price,
+    coalesce(item->'discount','0') AS discount,
     coalesce(item->'metadata','{}') AS metadata,item
 FROM market.orders o
 CROSS JOIN LATERAL jsonb_array_elements(o.items) item
@@ -49,7 +50,7 @@ LEFT JOIN variant_map v ON v.tenant=o.tenant AND v.id=item->>'variant_id'
 SELECT pg_temp.require(NOT EXISTS (
     SELECT FROM order_lines
     WHERE product_id IS NULL OR coalesce(title,'')=''
-       OR item - ARRAY['product_id','title','quantity','unit_price','metadata','variant_id','id','subtitle'] <> '{}'
+       OR item - ARRAY['product_id','title','quantity','unit_price','metadata','variant_id','id','subtitle','discount'] <> '{}'
        OR (item ?| ARRAY['variant_id','id','subtitle'] AND (
            variant_id IS NULL OR jsonb_typeof(item->'variant_id') IS DISTINCT FROM 'string'
            OR jsonb_typeof(item->'id') IS DISTINCT FROM 'string' OR coalesce(line_key,'')=''
@@ -58,8 +59,14 @@ SELECT pg_temp.require(NOT EXISTS (
        OR quantity::text COLLATE "C" !~ '^[1-9][0-9]?$'
        OR jsonb_typeof(unit_price) <> 'number' OR unit_price IS NULL
        OR unit_price::text COLLATE "C" !~ '^[0-9]{1,18}$'
+       OR jsonb_typeof(discount) <> 'number'
+       OR discount::text COLLATE "C" !~ '^[0-9]{1,18}$'
        OR jsonb_typeof(metadata) <> 'object'
 ), 'Unsupported historical item, variant, discount or price');
+
+SELECT pg_temp.require(NOT EXISTS (
+    SELECT FROM order_lines WHERE discount::numeric > quantity::numeric * unit_price::numeric
+), 'Historical line discount exceeds the order line value');
 
 SELECT pg_temp.require(NOT EXISTS (
     SELECT FROM market.orders o
@@ -68,6 +75,12 @@ SELECT pg_temp.require(NOT EXISTS (
     HAVING count(i.cart_id) = 0 OR sum(quantity::numeric * unit_price::numeric)
         <> (o.quote->>'subtotal')::numeric
 ), 'Order item subtotal does not reconcile to quote');
+
+SELECT pg_temp.require(NOT EXISTS (
+    SELECT FROM market.orders o JOIN order_lines i ON i.tenant=o.tenant AND i.cart_id=o.id
+    GROUP BY o.tenant,o.id,o.quote
+    HAVING sum(i.discount::numeric) > (o.quote->>'discount')::numeric
+), 'Historical line discounts do not reconcile to the order quote');
 
 CREATE TEMP VIEW historical_cart_lines AS
 SELECT l.id AS source_line_id,i.*
@@ -84,6 +97,42 @@ SELECT pg_temp.require(
         LEFT JOIN historical_cart_lines i ON i.tenant=l.tenant AND i.source_line_id=l.id
         GROUP BY l.tenant,l.id HAVING count(i.source_line_id) <> 1
     ), 'Historical order lines do not match the completed cart');
+
+SELECT pg_temp.require(NOT EXISTS (
+    SELECT FROM historical_cart_lines l JOIN market.carts c ON c.tenant=l.tenant AND c.id=l.cart_id
+    WHERE c.price_snapshot IS NOT NULL AND (
+        (c.price_snapshot->l.source_line_id)->0 IS DISTINCT FROM l.quantity
+        OR (c.price_snapshot->l.source_line_id)->1 IS DISTINCT FROM l.unit_price
+        OR (c.price_snapshot->l.source_line_id)->2 IS DISTINCT FROM l.discount
+    )
+), 'Historical order price or line discount disagrees with the completed cart price snapshot');
+
+-- Preserve exact line-specific savings. Only the unallocated order discount
+-- is spread over the remaining merchandise value.
+CREATE TEMP TABLE historical_discounts ON COMMIT DROP AS
+WITH lines AS (
+    SELECT l.tenant,l.cart_id,shop.pid(l.tenant,l.source_line_id) AS line_id,
+        l.discount::numeric AS legacy_discount,
+        l.quantity::numeric*l.unit_price::numeric-l.discount::numeric AS amount,
+        (o.quote->>'discount')::numeric AS total_discount
+    FROM historical_cart_lines l JOIN market.orders o ON o.tenant=l.tenant AND o.id=l.cart_id
+), budgets AS (
+    SELECT l.*, sum(legacy_discount) OVER orders AS recorded,
+        sum(amount) OVER orders AS basis,
+        sum(amount) OVER (PARTITION BY tenant,cart_id ORDER BY line_id COLLATE "C") AS running
+    FROM lines l WINDOW orders AS (PARTITION BY tenant,cart_id)
+), shares AS (
+    SELECT b.*, coalesce(round((total_discount-recorded)*running/nullif(basis,0)),0) AS share
+    FROM budgets b WHERE recorded > 0
+)
+SELECT tenant,cart_id,line_id,legacy_discount,
+    legacy_discount + share - lag(share,1,0::numeric)
+        OVER (PARTITION BY tenant,cart_id ORDER BY line_id COLLATE "C") AS amount
+FROM shares;
+
+ALTER TABLE historical_discounts ADD PRIMARY KEY (tenant,cart_id,line_id);
+
+\ir order-stock.sql
 
 CREATE TEMP TABLE order_times ON COMMIT DROP AS
 SELECT o.tenant,o.id,coalesce(e.placed,o.completed_at,transaction_timestamp()) AS placed,
@@ -190,7 +239,10 @@ SELECT o.id,row_number() OVER (ORDER BY t.placed,o.tenant,o.id),c.customer_id,co
     shipping.address_id,billing.address_id,
     jsonb_build_object('tenant',o.tenant,'subject',o.subject,'version',(c.metadata->>'version')::bigint-1,
         'status',o.status,'quote',o.quote,'details',o.details,'legacy_metadata',o.metadata,'legacy_payment',o.payment,
-        'checkout_inventory',stock.document),
+        'checkout_inventory',stock.document) ||
+    CASE WHEN discounts.total IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+        'pricing_line_discounts',discounts.total,'legacy_line_discounts',coalesce(discounts.recorded,'{}'::jsonb))
+    END,
     t.placed,t.updated,t.cancelled
 FROM market.orders o
 JOIN order_times t USING(tenant,id)
@@ -198,12 +250,16 @@ JOIN public.cart c ON c.id=o.id
 LEFT JOIN contact_rows shipping ON shipping.target='order' AND shipping.id=o.id AND shipping.kind='ship'
 LEFT JOIN contact_rows billing ON billing.target='order' AND billing.id=o.id AND billing.kind='bill'
 CROSS JOIN LATERAL (
+    SELECT jsonb_object_agg(d.line_id,d.amount) AS total,
+        jsonb_object_agg(d.line_id,d.legacy_discount) FILTER (WHERE d.legacy_discount > 0) AS recorded
+    FROM historical_discounts d WHERE d.tenant=o.tenant AND d.cart_id=o.id
+) discounts
+CROSS JOIN LATERAL (
     SELECT coalesce(jsonb_agg(jsonb_build_object(
-        'line_id','line_' || shop.pid(l.tenant,l.id), 'item_id','iitem_' || m.target_id,
-        'level_id','ilevel_' || m.target_id, 'required',l.quantity,'consumed',l.quantity)
-        ORDER BY l.id),'[]'::jsonb) AS document
-    FROM market.lines l JOIN product_map m ON m.tenant=l.tenant AND m.id=l.product_id
-    WHERE l.tenant=o.tenant AND l.cart_id=o.id AND l.variant_id IS NULL
+        'line_id',s.line_id,'item_id',s.item_id,'level_id',s.level_id,'location_id',s.location_id,
+        'required',s.quantity,'consumed',s.quantity)
+        ORDER BY s.line_id COLLATE "C",s.item_id COLLATE "C",s.level_id COLLATE "C"),'[]'::jsonb) AS document
+    FROM historical_order_stock s WHERE s.tenant=o.tenant AND s.order_id=o.id
 ) stock;
 
 INSERT INTO public.order_cart (id,order_id,cart_id)

@@ -16,8 +16,10 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT jsonb_build_object(
         'id', placed.id, 'status', placed.metadata->>'status',
         'payment', shop.order_payment(placed), 'currency', placed.currency_code,
+        'region_id', (SELECT coalesce(r.metadata->>'external_id', r.id)
+                      FROM public.region r WHERE r.id = placed.region_id),
         'quote', placed.metadata->'quote', 'items', lines.items
-    ) || CASE WHEN admin_view THEN
+    ) || shop.checkout_totals(placed.metadata->'quote', 0) || CASE WHEN admin_view THEN
         jsonb_build_object('subject', placed.metadata->>'subject', 'lines', lines.items)
     ELSE
         jsonb_build_object('currency_code', placed.currency_code)

@@ -21,7 +21,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
                     CASE WHEN coalesce(current_setting('shop.store_key', true), '') <> '' THEN ARRAY(
                         SELECT scope.sales_channel_id FROM public.product_sales_channel scope
                         WHERE scope.product_id = p.id AND scope.deleted_at IS NULL
-                          AND current_setting('shop.channels', true)::jsonb ? scope.sales_channel_id
+                          AND nullif(current_setting('shop.channels',true),'')::jsonb ? scope.sales_channel_id
                     ) END
                 ) site
             )) l

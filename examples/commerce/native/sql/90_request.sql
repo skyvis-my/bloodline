@@ -1,16 +1,18 @@
 -- Catch only expected refusals. PostgreSQL rolls the function's work back
 -- before returning a refusal. Critical then rolls back the reserved receipt.
-CREATE FUNCTION shop.request(t text, who text, rid text, action text, payload text, sub_id text, privileged boolean)
-RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+CREATE FUNCTION shop.request_result(t text, who text, rid text, action text, payload text, sub_id text, privileged boolean,
+    OUT document text, OUT pending boolean)
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     body jsonb;
     result jsonb;
 BEGIN
+    pending := false;
     IF json_typeof(payload::json) IS DISTINCT FROM 'object' OR NOT critical.unique_fields(payload::json) THEN
-        RETURN '400';
+        document := '400'; RETURN;
     END IF;
     body := payload::jsonb;
-    IF body ?| ARRAY['admin','storefront','line_id','session_id'] THEN RETURN '400'; END IF;
+    IF body ?| ARRAY['admin','storefront','line_id','session_id'] THEN document := '400'; RETURN; END IF;
     IF action IN ('order_get','order_list') AND privileged THEN body := body || '{"admin":true}'; END IF;
     IF action IN ('product_get','product_list') AND privileged THEN body := body || '{"storefront":false}'; END IF;
     IF action IN ('edit_line','delete_line') THEN body := body || jsonb_build_object('line_id',sub_id); END IF;
@@ -33,8 +35,8 @@ BEGIN
         WHEN 'collection' THEN result := shop.collection(t,who,rid,body);
         WHEN 'session' THEN result := shop.session(t,who,rid,body);
         WHEN 'payment_get' THEN result := shop.payment_get(t,who,rid,body);
-        WHEN 'capture' THEN result := shop.capture(t,who,rid,body);
-        WHEN 'refund' THEN result := shop.refund(t,who,rid,body);
+        WHEN 'capture' THEN SELECT * INTO STRICT result, pending FROM shop.capture(t,who,rid,body);
+        WHEN 'refund' THEN SELECT * INTO STRICT result, pending FROM shop.refund(t,who,rid,body);
         WHEN 'fulfill' THEN result := shop.fulfill(t,who,rid,body);
         WHEN 'events' THEN result := shop.events(t,who,rid,body);
         WHEN 'customer_get' THEN result := shop.customer_get(t,who,rid,body);
@@ -83,13 +85,19 @@ BEGIN
         WHEN 'credit_list' THEN result := shop.credit_list(t,who,rid,body);
         WHEN 'credit_issue' THEN result := shop.credit_issue(t,who,rid,body);
         WHEN 'session_update' THEN result := shop.session_update(t,who,rid,body);
-        ELSE RETURN '404';
+        ELSE document := '404'; RETURN;
     END CASE;
-    RETURN result::text;
+    document := result::text;
 EXCEPTION
-    WHEN SQLSTATE 'BC400' OR invalid_text_representation OR numeric_value_out_of_range THEN RETURN '400';
-    WHEN SQLSTATE 'BC403' THEN RETURN '403';
-    WHEN SQLSTATE 'BC404' THEN RETURN '404';
-    WHEN SQLSTATE 'BC409' OR unique_violation THEN RETURN '409';
-    WHEN SQLSTATE 'BC412' THEN RETURN '412';
+    WHEN SQLSTATE 'BC400' OR invalid_text_representation OR numeric_value_out_of_range THEN document := '400'; RETURN;
+    WHEN SQLSTATE 'BC403' THEN document := '403'; RETURN;
+    WHEN SQLSTATE 'BC404' THEN document := '404'; RETURN;
+    WHEN SQLSTATE 'BC409' OR unique_violation THEN document := '409'; RETURN;
+    WHEN SQLSTATE 'BC412' THEN document := '412'; RETURN;
 END $$;
+
+-- Existing callers only need the response document or refusal marker.
+CREATE FUNCTION shop.request(t text, who text, rid text, action text, payload text, sub_id text, privileged boolean)
+RETURNS text LANGUAGE sql SET search_path = pg_catalog AS $$
+    SELECT document FROM shop.request_result(t,who,rid,action,payload,sub_id,privileged)
+$$;

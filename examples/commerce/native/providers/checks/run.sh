@@ -31,6 +31,19 @@ if PGPASSWORD= MARKET_WORKER_URL="$worker_url" MARKET_WORKER_PHASE=validate \
     exit 1
 fi
 grep -q 'Invalid EMAIL provider configuration' "$work/invalid-provider"
+validate_stripe() {
+    PGPASSWORD= MARKET_WORKER_URL="$worker_url" MARKET_WORKER_PHASE=validate \
+        MARKET_PAYMENT_PROVIDER_KIND=stripe MARKET_PAYMENT_PROVIDER_URL="$1" \
+        MARKET_PAYMENT_PROVIDER_TOKEN="$2" "$work/worker"
+}
+validate_stripe https://api.stripe.com sk_test_fixture
+validate_stripe https://api.stripe.com rk_test_fixture
+if validate_stripe https://api.stripe.com sk_live_fixture >"$work/invalid-provider" 2>&1 ||
+    validate_stripe https://example.invalid sk_test_fixture >"$work/invalid-provider" 2>&1; then
+    echo 'Unexpected live Stripe key or untrusted Stripe origin' >&2
+    exit 1
+fi
+grep -q 'Invalid PAYMENT provider configuration' "$work/invalid-provider"
 provider_proof provider
 provider_proof provider_prepare
 deliver
@@ -71,6 +84,7 @@ SQL
     export MARKET_PROVIDER_TEST=true
     export MARKET_PAYMENT_PROVIDER_URL="$mock_base/payment" MARKET_PAYMENT_PROVIDER_TOKEN=fixture-payment
     psql -Xq -v ON_ERROR_STOP=1 -c 'SELECT provider_payment.enable()'
+    payment_phase stripe-disabled
     payment_phase prepare
     MARKET_PAYMENT_RECOVER_SESSION=$(payment_session recover)
     MARKET_PAYMENT_DECLINE_SESSION=$(payment_session decline)
@@ -91,3 +105,4 @@ SQL
 )
 psql -Xq -v ON_ERROR_STOP=1 -f native/checks/storage.sql
 blood run checks/provider_keys.blood -- "$work/requests"
+. ./native/providers/checks/stripe.sh

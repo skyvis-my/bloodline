@@ -1,0 +1,145 @@
+namespace storefront.stripe_mock
+
+priv const REFERENCE: str = "pi_Recover"
+
+priv struct Fixture {
+    tenant: str,
+    order: str,
+    collection: str,
+    authorization_key: str,
+}
+
+priv struct Effects {
+    authorized: bool,
+    capture_key: str,
+    refund_key: str,
+}
+
+priv fn json_reply(body: str) -> http.Response {
+    http.Response.text(200,body.clone()).with_header("Content-Type","application/json")
+}
+
+priv fn intent(fixture: Fixture, reference: str, key: str) -> str {
+    let tenant = if reference == "pi_Decline" { "different-tenant" } else { fixture.tenant }
+    let captured = !key.is_empty()
+    let status = if captured { "succeeded" } else { "requires_capture" }
+    let received: u64 = if captured { 2568 } else { 0 }
+    let capturable: u64 = if captured { 0 } else { 2568 }
+    let binding = "\"market_tenant\":\"$tenant\",\"market_order_id\":\"${fixture.order}\",\"market_collection_id\":\"${fixture.collection}\""
+    "{\"id\":\"$reference\",\"object\":\"payment_intent\",\"status\":\"$status\",\"capture_method\":\"manual\",\"amount\":2568,\"amount_capturable\":$capturable,\"amount_received\":$received,\"currency\":\"usd\",\"livemode\":false,\"client_secret\":\"pi_Recover_secret_fixture\",\"metadata\":{$binding,\"market_capture_id\":\"$key\",\"market_authorization_id\":\"${fixture.authorization_key}\"}}"
+}
+
+priv fn refund(key: str) -> str {
+    "{\"id\":\"re_Fixture\",\"object\":\"refund\",\"payment_intent\":\"$REFERENCE\",\"currency\":\"usd\",\"amount\":568,\"status\":\"succeeded\",\"metadata\":{\"market_refund_id\":\"$key\"}}"
+}
+
+priv fn trace(action: str, key: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$action $key\n") catch { _ => return false }
+    true
+}
+
+priv layer Receiver(fixture: Fixture): http.App
+    needs { std.sys.Stdio } {
+    let effects: std.sync.Shared<std.sync.Mutex<Effects>> = std.sync.Shared.new_mutex<Effects>(Effects {
+        authorized:false, capture_key:"", refund_key:""
+    })
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Get,"/ready",1)?
+        routes.add(.Get,"/v1/payment_intents/{reference}",2)?
+        routes.add(.Post,"/v1/payment_intents/{reference}/capture",3)?
+        routes.add(.Post,"/v1/refunds",4)?
+        routes.add(.Get,"/v1/refunds",5)?
+        routes.add(.Post,"/v1/payment_intents",6)?
+        routes.add(.Get,"/v1/payment_intents/search",7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 1 { return http.Response.ok("ready") }
+        if req.header("Authorization") != .Some("Bearer fixture-stripe") ||
+            req.header("Stripe-Version") != .Some("2026-12-16.endive") {
+            return http.Response.empty(401)
+        }
+        let key = req.header("Idempotency-Key") ?? ""
+        if req.route_id == 2 {
+            let reference = req.param(0) ?? return http.Response.empty(400)
+            if !key.is_empty() || !trace("intent-get",reference) { return http.Response.empty(400) }
+            if reference == "pi_Retry" { return http.Response.empty(503) }
+            if reference == "pi_Decline" { return json_reply(intent(fixture,reference,"")) }
+            if reference != REFERENCE { return http.Response.empty(404) }
+            let authorized = std.sync.Shared.with_mutex(effects, { mut state => state.authorized })
+            if !authorized { return http.Response.empty(404) }
+            let capture_key = std.sync.Shared.with_mutex(effects, { mut state => state.capture_key.clone() })
+            return json_reply(intent(fixture,reference,capture_key))
+        }
+        if req.route_id == 7 {
+            let query = std.text.from_utf8_slice(req.query()) ?? return http.Response.empty(400)
+            let expected = "limit=2&query=metadata%5B%22market_authorization_id%22%5D%3A%22${fixture.authorization_key}%22"
+            if !key.is_empty() || query != expected { return http.Response.empty(400) }
+            let authorized = std.sync.Shared.with_mutex(effects, { mut state => state.authorized })
+            if !trace("authorize-search",fixture.authorization_key) { return http.Response.empty(500) }
+            let item = if authorized { intent(fixture,REFERENCE,"") } else { "" }
+            return json_reply("{\"object\":\"search_result\",\"has_more\":false,\"data\":[$item]}")
+        }
+        if req.route_id == 5 {
+            let query = std.text.from_utf8_slice(req.query()) ?? return http.Response.empty(400)
+            if !key.is_empty() || query != "limit=25&payment_intent=$REFERENCE" { return http.Response.empty(400) }
+            let saved = std.sync.Shared.with_mutex(effects, { mut state => state.refund_key.clone() })
+            if !trace("refund-get",saved) { return http.Response.empty(500) }
+            let item = if saved.is_empty() { "" } else { refund(saved) }
+            return json_reply("{\"object\":\"list\",\"has_more\":false,\"data\":[$item]}")
+        }
+        if key.is_empty() || req.header("Content-Type") != .Some("application/x-www-form-urlencoded") {
+            return http.Response.empty(400)
+        }
+        let form = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.empty(400)
+        if req.route_id == 3 {
+            let reference = req.param(0) ?? return http.Response.empty(400)
+            if !trace("capture-post",key) { return http.Response.empty(500) }
+            if reference != REFERENCE || !key.starts_with("paycap_") ||
+                form != "amount_to_capture=2568&metadata%5Bmarket_capture_id%5D=$key" { return http.Response.empty(400) }
+            std.sync.Shared.with_mutex(effects, { mut state => state.capture_key = key.clone() })
+            return json_reply(intent(fixture,reference,key))
+        }
+        if req.route_id == 6 {
+            let expected = "amount=2568&currency=usd&confirm=true&capture_method=manual&error_on_requires_action=true&allowed_payment_method_types%5B%5D=card&payment_method=pm_card_visa&metadata%5Bmarket_authorization_id%5D=$key&metadata%5Bmarket_tenant%5D=${fixture.tenant}&metadata%5Bmarket_order_id%5D=${fixture.order}&metadata%5Bmarket_collection_id%5D=${fixture.collection}"
+            if key != fixture.authorization_key || form != expected { return http.Response.empty(400) }
+            if !trace("authorize-post",key) { return http.Response.empty(500) }
+            let fresh = std.sync.Shared.with_mutex(effects, { mut state =>
+                let first = !state.authorized
+                state.authorized = true
+                first
+            })
+            if fresh && !trace("authorize-effect",key) { return http.Response.empty(500) }
+            return json_reply(intent(fixture,REFERENCE,""))
+        }
+        if req.route_id == 4 {
+            if !trace("refund-post",key) { return http.Response.empty(500) }
+            if !key.starts_with("refund_") ||
+                form != "payment_intent=$REFERENCE&amount=568&metadata%5Bmarket_refund_id%5D=$key" {
+                return http.Response.empty(400)
+            }
+            std.sync.Shared.with_mutex(effects, { mut state => state.refund_key = key.clone() })
+            return json_reply(refund(key))
+        }
+        http.Response.empty(404)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let env = bloodline.EnvConfig.new()
+        let port = env.port("MARKET_MOCK_PORT",.None)
+        let fixture = Fixture {
+            tenant:env.text("MARKET_STRIPE_TENANT",.None,1,128),
+            order:env.text("MARKET_STRIPE_ORDER",.None,1,128),
+            collection:env.text("MARKET_STRIPE_COLLECTION",.None,1,128),
+            authorization_key:env.text("MARKET_STRIPE_AUTHORIZATION_KEY",.None,1,128),
+        }
+        let settings = storefront.finish_settings(move env,fixture)?
+        provide { Receiver(settings) } {
+            let listener = http.listen_on(http.LOOPBACK,port)?
+            defer std.sys.Net.close_quiet(move listener)
+            http.serve_on(listener,http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+        }
+    }
+}

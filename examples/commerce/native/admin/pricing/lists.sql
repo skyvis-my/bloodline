@@ -75,14 +75,20 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     FROM public.price p WHERE p.price_list_id = list_key AND p.deleted_at IS NULL
 $$;
 
+CREATE FUNCTION shop.pricing_lists_tier_handle(variant_key text, region_key text, minimum numeric, currency text)
+RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT 'tp_' || variant_key || '.' || coalesce(region_key, '-') || '.' || minimum
+        || CASE WHEN currency = 'usd' THEN '' ELSE '.' || currency END
+$$;
+
 CREATE FUNCTION shop.pricing_lists_tiers(list_key text)
 RETURNS TABLE (handle text, price_id text, document jsonb, variant_id text,
-    region_id text, minimum numeric, maximum numeric, amount numeric)
+    region_id text, minimum numeric, maximum numeric, amount numeric, currency_code text)
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT 'tp_' || p.title || '.' || coalesce(region.value, '-') || '.' || p.min_quantity,
+    SELECT tier.key,
         p.id,
         jsonb_build_object(
-            'id', 'tp_' || p.title || '.' || coalesce(region.value, '-') || '.' || p.min_quantity,
+            'id', tier.key,
             'currency_code', p.currency_code, 'amount', p.amount, 'min_quantity', p.min_quantity,
             'max_quantity', p.max_quantity, 'created_at', shop.pricing_lists_stamp(p.created_at),
             'updated_at', shop.pricing_lists_stamp(p.updated_at), 'deleted_at', NULL,
@@ -93,10 +99,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
                 'variant', jsonb_build_object('id', p.title)),
             'price_rules', CASE WHEN region.value IS NULL THEN '[]'::jsonb ELSE
                 jsonb_build_array(jsonb_build_object('attribute', 'region_id', 'value', region.value)) END),
-        p.title, region.value, p.min_quantity, p.max_quantity, p.amount
+        p.title, region.value, p.min_quantity, p.max_quantity, p.amount, p.currency_code
     FROM public.price p
     LEFT JOIN public.price_rule region ON region.price_id = p.id AND region.attribute = 'region_id'
          AND region.operator = 'eq' AND region.deleted_at IS NULL
+    CROSS JOIN LATERAL (
+        SELECT shop.pricing_lists_tier_handle(p.title, region.value, p.min_quantity, p.currency_code) AS key
+    ) tier
     WHERE p.price_list_id = list_key AND p.deleted_at IS NULL
 $$;
 
@@ -239,7 +248,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.pricing_lists_tier_input(data jsonb, patch boolean, decimal_amount boolean DEFAULT false)
+CREATE FUNCTION shop.pricing_lists_tier_input(data jsonb, patch boolean)
 RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
 DECLARE
     result jsonb := data - 'id';
@@ -255,19 +264,16 @@ BEGIN
         OR (data->>'variant_id') COLLATE "C" !~ '^[a-z0-9_:-]{1,129}$') THEN
         PERFORM shop.reject(400);
     END IF;
-    IF data ? 'currency_code' AND data->>'currency_code' IS DISTINCT FROM 'usd' THEN
+    IF data ? 'currency_code' AND (jsonb_typeof(data->'currency_code') IS DISTINCT FROM 'string'
+        OR (data->>'currency_code') COLLATE "C" !~ '^[a-z]{3}$') THEN
         PERFORM shop.reject(400);
     END IF;
     IF data ? 'amount' THEN
-        IF decimal_amount THEN
-            IF jsonb_typeof(data->'amount') IS DISTINCT FROM 'number' OR
-                (data->>'amount') COLLATE "C" !~ '^[0-9]{1,7}(\.[0-9]{1,2})?$' THEN
-                PERFORM shop.reject(400);
-            END IF;
-            IF (data->>'amount')::numeric > 1000000 THEN PERFORM shop.reject(400); END IF;
-        ELSE
-            PERFORM shop.pricing_lists_num(data, 'amount', 0, 1000000);
+        IF jsonb_typeof(data->'amount') IS DISTINCT FROM 'number' OR
+            (data->>'amount') COLLATE "C" !~ '^[0-9]{1,7}(\.[0-9]{1,2})?$' THEN
+            PERFORM shop.reject(400);
         END IF;
+        IF (data->>'amount')::numeric > 1000000 THEN PERFORM shop.reject(400); END IF;
     END IF;
     IF data ? 'min_quantity' THEN
         minimum := shop.pricing_lists_num(data, 'min_quantity', 1, 999999999);
@@ -291,8 +297,8 @@ $$;
 
 CREATE FUNCTION shop.pricing_lists_tier_key(data jsonb)
 RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
-    SELECT 'tp_' || (data->>'variant_id') || '.' || coalesce(data#>>'{rules,region_id}', '-')
-        || '.' || (data->>'min_quantity')
+    SELECT shop.pricing_lists_tier_handle(data->>'variant_id', data#>>'{rules,region_id}',
+        (data->>'min_quantity')::numeric, coalesce(data->>'currency_code', 'usd'))
 $$;
 
 CREATE FUNCTION shop.pricing_lists_insert(t text, entry public.price_list, data jsonb, catalog boolean)
@@ -313,19 +319,19 @@ BEGIN
         amount := trim_scale((data->>'price')::numeric / 100);
         coin := entry.metadata->>'catalog_currency';
     ELSE
-        data := shop.pricing_lists_tier_input(data, false, true);
+        data := shop.pricing_lists_tier_input(data, false);
         item_key := data->>'variant_id';
-        coin := 'usd';
+        coin := coalesce(data->>'currency_code', 'usd');
+        IF NOT EXISTS (SELECT FROM shop.store_regions(t) r WHERE r.currency_code = coin) THEN
+            PERFORM shop.reject(400);
+        END IF;
         amount := (data->>'amount')::numeric;
         quantity_min := (data->>'min_quantity')::numeric;
         quantity_max := nullif((data->>'max_quantity')::numeric, 0);
         area := data#>>'{rules,region_id}';
-        IF area IS NOT NULL AND NOT EXISTS (
-            SELECT FROM public.region r WHERE r.deleted_at IS NULL AND
-                (r.id = 'reg_us' AND area = 'reg_us' OR
-                 r.metadata->>'tenant' = t AND (r.id = area OR r.id = shop.pid(t, area)
-                    OR r.metadata->>'external_id' = area))
-        ) THEN PERFORM shop.reject(404); END IF;
+        IF area IS NOT NULL AND (shop.store_region(t, area)).currency_code IS DISTINCT FROM coin THEN
+            PERFORM shop.reject(404);
+        END IF;
     END IF;
     set_key := shop.pricing_lists_anchor(t, item_key, catalog);
     IF catalog AND EXISTS (
@@ -333,7 +339,7 @@ BEGIN
     ) OR NOT catalog AND EXISTS (
         SELECT FROM shop.pricing_lists_tiers(entry.id) p
         JOIN public.price stored ON stored.id = p.price_id
-        WHERE stored.price_set_id = set_key AND p.region_id IS NOT DISTINCT FROM area
+        WHERE stored.price_set_id = set_key AND p.region_id IS NOT DISTINCT FROM area AND p.currency_code = coin
           AND (quantity_max IS NULL OR p.minimum <= quantity_max)
           AND (p.maximum IS NULL OR quantity_min <= p.maximum)
     ) THEN PERFORM shop.reject(409); END IF;
@@ -453,7 +459,7 @@ BEGIN
         IF catalog THEN
             item_key := shop.pricing_lists_catalog_item(item);
         ELSE
-            item := shop.pricing_lists_tier_input(item, false, true);
+            item := shop.pricing_lists_tier_input(item, false);
             item_key := shop.pricing_lists_tier_key(item);
         END IF;
         IF item_key = ANY(item_keys) THEN PERFORM shop.reject(400); END IF;
@@ -674,6 +680,7 @@ DECLARE
     kept bigint;
     former record;
     next_amount numeric;
+    tier_key_pattern CONSTANT text := '^tp_[a-z0-9_:-]{1,129}\.[a-z0-9_-]{1,64}\.[1-9][0-9]{0,8}(\.[a-z]{3})?$';
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body - ARRAY['create','update','delete'] <> '{}'::jsonb
         OR jsonb_typeof(adds) <> 'array' OR jsonb_typeof(edits) <> 'array' OR jsonb_typeof(drops) <> 'array'
@@ -698,7 +705,7 @@ BEGIN
             IF jsonb_typeof(item) = 'string' AND lane = 'delete' THEN
                 key := item #>> '{}';
                 IF (catalog AND key COLLATE "C" !~ '^[a-z0-9_-]{1,64}$') OR
-                    (NOT catalog AND key COLLATE "C" !~ '^tp_[a-z0-9_:-]{1,129}\.[a-z0-9_-]{1,64}\.[1-9][0-9]{0,8}$')
+                    (NOT catalog AND key COLLATE "C" !~ tier_key_pattern)
                     THEN PERFORM shop.reject(400); END IF;
             ELSIF lane = 'delete' THEN
                 PERFORM shop.reject(400);
@@ -711,7 +718,7 @@ BEGIN
                 patch := shop.pricing_lists_tier_input(item, true);
                 key := item->>'id';
                 IF jsonb_typeof(item->'id') IS DISTINCT FROM 'string' OR
-                    key COLLATE "C" !~ '^tp_[a-z0-9_:-]{1,129}\.[a-z0-9_-]{1,64}\.[1-9][0-9]{0,8}$'
+                    key COLLATE "C" !~ tier_key_pattern
                     THEN PERFORM shop.reject(400); END IF;
             END IF;
             IF key = ANY(named) THEN PERFORM shop.reject(400); END IF;
@@ -731,7 +738,7 @@ BEGIN
                     END IF;
                 END IF;
             ELSE
-                SELECT p.price_id, p.variant_id, p.region_id, p.minimum, p.maximum, p.amount
+                SELECT p.price_id, p.variant_id, p.region_id, p.minimum, p.maximum, p.amount, p.currency_code
                 INTO former FROM shop.pricing_lists_tiers(entry.id) p WHERE p.handle = key;
                 IF lane <> 'create' AND NOT FOUND THEN PERFORM shop.reject(404); END IF;
                 IF former.price_id IS NOT NULL THEN retire := array_append(retire, former.price_id); END IF;
@@ -739,6 +746,7 @@ BEGIN
                     adds_to_file := adds_to_file || jsonb_build_array(item);
                 ELSIF lane = 'update' THEN
                     applied := jsonb_build_object('variant_id', former.variant_id, 'amount', former.amount,
+                        'currency_code', former.currency_code,
                         'min_quantity', former.minimum, 'max_quantity', coalesce(former.maximum, 0));
                     IF former.region_id IS NOT NULL THEN
                         applied := applied || jsonb_build_object('rules', jsonb_build_object('region_id', former.region_id));

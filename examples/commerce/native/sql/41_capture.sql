@@ -29,7 +29,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.capture(t text, who text, rid text, body jsonb) RETURNS jsonb
+CREATE FUNCTION shop.capture(t text, who text, rid text, body jsonb, OUT document jsonb, OUT pending boolean)
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     placed record;
@@ -72,7 +72,9 @@ BEGIN
         PERFORM shop.reject(409);
     END IF;
     IF opened.provider_id = 'pp_external' AND opened.status IN ('pending_authorization', 'error') THEN
-        RETURN shop.payment_get(t, who, rid, '{}'::jsonb);
+        pending := opened.status = 'pending_authorization';
+        document := shop.payment_get(t, who, rid, '{}'::jsonb);
+        RETURN;
     END IF;
     IF opened.status NOT IN ('pending', 'authorized') THEN
         PERFORM shop.reject(409);
@@ -82,7 +84,9 @@ BEGIN
         WHERE p.id = recorded_payment_id AND p.payment_session_id = rid AND p.payment_collection_id = collected.id
           AND p.deleted_at IS NULL AND p.captured_at IS NOT NULL
     ) THEN
-        RETURN shop.payment_get(t, who, rid, '{}'::jsonb);
+        pending := false;
+        document := shop.payment_get(t, who, rid, '{}'::jsonb);
+        RETURN;
     END IF;
 
     IF collected.metadata->'version' IS DISTINCT FROM placed.metadata->'version' THEN
@@ -111,6 +115,8 @@ BEGIN
     ELSE
         PERFORM shop.record_capture(placed.id, who, collected, opened, capture_id);
     END IF;
-    RETURN shop.payment_get(t, who, rid, '{}'::jsonb);
+    pending := opened.provider_id = 'pp_external';
+    document := shop.payment_get(t, who, rid, '{}'::jsonb);
+    RETURN;
 END;
 $$;

@@ -2,6 +2,8 @@
 
 The [native commerce example](native/README.md) runs on Bloodline, Critical, Borm and PostgreSQL. It writes directly to the [Medusa 2.25.6 public schema](prototype/medusa/README.md). The default profile serves 61 storefront operations, 450 admin operations and the signed upload endpoint. The [background worker](native/worker/) runs alongside the server and processes order and inventory events.
 
+See [Configure checkout](native/README.md#configure-checkout) for regional prices, flat-rate delivery and promotion stacking.
+
 ## Run the storefront
 
 The runner stages Bloodline and Critical locally and fetches Borm v0.3.0 packages from GitHub with the committed dependency lock.
@@ -36,7 +38,7 @@ curl -H 'Authorization: Bearer admin' -H 'Idempotency-Key: receive-demo-1' \
 curl -H 'Authorization: Bearer admin' http://127.0.0.1:18660/admin/events/delivered
 ```
 
-Delivery in this feed means a durable local handoff. By default the worker sends no external requests. The [provider guide](native/providers/README.md) describes opt-in email, inventory webhook and payment adapters. Verification uses a loopback receiver with synthetic credentials.
+Delivery in this feed means a durable local handoff. By default the worker sends no external requests. The [provider guide](native/providers/README.md) describes opt-in Resend order email, [Stripe test authorization, capture and refund](native/payments/README.md), inventory webhooks and generic HTTP adapters. Verification uses a loopback receiver with synthetic credentials.
 
 ## Legacy comparison profile
 

@@ -172,7 +172,12 @@ BEGIN
     IF coalesce(placed.metadata->>'fulfillment_status', placed.metadata->>'status') IS DISTINCT FROM 'delivered' OR placed.canceled_at IS NOT NULL
         OR EXISTS (
             SELECT FROM public.return r WHERE r.order_id = placed.id AND r.deleted_at IS NULL
-              AND r.status <> 'canceled'
+              AND r.status NOT IN ('canceled', 'received')
+        ) OR NOT EXISTS (
+            SELECT FROM public.order_item i
+            WHERE i.order_id = placed.id AND i.version = placed.version AND i.deleted_at IS NULL
+              AND least(i.quantity, i.delivered_quantity) > i.return_requested_quantity
+                + i.return_received_quantity + i.return_dismissed_quantity + i.written_off_quantity
         ) THEN PERFORM shop.reject(409); END IF;
 
     INSERT INTO public.return (id, order_id, order_version, status, created_by, location_id, no_notification, metadata)
@@ -302,24 +307,50 @@ BEGIN
     SELECT o.* INTO STRICT placed FROM public."order" o WHERE o.id = entry.order_id
       AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL;
 
-    -- Restock the purchase levels proportionally unless the receiver specified a destination.
-    -- Unfilled backorder quantities have no purchase level and go to the default location.
     FOR demand IN
-        SELECT level.id AS level_id, used.item_id, sum(
-            (a.details->>'quantity')::numeric * used.required / i.quantity
-        ) AS quantity
-        FROM public.order_change_action a
-        JOIN public.order_item i ON i.item_id = a.reference_id AND i.order_id = entry.order_id
-            AND i.version = entry.order_version AND i.deleted_at IS NULL
-        JOIN shop.order_stock(placed) used ON used.line_id = i.item_id
-        LEFT JOIN public.inventory_level level ON level.inventory_item_id = used.item_id AND level.deleted_at IS NULL
+        WITH receipts AS (
+            SELECT a.reference_id AS line_id, sum((a.details->>'quantity')::numeric) AS received
+            FROM public.order_change_action a
+            WHERE a.return_id = entry.id AND a.deleted_at IS NULL AND a.action = 'receive-items'
+            GROUP BY a.reference_id
+        ), allocations AS (
+            SELECT used.*, i.quantity AS ordered, i.return_received_quantity AS received,
+                i.return_received_quantity - r.received AS previous_received,
+                sum(used.required) OVER component AS component_required,
+                row_number() OVER (component ORDER BY used.required DESC, used.level_id COLLATE "C") AS priority
+            FROM receipts r
+            JOIN public.order_item i ON i.item_id = r.line_id AND i.order_id = entry.order_id
+                AND i.version = entry.order_version AND i.deleted_at IS NULL
+            JOIN shop.order_stock(placed) used ON used.line_id = i.item_id
+            WINDOW component AS (PARTITION BY used.line_id, used.item_id)
+        ), credits AS (
+            -- Each credit is the change in the cumulative share. At full receipt
+            -- use the original quantity directly so division cannot change it.
+            SELECT a.*, (CASE WHEN received = ordered THEN required ELSE received * required / ordered END)
+                - previous_received * required / ordered AS level_credit,
+                (CASE WHEN received = ordered THEN component_required
+                    ELSE received * component_required / ordered END)
+                - previous_received * component_required / ordered AS component_credit
+            FROM allocations a
+        ), balanced AS (
+            -- Assign the rounding remainder to the largest source allocation.
+            -- Resolve the destination afterward so switching locations cannot
+            -- change how much of the component has already been credited.
+            SELECT c.*, CASE WHEN priority = 1 THEN component_credit - coalesce(
+                sum(level_credit) FILTER (WHERE priority <> 1) OVER (PARTITION BY line_id, item_id), 0)
+                ELSE level_credit END AS quantity
+            FROM credits c
+        )
+        SELECT level.id AS level_id, credit.item_id, sum(credit.quantity) AS quantity
+        FROM balanced credit
+        -- Allocations without a purchase level were backordered.
+        LEFT JOIN public.inventory_level level ON level.inventory_item_id = credit.item_id AND level.deleted_at IS NULL
             AND CASE
                 WHEN entry.location_id IS NOT NULL THEN level.location_id = entry.location_id
-                WHEN used.level_id IS NOT NULL THEN level.id = used.level_id
+                WHEN credit.level_id IS NOT NULL THEN level.id = credit.level_id
                 ELSE level.location_id = 'loc_' || t
             END
-        WHERE a.return_id = entry.id AND a.deleted_at IS NULL AND a.action = 'receive-items'
-        GROUP BY level.id, used.item_id
+        GROUP BY level.id, credit.item_id
         ORDER BY level.id COLLATE "C"
     LOOP
         SELECT level.* INTO stock FROM public.inventory_level level

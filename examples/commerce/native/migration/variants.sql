@@ -16,12 +16,12 @@ SELECT v.tenant,v.id,v.product_id,p.target_id AS target_product,
 FROM market.variants v JOIN product_map p ON p.tenant=v.tenant AND p.id=v.product_id;
 ALTER TABLE variant_map ADD PRIMARY KEY (tenant,id), ADD UNIQUE (target_id);
 
--- Legacy variants without component links do not consume product counter stock.
--- The default product line continues to use the independent product counter.
+-- Legacy checkout falls back to one unit of the product counter when a
+-- configured variant has no inventory-component links.
 INSERT INTO public.product_variant (id,product_id,title,sku,allow_backorder,manage_inventory,
     metadata,created_at,updated_at)
 SELECT m.target_id,m.target_product,v.title,'admin:' || length(v.tenant) || ':' || v.tenant || ':' || v.sku,
-    v.allow_backorder,false,jsonb_build_object('external_id',v.id,'sku',v.sku,'options',v.options),
+    v.allow_backorder,true,jsonb_build_object('external_id',v.id,'sku',v.sku,'options',v.options),
     v.created_at,v.updated_at
 FROM market.variants v JOIN variant_map m USING (tenant,id);
 
@@ -37,3 +37,17 @@ INSERT INTO public.price (id,price_set_id,currency_code,amount,raw_amount)
 SELECT 'price_vbatch_' || m.target_id || '_' || p.currency_code,'pset_' || m.target_id,
     p.currency_code,p.amount / 100.0,shop.raw(p.amount / 100.0)
 FROM market.variant_prices p JOIN variant_map m ON m.tenant=p.tenant AND m.id=p.variant_id;
+
+INSERT INTO public.product_variant_inventory_item (id,variant_id,inventory_item_id,required_quantity,
+    created_at,updated_at)
+SELECT 'mgvitem_' || md5(jsonb_build_array(l.tenant,l.variant_id,l.inventory_item_id)::text),
+    v.target_id,'iitem_' || p.target_id,l.required_quantity,l.created_at,l.created_at
+FROM market.variant_inventory l JOIN variant_map v ON v.tenant=l.tenant AND v.id=l.variant_id
+JOIN product_map p ON p.tenant=l.tenant AND p.id=l.inventory_item_id
+UNION ALL
+SELECT 'vitem_' || v.target_id,v.target_id,'iitem_' || v.target_product,1,
+    s.created_at,s.created_at
+FROM variant_map v JOIN market.variants s USING (tenant,id)
+WHERE NOT EXISTS (
+    SELECT FROM market.variant_inventory l WHERE l.tenant=v.tenant AND l.variant_id=v.id
+);

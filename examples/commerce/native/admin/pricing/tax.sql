@@ -66,13 +66,11 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
     LIMIT 1
 $$;
 
-CREATE FUNCTION shop.pricing_tax(held public.cart, country text, province text, region text,
-                                units jsonb, subtotal numeric, net numeric, line_discounts jsonb)
+CREATE FUNCTION shop.pricing_line_tax(t text, country text, province text, region text, money text,
+                                     amounts jsonb, subtotal numeric, net numeric, line_discounts jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
-    t text := held.metadata->>'tenant';
     destination text := lower(country COLLATE "C");
-    money text := held.currency_code;
     region_key text;
     fallback_rate numeric;
     rate_bps numeric;
@@ -116,12 +114,9 @@ BEGIN
 
     -- Keep the cent rounding at the rate level and distribute its cents by line ID.
     -- The order uses the same amounts when it writes tax lines.
-    WITH amounts AS (
-        SELECT l.id, l.product_id, l.quantity * (units->>l.id)::numeric * 100 AS gross
-        FROM public.cart_line_item l WHERE l.cart_id = held.id AND l.deleted_at IS NULL
-    ), taxable AS (
+    WITH taxable AS (
         SELECT id, product_id, gross - coalesce((line_discounts->>id)::numeric, 0) AS amount
-        FROM amounts
+        FROM jsonb_to_recordset(amounts) AS line(id text, product_id text, gross numeric)
     ), products AS MATERIALIZED (
         SELECT p.product_id, selected.id AS rate_id, coalesce(selected.rate, fallback_rate) AS rate
         FROM (SELECT DISTINCT product_id FROM taxable) p
@@ -129,7 +124,7 @@ BEGIN
     ), running AS (
         SELECT l.id, p.rate_id, p.rate, l.amount,
             sum(l.amount) OVER (PARTITION BY p.rate ORDER BY l.id COLLATE "C") AS cumulative
-        FROM taxable l JOIN products p USING (product_id)
+        FROM taxable l JOIN products p ON p.product_id IS NOT DISTINCT FROM l.product_id
     ), assessed AS (
         SELECT id, rate_id, rate, CASE WHEN inclusive THEN 0
             ELSE round(cumulative * rate * 0.0001) - round((cumulative - amount) * rate * 0.0001)
@@ -140,5 +135,15 @@ BEGIN
         count(*) FILTER (WHERE rate IS NULL)
     INTO tax, lines, missing FROM assessed;
     IF missing > 0 THEN PERFORM shop.reject(400); END IF;
-    RETURN jsonb_build_object('total', tax, 'lines', lines);
-END $$;
+    RETURN jsonb_build_object('total', tax, 'lines', lines, 'inclusive', coalesce(inclusive, false));
+END;
+$$;
+
+CREATE FUNCTION shop.pricing_tax(held public.cart, country text, province text, region text,
+                                units jsonb, subtotal numeric, net numeric, line_discounts jsonb)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT shop.pricing_line_tax(held.metadata->>'tenant', country, province, region, held.currency_code,
+        jsonb_agg(jsonb_build_object('id', line.id, 'product_id', line.product_id,
+            'gross', line.quantity * (units->>line.id)::numeric * 100)), subtotal, net, line_discounts)
+    FROM public.cart_line_item line WHERE line.cart_id = held.id AND line.deleted_at IS NULL;
+$$;

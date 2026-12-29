@@ -23,7 +23,9 @@ The API validates publishable key handles against their active sales channels. C
 
 The [pricing scenario](admin/pricing/storefront.blood) creates an admin price, coupon and tax rate and checks the resulting storefront quote. Changing the rate invalidates the quote before checkout can consume stock. HTTP amounts use cents. Medusa stores decimal currency units and corresponding raw values.
 
-The [variant checkout test](http/variant_checkout.blood) buys an admin-created variant that consumes multiple components. The order records its variant identity and the quantities drawn from each inventory level. Cancellation and returns use that snapshot after catalog links change. Competing checkouts lock stock in a consistent order. Backorders consume the available balance without taking reserved units.
+Managed variants draw from active stock levels owned by the tenant. A cart with a sales channel can draw only from locations linked to that channel. Link a location through `POST /admin/stock-locations/{id}/sales-channels` before accepting orders through the channel. Checkout satisfies stock-required lines first and uses the tenant's default location before other eligible locations in ID order. Backorders take the available balance after existing reservations.
+
+The [variant checkout test](http/variant_checkout.blood) exercises split allocations, competing checkouts, reservation protection, and channel changes. Cancellation restores the quantities consumed from the original levels. Returns use those levels by default and can specify a receiving location. Dispatch location remains an explicit fulfillment choice.
 
 The [member pricing tests](admin/pricing/checkout.blood) cover price-list eligibility, mixed product taxes and redemption limits. Linking the customer determines which group prices apply. Coupon usage and campaign budgets update inside the checkout transaction, so a stock failure rolls back the redemption.
 
@@ -31,7 +33,7 @@ The [member pricing tests](admin/pricing/checkout.blood) cover price-list eligib
 
 [Order placement and restocking](sql/52_event.sql) write a notification and enqueue Critical tasks in the same transaction. The [worker](worker/worker.blood) leases a task, renews the lease and uses Critical's transactional inbox to [commit a local notification](worker/dispatch.sql). A retry checks the durable effect and settles the task. The worker role can execute the delivery routines without direct access to the notification or task tables.
 
-With providers disabled, email and webhook notifications remain pending after local handoff. When configured, the worker claims pending deliveries, calls the adapter and records success, retry or permanent failure. The payment adapter separately queues capture and refund intents in `provider_payment`. An HTTP 202 response indicates pending settlement. Only a confirmed payment result changes the ledger. See the [provider contracts](providers/README.md) for status codes, idempotency and configuration.
+With providers disabled, email and webhook notifications remain pending after local handoff. When configured, the worker claims pending deliveries, calls the adapter and records success, retry or permanent failure. The payment adapter separately queues authorization, capture and refund intents in `provider_payment`. An HTTP 202 response indicates pending settlement. Only a confirmed payment result changes the ledger. See the [provider contracts](providers/README.md) for status codes, idempotency and configuration.
 
 ## Verification
 
@@ -40,8 +42,41 @@ With providers disabled, email and webhook notifications remain pending after lo
 * [Worker checks](worker/checks/) cover rollback, competing leases, retries, quarantine, inbox retirement and restart after the notification commits but before acknowledgment.
 * `sh examples/commerce/run.sh models` also performs a [fresh upstream migration and service comparison](../prototype/medusa/README.md). The service read runs before the additional admin scenarios mutate the checkout fixtures.
 * The [provider tests](providers/checks/run.sh) run against a loopback receiver on port 18662. Override it with `MARKET_MOCK_PORT`. They check repeated delivery keys and inject local failures after the receiver confirms capture and refund.
-* `sh examples/commerce/run.sh migration` runs the [legacy import rehearsal](migration/README.md). The operator import is separate and refuses unsupported populated tables.
+* `sh examples/commerce/run.sh migration` runs the [legacy import rehearsal](migration/README.md). The operator import is separate and refuses unsupported populated tables. For shipped or canceled legacy orders with missing stock history, supply reviewed allocation evidence as described in the guide.
 
-## Scope
+## Configure checkout
 
-The example uses fixture identities, USD, the tenant's default stock location and ground delivery. It supports customer-group sale prices, quantity and region eligibility, country-level product tax rules, and manual order coupons with usage or spend limits. Checkout does not calculate automatic, item-level, shipping or buy-get promotions, attribute budgets or province-specific rates. Upload storage is bounded UTF-8 text. The original database and regression suites remain available through `legacy verify`.
+Create a cart with an optional `region_id` from `GET /store/regions`. The region sets the cart currency. The example accepts currencies with two decimal places and requires an exact price in that currency. It performs no exchange-rate conversion. A cart without a region still uses USD. The [regional checkout tests](http/currency_checkout.blood) cover Canadian prices, sale tiers, capture, partial refunds and stale prices.
+
+After adding items and saving a shipping address, use `GET /store/shipping-options?cart_id={id}` to list eligible flat rates. Preview a rate with `POST /store/shipping-options/{option_id}/calculate` and a JSON object containing `cart_id`. Choose it with `POST /store/carts/{id}/shipping-methods` and an `option_id`, or include that field in the quote. Unconfigured USD carts keep the original Ground tariff. Other currencies need an eligible configured rate. If several apply, select one explicitly.
+
+Send a quote to `POST /store/carts/{id}/quote`. For example, the [combined checkout test](http/currency_discounts.blood) uses a Canadian cart and two admin-created coupons.
+
+```json
+{
+  "email": "alice@example.test",
+  "country": "ca",
+  "address": "1 Maple St",
+  "option_id": "checkout-cad-ground",
+  "coupons": ["CAD-DELIVERY", "CAD-GOODS"]
+}
+```
+
+Use one of the following promotion fields.
+
+* `coupons` accepts up to 16 distinct explicit codes. Merchandise offers apply before delivery offers. Within each group, explicit codes apply in request order and eligible automatic offers follow in code order. An empty array applies only automatic offers. The returned `quote.promotions` shows the discount for each offer. Medusa allows one shipping adjustment per method version, so multiple delivery discounts share that row.
+* `coupon` preserves the original single-offer behavior. An explicit code takes priority. An empty string picks the highest eligible automatic discount, with ties resolved by code.
+
+Buy-get offers apply to units already in the cart. Campaign budgets can count uses or spending across the campaign or by customer ID or normalized email. Checkout recalculates eligibility and redeems the offers in the same transaction as the order.
+
+Each line uses one tax rate. The optional `province` falls back to the saved shipping address. [Province tax tests](admin/pricing/zones.blood) check product overrides, country fallback and a stale rate that leaves the rounded total unchanged.
+
+Storefront cart, quote, order and payment-session responses report monetary amounts in minor units. Medusa stores payment amounts in major units internally. The quoted total is `subtotal - discount_total + tax_total + shipping_total`. Shipping is shown before delivery discounts. A line edit clears the quote, discounts, tax and shipping. Until the next quote, the cart shows current base prices in its currency. If a base price is missing, the subtotal and total are null.
+
+Checkout copies the delivery destination and saved billing address onto the order. Later edits to customer addresses leave the order unchanged. Partial deliveries update the quantities on each line. The order remains shipped until every line is fully delivered.
+
+Applying an order edit recalculates tax and replaces the stock allocation in the same transaction. Existing discounts stay with eligible original lines up to their revised value. Replacing the shipping option drops its discount. Orders with both merchandise and shipping discounts, active fulfillments or an incompatible stock snapshot reject the edit with HTTP 409.
+
+## Example boundaries
+
+The example uses public fixture identities and bounded UTF-8 uploads. Carrier-calculated prices need a separate integration. See [Stripe test authorization](payments/README.md) for the supported payment flow. The original database and regression suites remain available through `legacy verify`.

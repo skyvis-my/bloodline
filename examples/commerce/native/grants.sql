@@ -14,7 +14,7 @@ GRANT UPDATE (amount, raw_amount, updated_at) ON public.price TO shop;
 GRANT SELECT, INSERT ON public.cart TO shop;
 GRANT SELECT, INSERT, DELETE ON public.cart_line_item TO shop;
 GRANT UPDATE (metadata, email, completed_at, updated_at) ON public.cart TO shop;
-GRANT UPDATE (quantity, unit_price, raw_unit_price, updated_at) ON public.cart_line_item TO shop;
+GRANT UPDATE (quantity, unit_price, raw_unit_price, is_tax_inclusive, updated_at) ON public.cart_line_item TO shop;
 
 GRANT SELECT, INSERT ON public."order", public.order_item, public.order_line_item,
     public.order_payment_collection, public.order_summary TO shop;
