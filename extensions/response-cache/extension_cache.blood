@@ -53,40 +53,63 @@ priv fn directive_text(rules: CacheRules) -> str {
     move text
 }
 
-pub fn credential_free(req: http.Request) -> bool {
+priv struct CacheRequest { conditional: bool = false, no_store: bool = false }
+
+// Missing metadata means the request is credentialed or cannot be read safely.
+priv fn cache_request(req: http.Request) -> Option<CacheRequest> {
     let rx = req.rx.view_of()
-    for name in ["Authorization", "Proxy-Authorization", "Cookie"] {
-        if !cache_values(rx, req.head, name).is_empty() { return false }
+    let begin = req.head.headers.off.to_u64()
+    let stop = begin + req.head.headers.len.to_u64()
+    if stop > rx.len { return .None }
+    let info = CacheRequest {}
+    let at = begin
+    while at < stop {
+        let edge = std.bytes.find_byte(rx, at, stop, CACHE_LF)
+        let line = http.text(rx, at, edge) ?? return .None
+        let colon = line.find(":") ?? line.len()
+        if colon < line.len() {
+            let key = line[..colon].trim()
+            if key.eq_ignore_ascii_case("Authorization") || key.eq_ignore_ascii_case("Proxy-Authorization") ||
+                key.eq_ignore_ascii_case("Cookie") { return .None }
+            if key.eq_ignore_ascii_case("If-None-Match") || key.eq_ignore_ascii_case("If-Modified-Since") {
+                info.conditional = true
+            } else if key.eq_ignore_ascii_case("Cache-Control") && refuses_storage(line[colon + 1..].trim()) {
+                info.no_store = true
+            }
+        }
+        at = edge + 1
     }
-    true
+    .Some(move info)
 }
 
-priv fn cache_refuses(values: [str]) -> bool {
-    for field in values {
-        for part in field.split(",") {
-            if part.trim().eq_ignore_ascii_case("no-store") { return true }
-        }
+pub fn credential_free(req: http.Request) -> bool { cache_request(req).is_some() }
+
+priv fn refuses_storage(field: str) -> bool {
+    for part in field.split(",") {
+        if part.trim().eq_ignore_ascii_case("no-store") { return true }
     }
     false
 }
 
-pub fn Cacheable.admits(c: Cacheable, req: http.Request, res: http.Response) -> bool {
-    if !conditional_method(req.method()) || res.status != 200 { return false }
-    if !credential_free(req) || varies_on_everything(res.headers) { return false }
-    let rx = req.rx.view_of()
-    if cache_refuses(cache_values(rx, req.head, "Cache-Control")) { return false }
-    if !reply_values(res.headers, "Set-Cookie").is_empty() { return false }
-    !cache_refuses(reply_values(res.headers, "Cache-Control"))
+priv struct CacheDecision { conditional: bool, advertise: bool }
+
+priv fn Cacheable.decision(c: Cacheable, req: http.Request, res: http.Response) -> Option<CacheDecision> {
+    if !conditional_method(req.method()) || res.status != 200 { return .None }
+    let .Some(info) = cache_request(req) else { return .None }
+    if info.no_store || varies_on_everything(res.headers) { return .None }
+    if !reply_values(res.headers, "Set-Cookie").is_empty() { return .None }
+    let policies = reply_values(res.headers, "Cache-Control")
+    for field in policies { if refuses_storage(field) { return .None } }
+    .Some(CacheDecision { conditional: info.conditional, advertise: !c.directive.is_empty() && policies.is_empty() })
 }
 
-priv fn stampable(c: Cacheable, res: http.Response) -> bool {
-    if c.directive.is_empty() { return false }
-    if !reply_values(res.headers, "Cache-Control").is_empty() { return false }
-    !varies_on_everything(res.headers)
+pub fn Cacheable.admits(c: Cacheable, req: http.Request, res: http.Response) -> bool {
+    c.decision(req, res).is_some()
 }
 
 pub fn Cacheable.advertises(c: Cacheable, req: http.Request, res: http.Response) -> bool {
-    c.admits(req, res) && stampable(c, res)
+    let .Some(plan) = c.decision(req, res) else { return false }
+    plan.advertise
 }
 
 pub fn representation_tag(res: http.Response) -> Option<str> {
@@ -101,8 +124,8 @@ pub fn representation_tag(res: http.Response) -> Option<str> {
 }
 
 pub fn Cacheable.answer(c: Cacheable, req: http.Request, mut res: http.Response) needs { std.sys.Clock } {
-    if !c.admits(req, res) { return }
-    if stampable(c, res) {
+    let .Some(plan) = c.decision(req, res) else { return }
+    if plan.advertise {
         header(mut res, "Cache-Control", c.directive)
         ensure_vary_on(mut res, "Cookie")
         ensure_vary_on(mut res, "Authorization")
@@ -110,7 +133,7 @@ pub fn Cacheable.answer(c: Cacheable, req: http.Request, mut res: http.Response)
     if c.derive_tag && lone_reply_value(res, "ETag").is_none() {
         if representation_tag(res) is .Some(tag) { header(mut res, "ETag", tag) }
     }
-    if !validators_match(req, res, cache_now()) { return }
+    if !plan.conditional || !validators_match(req, res, cache_now()) { return }
     let prior = std.mem.replace(mut res, http.Response.empty(304))
     res = not_modified(prior)
 }
