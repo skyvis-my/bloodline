@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-case "$*" in ""|--finance|--borm|--sql|--migrations|--starters|--bench|--pool|--recovery) ;; *) echo "usage: sh verify.sh [--finance|--borm|--sql|--migrations|--starters|--bench|--pool|--recovery]" >&2; exit 2;; esac
+case "$*" in ""|--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--pool|--recovery) ;; *) echo "usage: sh verify.sh [--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--pool|--recovery]" >&2; exit 2;; esac
 if [ "${1:-}" = --bench ]; then
     exec 3>&1
     exec >&2
@@ -36,7 +36,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-if [ "${1:-}" != --sql ] && [ "${1:-}" != --borm ]; then
+if [ "${1:-}" != --sql ] && [ "${1:-}" != --borm ] && [ "${1:-}" != --multi-tenant ]; then
     sh fetch-cli.sh "$work/borm-src"
     borm="$work/borm-src/bin/borm"
     export HP_BORM_CLI="$borm"
@@ -76,6 +76,20 @@ export HP_TEST_URL="postgresql://hp_test:$password@127.0.0.1:$port/postgres?sslm
 db() { psql -XqAt -v ON_ERROR_STOP=1 "$@"; }
 cd "$base"
 unset HP_POOL_SIZE HP_POOL_WAIT_MS HP_HTTP_WORKERS HP_PORT
+if [ "${1:-}" = --multi-tenant ]; then
+    cli=$base/../../bloodline-cli
+    # Exercise isolation without relying on the cluster owner's superuser rights.
+    db -c "CREATE ROLE isolation_admin LOGIN CREATEDB CREATEROLE PASSWORD '$password'"
+    admin_url="postgresql://isolation_admin:$password@127.0.0.1:$port/postgres?sslmode=disable"
+    unset HP_TEST_URL PGPASSWORD PGUSER PGDATABASE PGHOST PGPORT HP_ISOLATION_DATABASE_URL
+    "$cli" new "$work/tenant" --with-borm --tenant
+    cd "$work/tenant"
+    blood pkg fetch --frozen
+    "$cli" policy check
+    blood test hp
+    HP_TEST_DATABASE_URL="$admin_url" "$cli" test isolation
+    exit 0
+fi
 if [ "${1:-}" = --starters ]; then
     db <<SQL
 CREATE ROLE hp_api NOLOGIN;
