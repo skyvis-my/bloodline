@@ -1,0 +1,155 @@
+namespace market.claims
+
+/// Newest claims an operator is shown in one read. The window is the most recent rows, so an old
+/// claim reaches the list only after the newer ones have been read and pruned, and a tenant with a
+/// long history is never asked to carry all of it to see whether anything is owed.
+pub const WINDOW: u64 = 100
+
+/// Widest `note` a claim may carry, in bytes. The note is the reason an operator writes for the
+/// record; it is prose, and prose that outgrows this belongs in the ticketing system, not the claim.
+pub const NOTE_LIMIT: u64 = 1024
+
+/// Largest `amount` a claim may ask for: the ceiling of the `bigint` the column holds. Refusing
+/// above it on the body keeps an oversized number an invalid request instead of a cast failure on
+/// the way to the row. The order's own total bounds a claim that is merely large.
+pub const AMOUNT_LIMIT: u64 = 9_223_372_036_854_775_807
+
+priv struct Draft { order_id: str, kind: str, amount: u64, note: str }
+
+/// A claim body, read whole or not at all. All four members must be present and `amount` must be a
+/// JSON integer, so nothing is inferred for a body that left it out.
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 4 { return .None }
+    let order_id = (doc.get("order_id") ?? return .None).as_str() ?? return .None
+    let kind = (doc.get("kind") ?? return .None).as_str() ?? return .None
+    let amount = (doc.get("amount") ?? return .None).as_u64() ?? return .None
+    let note = (doc.get("note") ?? return .None).as_str() ?? return .None
+    // The order handle arrives in a body, where no route has looked at it. One that cannot name an
+    // order is a bad request, not a row that went missing, and the shape check says which.
+    if !market.keys.cart(order_id) { return .None }
+    if kind != "refund" && kind != "fulfillment" { return .None }
+    if amount > AMOUNT_LIMIT { return .None }
+    if kind == "refund" && amount == 0 { return .None }
+    if note.trim().is_empty() || note.len() > NOTE_LIMIT { return .None }
+    .Some(Draft { order_id, kind, amount, note })
+}
+
+/// `GET /admin/claims` — the tenant's newest claims, each with the order it names. Claims are raised
+/// as they are found, so the list is newest first, and `id` breaks a tie inside one instant.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('claims',
+            COALESCE(json_agg(c ORDER BY c.created_at DESC, c.id DESC), '[]'::json))
+        FROM (SELECT id, status, version, order_id, kind, amount, currency, note, created_at FROM market.claims
+              WHERE tenant = $1 ORDER BY created_at DESC, id DESC LIMIT $2) c
+        """, [pg.Param.text(tenant), pg.Param.text("${WINDOW}")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One claim, by the id the create returned. A claim under another tenant's id is not there.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('claim', json_build_object(
+            'id', id, 'status', status, 'version', version, 'order_id', order_id, 'kind', kind, 'amount', amount,
+            'currency', currency, 'note', note, 'created_at', created_at))
+        FROM market.claims WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Raise a claim on an order and return it under a freshly issued id. The order is read inside the
+/// same statement that writes the claim, so its `currency` is the one it was paid in and no claim is
+/// recorded for an order that is not there. Two refusals come back from one statement, and only the
+/// read of the order tells them apart: nothing named by `order_id` is missing, and an amount the
+/// order never totalled conflicts with it.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let id = "claim_${uuid.text().replace("-", "")}"
+    let written = db.exec("""
+        INSERT INTO market.claims (tenant, id, order_id, kind, amount, currency, note)
+        SELECT $1, $2, $3, $4, $5, o.currency, $6 FROM market.orders o
+        WHERE o.tenant = $1 AND o.id = $3 AND $5 <= (o.quote->>'total')::bigint
+        """, [pg.Param.text(tenant), pg.Param.text(id),
+              pg.Param.text(draft.order_id), pg.Param.text(draft.kind),
+              pg.Param.text("${draft.amount}"), pg.Param.text(draft.note)], 0, .None)?
+    if written != 1 {
+        let seen = db.query("SELECT 1 FROM market.orders WHERE tenant = $1 AND id = $2",
+            [pg.Param.text(tenant), pg.Param.text(draft.order_id)], 0, .None)?
+        if seen.rows.is_empty() { fail .Missing }
+        fail .Conflict
+    }
+    get(mut db, tenant, id)?
+}
+
+priv const ORDER: str = "cart_000000000000000000000000000000ab"
+
+priv fn kept(body: str, order: str, kind: str, amount: u64) -> bool {
+    match parse((body)) {
+        .Some(claim) => claim.order_id == order && claim.kind == kind && claim.amount == amount,
+        .None => false,
+    }
+}
+
+priv fn refused(body: str) -> bool { parse((body)).is_none() }
+
+test "a complete claim is taken whole, in any key order" {
+    assert kept("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":2568,\"note\":\"Arrived cracked\"}",
+        ORDER, "refund", 2568)
+    assert kept("{\"amount\":0,\"note\":\"Resend\",\"kind\":\"fulfillment\",\"order_id\":\"${ORDER}\"}",
+        ORDER, "fulfillment", 0)
+}
+
+test "a member that is missing, extra or the wrong type is refused" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"\",\"id\":\"claim_x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":\"10\",\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":null,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":1,\"amount\":10,\"note\":\"x\"}")
+    assert refused("{\"order_id\":[\"${ORDER}\"],\"kind\":\"refund\",\"amount\":10,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"amount\":11,\"note\":\"x\"}")
+    assert refused("{}")
+    assert refused("")
+}
+
+test "an order handle that cannot name an order is refused as input" {
+    for order in ["", "cart_0", "order_000000000000000000000000000000ab",
+        "cart_000000000000000000000000000000AB", "cart_000000000000000000000000000000ab ",
+        "https://example.test/cart/x"] {
+        assert refused("{\"order_id\":\"${order}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"x\"}")
+    }
+}
+
+test "only the two claim kinds are taken" {
+    for kind in ["refund ", "REFUND", "fulfilment", "replacement", "return", ""] {
+        assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"${kind}\",\"amount\":10,\"note\":\"x\"}")
+    }
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":0,\"note\":\"x\"}")
+    assert kept("{\"order_id\":\"${ORDER}\",\"kind\":\"fulfillment\",\"amount\":0,\"note\":\"x\"}", ORDER,
+        "fulfillment", 0)
+}
+
+test "an amount stays a whole number of minor units inside the column" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":-1,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":1.5,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":9223372036854775808,\"note\":\"x\"}")
+    assert kept("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":9223372036854775807,\"note\":\"x\"}",
+        ORDER, "refund", 9_223_372_036_854_775_807)
+}
+
+test "a note needs text and stays within its width" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"   \"}")
+    let prose = ""; for _ in 0..1025 { prose.push("z") }
+    assert refused("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"$prose\"}")
+    let full = ""; for _ in 0..1024 { full.push("w") }
+    assert kept("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"$full\"}",
+        ORDER, "refund", 10)
+    // A note is prose, not a name: any text inside the byte width is a reason an operator may give.
+    assert kept("{\"order_id\":\"${ORDER}\",\"kind\":\"refund\",\"amount\":10,\"note\":\"割れて届いた\"}",
+        ORDER, "refund", 10)
+}

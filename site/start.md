@@ -37,7 +37,8 @@ The first request returns a synthetic user. The second returns **403 Forbidden**
 Stop the sample with Ctrl-C. From the repository root, generate a project in a new directory. The generator copies a local library snapshot, the lockfile, tests and license.
 
 ```sh
-./bloodline-cli new ../my-api
+cli="$PWD/bloodline-cli"
+"$cli" new ../my-api --template rest
 cd ../my-api
 blood pkg fetch
 blood test
@@ -51,6 +52,20 @@ curl -i http://127.0.0.1:18486/health
 ```
 
 Expect HTTP 200 and the body `ready`. Open `api/projects.blood` to inspect the typed feature and `api/main.blood` to see where the application supplies its verifier. The project preview remains denied until you connect it to your identity system.
+
+## Add a protected feature
+
+Stop the starter with Ctrl-C. Stay in the generated workspace and use the launcher saved above.
+
+```sh
+"$cli" make feature invoices
+"$cli" test invoices
+"$cli" routes
+```
+
+Find `POST /projects/invoices/{id}` in the inventory. Read `api/features/invoices/routes.blood` alongside `invoices_tests.blood` to see how the guard and ownership check work. The tests use a fixture for allowed requests. The live endpoint still denies anonymous callers.
+
+The [feature workflow](../guides/DX_WORKFLOWS.md) shows how to extract a controller, validator or policy as the feature grows.
 
 ## Add a public route
 

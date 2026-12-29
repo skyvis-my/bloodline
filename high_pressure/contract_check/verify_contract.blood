@@ -1,8 +1,8 @@
 namespace hp_contract
 
 priv const POLICY_SCHEMA: str = "bloodline-policy/1"
-priv const CRITICAL_MIGRATIONS: [str; 5] = [
-    "01_commands.sql", "02_delivery.sql", "03_capabilities.sql", "04_enforcement.sql", "05_quota.sql"
+priv const CRITICAL_MIGRATIONS: [str; 7] = [
+    "01_commands.sql", "02_delivery.sql", "03_capabilities.sql", "04_enforcement.sql", "05_quota.sql", "06_resources.sql", "07_resource_parents.sql"
 ]
 priv const HTTP_METHODS: [str; 10] = [
     "connect", "delete", "get", "head", "options", "patch", "post", "put", "query", "trace"
@@ -134,7 +134,7 @@ priv fn verify_critical_migrations(templates: str) needs { std.sys.Fs } fails { 
         if entry.name.ends_with(".sql") { names.push(entry.name.clone()) }
     }
     names.sort()
-    check(names.view_of() == CRITICAL_MIGRATIONS, "Critical ships ${std.json.encode(names)} instead of the five reviewed migrations")?
+    check(names.view_of() == CRITICAL_MIGRATIONS, "Critical ships ${std.json.encode(names)} instead of the seven reviewed migrations")?
     let naming = sql_matcher(r"\d\d_[a-z0-9_]+\.sql")?
     let noise = sql_matcher(r"(?s)'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/")?
     let procedural = sql_matcher(r#"(?im)(?:create|alter)\s+(?:or\s+replace\s+)?(?:function|procedure|aggregate|trigger|event\s+trigger|rule|extension|text\s+search)|\blanguage\s+(?:\w+|"(?:[^"]|"")+")|\$\w*\$|\bdo\b\s*(?:\$|;)|^\s*\\"#)?
@@ -155,6 +155,12 @@ priv fn verify_critical_migrations(templates: str) needs { std.sys.Fs } fails { 
                 check(normalized.contains("alter table hp.$table add column semantic text not null default"), "$table lacks semantic evidence")?
             }
             check(normalized.contains("enabled boolean not null default false"), "grant must default to disabled")?
+        }
+        if name == "07_resource_parents.sql" {
+            check(normalized.contains("create table hp.resource_parents") && normalized.contains("primary key (tenant, model, resource)"), "missing scoped parent binding")?
+        }
+        if name == "06_resources.sql" {
+            check(normalized.contains("alter table hp.projects add column deleted boolean not null default false"), "missing project tombstone")?
         }
         if name == "05_quota.sql" {
             check(normalized.contains("create table hp.quota"), "quota migration does not create hp.quota")?
@@ -269,7 +275,9 @@ priv fn response_contract(name: str, critical: bool) -> Map<str, str> fails { Pr
         return move responses
     }
     let success = match name {
-        "archiveProject" => outcome(RESULT, ["applied", "replayed"]),
+        "readProject" => response("Project", JSON, r#"{"type":"object","required":["version","archived"],"properties":{"version":{"type":"integer","minimum":1},"archived":{"type":"boolean"}},"additionalProperties":false}"#),
+        "createProjectStatus" | "deleteProjectStatus" => outcome(RESULT, ["confirmed"]),
+        "createProject" | "deleteProject" | "archiveProject" => outcome(RESULT, ["applied", "replayed"]),
         "commandStatus" => outcome(RESULT, ["confirmed"]),
         "setProjectState" => projected(["applied", "replayed"]),
         "projectStateStatus" => projected(["confirmed"]),
@@ -277,22 +285,32 @@ priv fn response_contract(name: str, critical: bool) -> Map<str, str> fails { Pr
     }
     responses.insert("200", move success)
     responses.insert("403", command_error("Denied", "denied"))
-    responses.insert("409", outcome(RESULT, ["conflict"]))
-    if name == "archiveProject" || name == "setProjectState" {
+    if name == "readProject" { responses.insert("404", outcome(RESULT, ["missing"])) }
+    else { responses.insert("409", outcome(RESULT, ["conflict"])) }
+    if name == "archiveProject" || name == "createProject" || name == "deleteProject" || name == "setProjectState" {
         responses.insert("412", outcome(RESULT, ["stale"]))
     }
     responses.insert("413", command_error("Body not permitted", "too_large"))
     responses.insert("422", command_error("Invalid request", "invalid"))
     responses.insert("429", outcome(RESULT, ["rate_limited"]))
     responses.insert("500", command_error("Internal error", "internal"))
-    responses.insert("503", outcome(UNCERTAIN, ["outcome_unknown", "unavailable"]))
+    if name == "readProject" { responses.insert("503", outcome("Unavailable", ["unavailable"])) }
+    else { responses.insert("503", outcome(UNCERTAIN, ["outcome_unknown", "unavailable"])) }
     move responses
 }
 
-priv fn critical_commands() -> Map<str, Command> {
+priv fn critical_commands(crud: bool) -> Map<str, Command> {
     let commands: Map<str, Command> = Map.new()
+    if crud {
+        commands.insert("readProject", Command { permission: "project.read", operation: "project.read" })
+        commands.insert("createProject", Command { permission: "project.create", operation: "project.create" })
+        commands.insert("createProjectStatus", Command { permission: "project.create.read", operation: "project.create" })
+        commands.insert("deleteProject", Command { permission: "project.delete", operation: "project.delete" })
+        commands.insert("deleteProjectStatus", Command { permission: "project.delete.read", operation: "project.delete" })
+    } else {
     commands.insert("archiveProject", Command { permission: "project.archive", operation: "project.archive" })
     commands.insert("commandStatus", Command { permission: "project.receipt.read", operation: "project.archive" })
+    }
     commands.insert("setProjectState", Command { permission: "project.state.write", operation: "project.state", body_limit: 256 })
     commands.insert("projectStateStatus", Command { permission: "project.state.read", operation: "project.state" })
     move commands
@@ -311,10 +329,11 @@ priv fn check_reviewed_grants(routes: Map<str, str>, commands: Map<str, Command>
     }
 }
 
-priv fn compare_parameters(where: str, parameters: std.json.Value) fails { Problem } {
+priv fn compare_parameters(where: str, parameters: std.json.Value, lookup: bool) fails { Problem } {
     check(parameters.is_array(), "$where parameters must be a JSON array")?
-    check(parameters.len() == COMMAND_PARAMETERS.len, "$where binds a different number of parameters from the reviewed contract")?
-    for i in 0..COMMAND_PARAMETERS.len {
+    let count: u64 = if lookup { 1 } else { COMMAND_PARAMETERS.len }
+    check(parameters.len() == count, "$where binds a different number of parameters from the reviewed contract")?
+    for i in 0..count {
         let (position, name, limit) = COMMAND_PARAMETERS[i]
         let parameter = parameters.at(i) ?? fail .Mismatch { detail: "$where has no $name parameter" }
         let label = "$where $position $name"
@@ -387,7 +406,7 @@ priv fn compare_operation(where: str, name: str, operation: std.json.Value, inve
     check(permission == command.permission, "$where is granted '$permission', expected '${command.permission}'")?
     let bound = string_field(operation, "x-critical-operation", where)?
     check(bound == command.operation, "$where is bound to '$bound', expected '${command.operation}'")?
-    compare_parameters(where, field(operation, "parameters", where)?)?
+    compare_parameters(where, field(operation, "parameters", where)?, name == "readProject")?
 }
 
 priv fn route_labels(routes: [str]) -> str {
@@ -405,15 +424,22 @@ priv fn check_routes(label: str, actual: [str], expected: Map<str, str>) fails {
 }
 
 priv fn verify(profile: str, templates: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    if profile != "critical" && profile != "critical-state" && profile != "high-pressure" && profile != "borm" {
+    if profile != "critical-crud" && profile != "critical" && profile != "critical-state" && profile != "high-pressure" && profile != "borm" {
         fail .Usage { detail: "unknown profile $profile" }
     }
-    let critical = profile == "critical" || profile == "critical-state"
+    let critical = profile == "critical-crud" || profile == "critical" || profile == "critical-state"
     let expected: Map<str, str> = Map.new()
     expected.insert("GET /health", "health")
     if critical {
         verify_critical_migrations(templates)?
         check(!(std.sys.Fs.exists("roles.sql") ?? false), "Critical ships roles.sql")?
+        if profile == "critical-crud" {
+            expected.insert("GET /projects/{id}", "readProject")
+            expected.insert("POST /projects/{id}/create", "createProject")
+            expected.insert("GET /projects/{id}/create/status", "createProjectStatus")
+            expected.insert("POST /projects/{id}/delete", "deleteProject")
+            expected.insert("GET /projects/{id}/delete/status", "deleteProjectStatus")
+        }
         if profile == "critical" {
             expected.insert("GET /projects/{id}/status", "commandStatus")
             expected.insert("POST /projects/{id}/archive", "archiveProject")
@@ -423,8 +449,8 @@ priv fn verify(profile: str, templates: str) needs { std.sys.Fs, std.sys.Stdio }
     } else {
         expected.insert("GET /projects/{id}", "getProject")
     }
-    let commands = critical_commands()
-    if critical { check_reviewed_grants(expected, commands, profile == "critical")? }
+    let commands = critical_commands(profile == "critical-crud")
+    if critical { check_reviewed_grants(expected, commands, profile != "critical-state")? }
     let operations = openapi_operations(load("openapi.json")?)?
     let inventory = route_inventory(read("routes.txt", "routes.txt")?)?
     let decisions = policy_decisions(load("policy.json")?)?
@@ -445,7 +471,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 2 || args[0].is_empty() || args[1].is_empty() {
-            std.sys.Stdio.eprintln("cannot verify: usage: verify-contract high-pressure|borm|critical|critical-state TEMPLATE_DIR")
+            std.sys.Stdio.eprintln("cannot verify: usage: verify-contract high-pressure|borm|critical|critical-state|critical-crud TEMPLATE_DIR")
             return 2
         }
         verify(args[0], args[1]) catch {

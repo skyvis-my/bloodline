@@ -1,0 +1,159 @@
+namespace market.paymentadmin
+
+/// Leading text of a payment session identifier. Restated here rather than borrowed: `market.payments`
+/// keeps its own private copy, and an administrative read has to decide on its own what a path value
+/// that carries no prefix it recognises means.
+priv const SESSION_PREFIX: str = "paysess_"
+
+/// Leading text of a capture identifier, so a capture and the session it confirms are told apart at a
+/// glance in the same way a collection and a session are.
+priv const CAPTURE_PREFIX: str = "paycap_"
+
+/// Hex characters after either prefix, the width `market.payments` mints and `market.keys` holds a cart
+/// identifier to.
+priv const KEY_CHARS: u64 = 32
+
+/// Newest sessions an operator is shown in one read, the window `market.refunds` and `market.events`
+/// carry too. Sessions accumulate for as long as a tenant trades, so the list is the recent end of them.
+pub const WINDOW: u64 = 100
+
+/// Whether one value is an identifier of `prefix`'s own shape: the prefix, then exactly `KEY_CHARS`
+/// lower-case hex digits. Read from the path, where anything else names no row this surface can address.
+priv fn shaped(id: str, prefix: str) -> bool {
+    if id.len() != prefix.len() + KEY_CHARS { return false }
+    if !id.starts_with(prefix) { return false }
+    std.enc.is_lower_hex(id[prefix.len()..id.len()])
+}
+
+/// `GET /admin/payments` — the tenant's newest payment sessions, each naming the collection it is a claim
+/// on and the capture recorded against it, if any. Sessions are read, never rewritten, by this surface, so
+/// the list is newest first and `id` breaks a tie inside one instant.
+///
+/// The tenant is the only filter: an operator sees every session in their own tenant, including those whose
+/// cart belongs to another subject, which is what separates this read from `market.payments.session`.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('payment_sessions',
+            COALESCE(json_agg(r ORDER BY r.created_at DESC, r.id DESC), '[]'::json))
+        FROM (SELECT s.id, s.collection_id, s.provider, s.status, s.created_at,
+                    p.version, p.currency, p.amount,
+                    CASE WHEN k.id IS NULL THEN NULL
+                         ELSE json_build_object('id', k.id, 'amount', k.amount,
+                             'currency', k.currency, 'created_at', k.created_at) END AS capture
+              FROM market.payment_sessions s
+              JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+              LEFT JOIN market.payment_captures k ON k.tenant = s.tenant AND k.session_id = s.id
+              WHERE s.tenant = $1
+              ORDER BY s.created_at DESC, s.id DESC LIMIT $2) r
+        """, [pg.Param.text(tenant), pg.Param.text("${WINDOW}")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// `GET /admin/payments/{id}` — one session of this tenant's, under the id `market.payments.session`
+/// returned. A session belonging to another tenant is not here, and the read cannot tell the two apart.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !shaped(id, SESSION_PREFIX) { fail .Missing }
+    let result = db.query("""
+        SELECT json_build_object('payment_session', json_build_object(
+            'id', s.id, 'collection_id', s.collection_id, 'provider', s.provider,
+            'status', s.status, 'created_at', s.created_at,
+            'version', p.version, 'currency', p.currency, 'amount', p.amount,
+            'capture', CASE WHEN k.id IS NULL THEN NULL ELSE json_build_object(
+                'id', k.id, 'amount', k.amount, 'currency', k.currency,
+                'created_at', k.created_at) END))
+        FROM market.payment_sessions s
+        JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+        LEFT JOIN market.payment_captures k ON k.tenant = s.tenant AND k.session_id = s.id
+        WHERE s.tenant = $1 AND s.id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// `POST /admin/payments/{id}/capture` — record that the money a session expects has been confirmed by
+/// hand, and return the session as it now reads.
+///
+/// Nothing here contacts an issuer and nothing here changes the session. `market.payment_sessions` refuses
+/// to hold `authorized` for a provider that is not the offline one, so a confirmation written against an
+/// offline session would be a row contradicting the status it carries, and the honest record is the capture
+/// alone: money was said to have arrived. `created_at` is when an operator said so, not when money moved.
+///
+/// The amount and currency are copied out of the collection in the inserting statement. A capture takes no
+/// body at all, so there is nothing an operator can state that the promise would then have to agree with.
+///
+/// The session row is locked while the decision is made, so two captures sent at once leave one record: the
+/// second reads the first and replays it, which is why asking twice cannot widen what a later reconciliation
+/// pass finds. A declined session cannot be confirmed, and an open cart whose quote has moved past the
+/// collection is answered the way an out-of-date session request already is.
+pub fn capture(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    if !shaped(id, SESSION_PREFIX) { fail .Missing }
+    let scope = pg.Param.text(tenant)
+    let session = pg.Param.text(id)
+    let held = db.query("""
+        SELECT CASE WHEN s.status <> 'pending' THEN 'settled'
+                    WHEN NOT c.completed AND c.version <> p.version THEN 'moved'
+                    WHEN EXISTS (SELECT 1 FROM market.payment_captures k
+                                 WHERE k.tenant = s.tenant AND k.session_id = s.id) THEN 'recorded'
+                    ELSE 'open' END
+        FROM market.payment_sessions s
+        JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+        JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id
+        WHERE s.tenant = $1 AND s.id = $2
+        FOR UPDATE OF s
+        """, [scope.clone(), session.clone()], 0, .None)?
+    let state = market.db.row(held)?
+    if state == "settled" { fail .Conflict }
+    if state == "moved" { fail .Stale }
+    // A confirmation that is already there is this request's own answer: it is read back below rather than
+    // written a second time, so no amount of retrying widens what a reconciliation pass finds.
+    if state != "open" && state != "recorded" { fail .Unavailable }
+    if state == "open" {
+        let uuid = std.Uuid.v4() ?? fail .Unavailable
+        let capture_id = "${CAPTURE_PREFIX}${uuid.text().replace("-", "")}"
+        // The joins repeat the read above so that a promise whose cart moved or vanished between the two
+        // statements is refused by the write instead of recorded against nothing, and the conflict clause is
+        // the same rule stated on the key rather than on the row.
+        let written = db.exec("""
+            INSERT INTO market.payment_captures (tenant, id, session_id, collection_id, amount, currency)
+            SELECT s.tenant, $3, s.id, s.collection_id, p.amount, p.currency
+            FROM market.payment_sessions s
+            JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+            JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id
+            WHERE s.tenant = $1 AND s.id = $2
+              AND (c.completed OR c.version = p.version)
+            ON CONFLICT (tenant, session_id) DO NOTHING
+            """, [scope.clone(), session.clone(), pg.Param.text(capture_id)], 0, .None)?
+        if written != 1 { fail .Stale }
+    }
+    get(mut db, tenant, id)?
+}
+
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const CAPTURED: str = "paycap_0123456789abcdef0123456789abcdef"
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+
+test "an administered session is named by a session id and nothing else" {
+    assert shaped(SESSIONED, SESSION_PREFIX)
+    // Every other surface's identifier is a missing row here, whatever it holds.
+    assert !shaped(COLLECTED, SESSION_PREFIX)
+    assert !shaped(CAPTURED, SESSION_PREFIX)
+    assert !shaped(CART, SESSION_PREFIX)
+    // The width is checked before the alphabet, so a longer value cannot borrow the prefix.
+    let long = "${SESSIONED}0"
+    let upper = "paysess_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paysess 0123456789abcdef0123456789abcdef"
+    let short = "paysess_0123456789abcdef0123456789abcde"
+    for bad in ["", "paysess_", SESSION_PREFIX, long, upper, spaced, short] {
+        assert !shaped(bad, SESSION_PREFIX)
+    }
+}
+
+test "a capture identifier is its own width and its own prefix" {
+    assert shaped(CAPTURED, CAPTURE_PREFIX)
+    assert !shaped(CAPTURED, SESSION_PREFIX)
+    assert !shaped(SESSIONED, CAPTURE_PREFIX)
+    assert CAPTURE_PREFIX != SESSION_PREFIX
+}

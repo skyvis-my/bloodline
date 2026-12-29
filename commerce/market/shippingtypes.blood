@@ -1,0 +1,196 @@
+namespace market.shippingtypes
+
+/// Widest handle a shipping option type may be registered under. It names one path segment when the row is
+/// read back, so it carries the bound a product id does, and `37_shippingtypes.sql` restates it.
+priv const ID_LIMIT: u64 = 64
+
+/// Widest label a shipping option type carries, in UTF-8 bytes. A listing returns every label the tenant
+/// registered in one document, so this is the bound that keeps the document clear of the response cap.
+priv const NAME_LIMIT: u64 = 256
+
+/// The fulfilment one of these types describes. `37_shippingtypes.sql` repeats this list as a CHECK, so a row
+/// written outside the registry cannot invent a fourth one, and adding a kind is a change in both places.
+priv const KINDS: [str; 3] = ["delivery", "pickup", "return"]
+
+/// What a registration records: the handle a caller addresses it by, the label an operator reads back, and
+/// the kind of fulfilment the option offers.
+priv struct ShippingType {
+    id: str,
+    name: str,
+    kind: str,
+}
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping, opening on a letter or a digit so
+/// a handle never begins on a separator and cannot be padded into a second spelling of itself. Empty is
+/// refused here as well as in the column, so a body never reaches the writer carrying a key that cannot be
+/// read back.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    let head = id.byte(0)
+    if !letter(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_kind(kind: str) -> bool {
+    for one in KINDS {
+        if one == kind { return true }
+    }
+    false
+}
+
+/// The three members a registration carries, and nothing beside them. A surplus member is a field this
+/// registry does not store, so it is refused rather than dropped.
+priv fn parse(body: [u8]) -> Option<ShippingType> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 3 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let kind = (doc.get("kind") ?? return .None).as_str() ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || !valid_kind(kind) {
+        return .None
+    }
+    .Some(ShippingType { id, name, kind })
+}
+
+/// Every shipping option type the tenant registered, in handle order. The registry is small and read whole,
+/// so there is no window to page through as there is for events.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('shipping_types', COALESCE(json_agg(t ORDER BY t.id), '[]'::json))
+        FROM (SELECT id, name, kind, created_at FROM market.shippingtypes WHERE tenant = $1) t
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One type, or `.Missing` when the handle belongs to another tenant. A tenant may register a handle a
+/// different tenant already holds, so the pair is always searched together.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('shipping_type', json_build_object(
+            'id', id, 'name', name, 'kind', kind, 'created_at', created_at, 'updated_at', updated_at))
+        FROM market.shippingtypes WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register a type. The handle comes from the body, so re-sending the same registration lands on the row it
+/// already created and reports `.Conflict` rather than renaming a type an order has since been quoted against.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let shipping_type = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.shippingtypes (tenant, id, name, kind) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(shipping_type.id), pg.Param.text(shipping_type.name),
+              pg.Param.text(shipping_type.kind)], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, shipping_type.id)?
+}
+
+/// Re-label or re-classify the type the path names. The body still carries its handle, and a body naming a
+/// second one is refused rather than applied to the row the caller addressed, so no write can move a type an
+/// order recorded itself against. The row is read back from the same statement, so the caller receives the
+/// stamp the server wrote.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let shipping_type = parse(body) ?? fail .Invalid
+    if shipping_type.id != id { fail .Invalid }
+    let result = db.query("""
+        UPDATE market.shippingtypes SET name = $3, kind = $4, updated_at = CURRENT_TIMESTAMP
+        WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('shipping_type', json_build_object(
+            'id', id, 'name', name, 'kind', kind, 'created_at', created_at, 'updated_at', updated_at))
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(shipping_type.name),
+              pg.Param.text(shipping_type.kind)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Withdraw a type. Nothing references these rows yet, so removing one cannot orphan an order; a type an
+/// order already recorded is read back from the order's own copy until a writer starts resolving it here.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        DELETE FROM market.shippingtypes WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('shipping_type', json_build_object('id', id, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+priv fn sent(id: str, name: str, kind: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"kind\":\"$kind\"}"
+}
+
+priv fn kept(id: str, name: str, kind: str) -> bool {
+    match parse(sent(id, name, kind)) {
+        .Some(read) => read.id == id && read.name == name && read.kind == kind,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, kind: str) -> bool {
+    parse(sent(id, name, kind)).is_none()
+}
+
+test "keeps a type with the three members it was given" {
+    assert kept("standard-post", "Standard Post", "delivery")
+    assert kept("counter_a", "Counter", "pickup")
+    assert kept("0", "0", "return")
+    assert kept(std.text.repeat("a", ID_LIMIT), "Hub", "delivery")
+}
+
+test "refuses an id that is not one path segment" {
+    assert refused("", "H", "delivery")
+    assert refused("north hub", "H", "delivery")
+    assert refused("north/hub", "H", "delivery")
+    assert refused("north.hub", "H", "delivery")
+    assert refused("North", "H", "delivery")
+    assert refused("hub!", "H", "delivery")
+    assert refused("húb", "H", "delivery")
+    assert refused("-", "H", "delivery")
+    assert refused("_hub", "H", "delivery")
+    assert refused("-hub", "H", "delivery")
+    assert kept("hub-_1", "H", "delivery")
+    assert refused(std.text.repeat("a", ID_LIMIT + 1), "H", "delivery")
+}
+
+test "refuses a kind outside the registry list" {
+    assert kept("hub", "H", "delivery")
+    assert kept("hub", "H", "pickup")
+    assert kept("hub", "H", "return")
+    assert refused("hub", "H", "")
+    assert refused("hub", "H", "Delivery")
+    assert refused("hub", "H", "delivered")
+    assert refused("hub", "H", " delivery")
+    assert refused("hub", "H", "delivery ")
+    assert refused("hub", "H", "日本")
+}
+
+test "refuses a label with nothing to show" {
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert refused("hub", name, "delivery")
+    }
+    assert kept("hub", "  Flagship  ", "delivery")
+    assert kept("hub", std.text.repeat("W", NAME_LIMIT), "delivery")
+    assert refused("hub", std.text.repeat("W", NAME_LIMIT + 1), "delivery")
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}", "{\"id\":\"hub\",\"name\":\"Hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"kind\":\"delivery\",\"code\":\"STD\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"kind\":\"delivery\",\"id\":\"alt\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"kind\":null}",
+        "{\"id\":1,\"name\":\"Hub\",\"kind\":\"delivery\"}",
+        "[]", "\"hub\"", "null", ""] {
+        assert parse((body)).is_none()
+    }
+    // Member order carries no meaning.
+    assert parse(("{\"kind\":\"pickup\",\"name\":\"Hub\",\"id\":\"hub\"}")).is_some()
+}

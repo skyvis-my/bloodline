@@ -1,0 +1,80 @@
+namespace market.taxonomy
+
+// The two writes [[taxonomy]] holds back from: an entry rewritten, and an entry taken off the list. Both
+// keep the address every read uses -- a tenant, a kind and an id -- and a rewrite takes the whole body a
+// create takes, so a member the kind tracks cannot be dropped by accident and one it has no column for
+// cannot be sent. The columns a kind does not track land on their neutral value again rather than on
+// whatever they held, which is what keeps a rewrite inside the rules `05_taxonomy.sql` states.
+
+/// How far below an entry a rewrite looks for itself. A category tree an operator navigates is a handful of
+/// levels deep, so the bound is not a limit on the data: it is what stops a walk that was already handed a
+/// loop, from rows written outside this module.
+priv const PARENT_DEPTH: u64 = 64
+
+/// `PUT /admin/{product-categories,collections,product-tags,product-types}/{id}` -- the entry as it now
+/// reads. A name the list already carries under this kind is a conflict, settled by the statement itself
+/// and not by a read the row can move between, and an id that does not answer to this kind is missing
+/// rather than someone else's. A category given a parent is read back as a category of the same tenant
+/// first, the way [[create]] reads it, and then as a category the entry is not already hanging over: an
+/// edit closes a loop a create could not, because the entry being moved was already linked from below.
+pub fn update(mut db: pg.Conn, tenant: str, kind: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let draft = parse(body, kind) ?? fail .Invalid
+    if kind == "category" && !draft.parent_id.is_empty() {
+        let held = db.query("""
+            SELECT 1 FROM market.taxonomy WHERE tenant = $1 AND kind = 'category' AND id = $2
+            """, [pg.Param.text(tenant), pg.Param.text(draft.parent_id)], 0, .None)?
+        if held.rows.is_empty() { fail .Missing }
+        let under = db.query("""
+            WITH RECURSIVE under AS (
+                SELECT t.id, 0 AS depth FROM market.taxonomy t WHERE t.tenant = $1 AND t.id = $2
+                UNION ALL
+                SELECT c.id, under.depth + 1 FROM market.taxonomy c
+                JOIN under ON c.parent_id = under.id
+                WHERE c.tenant = $1 AND c.kind = 'category' AND under.depth < $4::bigint
+            )
+            SELECT count(*) FROM under WHERE under.id = $3
+            """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(draft.parent_id),
+                  pg.Param.text("${PARENT_DEPTH}")], 0, .None)?
+        if market.db.number(under)? > 0 { fail .Conflict }
+    }
+    let written = db.exec("""
+        UPDATE market.taxonomy AS t
+        SET name = $4, description = NULLIF($5::text, ''), parent_id = NULLIF($6::text, ''),
+            rank = $7::bigint, is_active = $8::boolean
+        WHERE t.tenant = $1 AND t.kind = $2 AND t.id = $3
+          AND NOT EXISTS (SELECT 1 FROM market.taxonomy o
+                          WHERE o.tenant = $1 AND o.kind = $2 AND o.name = $4 AND o.id <> $3)
+        """, [pg.Param.text(tenant), pg.Param.text(kind), pg.Param.text(id), pg.Param.text(draft.name),
+              pg.Param.text(draft.description), pg.Param.text(draft.parent_id),
+              pg.Param.text("${draft.rank}"),
+              pg.Param.text(if draft.active { "true" } else { "false" })], 0, .None)?
+    if written != 1 {
+        let kept = db.query("SELECT 1 FROM market.taxonomy WHERE tenant = $1 AND kind = $2 AND id = $3",
+            [pg.Param.text(tenant), pg.Param.text(kind), pg.Param.text(id)], 0, .None)?
+        if kept.rows.is_empty() { fail .Missing }
+        fail .Conflict
+    }
+    get(mut db, tenant, kind, id)?
+}
+
+/// `DELETE /admin/{product-categories,collections,product-tags,product-types}/{id}` -- the entry named and
+/// not repeated, under the singular key its kind is spelled as, the way [[get]] answers. Only a category
+/// with nothing linked under it is held back: the key on a parent is `NO ACTION`, so the choice is this
+/// module's, and a clash reads as a conflict rather than as a driver error the caller cannot act on.
+pub fn remove(mut db: pg.Conn, tenant: str, kind: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let gone = db.query("""
+        DELETE FROM market.taxonomy AS t
+        WHERE t.tenant = $1 AND t.kind = $2 AND t.id = $3
+          AND NOT EXISTS (SELECT 1 FROM market.taxonomy c WHERE c.tenant = $1 AND c.parent_id = t.id)
+        RETURNING json_build_object($2::text, json_build_object('id', t.id, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(kind), pg.Param.text(id)], 0, .None)?
+    if !gone.rows.is_empty() { return market.db.row(gone)? }
+    let held = db.query("SELECT 1 FROM market.taxonomy WHERE tenant = $1 AND kind = $2 AND id = $3",
+        [pg.Param.text(tenant), pg.Param.text(kind), pg.Param.text(id)], 0, .None)?
+    if held.rows.is_empty() { fail .Missing }
+    fail .Conflict
+}

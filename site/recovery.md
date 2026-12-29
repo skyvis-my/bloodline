@@ -36,7 +36,7 @@ VALUES ('harbour', 'operator7', 'p1', 'project.state.write', true),
        ('harbour', 'operator7', 'p1', 'project.state.read', true);
 ```
 
-The API role must never provision its own grants. A caller also needs the corresponding application permission. The archive pair has independent permissions. Select only `[critical.ProjectCommand.SetState]` if every mutation needs stored grants.
+The API role must never provision its own grants. A caller also needs the corresponding application permission. The default starter requires stored grants for both state operations. The optional `--with-archive` routes use independent application permissions.
 
 ## Submit and reconcile
 

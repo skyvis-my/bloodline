@@ -31,9 +31,9 @@ Both calls return HTTP 200, `{"revision":2}` and `ETag: "2"`. The second adds `I
 
 Use `Identity.new(principal, membership).run(req)` in a top-level verifier. The first callback authenticates the request. The second resolves an application-defined context from that verified subject. Chain `.resolve(stage)` to enrich the context and `.require(check)` to authorize it. Stages run in registration order and stop on the first error. Resolve the tenant from trusted membership and compare the requested resource with that tenant before doing work.
 
-An optional `.verify_with(alternate)` runs only after an explicit `.Denied` from the preceding verifier. Reserve that signal for an absent credential when using alternatives. Return `.Invalid` for a malformed credential. A failed membership lookup or a rejected stage never triggers an alternate. See the [member, service and guest tests](../bloodline/identity_tests.blood).
+An optional `.verify_with(alternate)` runs only after an explicit `.Denied` from the preceding verifier. Reserve that signal for an absent credential when using alternatives. Return `.Invalid` for a malformed credential. A failed membership lookup or a rejected stage never triggers an alternate. See the [member, service and guest tests](../bloodline/auth/identity_tests.blood).
 
-Use `lifecycle(ctx, acquire, release, work, .Some(commit))` for request-owned resources such as a temporary buffer. After acquisition, cleanup runs once on success or error. Only successful work invokes the optional commit callback. Cleanup cannot undo side effects. See the [lifecycle examples](../bloodline/lifecycle_tests.blood).
+Use `lifecycle(ctx, acquire, release, work, .Some(commit))` for request-owned resources such as a temporary buffer. After acquisition, cleanup runs once on success or error. Only successful work invokes the optional commit callback. Cleanup cannot undo side effects. See the [lifecycle examples](../bloodline/runtime/lifecycle_tests.blood).
 
 ## Assemble modules and build links
 

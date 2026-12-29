@@ -22,7 +22,7 @@ The root defaults to 64 KiB. Explicit child and route limits can only narrow it.
 
 ## Buffered forms
 
-[Example](../sample/files.blood) · [Parser](../bloodline/multipart.blood) · [Tests](../bloodline/upload_tests.blood)
+[Example](../sample/files.blood) · [Parser](../bloodline/http/multipart.blood) · [Tests](../bloodline/upload_tests.blood)
 
 ```sh
 blood run sample.files.main
@@ -47,7 +47,7 @@ blood build sample.store_files.main -o bin/store-files
 
 Blood 0.0.25 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
 
-The [concurrent example](../sample/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/ingress.blood).
+The [concurrent example](../sample/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
 
 Authorize the head in `UploadHandler.receive` before starting storage. The decoder retains only incomplete headers or a possible delimiter across feeds. It checks the field and declared type. It does **not** perform buffered image checks. Synchronous writes apply backpressure. The default append limit allows 64 KiB plus delimiter carry. `Storage.receive` commits only after a complete body. A parse, read or write failure aborts the temporary file. A dropped response after commit does not roll back the object.
 

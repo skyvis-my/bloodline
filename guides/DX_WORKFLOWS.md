@@ -12,6 +12,45 @@ cd ../orders-api
 
 Choose `minimal` for a health endpoint, `rest` for the protected project example, or `managed` for service lifecycle management. The following examples use the REST starter. Its running server rejects protected requests until you connect a verifier.
 
+## Generate and inspect a feature
+
+```sh
+"$cli" make feature invoices
+"$cli" make controller invoices
+"$cli" make validator invoices.create
+"$cli" make policy invoices
+"$cli" make route invoices deliver
+"$cli" test invoices
+"$cli" make input CreateInvoice
+"$cli" make policy EditInvoice
+"$cli" inspect projects.preview
+```
+
+Start with `make feature invoices`. It mounts `POST /projects/invoices/{id}` under the existing projects guard, writes the route and its tests together, and reuses the application package. The three component commands are optional. Each moves an unchanged generated function out of `routes.blood` while keeping it private in `api.invoices`. If you have already customized that function, move it manually to preserve your changes.
+
+```text
+api/
+  projects.blood                 parent mount and membership context
+  features/invoices/
+    routes.blood                 registration, draft and additional routes
+    controller.blood             create handler
+    validator.blood              create validation
+    policy.blood                 ownership check
+    invoices_tests.blood         allowed and denied requests
+```
+
+Add `service.blood` in the same namespace when the feature acquires business logic. Tests use `namespace api` to share the starter fixtures. Run `"$cli" test invoices` from anywhere in the workspace. The development watcher discovers nested files automatically.
+
+For a single-file feature, `add feature invoices` retains the original flat layout. Both layouts support `add route`. Use a lowercase feature name for `make policy invoices`. An uppercase name such as `make policy EditInvoice` creates a standalone permission type that denies access by default. Edit its grant lookup before wiring it into a route. `make input CreateInvoice` generates a standalone representation. The resource generator remains available as `make resource` or `add resource`.
+
+Named inspection resolves the canonical OpenAPI operation ID. The execution list describes the declared success path. Callback internals and the cause of a specific denial require a fixture trace. Use `inspect METHOD PATH` for unnamed routes and `inspect finance/invoices` for a slice.
+
+## Start the API during development
+
+Run `"$cli" dev` in a generated API workspace. It starts the server, selects numeric reuse or a native build, and schedules checks in a separate process after a successful launch. New saves coalesce while checks are running. When a literal port is discoverable the watcher reports the first HTTP 200 on `/health` separately from process launch. A health response cannot establish that a particular change is present. Use an endpoint assertion for that.
+
+Use `dev --reload --client typescript` to run the server with background checks and SDK updates, or `dev --reload --checks` for checks alone. `dev --reload --full` bypasses numeric transformation. A failed compilation retains the previous worker. The application starts before background tests complete. Use isolated local data. Existing checks-only commands such as `dev --fast` and `dev --once` continue to work.
+
 ## Check a change
 
 Use `dev --fast` while editing. It runs focused tests before diagnostics and reports stage timings. For a tests-only pass, add `--no-lint --no-check`. Use `dev --reload` in a separate terminal to rebuild and restart the application after edits. A failed build leaves the last successfully built worker running. A successful process launch does not guarantee readiness. Check `curl -i http://127.0.0.1:18486/health` to confirm the listener is ready. Run the full test suite before shipping.
@@ -46,20 +85,27 @@ This mode is for trusted local code using the demo's fixed `bl_call` interface a
 
 Pass `--logic` to both `new.sh` and `dev --reload` in the example above, using a fresh directory. Edit `lookup` in `logic/read/live.blood`. The host extracts a string ID, calls the isolated Blood package and turns the optional order ID into JSON or a missing-order error. The package can change parsing, branching and computation. Use `--resident` for access to the complete request and response. Both modes support the same recovery and restart rules.
 
-## Reload numeric edits
+### Use an isolated module
 
-Run `"$cli" dev --reload --hot` to opt into faster saves in a local development workspace. The first build creates a temporary copy of the application. The watcher supplies supported unsigned integers to that copy through reserved `BLOODLINE_DEV_SLOT_*` environment variables. Changing only those values restarts the compiled executable with the new numbers. Your source files and release build stay unchanged.
+The logic template writes `read` to `logic/live.module`. Bare `dev` reads this file and selects the resident host. Alternatively run `dev --reload --live read`. The module name must be a simple identifier. Put its `invoke` entry in `logic/read/live.blood`. Changes to neighboring Blood files in that package also rebuild the handler. Host and shared manifest edits require a restart. The resident host uses the fixed local interface above and has its own watcher. Run checks separately for this mode.
 
-Inside a top-level `pub fn main()` the watcher recognizes these single-line forms with plain decimal literals.
+Use Blood 0.0.25 on your PATH. The resident host loads dynamic libraries by default. The CLI no longer selects a separate toolchain or enables experimental backends automatically. The [compiler experiments](../bench/dx/toolchain/README.md) have their own setup.
+
+## Reload numeric values and GET paths
+
+The default reload mode and `"$cli" dev --reload --hot` create a temporary copy of the application. The watcher supplies supported numbers and route paths through reserved `BLOODLINE_DEV_SLOT_*` environment variables. Editing only these values restarts the compiled executable with fresh settings. Your source files and release build stay unchanged.
+
+Inside a top-level `pub fn main()` the watcher recognizes these single-line forms with plain decimal literals or a GET path.
 
 ```blood
 let ceiling: u64 = 10
+orders.add(.Get, "/archive/{id}", read)
 orders.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)
 ```
 
-It also handles a chain line such as `.limit_body(4096)`. Keep the opening brace on the function declaration line. A different expression, a change to handler logic, or an edit in a helper such as the starter's `projects.routes` requires compilation. On a failed build, the existing worker stays active. A restart resets process-local state. Run the ordinary build and tests before shipping.
+GET paths can contain identifier segments and named parameters such as `{id}`. Computed paths, escaped strings and handler changes require compilation. The watcher also handles a chain line such as `.limit_body(4096)` or `.timeout(250)`. Keep the opening brace on the function declaration line. A different expression, a change to handler logic, or an edit in a helper such as the starter's `projects.routes` requires compilation. On a failed build, the existing worker stays active. A restart resets process-local state. Run the ordinary build and tests before shipping.
 
-When you change handler logic, the hot watcher now keeps its temporary workspace across native builds so Blood can reuse incremental compiler state. It writes only changed application files when the file list and dependencies stay the same. Renaming a file or editing a dependency refreshes the entire copy. The watcher removes the copy on normal shutdown. [Handler and cold build measurements](../bench/dx/features/EDITS.md#native-handler-changes-and-cold-builds) cover the full path to a verified HTTP response.
+When you change handler logic, the hot watcher now keeps its temporary workspace across native builds so Blood can reuse incremental compiler state. It writes only changed application and dependency files when paths stay the same. Adding, renaming or removing files refreshes the copy. The watcher removes the copy on normal shutdown. [Handler and cold build measurements](../bench/dx/features/EDITS.md#native-handler-changes-and-cold-builds) cover the full path to a verified HTTP response.
 
 ## Measure edit feedback
 
@@ -107,6 +153,10 @@ Review the emitted source before saving it under `api/`. The shape, slot binding
 
 The Blood SDK builds requests and decodes responses. Supply your own HTTP transport. The TypeScript SDK uses fetch. Generation reads the workspace's offline OpenAPI entry point. Commit the generated file alongside its contract and run the check in CI. It exits unsuccessfully if the file is missing or differs from freshly generated output. Review operations with missing schemas before relying on the generated types.
 
+### Refresh the client while editing
+
+Run `"$cli" dev --fast --client typescript` or use `--client blood`. After successful checks, the development loop exports the workspace contract, compares it with its previous local snapshot and writes changed output to `.blood/bloodline/client.ts` or `client.blood`. A breaking diff fails that pass and prints its findings. The generated client and local baseline advance together so the next edit compares with the latest export. Keep a separate reviewed baseline for CI. Use `client refresh --lang typescript` for a single refresh outside the loop.
+
 ## Explore a local contract
 
-In one terminal run `blood run api.playground.main` in the REST workspace. This development entry allows the explorer origin and keeps the normal application verifier. In another terminal run `"$cli" dev --playground` and open `http://127.0.0.1:18488/`. The default target is `http://127.0.0.1:18486`. The explorer loads a snapshot of the contract. Restart it after a schema change. Use a disposable service for requests that change state.
+In one terminal run `blood run api.playground.main` in the REST workspace. This development entry allows the explorer origin and keeps the normal application verifier. In another terminal run `"$cli" dev --playground` and open `http://127.0.0.1:18488/`. The default target is `http://127.0.0.1:18486`. With the client watcher running, reload the page after a successful export to see the updated contract. The explorer process can stay running. Use a disposable service for requests that change state.

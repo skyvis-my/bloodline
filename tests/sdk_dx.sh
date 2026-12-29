@@ -64,4 +64,15 @@ run_cli client generate --lang swift --out sdk/invoices.swift
 [ ! -e sdk/invoices.swift ] || fail "client generate wrote sdk/invoices.swift for an unknown language"
 pass "client generate refuses an unknown language"
 
+run_cli client refresh --lang typescript
+[ "$status" -eq 0 ] && cmp -s sdk/invoices.ts .blood/bloodline/client.ts || fail "initial refresh differs from manual generation"
+cp .blood/bloodline/openapi.json .blood/bloodline/playground.json
+run_cli make feature invoices
+[ "$status" -eq 0 ] || fail "make feature invoices"
+run_cli client refresh --lang typescript
+[ "$status" -eq 0 ] || fail "compatible route addition rejected"
+cmp -s sdk/invoices.ts .blood/bloodline/client.ts && fail "new route absent from SDK"
+cmp -s .blood/bloodline/openapi.json .blood/bloodline/playground.json || fail "playground schema stale"
+pass "refresh propagates a new feature to SDK and playground"
+
 printf 'sdk_dx: %s pass, 0 fail\n' "$passed"

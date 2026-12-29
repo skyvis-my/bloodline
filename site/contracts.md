@@ -18,7 +18,7 @@ cli="$PWD/bloodline-cli"
 | Core minimal | `api.main` | 18487 | None |
 | Core REST | `api.main` | 18486 | POST project preview |
 | Enterprise | `hp.main` | 18526 | GET project by ID |
-| Critical | `hp.main` | 18526 | Archive and state command pairs |
+| Critical | `hp.main` | 18526 | State write and status. Add `--with-archive` for the archive pair. |
 
 The repository sample uses `sample.main` on 18481. The two database examples share a default port. Stop one or set `HP_PORT` before starting the other. Both database generators need the [pinned Borm checkout](https://skyvis-my.github.io/bloodline/profiles.html). Database-free tests can run before configuring a server.
 

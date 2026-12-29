@@ -35,11 +35,11 @@ After the [test port change](https://github.com/skyvis-my/bloodline/commit/f5d66
 | API1 Object authorization | [Account fixture](../bloodline/security_policy_tests.blood) checks ownership on reads and writes | Bind the verified principal to the actual tenant and resource on every access |
 | API2 Authentication | [Session tests](../bloodline/session_tests.blood) cover expiration, cookie scope and CSRF | Verify credentials, handle revocation, protect keys and require TLS |
 | API3 Property authorization | [Write allowlist](../bloodline/security_policy_tests.blood) and [contract checks](../bloodline/contract_tests.blood) | Declare closed shapes and authorize sensitive fields separately |
-| API4 Resource consumption | [Concurrency](../bloodline/backpressure_tests.blood), [budgets](../bloodline/budget_tests.blood) and [limits](../bloodline/protection_tests.blood) | Enable appropriate limits and bound connections, uploads, downstream work and costs |
+| API4 Resource consumption | [Concurrency](../bloodline/runtime/backpressure_tests.blood), [budgets](../bloodline/runtime/budget_tests.blood) and [limits](../bloodline/auth/protection_tests.blood) | Enable appropriate limits and bound connections, uploads, downstream work and costs |
 | API5 Function authorization | [Reader and editor roles](../bloodline/security_policy_tests.blood) | Supply real role and permission policy |
-| API6 Sensitive flows | [Quota](../bloodline/protection_tests.blood) and [replay](../bloodline/replay_tests.blood) primitives | Define business limits and coordinate across instances with durable state |
-| API7 Server-side request forgery | [Trace propagation](../bloodline/propagation_tests.blood) restricts trace headers only | Restrict outbound destinations, DNS, redirects and network access separately |
-| API8 Configuration | [Strict registration](../bloodline/strict_tests.blood) checks public declarations, body caps, documentation and writes | Select strict registration and enforce edge protections on transport failures |
+| API6 Sensitive flows | [Quota](../bloodline/auth/protection_tests.blood) and [replay](../bloodline/replay_tests.blood) primitives | Define business limits and coordinate across instances with durable state |
+| API7 Server-side request forgery | [Trace propagation](../bloodline/observability/propagation_tests.blood) restricts trace headers only | Restrict outbound destinations, DNS, redirects and network access separately |
+| API8 Configuration | [Strict registration](../bloodline/validation/strict_tests.blood) checks public declarations, body caps, documentation and writes | Select strict registration and enforce edge protections on transport failures |
 | API9 Inventory | [Schema metadata](../bloodline/schema_metadata_tests.blood) and [policy tests](../tests/policy_test.blood) | Compare deployed routes, independently exposed probes and retired versions against reviewed inventory |
 | API10 Upstream data | Typed contracts can validate declared data | Validate upstream responses, bound time and size, authenticate providers and handle outages |
 

@@ -12,6 +12,7 @@ if [ "${2:-}" = --logic ]; then
     rm "$dest/api/live.blood"
     cp "$here/logic/backend.blood" "$dest/api/"
     mkdir -p "$dest/logic/read"
+    printf '%s\n' read > "$dest/logic/live.module"
     cp "$here/logic/workspace.blood" "$dest/logic/"
     cp "$here/logic/read/"*.blood "$dest/logic/read/"
 fi

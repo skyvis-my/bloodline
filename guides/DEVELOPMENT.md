@@ -10,15 +10,15 @@ cli="$PWD/bloodline-cli"
 "$cli" new ../orders-api
 cd ../orders-api
 blood pkg fetch
-"$cli" add feature invoices
+"$cli" make feature invoices
 "$cli" add route invoices deliver
 "$cli" routes
 "$cli" openapi > openapi.json
 "$cli" test invoices
-"$cli" dev -- --once
+"$cli" dev --fast --once
 ```
 
-Run `"$cli" dev` for continuous checks. Use `blood test` for the entire application. The repository's full gate also builds native servers and exercises the transport.
+Run `"$cli" dev` to serve the API, watch nested sources and run background checks. The invoices route and its tests live in `api/features/invoices/`. Use `add feature` instead when extending a project that keeps features in single files. Both layouts accept `add route`. Use `blood test` for the entire application. The repository's full gate also builds native servers and exercises the transport.
 
 The generator targets the starter's projects feature. It adds an invoices module under the existing project guard, inherits the verified member through `.scope()`, and writes tests for denial and request validation. The generated preview accepts a note. It has no external effects. Replace the starter's deny function with an application verifier before expecting successful responses over HTTP. Keep the test identity in the tests.
 
@@ -33,6 +33,42 @@ blood run tools/contract_cases.blood -- bin/sample.json --format md
 ```
 
 The access gate treats a registered verifier as evidence that a guard is present. It cannot establish that the verifier implements your application's authorization rules. Generic middleware alone does not count as an identity verifier. Generated cases are offline test inputs. Supply application-specific values and an authorized fixture for cases that should reach validation.
+
+## Choose an endpoint
+
+Start with `.handle(fn)` for ordinary requests. Choose `.input<C, Draft, Handler>()` for a JSON body or `.typed<C, Model, Handler>()` to combine body, path, header and query slots. Commands add action permissions, revision checks and replay handling. Use `.write` and static routes when profiling shows response copying or dispatch costs matter.
+
+The [REST starter](../skills/bloodline/assets/starter/api/projects.blood) implements `Representation` on its JSON draft. Its `schema()` returns `Shape.new().text("name", 1, 100).nonblank("name")`. Text limits count Unicode code points. Nonblank rejects strings made entirely of ASCII whitespace and exports the equivalent JSON Schema pattern. The `blank` issue is visible with detailed validation. Keep business checks that need the verified identity in the handler.
+
+```blood
+bloodline.guard("/projects", guard)
+    .post("/{id}/preview")
+    .require(owns_project)
+    .limit_body(4096)
+    .named("projects.preview")
+    .contract(bloodline.Contract { arguments: [bloodline.argument("id", .Path).integer(1, std.u64.MAX)] })
+    .output<Member, Draft>()
+    .input<Member, Draft, Preview>()
+```
+
+The terminal `input` installs the request schema and calls `TypedRoute.call` with the decoded value. `output` installs the response schema. A later `contract` replaces both, so declare arguments first. The compiler needs explicit context, model and adapter types. The JSON struct and shape must agree. A body still requires a decoding pass after structural validation.
+
+### Load and present a resource
+
+An `AuthorizedLoader<C, Record>` receives the request and verified identity. Scope the lookup to that identity and return a fault on failure. `.load<C, Record, Loader, Handler>()` passes the owned result to `LoadedRoute.call_loaded`. For a read endpoint, `.show_loaded<C, Record, View, Loader, Presenter>()` projects it to a JSON `Representation` and checks the output after response hooks. The stored record can contain private fields and needs no JSON implementation. See the [working examples](../bloodline/endpoints_tests.blood).
+
+Loading runs once at the handler boundary after contract checks. Use `.require` for ownership checks that must precede body validation. `bloodline.context(req, member)` optionally pairs a cloned identity with the unique caller-supplied request ID. Treat that ID as untrusted metadata.
+
+Implement `Permission<Member>.rule()` with your feature's catalog and use `.allow<Member, EditProject>()` or `.revise_as<Member, ApproveDeal>(...)`. The [approval example](../sample/business.blood) combines the permission with an ownership check. Registration still requires a verifier.
+
+### Select resource operations
+
+```blood
+bloodline.guard("/projects", guard).resource("projects")
+    .index(list).show(show).store(create).finish()
+```
+
+This creates `projects.index` and `projects.store` on the collection, and `projects.show` on `/{id}`. Add `.update` for PATCH or `.destroy` for DELETE. Use `.action(.Store, configure)` in place of `.store(create)` when the operation needs a custom limit, permission or schema. The configuration function consumes a pending `Chain<C>` and returns a completed `Feature<C>`. Mounts preserve names. Aliases remain callable and reverse links use the canonical route.
 
 ## Write a typed endpoint
 
@@ -109,7 +145,7 @@ Supply a fixture guard or backend through the application's normal layer wiring.
 
 ## Observe requests
 
-Wrap an application in `Measure(meter)` to count requests and latency. Register route templates with `MetricsBuilder.declare` before calling `.finish()`. Use `meter.response()` behind an operator-only route, and release owned handles on shutdown. No scrape endpoint is opened automatically. See the [layer test](../bloodline/meter_tests.blood). Use [Timing](../bloodline/timing_tests.blood) around specific layers to measure inclusive times. Nested durations overlap.
+Wrap an application in `Measure(meter)` to count requests and latency. Register route templates with `MetricsBuilder.declare` before calling `.finish()`. Use `meter.response()` behind an operator-only route, and release owned handles on shutdown. No scrape endpoint is opened automatically. See the [layer test](../bloodline/observability/meter_tests.blood). Use [Timing](../bloodline/observability/timing_tests.blood) around specific layers to measure inclusive times. Nested durations overlap.
 
 For access events and sampled OTLP/JSON, see the [buffered sample](../sample/queued.blood) and [local Collector bridge](../tools/OTEL.md). `serve_async_counted` accepts a shared atomic counter for records dropped from the 1,024-entry queue. Read it with `.load(.Relaxed)`. It measures queue saturation only. Collector delivery can fail separately.
 
@@ -163,7 +199,7 @@ mkdir -p bin
 
 Route inspection uses offline templates. It displays registration metadata, including the declared route timeout, before a site default clamps it. Use the policy check alongside the diff to catch changes in public access. Pass `--allowlist FILE` for a custom application. The contract command runs native tests filtered by `contract` and emits offline vectors. Applications still need fixtures that exercise their own identities and business outcomes. Smoke measures sequential requests against a locally built server. Reserve the full interleaved harness for load comparisons. Gate artifact bytes with `size --max-bytes N`.
 
-For a body-only model, review the generated handler before adding the file to your application. For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/typed_tests.blood` for a four-source request and its generated contract.
+For a body-only model, review the generated handler before adding the file to your application. For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/validation/typed_tests.blood` for a four-source request and its generated contract.
 
 ## Opt-in HTTP modules
 

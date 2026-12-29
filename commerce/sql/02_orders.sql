@@ -1,10 +1,10 @@
 -- Orders and the checkout evidence trail for the market schema. Apply after
--- 01_carts.sql, which owns market.carts and the tenant/id pair an order quotes.
+-- 01_catalog.sql, which owns market.carts and the tenant/id pair an order quotes.
 -- Everything is qualified and the search_path is pinned, so a stray public schema on
 -- the migration login cannot redirect a write. No grants are declared here:
 -- provisioning decides which logins reach these tables.
 
-CREATE SCHEMA IF NOT EXISTS market;
+
 
 SET search_path = market, pg_catalog;
 
@@ -18,11 +18,11 @@ CREATE TABLE market.orders (
     subject  text   NOT NULL,
     status   text   NOT NULL DEFAULT 'placed'
              CHECK (status IN ('placed', 'shipped', 'delivered', 'cancelled')),
-    payment  text   CHECK (payment IN ('pending', 'authorized')),
-    items    jsonb,
-    quote    jsonb,
-    currency text,
-    details  jsonb,
+    payment  text NOT NULL CHECK (payment IN ('pending', 'authorized')),
+    items    jsonb NOT NULL,
+    quote    jsonb NOT NULL,
+    currency text NOT NULL,
+    details  jsonb NOT NULL,
     PRIMARY KEY (tenant, id),
     CHECK (btrim(tenant) <> '' AND btrim(id) <> '' AND btrim(subject) <> ''),
     FOREIGN KEY (tenant, id) REFERENCES market.carts(tenant, id)
@@ -36,8 +36,8 @@ CREATE TABLE market.receipts (
     tenant      text NOT NULL,
     subject     text NOT NULL,
     request_key text NOT NULL,
-    cart_id     text,
-    expected    bigint,
+    cart_id     text NOT NULL,
+    expected    bigint NOT NULL CHECK (expected > 0),
     PRIMARY KEY (tenant, subject, request_key),
     CHECK (btrim(tenant) <> '' AND btrim(subject) <> '' AND btrim(request_key) <> '')
 );

@@ -1,0 +1,201 @@
+namespace market.shippingadmin
+
+/// Widest handle a shipping option may be registered under. It names one path segment when the row is read
+/// back, so it carries the bound a product id does and never needs an escape to be addressed.
+pub const ID_LIMIT: u64 = 64
+
+/// Widest label an option carries, in UTF-8 bytes. A listing returns every option the tenant registered in one
+/// document, so this is the bound that keeps the document clear of the response cap.
+pub const NAME_LIMIT: u64 = 256
+
+/// Highest fee one option may carry, in the minor unit. The ceiling is [[market.catalog]]'s own, so a shipping
+/// fee is a number the store could also price a line at and an order total stays inside one range.
+pub const MAX_AMOUNT: u64 = 100_000_000
+
+/// What a registration records: the handle a caller addresses it by, the label an operator reads back, the
+/// destination and currency it prices, and the flat fee.
+priv struct ShippingOption {
+    id: str,
+    name: str,
+    country: str,
+    currency: str,
+    amount: u64,
+}
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping, opening on a letter or a digit so a
+/// handle never begins on a separator and cannot be padded into a second spelling of itself. Empty is refused
+/// here as well as in the column, so a body never reaches the writer carrying a key that cannot be read back.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    let head = id.byte(0)
+    if !letter(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// The five members a registration carries, and nothing beside them. A surplus member is a field this registry
+/// does not store, so it is refused rather than dropped.
+priv fn parse(body: [u8]) -> Option<ShippingOption> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 5 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let country = (doc.get("country") ?? return .None).as_str() ?? return .None
+    let currency = (doc.get("currency") ?? return .None).as_str() ?? return .None
+    let amount = (doc.get("amount") ?? return .None).as_u64() ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || amount > MAX_AMOUNT {
+        return .None
+    }
+    if !market.region.valid(country, currency) { return .None }
+    .Some(ShippingOption { id, name, country, currency, amount })
+}
+
+/// Every shipping option the tenant registered, in handle order. The registry is small and read whole, so there
+/// is no window to page through as there is for events.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('shipping_options', COALESCE(json_agg(o ORDER BY o.id), '[]'::json))
+        FROM (SELECT id, name, country, currency, amount, created_at, updated_at
+              FROM market.shipping_options WHERE tenant = $1) o
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One option, or `.Missing` when the handle belongs to another tenant. A tenant may register a handle a
+/// different tenant already holds, so the pair is always searched together.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('shipping_option', json_build_object(
+            'id', id, 'name', name, 'country', country, 'currency', currency, 'amount', amount,
+            'created_at', created_at, 'updated_at', updated_at))
+        FROM market.shipping_options WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register an option. The handle comes from the body, so re-sending the same registration lands on the row it
+/// already created and reports `.Conflict` rather than re-pricing a destination a cart has since been quoted
+/// against. Two options may serve one destination at two fees, which is why nothing beside the handle is the
+/// arbiter here, as it is for `market.zones`.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let option = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.shipping_options (tenant, id, name, country, currency, amount)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(option.id), pg.Param.text(option.name),
+              pg.Param.text(option.country), pg.Param.text(option.currency),
+              pg.Param.text("${option.amount}")], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, option.id)?
+}
+
+/// Re-price or re-route the option the path names. The body still carries its handle, and a body naming a
+/// second one is refused rather than applied to the row the caller addressed, so no write can move an option an
+/// order recorded itself against. The row is read back from the same statement, so the caller receives the stamp
+/// the server wrote.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let option = parse(body) ?? fail .Invalid
+    if option.id != id { fail .Invalid }
+    let result = db.query("""
+        UPDATE market.shipping_options
+        SET name = $3, country = $4, currency = $5, amount = $6, updated_at = CURRENT_TIMESTAMP
+        WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('shipping_option', json_build_object(
+            'id', id, 'name', name, 'country', country, 'currency', currency, 'amount', amount,
+            'created_at', created_at, 'updated_at', updated_at))
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(option.name),
+              pg.Param.text(option.country), pg.Param.text(option.currency),
+              pg.Param.text("${option.amount}")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Withdraw an option. Nothing references these rows yet, so removing one cannot orphan an order; an option an
+/// order already recorded is read back from the order's own copy until a writer starts resolving it here.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        DELETE FROM market.shipping_options WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('shipping_option', json_build_object('id', id, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+priv fn sent(id: str, name: str, country: str, currency: str, amount: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"amount\":$amount}"
+}
+
+priv fn kept(id: str, name: str, country: str, currency: str, amount: str) -> bool {
+    match parse(sent(id, name, country, currency, amount)) {
+        .Some(read) => read.id == id && read.name == name && read.country == country &&
+            read.currency == currency,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, country: str, currency: str, amount: str) -> bool {
+    parse(sent(id, name, country, currency, amount)).is_none()
+}
+
+test "keeps an option with the five members it was given" {
+    assert kept("ground", "Ground", "us", "usd", "300")
+    assert kept("counter_a", "Counter", "my", "myr", "0")
+    assert kept("0", "0", "nz", "nzd", "1")
+    assert kept(std.text.repeat("a", ID_LIMIT), "Hub", "jp", "jpy", "${MAX_AMOUNT}")
+}
+
+test "refuses an id that is not one path segment" {
+    for id in ["", "north hub", "north/hub", "north.hub", "North", "hub!", "húb", "-", "-hub", "_hub",
+        " hub", "hub ", std.text.repeat("a", ID_LIMIT + 1)] {
+        assert refused(id, "Hub", "us", "usd", "300")
+    }
+    assert kept("hub-_1", "Hub", "us", "usd", "300")
+}
+
+test "refuses a destination or currency the store cannot spell" {
+    for country in ["", "us ", "USA", "US", "us1", "日本", "és"] {
+        assert refused("hub", "Hub", country, "usd", "300")
+    }
+    for currency in ["", "us", "usdx", "USD", "us1", "us_", "eur€"] {
+        assert refused("hub", "Hub", "us", currency, "300")
+    }
+    assert kept("hub", "Hub", "sg", "sgd", "300")
+}
+
+test "holds the fee ceiling and refuses a label with nothing to show" {
+    assert kept("hub", "Hub", "us", "usd", "0")
+    assert kept("hub", "Hub", "us", "usd", "${MAX_AMOUNT}")
+    for amount in ["100000001", "18446744073709551616", "-1", "1.5", "1e2", "null", "\"300\"", "true"] {
+        assert refused("hub", "Hub", "us", "usd", amount)
+    }
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert refused("hub", name, "us", "usd", "300")
+    }
+    assert kept("hub", "  Flagship  ", "us", "usd", "300")
+    assert kept("hub", std.text.repeat("W", NAME_LIMIT), "us", "usd", "300")
+    assert refused("hub", std.text.repeat("W", NAME_LIMIT + 1), "us", "usd", "300")
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"hub\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1,\"free_at\":0}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1,\"id\":\"alt\"}",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":null}",
+        "{\"id\":1,\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1}",
+        "[]", "\"hub\"", "null", "",
+        "{\"id\":\"hub\",\"name\":\"Hub\",\"country\":\"us\",\"currency\":\"usd\",\"amount\":1}x"] {
+        assert parse((body)).is_none()
+    }
+    // Member order carries no meaning.
+    assert parse(r#"{"amount":1,"currency":"usd","country":"us","name":"Hub","id":"hub"}"#).is_some()
+}

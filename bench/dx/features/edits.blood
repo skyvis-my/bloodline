@@ -20,11 +20,15 @@ priv struct Feedback {
 priv struct Failure { message: str }
 priv struct Options {
     out: str, hot: bool = false, handlers: bool = false, resident: bool = false, logic: bool = false, cold: bool = false, report: bool, feedback: bool, check: bool, rules: bool,
-    only: bool, interactive: bool, fresh: bool, pairs: bool, contracts: bool,
+    edit: str = "validation", layout: str = "baseline", profile: bool = false, budget: u64 = 0, adonis: bool = false, only: bool, interactive: bool, fresh: bool, pairs: bool, contracts: bool,
     rounds: u64, source: str, scratch: str,
 }
 priv struct Lane { name: str, cwd: str, target: str, template: str, argv: Vec<str>, argument: bool }
-priv struct Timing { ready: u64, done: u64, cases: Vec<str>, schema: std.json.Value }
+@derive(std.Json)
+priv struct Startup { name: str, trial: i64, restart: bool, preflight_ms: f64, spawn_ms: f64, health_ms: f64 }
+@derive(std.Json)
+priv struct Phases { trial: i64, restart: bool, before_main_ms: f64, register_ms: f64, serve_to_health_ms: f64 }
+priv struct Timing { spawning: u64, spawned: u64, ready: u64, done: u64, cases: Vec<str>, schema: std.json.Value }
 priv struct ReportRow { total: f64, text: str }
 priv const URL: str = "http://127.0.0.1:18487"
 priv const PEERS: Vec<str> = ["bloodline", "elysia", "express", "fastify", "hono", "koa", "polka", "tinyhttp", "itty", "h3", "hapi"]
@@ -54,14 +58,22 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
             "--feedback" => { cfg.feedback = true },
             "--check" => { cfg.check = true },
             "--rules" => { cfg.rules = true },
+            "--adonis" => { cfg.adonis = true },
+            "--profile-startup" => { cfg.profile = true; cfg.only = true },
             "--bloodline-only" => { cfg.only = true },
             "--interactive" => { cfg.interactive = true },
             "--fresh" => { cfg.fresh = true },
             "--client-pairs" => { cfg.pairs = true },
             "--contracts" => { cfg.contracts = true },
-            "--rounds" | "--source" | "--scratch" => {
+            "--edit" | "--layout" | "--budget-ms" | "--rounds" | "--source" | "--scratch" => {
                 require(i < args.len(), "$arg requires a value")?
                 match arg {
+                    "--budget-ms" => {
+                        cfg.budget = std.num.parse_u64(args[i]) ?? 0
+                        require(cfg.budget > 0, "expected a positive millisecond budget")?
+                    },
+                    "--edit" => { cfg.edit = args[i].clone(); cfg.only = true },
+                    "--layout" => { cfg.layout = args[i].clone(); cfg.only = true },
                     "--rounds" => { cfg.rounds = std.num.parse_u64(args[i]) ?? 0 },
                     "--source" => { cfg.source = args[i].clone() },
                     _ => { cfg.scratch = args[i].clone() },
@@ -74,8 +86,14 @@ priv fn options(args: Vec<str>) -> Options fails { Failure } {
             },
         }
     }
-    require(!cfg.out.is_empty(), "usage: edits.blood [--report|--feedback] OUTPUT [--hot|--handlers|--resident|--logic|--cold|--check|--bloodline-only|--rules|--interactive|--fresh|--client-pairs]")?
-    require(cfg.rounds >= 1 && cfg.rounds <= LIMITS.len(), "--rounds must be 1 through 5")?
+    require(!cfg.out.is_empty(), "usage: edits.blood [--report|--feedback] OUTPUT [--layout baseline|modular|concrete] [--edit validation|handler|route|model|framework] [--hot|--handlers|--resident|--logic|--cold|--check|--bloodline-only|--profile-startup|--adonis|--rules|--interactive|--fresh|--client-pairs]")?
+    let ordinary = cfg.only && !(cfg.check || cfg.report || cfg.feedback || cfg.rules || cfg.interactive || cfg.pairs || cfg.contracts || cfg.hot || cfg.handlers || cfg.cold)
+    require(cfg.edit == "validation" || (ordinary && !cfg.profile && (cfg.edit == "handler" || cfg.edit == "route" || cfg.edit == "model" || cfg.edit == "framework")), "unknown edit or incompatible workload")?
+    require(cfg.layout == "baseline" || ((cfg.layout == "modular" || cfg.layout == "concrete") && ordinary && !cfg.profile), "expected baseline, modular or concrete layout for ordinary rebuilds")?
+    require(!cfg.profile || ordinary, "--profile-startup requires an ordinary Bloodline rebuild")?
+    require(cfg.budget == 0 || ordinary || cfg.hot || cfg.handlers || cfg.cold, "--budget-ms requires a standalone Bloodline run")?
+    require(!cfg.adonis || !(cfg.only || cfg.feedback || cfg.hot || cfg.handlers || cfg.cold || cfg.rules || cfg.interactive || cfg.pairs), "--adonis requires the source edit or contract workload")?
+    require(cfg.rounds >= 1 && cfg.rounds <= (if ordinary || cfg.handlers { 100 } else { LIMITS.len() }), "expected 1–5 rounds or up to 100 full rebuilds or handler edits")?
     require(!cfg.contracts || !(cfg.rules || cfg.interactive || cfg.fresh || cfg.pairs), "--contracts requires the standard baseline")?
     require(cfg.scratch.is_empty() || (cfg.check && cfg.only), "--scratch requires --check --bloodline-only")?
     require(cfg.source.is_empty() || cfg.feedback, "--source only applies to --feedback")?
@@ -120,12 +138,11 @@ priv fn port_busy() -> bool needs { std.sys.Net } {
     true
 }
 
-priv fn await_ready(mut child: std.sys.IoChild, startup: bool = false) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Failure } {
+priv fn await_ready(mut child: std.sys.IoChild, startup: bool = false) needs { std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Failure } {
     let deadline = std.sys.Clock.now() + (if startup { 90_000_000_000 } else { 15_000_000_000 })
     while std.sys.Clock.now() < deadline {
         require(child.try_wait()?.is_none(), "fixture exited before responding to /health")?
-        let result = std.sys.Process.run_status(command(["curl", "-qfs", "--noproxy", "*", "--max-time", "1", "-w", " %{http_code}", "$URL/health"], "."))?
-        if result.status == (.Code { code: 0 }) && result.stdout == "ready 200" { return }
+        if serves_get("/health", "", "ready") ?? false { return }
         std.sys.Clock.sleep(std.time.millis(if startup { 50 } else { 2 }))
     }
     fail Failure { message: "fixture did not become ready on port 18487" }
@@ -210,7 +227,7 @@ priv fn contract(limit: u64, base: Vec<Case>, fresh: bool) -> Vec<str>
     names
 }
 
-priv fn schema(limit: u64) -> std.json.Value needs { std.sys.Process }
+priv fn schema(limit: u64, path: str = "/orders/{id}") -> std.json.Value needs { std.sys.Process }
     fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
     let text = checked(["curl", "-qfsS", "--noproxy", "*", "--max-time", "5", "$URL/openapi.json"], ".")?
     let doc = std.json.Value.parse(text)?
@@ -223,7 +240,8 @@ priv fn schema(limit: u64) -> std.json.Value needs { std.sys.Process }
     }
     let qty = input.get("properties")?.get("quantity")?
     require((qty.get("maximum")?.as_u64() ?? 0) == limit && (qty.get("minimum")?.as_u64() ?? 0) == 1, "OpenAPI quantity bounds are stale")?
-    let parameter = routes.get("/orders/{id}")?.get("get")?.get("parameters")?.at(0)?
+    if path != "/orders/{id}" { require((try routes.get("/orders/{id}")).is_err(), "stale OpenAPI route")? }
+    let parameter = routes.get(path)?.get("get")?.get("parameters")?.at(0)?
     require((parameter.get("name")?.as_str() ?? "") == "id" && (parameter.get("in")?.as_str() ?? "") == "path" &&
             (parameter.get("required")?.as_bool() ?? false) && (parameter.get("schema")?.get("type")?.as_str() ?? "") == "string",
             "OpenAPI path parameter missing")?
@@ -235,17 +253,24 @@ priv fn schema(limit: u64) -> std.json.Value needs { std.sys.Process }
     std.json.Value.parse("{\"openapi\":${doc.get("openapi")?.encode()},\"quantity\":${qty.encode()}}")?
 }
 
-priv fn with_server(lane: Lane, cfg: Options, limit: u64, args: Vec<str>, base: Vec<Case>, log: str, inspect: bool) -> Timing
-    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Fs } fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
+priv fn with_server(lane: Lane, cfg: Options, limit: u64, args: Vec<str>, base: Vec<Case>, log: str, inspect: bool, route: str = "") -> Timing
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
     require(!port_busy(), "port 18487 already has a listener")?
+    let spawning = std.sys.Clock.now()
     let child = std.sys.spawn_io(command(args, lane.cwd), std.sys.SpawnOptions {
         stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
         own_group: true, reset_sigpipe: true,
     })?
     defer { std.sys.IoChild.abort(move child) }
+    let spawned = std.sys.Clock.now()
     await_ready(mut child)?
     let ready = std.sys.Clock.now()
     let cases = contract(limit, base, cfg.fresh)?
+    if !route.is_empty() {
+        require(serves_get(route, "X-Demo-Role: member\r\n", "{\"id\":42}")?, "new route missing")?
+        let code = checked(["curl", "-qs", "--noproxy", "*", "--max-time", "3", "-o", "/dev/null", "-w", "%{http_code}", "$URL$route"], ".")?
+        require(code == "403", "new route must deny anonymous reads")?
+    }
     let done = std.sys.Clock.now()
     let doc = if inspect && lane.name == "bloodline" { schema(limit)? } else { std.json.Value.Null }
     if inspect && cfg.pairs {
@@ -259,7 +284,7 @@ priv fn with_server(lane: Lane, cfg: Options, limit: u64, args: Vec<str>, base: 
             }
         }
     }
-    Timing { ready, done, cases, schema: doc }
+    Timing { spawning, spawned, ready, done, cases, schema: doc }
 }
 
 priv fn snapshot(root: str, parent: str, source: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError } {
@@ -279,6 +304,30 @@ priv fn snapshot(root: str, parent: str, source: str) -> str needs { std.sys.Pro
     ws
 }
 
+priv fn modular(mut lane: Lane, here: str, concrete: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let ws = lane.cwd
+    let manifest = std.sys.Fs.read_text("$ws/workspace.blood")?
+    std.sys.write_text("$ws/workspace.blood", replace_once(manifest, "\"api\"]", "\"orders\", \"api\"]")?)?
+    std.sys.Fs.create_dir_mode("$ws/orders", 0o755)?
+    let api = std.sys.Fs.read_text("$ws/api/package.blood")?
+    let feature = replace_once(api, "name: \"api\"", "name: \"orders\"")?
+    std.sys.write_text("$ws/orders/package.blood", replace_once(feature, "    entry: \"api.main\"\n", "")?)?
+    let dep = "Dep { name: \"orders\", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }"
+    std.sys.write_text("$ws/api/package.blood", replace_once(api, "deps: [", "deps: [\n        $dep")?)?
+    let source = replace_once(lane.template, "namespace api", "namespace orders")?
+    source = replace_once(source, "pub fn main() fails { std.sys.IoError, http.RouteConflict } {",
+        "pub fn routes() -> bloodline.Feature<bloodline.Public> {")?
+    lane.template = replace_once(source, "    provide { std.sys.Host } { bloodline.serve_pair(18487, move orders, true)? }", "    move orders")?
+    lane.target = "$ws/orders/routes.blood"
+    let call = if concrete { "serve_orders(18487, orders.routes())" } else { "serve_pair(18487, orders.routes(), true)" }
+    if concrete {
+        std.sys.write_text("$ws/bloodline/concrete.blood", std.sys.Fs.read_text("$here/concrete.blood")?)?
+    }
+    std.sys.write_text("$ws/api/main.blood", "namespace api\n\npub fn main() fails { std.sys.IoError, http.RouteConflict } {\n    provide { std.sys.Host } { bloodline.$call? }\n}\n")?
+    let _ = checked(["blood", "pkg", "fetch"], ws)?
+}
+
 priv fn setup(name: str, here: str, root: str, temp: str) -> Lane
     needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
     let shared = name == "polka" || name == "tinyhttp" || name == "itty" || name == "h3" || name == "hapi"
@@ -293,17 +342,39 @@ priv fn setup(name: str, here: str, root: str, temp: str) -> Lane
         return Lane { name: name.clone(), cwd: ws.clone(), target: "$ws/api/main.blood",
                       template, argv: ["$ws/server"], argument: false }
     }
-    let template = std.sys.Fs.read_text("$here/$name.mjs")?
+    let source = if name == "adonis" { "$here/../adonis/orders.mjs" } else { "$here/$name.mjs" }
+    let template = std.sys.Fs.read_text(source)?
     Lane { name: name.clone(), cwd: temp.clone(), target: "$temp/$name.mjs",
            template, argv: [if name == "elysia" { "bun" } else { "node" }, "$temp/$name.mjs"], argument: false }
 }
 
+priv fn phases(cfg: Options, trial: i64, restart: bool, timing: Timing)
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let kind = if restart { "restart" } else { "trial" }
+    let marks: Vec<u64> = []
+    for line in std.sys.Fs.read_text("${cfg.out}/bloodline-$kind-$trial.log")?.lines() {
+        if line.starts_with("BL_CLOCK ") { marks.push(std.num.parse_u64(line[9..]) ?? 0) }
+    }
+    require(marks.len() == 2 && timing.spawning <= marks[0] && marks[0] <= marks[1] && marks[1] <= timing.ready,
+        "missing or unordered startup timestamps")?
+    record("${cfg.out}/phases.jsonl", Phases { trial, restart, before_main_ms: elapsed(timing.spawning, marks[0]),
+        register_ms: elapsed(marks[0], marks[1]), serve_to_health_ms: elapsed(marks[1], timing.ready) })?
+}
+
 priv fn execute(lane: Lane, cfg: Options, trial: i64, limit: u64, base: Vec<Case>)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
     fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound, std.Malformed } {
     let start = std.sys.Clock.now()
     let args = lane.argv.clone()
     let text = lane.template.clone()
+    let cases = base.clone()
+    let bound = limit
+    let route = ""
+    if cfg.profile {
+        let mark = r#"provide { std.sys.Host } { std.sys.Stdio.eprintln("BL_CLOCK ${std.sys.Clock.now()}") }"#
+        text = replace_once(text, "    let orders =", "    $mark\n    let orders =")?
+        text = replace_once(text, "    provide { std.sys.Host } { bloodline.serve_pair", "    $mark\n    provide { std.sys.Host } { bloodline.serve_pair")?
+    }
     if cfg.rules {
         if trial < 0 {
             text = replace_once(text, "maximum: 10", "maximum: maximum")?
@@ -315,10 +386,26 @@ priv fn execute(lane: Lane, cfg: Options, trial: i64, limit: u64, base: Vec<Case
         let file = "${lane.cwd}/maximum.txt"
         std.sys.write_text(file, "$limit")?
         args.push(std.sys.Fs.read_text(file)?)
+    } else if cfg.edit == "handler" {
+        bound = 10
+        text = replace_once(text, "Order { id: 42 }", "Order { id: $limit }")?
+        for row in mut cases {
+            if row.title == "read" { row.expected = "{\"id\":$limit}" }
+        }
+        std.sys.write_text(lane.target, text)?
+    } else if cfg.edit == "route" {
+        bound = 10
+        if trial >= 0 {
+            route = "/orders/v$limit/42"
+            text = replace_once(text, "    orders.post_uint", "    orders.add(.Get, \"/v$limit/{id}\", read)\n    orders.post_uint")?
+        }
+        std.sys.write_text(lane.target, text)?
+    } else if cfg.edit == "model" || cfg.edit == "framework" {
+        std.sys.write_text(lane.target, replace_once(text, "{ 10 }", "{ $limit }")?)?
     } else if lane.argument {
         args.push("$limit")
     } else {
-        let boundary = if lane.name == "hono" || lane.name == "express" || lane.name == "koa" { "> 10" } else { "maximum: 10" }
+        let boundary = if lane.name == "adonis" { ".max(10" } else if lane.name == "hono" || lane.name == "express" || lane.name == "koa" { "> 10" } else { "maximum: 10" }
         let prefix = boundary[0..boundary.len() - 2]
         std.sys.write_text(lane.target, replace_once(text, boundary, "$prefix$limit")?)?
     }
@@ -326,9 +413,10 @@ priv fn execute(lane: Lane, cfg: Options, trial: i64, limit: u64, base: Vec<Case
         let _ = checked(["blood", "build", "api.main", "--dev", "-o", "server"], lane.cwd)?
     }
     let launch = std.sys.Clock.now()
-    let first = with_server(lane, cfg, limit, args, base, "${cfg.out}/${lane.name}-trial-$trial.log", true)?
+    let first = with_server(lane, cfg, bound, args, cases, "${cfg.out}/${lane.name}-trial-$trial.log", true, route)?
     let restart = std.sys.Clock.now()
-    let again = with_server(lane, cfg, limit, args, base, "${cfg.out}/${lane.name}-restart-$trial.log", false)?
+    let again = with_server(lane, cfg, bound, args, cases, "${cfg.out}/${lane.name}-restart-$trial.log", false, route)?
+    if cfg.profile { phases(cfg, trial, false, first)?; phases(cfg, trial, true, again)? }
     require(first.cases == again.cases, "restart contract mismatch")?
     let row = Trial {
         name: lane.name.clone(), trial, limit, fresh: cfg.fresh, config: cfg.rules,
@@ -338,6 +426,12 @@ priv fn execute(lane: Lane, cfg: Options, trial: i64, limit: u64, base: Vec<Case
         restart_ms: elapsed(restart, again.ready), recheck_ms: elapsed(restart, again.done),
         cases: first.cases, schema: first.schema,
     }
+    record("${cfg.out}/startup.jsonl", Startup { name: lane.name.clone(), trial, restart: false,
+        preflight_ms: elapsed(launch, first.spawning), spawn_ms: elapsed(first.spawning, first.spawned),
+        health_ms: elapsed(first.spawned, first.ready) })?
+    record("${cfg.out}/startup.jsonl", Startup { name: lane.name.clone(), trial, restart: true,
+        preflight_ms: elapsed(restart, again.spawning), spawn_ms: elapsed(again.spawning, again.spawned),
+        health_ms: elapsed(again.spawned, again.ready) })?
     record("${cfg.out}/runs.jsonl", row)?
     say("${lane.name} $trial ${row.total_ms} ms")?
 }
@@ -351,16 +445,26 @@ priv fn median(items: Vec<f64>) -> f64 {
     (values[half - 1] + values[half]) / 2.0
 }
 
+// Nearest rank. Callers validate nonempty samples and sort ascending.
+priv fn p95(sorted: Vec<f64>) -> f64 {
+    sorted[(sorted.len() * 95 + 99) / 100 - 1]
+}
+
 priv fn report(folder: str) needs { std.sys.Fs, std.sys.Stdio }
     fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
     let rows: Vec<Trial> = []
     for line in std.sys.Fs.read_text("$folder/runs.jsonl")?.lines() {
         if !line.is_empty() { rows.push(std.json.decode<Trial>(line)?) }
     }
-    let only = rows.len() == 6
-    require(only || rows.len() == 66, "expected all six trials for the Bloodline or eleven-stack cohort")?
+    let only = rows.len() > 1 && rows.filter({ r => r.name == "bloodline" }).len() == rows.len()
+    let fixed = if only && std.sys.Fs.exists("$folder/env.jsonl")? {
+        let metadata = std.sys.Fs.read_text("$folder/env.jsonl")?
+        metadata.contains(r#"["edit","route"]"#) || metadata.contains(r#"["edit","handler"]"#)
+    } else { false }
+    let paired = !only && rows.len() == 12
+    require(only || paired || rows.len() == 66, "expected six trials per stack")?
     let archived = !only && rows.filter({ row => row.name == "fastapi" }).len() == 6
-    let names: Vec<str> = if only { ["bloodline"] } else if archived {
+    let names: Vec<str> = if only { ["bloodline"] } else if paired { ["bloodline", "adonis"] } else if archived {
         ["bloodline", "elysia", "express", "fastify", "hono", "koa", "django", "fastapi", "flask", "litestar", "starlette"]
     } else { PEERS.clone() }
     let table: Vec<ReportRow> = []
@@ -368,24 +472,25 @@ priv fn report(folder: str) needs { std.sys.Fs, std.sys.Stdio }
     let lines: Vec<f64> = []
     for name in names {
         let runs = rows.filter({ r => r.name == name })
-        require(runs.len() == 6, "$name has incomplete results")?
+        require(only || runs.len() == 6, "$name has incomplete results")?
         let baseline = runs[0]
         let measured = runs.slice(1, runs.len())
         for i in 0..runs.len() {
             let row = runs[i]
-            let expected = if i == 0 { 10 } else { LIMITS[i - 1] }
+            let expected = if i == 0 { 10 } else if i <= LIMITS.len() { LIMITS[i - 1] } else { 12 + i }
             require(row.trial == i.to_i64() - 1 && row.limit == expected, "$name has stale trial ordering or bounds")?
-            require(row.lines == baseline.lines && row.size == baseline.size && row.cases == rows[0].cases &&
+            require((fixed || (row.lines == baseline.lines && row.size == baseline.size)) && row.cases == rows[0].cases &&
                     row.cases.len() == 19, "$name has mismatched source size or contract coverage")?
             if (name == "bloodline" && (!archived || row.config)) || name == "fastapi" || name == "litestar" {
                 let qty = row.schema.get("quantity")?
-                require((qty.get("maximum")?.as_f64() ?? 0.0) == row.limit.to_f64() &&
+                require((qty.get("maximum")?.as_f64() ?? 0.0) == (if fixed { 10.0 } else { row.limit.to_f64() }) &&
                         (qty.get("minimum")?.as_f64() ?? 0.0) == 1.0, "$name schema does not match the tested limit")?
             }
         }
         let times = measured.map({ row => row.total_ms })
         times.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
         let total = median(times)
+        if only { say("n=${times.len()} p95 ${decimal(p95(times))} ms")? }
         let build = median(measured.map({ row => row.prepare_ms }))
         let ready = median(measured.map({ row => row.ready_ms }))
         let checks = median(measured.map({ row => row.contract_ms }))
@@ -409,7 +514,7 @@ priv fn report(folder: str) needs { std.sys.Fs, std.sys.Stdio }
     for row in table { say(row.text)? }
     if archived {
         say("\nPeer medians across ten stacks, excluding Bloodline, were ${decimal(median(lines))} lines and ${decimal(median(peers))} ms per edit.")?
-    } else if !only { say("Peer median across ten stacks: ${decimal(median(peers))} ms per edit.")? }
+    } else if !only && !paired { say("Peer median across ten stacks: ${decimal(median(peers))} ms per edit.")? }
 }
 
 priv fn decimal(value: f64) -> str { std.text.fmt_f64_fixed(value, 1) }
@@ -452,7 +557,7 @@ test "quantity boundary follows the edited maximum" {
 "###
 
 priv fn feedback(cfg: Options, root: str, here: str, temp: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
     require(!port_busy(), "port 18487 already has a listener")?
     let ws = snapshot(root, temp, cfg.source)?
@@ -501,7 +606,7 @@ priv fn feedback(cfg: Options, root: str, here: str, temp: str)
 }
 
 priv fn interactive(lane: Lane, cfg: Options, base: Vec<Case>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
     say("Enter one maximum per line, or EOF to finish.")?
     let pending = ""
@@ -548,7 +653,7 @@ priv fn stop_watcher(move child: std.sys.IoChild) needs { std.sys.Process } {
 // Unlike the rebuild lane, this includes watcher detection and schema freshness.
 // The warm-up must serve the original contract before the first timed write.
 priv fn hot_edits(lane: Lane, cfg: Options, root: str, base: Vec<Case>)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio }
     fails { Failure, std.sys.IoError, std.json.Bad, std.NotFound } {
     std.sys.write_text(lane.target, lane.template)?
     let watcher = command(["blood", "run", "$root/tools/reload.blood", "--", "api.main", "--hot"], lane.cwd)
@@ -585,7 +690,23 @@ priv fn hot_edits(lane: Lane, cfg: Options, root: str, base: Vec<Case>)
             std.sys.Clock.sleep(std.time.millis(2))
         }
     }
+    // Untimed control. A route edit must move both the endpoint and its policy.
+    let moved = replace_once(lane.template, "\"/{id}\"", "\"/archive/{id}\"")?
+    std.sys.write_text(lane.target, moved)?
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    while !(serves_get("/orders/archive/42", "X-Demo-Role: member\r\n", "{\"id\":42}") ?? false) {
+        require(child.try_wait()?.is_none() && std.sys.Clock.now() < deadline, "route edit never appeared")?
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    require(!serves_get("/orders/42", "X-Demo-Role: member\r\n", "{\"id\":42}")?, "old route survived")?
+    let rows = base.clone()
+    for row in mut rows {
+        if row.method == "GET" { row.path = row.path.replace("/orders/", "/orders/archive/") }
+    }
+    let _ = contract(10, rows, cfg.fresh)?
+    let _ = schema(10, "/orders/archive/{id}")?
     say("hot median ${median(totals)} ms")?
+    require(cfg.budget == 0 || median(totals) <= cfg.budget.to_f64(), "hot median exceeded ${cfg.budget} ms")?
 }
 
 // Each expression changes the handler's computation and observable result.
@@ -599,7 +720,7 @@ priv fn edit_handler(template: str, i: u64, logic: bool) -> str fails { Failure 
         "if key.starts_with(\"4\") { key.len() + 45 } else { 0 }",
     ]
     let body = if logic { replace_once(template, "if id !=", "let key = id\n    if key !=")? } else { replace_once(template, "if bloodline.param(req, \"id\")? !=", "let key = bloodline.param(req, \"id\")?\n    if key !=")? }
-    let expression = expressions[i]
+    let expression = if i < expressions.len() { expressions[i].clone() } else { "key.len() + ${i+50}" }
     replace_once(body, "Order { id: 42 }", "Order { id: $expression }")?
 }
 
@@ -658,6 +779,7 @@ priv fn native_edits(lane: Lane, cfg: Options, root: str, base: Vec<Case>)
             say("cold $i: $total ms")?
         }
         say("cold median ${median(times)} ms")?
+        require(cfg.budget == 0 || median(times) <= cfg.budget.to_f64(), "cold median exceeded ${cfg.budget} ms")?
         return
     }
     let target = lane.target.clone()
@@ -694,6 +816,7 @@ priv fn native_edits(lane: Lane, cfg: Options, root: str, base: Vec<Case>)
     let pid = if cfg.resident { checked(listener, ".")? } else { "" }
     let original = contract(10, base, cfg.fresh)?
     let expected: Vec<u64> = [43, 44, 42, 46, 47]
+    while expected.len() < cfg.rounds { let n = expected.len() + 52; expected.push(n) }
     for i in 0..cfg.rounds {
         let source = edit_handler(template, i, cfg.logic)?
         let body = "{\"id\":${expected[i]}}"
@@ -722,7 +845,9 @@ priv fn native_edits(lane: Lane, cfg: Options, root: str, base: Vec<Case>)
         times.push(total)
         say("handler $i: $total ms")?
     }
-    say("handler median ${median(times)} ms")?
+    times.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    say("handler median ${median(times)} ms p95 ${p95(times)} ms")?
+    require(cfg.budget == 0 || median(times) <= cfg.budget.to_f64(), "handler median exceeded ${cfg.budget} ms")?
 }
 
 priv fn timed(cfg: Options, root: str, here: str, temp: str)
@@ -733,12 +858,24 @@ priv fn timed(cfg: Options, root: str, here: str, temp: str)
         if !line.is_empty() { base.push(std.json.decode<Case>(line)?) }
     }
     let lanes: Vec<Lane> = []
-    let names: Vec<str> = if cfg.only { ["bloodline"] } else { PEERS.clone() }
+    let names: Vec<str> = if cfg.only { ["bloodline"] } else if cfg.adonis { ["bloodline", "adonis"] } else { PEERS.clone() }
     if !cfg.only {
-        std.sys.Fs.symlink("$root/bench/dx/node_modules", "$temp/node_modules")?
+        let deps = if cfg.adonis { "$root/bench/dx/adonis/node_modules" } else { "$root/bench/dx/node_modules" }
+        std.sys.Fs.symlink(deps, "$temp/node_modules")?
     }
     for name in names {
-        lanes.push(setup(name, here, root, temp)?)
+        let lane = setup(name, here, root, temp)?
+        if cfg.layout != "baseline" { modular(mut lane, here, cfg.layout == "concrete")? }
+        if cfg.edit == "model" || cfg.edit == "framework" {
+            let owner = if cfg.layout == "baseline" { "api" } else { "orders" }
+            let framework = cfg.edit == "framework"
+            let pkg = if framework { "bloodline" } else { owner.clone() }
+            let method = if framework { "bloodline.edit_limit()" } else { "edit_limit()" }
+            std.sys.write_text(lane.target, replace_once(lane.template, "maximum: 10", "maximum: $method")?)?
+            lane.target = "${lane.cwd}/$pkg/edit_model.blood"
+            lane.template = "namespace $pkg\n\npub fn edit_limit() -> u64 { 10 }\n"
+        }
+        lanes.push(move lane)
     }
     if cfg.handlers || cfg.cold { return native_edits(lanes[0], cfg, root, base)? }
     if cfg.hot { return hot_edits(lanes[0], cfg, root, base)? }
@@ -749,14 +886,26 @@ priv fn timed(cfg: Options, root: str, here: str, temp: str)
         for i in 0..cfg.rounds {
             // Rotate the lead lane across the cohort.
             for j in 0..lanes.len() {
-                execute(lanes[(j + i + 1) % lanes.len()], cfg, i.to_i64(), LIMITS[i], base)?
+                execute(lanes[(j + i + 1) % lanes.len()], cfg, i.to_i64(), if i < LIMITS.len() { LIMITS[i] } else { 13 + i }, base)?
             }
         }
+    }
+    if cfg.only && !cfg.check && !cfg.interactive {
+        let totals: Vec<f64> = []
+        for line in std.sys.Fs.read_text("${cfg.out}/runs.jsonl")?.lines() {
+            if line.is_empty() { continue }
+            let row = std.json.decode<Trial>(line)?
+            if row.trial >= 0 { totals.push(row.total_ms) }
+        }
+        require(totals.len() == cfg.rounds, "missing rebuild trials")?
+        totals.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        say("${cfg.layout} n=${totals.len()} median ${median(totals)} ms p95 ${p95(totals)} ms")?
+        require(cfg.budget == 0 || median(totals) <= cfg.budget.to_f64(), "full rebuild median exceeded ${cfg.budget} ms")?
     }
 }
 
 priv fn run(mut cfg: Options, root: str, temp: str)
-    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env }
     fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
     let here = "$root/bench/dx/features"
     if cfg.report {
@@ -766,6 +915,7 @@ priv fn run(mut cfg: Options, root: str, temp: str)
     if cfg.contracts {
         let args: Vec<str> = ["sh", "$here/run.sh", cfg.out.clone()]
         if cfg.only { args.push("--bloodline-only") }
+        if cfg.adonis { args.push("--adonis") }
         say(checked(args, root)?)?
         return
     }
@@ -779,11 +929,17 @@ priv fn run(mut cfg: Options, root: str, temp: str)
     }
     if !cfg.only {
         for program in ["node", "bun"] {
+            if cfg.adonis && program == "bun" { continue }
             let result = checked([program.clone(), "--version"], root)?
             record("${cfg.out}/env.jsonl", ["$program --version", result.trim()].to_vec())?
         }
     }
     record("${cfg.out}/env.jsonl", ["date", std.time.format_rfc3339(std.sys.Clock.wall())].to_vec())?
+    record("${cfg.out}/env.jsonl", ["layout", if cfg.logic { "logic" } else if cfg.resident { "resident" } else { cfg.layout.clone() }].to_vec())?
+    record("${cfg.out}/env.jsonl", ["edit", if cfg.handlers { "handler" } else { cfg.edit.clone() }].to_vec())?
+    for key in ["BLOOD_DAEMON", "BLOOD_JOBS", "BLOOD_DEV_BACKEND", "BLOOD_DEV_ORC"] {
+        record("${cfg.out}/env.jsonl", [key.clone(), std.sys.Env.var(key) ?? "unset"].to_vec())?
+    }
     if cfg.feedback {
         feedback(cfg, root, here, temp)?
     } else {

@@ -1,0 +1,162 @@
+namespace market.variantwrite
+
+/// Longest product or variant identifier, in bytes. Both travel as one path segment, so both carry the
+/// ceiling a create puts on the id it files.
+priv const MAX_ID_BYTES: u64 = 64
+
+/// Longest SKU, in bytes, because it is the column `market.variants` holds unique per tenant.
+priv const MAX_SKU_BYTES: u64 = 64
+
+/// Longest variant title, matching a product title so a listing and a variant read the same width.
+priv const MAX_TITLE_BYTES: u64 = 512
+
+/// Largest variant price in minor units, the ceiling a create already holds the column to.
+priv const MAX_PRICE: u64 = 100_000_000
+
+/// Most members one option map may declare, and the widest encoded map. The count does not bound the width:
+/// every value is text the seller writes, and the map travels with each variant a listing returns.
+priv const MAX_OPTIONS: u64 = 16
+priv const MAX_OPTIONS_BYTES: u64 = 1024
+
+/// One variant as the operator rewrites it: the whole body a create takes, `id` included, so a member the
+/// table has a column for cannot be dropped by accident and one it has no column for cannot be sent.
+priv struct Edit {
+    id: str,
+    sku: str,
+    title: str,
+    unit_price: u64,
+    options: str,
+}
+
+priv fn segment(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_ID_BYTES { return false }
+    for at in 0..name.len() {
+        let b = name.byte(at)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn label(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > MAX_SKU_BYTES { return false }
+    for at in 0..name.len() {
+        let b = name.byte(at)
+        if b < ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn parse(body: [u8]) -> Option<Edit> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 5 { return .None }
+    let id = (value.get("id") ?? return .None).as_str() ?? return .None
+    let sku = (value.get("sku") ?? return .None).as_str() ?? return .None
+    let title = (value.get("title") ?? return .None).as_str() ?? return .None
+    let price = (value.get("unit_price") ?? return .None).as_u64() ?? return .None
+    let options = value.get("options") ?? return .None
+    let members = options.len()
+    if !options.is_object() || members < 1 || members > MAX_OPTIONS { return .None }
+    if !segment(id) || !label(sku) || title.trim().is_empty() || title.len() > MAX_TITLE_BYTES ||
+        price > MAX_PRICE { return .None }
+    let encoded = options.encode()
+    if encoded.len() > MAX_OPTIONS_BYTES { return .None }
+    .Some(Edit { id, sku, title, unit_price: price, options: encoded })
+}
+
+priv fn update(mut db: pg.Conn, tenant: str, product: str, variant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !segment(product) || !segment(variant) { fail .Invalid }
+    let draft = parse(body) ?? fail .Invalid
+    if draft.id != variant { fail .Invalid }
+    let written = db.query("""
+        UPDATE market.variants AS v
+        SET sku = $4, title = $5, unit_price = $6, options = $7::jsonb
+        WHERE v.tenant = $1 AND v.product_id = $2 AND v.id = $3
+          AND NOT EXISTS (SELECT 1 FROM market.variants o
+                          WHERE o.tenant = $1 AND o.sku = $4 AND o.id <> $3)
+        RETURNING json_build_object('variant', json_build_object(
+            'id', v.id, 'sku', v.sku, 'title', v.title, 'unit_price', v.unit_price, 'options', v.options))
+        """, [pg.Param.text(tenant), pg.Param.text(product), pg.Param.text(variant),
+              pg.Param.text(draft.sku), pg.Param.text(draft.title),
+              pg.Param.text("${draft.unit_price}"), pg.Param.text(draft.options)], 0, .None)?
+    if written.rows.is_empty() {
+        let kept = db.query("SELECT 1 FROM market.variants WHERE tenant = $1 AND product_id = $2 AND id = $3",
+            [pg.Param.text(tenant), pg.Param.text(product), pg.Param.text(variant)], 0, .None)?
+        if kept.rows.is_empty() { fail .Missing }
+        fail .Conflict
+    }
+    market.db.row(written)?
+}
+
+priv fn remove(mut db: pg.Conn, tenant: str, product: str, variant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !segment(product) || !segment(variant) { fail .Invalid }
+    let gone = db.query("""
+        DELETE FROM market.variants AS v
+        WHERE v.tenant = $1 AND v.product_id = $2 AND v.id = $3
+        RETURNING json_build_object('variant', json_build_object(
+            'id', v.id, 'sku', v.sku, 'title', v.title, 'unit_price', v.unit_price, 'options', v.options))
+        """, [pg.Param.text(tenant), pg.Param.text(product), pg.Param.text(variant)], 0, .None)?
+    market.db.row(gone)?
+}
+
+pub fn run(mut db: pg.Conn, actor: market.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let product = req.param(0) ?? ""
+    let variant = req.param(1) ?? ""
+    match req.route_id {
+        market.routes.POST_PRODUCTS_ID_VARIANTS_VARIANT => update(mut db, actor.tenant, product, variant, req.body_bytes())?,
+        market.routes.DELETE_PRODUCTS_ID_VARIANTS_VARIANT => remove(mut db, actor.tenant, product, variant)?,
+        _ => fail market.db.Error.Missing,
+    }
+}
+
+test "the two route ids stay inside the range the operator dispatcher serves" {
+    let ids: Vec<u32> = [529, 530]
+    for id in ids {
+        assert id >= 300
+    }
+    // One route rewrites and one removes; sharing an id would send a delete into the rewrite.
+    assert ids[0] != ids[1]
+}
+
+test "a rewrite takes the whole body a create filed the row with" {
+    let .Some(read) = parse((
+        r#"{"id":"tea-s","sku":"TEA-S","title":"Small tea","unit_price":1500,"options":{"size":"s"}}"#)) else {
+        assert false
+        return
+    }
+    assert read.id == "tea-s"
+    assert read.sku == "TEA-S"
+    assert read.unit_price == 1_500
+    // Re-encoded, so the stored text is compact and one shape however the seller typed it.
+    assert read.options == "{\"size\":\"s\"}"
+}
+
+test "a rewrite refuses an incomplete body, an unpriceable one, and an unaddressable name" {
+    // A member missing, or one the table has no column for: the create body is the whole contract.
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{"s":"1"},"stock":9}"#).is_none()
+    // Nothing to distinguish the variant from its siblings is nothing to store in its options column.
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":{}}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1,"options":"s"}"#).is_none()
+    // A price is a whole minor unit under the ceiling, and a title has to say something.
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":1.5,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":-1,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"T","unit_price":100000001,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"a","sku":"A","title":"  ","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    // An id carrying a separator would not survive the path that addresses it, and a blank SKU names nothing.
+    assert parse(r#"{"id":"a/b","sku":"A","title":"T","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"A","sku":"A","title":"T","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    assert parse(r#"{"id":"a","sku":" ","title":"T","unit_price":1,"options":{"s":"1"}}"#).is_none()
+    // The seller's own label keeps its upper case and its spacing; only the identifier is folded.
+    assert parse(r#"{"id":"a","sku":"TEA-2X L","title":"T","unit_price":1,"options":{"s":"1"}}"#).is_some()
+}
+
+test "an address is only the two segments a path can name" {
+    assert segment("tea-s") && segment("tea_2") && segment("9")
+    assert !segment("") && !segment("Tea") && !segment("tea/s") && !segment("tea ")
+    // The ceiling is the one a create filed the row under, so it is the boundary rather than a refusal.
+    assert segment("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !segment("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

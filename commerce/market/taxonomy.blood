@@ -1,0 +1,226 @@
+namespace market.taxonomy
+
+// One reader for the four ways Medusa groups products. The kind is an argument rather than four
+// modules because every domain is addressed the same way -- a tenant, a kind and an id -- and a
+// storefront that lists collections and one that lists tags are doing the same thing at a different
+// name. `05_taxonomy.sql` carries the table, the kind list and the rules on which kind owns which
+// column, and the checks here are the same rules read from the side that has to answer with a
+// document instead of an error.
+
+/// The domains this table holds, in the singular spelling the routes pass. `05_taxonomy.sql` repeats
+/// the list as a CHECK so a row written outside the module cannot drift from it; a new kind is
+/// therefore a change in both places.
+priv const KINDS: [str; 4] = ["category", "collection", "tag", "type"]
+
+/// Widest name an entry carries, in bytes. It is the label a storefront navigates by, so the whole
+/// list of them stays inside one document a client can lay out.
+pub const NAME_LIMIT: u64 = 128
+
+/// Widest description a category or a type may carry, in bytes. Prose, not a second name.
+pub const DESCRIPTION_LIMIT: u64 = 1024
+
+/// Widest parent identifier a category may name. The same width as an id this module issues itself,
+/// which is what keeps a parent addressable as one path segment.
+pub const ID_LIMIT: u64 = 64
+
+/// Largest rank a category may take under its parent. The bound sits far inside the bigint the column
+/// holds, so a rank from any caller lands rather than wrapping.
+pub const RANK_LIMIT: u64 = 1_000_000_000
+
+priv struct Draft { name: str, description: str, parent_id: str, rank: u64, active: bool }
+
+priv fn known(kind: str) -> bool {
+    for one in KINDS {
+        if one == kind { return true }
+    }
+    false
+}
+
+/// Leading text of an issued identifier, so one glance at a value says which kind owns it. The
+/// fallthrough is a type: [[create]] reads [[known]] before it asks, so no other kind reaches here.
+priv fn prefix(kind: str) -> str {
+    if kind == "category" { return "pcat_" }
+    if kind == "collection" { return "pcol_" }
+    if kind == "tag" { return "tag_" }
+    "ptype_"
+}
+
+/// Members a create body carries for one kind, and the whole reason a body cannot be guessed at: a
+/// category spells out the three things only it tracks, a type adds prose, and a collection or a tag
+/// is a name and nothing else.
+priv fn width(kind: str) -> u64 {
+    if kind == "category" { return 5 }
+    if kind == "type" { return 2 }
+    1
+}
+
+/// A create body, read whole for the kind it was offered to. Every member that kind tracks has to be
+/// there: a draft that leaves `parent_id` out is a different request from one that gives it as empty,
+/// and neither is guessed at. Empty is how a draft says it has no parent and no description, and both
+/// land as NULL rather than as a cell that reads as the empty string.
+priv fn parse(body: [u8], kind: str) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != width(kind) { return .None }
+    let name = (doc.get_view("name") ?? return .None).as_str() ?? return .None
+    if name.trim().is_empty() || name.len() > NAME_LIMIT { return .None }
+    if kind == "collection" || kind == "tag" {
+        return .Some(Draft { name, description: "", parent_id: "", rank: 0, active: true })
+    }
+    let description = (doc.get_view("description") ?? return .None).as_str() ?? return .None
+    if description.len() > DESCRIPTION_LIMIT { return .None }
+    if kind == "type" {
+        return .Some(Draft { name, description, parent_id: "", rank: 0, active: true })
+    }
+    let parent_id = (doc.get_view("parent_id") ?? return .None).as_str() ?? return .None
+    if parent_id.len() > ID_LIMIT { return .None }
+    let rank = (doc.get_view("rank") ?? return .None).as_u64() ?? return .None
+    if rank > RANK_LIMIT { return .None }
+    let active = (doc.get_view("is_active") ?? return .None).as_bool() ?? return .None
+    .Some(Draft { name, description, parent_id, rank, active })
+}
+
+/// `GET /store/{product-categories,collections,product-tags,product-types}` -- one kind at a time,
+/// under its own plural, in sibling order and then by id. A kind outside the four is refused here
+/// rather than reaching a query that has no key to answer under.
+pub fn list(mut db: pg.Conn, tenant: str, kind: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let result = db.query("""
+        SELECT json_build_object(
+            CASE $2::text WHEN 'category' THEN 'categories' WHEN 'collection' THEN 'collections'
+                          WHEN 'tag' THEN 'tags' WHEN 'type' THEN 'types' END,
+            COALESCE(json_agg(t ORDER BY t.rank, t.id), '[]'::json))
+        FROM (SELECT id, name, description, parent_id, rank, is_active, created_at
+              FROM market.taxonomy WHERE tenant = $1 AND kind = $2) t
+        """, [pg.Param.text(tenant), pg.Param.text(kind)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One entry, under the singular key its kind is spelled as. A tag read back through a category's
+/// id is nothing, so the pair is taken together and a mismatch is missing rather than wrong.
+pub fn get(mut db: pg.Conn, tenant: str, kind: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let result = db.query("""
+        SELECT json_build_object($2::text, json_build_object(
+            'id', t.id, 'name', t.name, 'description', t.description, 'parent_id', t.parent_id,
+            'rank', t.rank, 'is_active', t.is_active, 'created_at', t.created_at))
+        FROM market.taxonomy t WHERE t.tenant = $1 AND t.kind = $2 AND t.id = $3
+        """, [pg.Param.text(tenant), pg.Param.text(kind), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Take a draft onto the tenant's list for one kind, under a freshly issued id carrying that kind's
+/// prefix. The unique pair on (tenant, kind, name) is the arbiter, so an entry the list already
+/// carries is a conflict rather than a second row to choose between. A category naming a parent is
+/// read back as a category of the same tenant first: the key settles that the row is there, and this
+/// settles that it is one a category can hang off. A brand new entry cannot close a deeper cycle,
+/// because nothing was ever linked under it.
+pub fn create(mut db: pg.Conn, tenant: str, kind: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    if !known(kind) { fail .Invalid }
+    let draft = parse(body, kind) ?? fail .Invalid
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let id = "${prefix(kind)}${uuid.text().replace("-", "")}"
+    if kind == "category" && !draft.parent_id.is_empty() {
+        let held = db.query("""
+            SELECT 1 FROM market.taxonomy WHERE tenant = $1 AND kind = 'category' AND id = $2
+            """, [pg.Param.text(tenant), pg.Param.text(draft.parent_id)], 0, .None)?
+        if held.rows.is_empty() { fail .Missing }
+    }
+    let inserted = db.exec("""
+        INSERT INTO market.taxonomy (tenant, id, kind, name, description, parent_id, rank, is_active)
+        VALUES ($1, $2, $3, $4, NULLIF($5::text, ''), NULLIF($6::text, ''), $7::bigint, $8::boolean)
+        ON CONFLICT (tenant, kind, name) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(kind), pg.Param.text(draft.name),
+              pg.Param.text(draft.description), pg.Param.text(draft.parent_id),
+              pg.Param.text("${draft.rank}"),
+              pg.Param.text(if draft.active { "true" } else { "false" })], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, kind, id)?
+}
+
+priv fn sample_body(kind: str, name: str, description: str) -> str {
+    if kind == "category" { return body(name, description, "", "0", "true") }
+    if kind == "type" { return "{\"name\":\"$name\",\"description\":\"$description\"}" }
+    "{\"name\":\"$name\"}"
+}
+
+priv fn body(name: str, description: str, parent_id: str, rank: str, active: str) -> str {
+    ("{\"name\":\"$name\",\"description\":\"$description\",\"parent_id\":\"$parent_id\",\"rank\":$rank,\"is_active\":$active}")
+}
+
+test "the four domains are the whole kind list" {
+    for kind in KINDS {
+        assert known(kind)
+        assert parse(sample_body(kind, "Sale", ""), kind).is_some()
+    }
+    for kind in ["", "categories", "Category", "category ", "brand", "vendor", "CATEGORY"] {
+        assert !known(kind)
+    }
+}
+
+test "each kind takes exactly the members it tracks" {
+    assert parse(body("Leafy", "Greens under the wide ones", "pcat_1", "3", "false"), "category").is_some()
+    assert parse(sample_body("type", "Mug", "Kitchen prose"), "type").is_some()
+    assert parse((r#"{"name":"Sale"}"#), "collection").is_some()
+    assert parse((r#"{"name":"Sale"}"#), "tag").is_some()
+    // A member the kind has no column for, and a member the kind has a column for, both read as a
+    // body that was not written for this kind.
+    assert parse((r#"{"name":"Sale","description":""}"#), "collection").is_none()
+    assert parse((r#"{"name":"Sale","description":"","parent_id":""}"#), "type").is_none()
+    assert parse((r#"{"name":"Leafy","description":""}"#), "category").is_none()
+    assert parse(("{}"), "collection").is_none()
+    assert parse((r#"{"name":"Sale","name":"Clearance"}"#), "tag").is_none()
+}
+
+test "a name has to read as something and stay inside one line" {
+    for kind in KINDS {
+        assert parse(sample_body(kind, "", "d"), kind).is_none()
+        assert parse(sample_body(kind, " ", "d"), kind).is_none()
+        assert parse(sample_body(kind, std.text.repeat("a", NAME_LIMIT), "d"), kind).is_some()
+        assert parse(sample_body(kind, std.text.repeat("a", NAME_LIMIT + 1), "d"), kind).is_none()
+    }
+}
+
+test "a description is prose and not a second name" {
+    assert parse(sample_body("type", "Mug", ""), "type").is_some()
+    assert parse(sample_body("type", "Mug", std.text.repeat("z", DESCRIPTION_LIMIT)), "type").is_some()
+    assert parse(sample_body("type", "Mug", std.text.repeat("z", DESCRIPTION_LIMIT + 1)), "type").is_none()
+}
+
+test "a parent names one path segment and a rank stays inside the column" {
+    assert parse(body("Leafy", "", "", "0", "true"), "category").is_some()
+    assert parse(body("Leafy", "", "pcat_1", "0", "true"), "category").is_some()
+    assert parse(body("Leafy", "", std.text.repeat("p", ID_LIMIT), "0", "true"), "category").is_some()
+    assert parse(body("Leafy", "", std.text.repeat("p", ID_LIMIT + 1), "0", "true"), "category").is_none()
+    assert parse(body("Leafy", "", "p", "1000000000", "true"), "category").is_some()
+    assert parse(body("Leafy", "", "p", "1000000001", "true"), "category").is_none()
+    assert parse(body("Leafy", "", "p", "-1", "true"), "category").is_none()
+}
+
+test "a body carries types, not spellings of them" {
+    assert parse(r#"{"name":"Sale","description":null}"#, "type").is_none()
+    assert parse(r#"{"name":1,"description":""}"#, "type").is_none()
+    assert parse(r#"{"name":"Leafy","description":"","parent_id":1,"rank":0,"is_active":true}"#, "category").is_none()
+    assert parse(r#"{"name":"Leafy","description":"","parent_id":"","rank":"0","is_active":true}"#, "category").is_none()
+    assert parse(r#"{"name":"Leafy","description":"","parent_id":"","rank":0,"is_active":"true"}"#, "category").is_none()
+    assert parse(r#"{"name":"Leafy","description":"","parent_id":"","rank":0,"is_active":true}"#, "category").is_some()
+    assert parse(r#"[{"name":"Sale"}]"#, "tag").is_none()
+    assert parse("", "collection").is_none()
+}
+
+test "a draft is kept as it was spelled, and an empty parent is no parent" {
+    let .Some(read) = parse(body("Leafy", "Greens under the wide ones", "pcat_1", "3", "false"), "category") else {
+        assert false
+    }
+    assert read.name == "Leafy"
+    assert read.description == "Greens under the wide ones"
+    assert read.parent_id == "pcat_1"
+    assert read.rank == 3
+    assert !read.active
+    let .Some(top) = parse(body("Root", "", "", "0", "true"), "category") else { assert false }
+    assert top.parent_id == ""
+    assert top.rank == 0
+    assert top.active
+}

@@ -12,7 +12,7 @@ Use Critical for a versioned write whose caller may lose the response after comm
 Use Blood 0.0.25 and set BORM_ROOT to the Bloodflow checkout containing the revision in high_pressure/borm.rev. From the Bloodline checkout run the following for a fresh application.
 
 ```sh
-./bloodline-cli new commands --profile high-pressure --critical --db postgres
+./bloodline-cli new commands --profile high-pressure --critical --with-archive --db postgres
 cd commands
 blood pkg fetch
 blood test hp

@@ -156,6 +156,19 @@ priv fn load(root: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.Io
             files.insert(move stem, move text)
         }
     }
+    if std.sys.Fs.exists("$api/features")? {
+        if std.sys.Fs.stat("$api/features")?.kind != .Dir { fail Invalid { message: "Expected a features directory." } }
+        for entry in std.sys.Fs.list("$api/features")? {
+            if entry.kind == .Symlink { fail Invalid { message: "Refusing a symlink in $api/features." } }
+            if entry.kind != .Dir { continue }
+            let path = "$api/features/${entry.name}/routes.blood"
+            if !std.sys.Fs.exists(path)? { continue }
+            if std.sys.Fs.stat(path)?.kind != .File || files.contains(entry.name) {
+                fail Invalid { message: "Ambiguous or unsafe feature $path." }
+            }
+            files.insert(entry.name.clone(), std.sys.Fs.read_text(path)?)
+        }
+    }
     for module in ["projects", "tests"] {
         if !files.contains(module) {
             fail Invalid { message: "api/$module.blood is missing, so registration and tests have no anchor." }
@@ -210,7 +223,7 @@ priv fn chain(text: str, module: str) -> Chain fails { Invalid } {
             if elements > 0 && !step.starts_with(".") {
                 fail Invalid { message: "api/$module.blood returns something other than one dotted chain, so there is no safe insertion point. Register the mount or route inside routes() by hand." }
             }
-            if step.starts_with(".handle(") { handled = true }
+            if step.starts_with(".handle(") || step.starts_with(".input<") { handled = true }
             if check.is_empty() && step.starts_with(".require(") {
                 let name = identifier(step[9..step.len()])
                 let end = 9 + name.len()
@@ -467,7 +480,24 @@ priv fn write_all(root: str, edits: Vec<Edit>) needs { std.sys.Fs, std.sys.Stdio
     }
 }
 
-priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: bool) -> (str, Vec<Edit>) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+// Other files in a feature share its namespace. Include extracted declarations
+// when checking new names, but only rewrite the route registration file.
+priv fn declarations(root: str, module: str, current: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Invalid } {
+    let dir = "$root/api/features/$module"
+    let source = current.clone()
+    if std.sys.Fs.exists("$dir/routes.blood")? {
+        for file in std.sys.Fs.list(dir)? {
+            if file.name == "routes.blood" || !file.name.ends_with(".blood") { continue }
+            if file.kind != .File { fail Invalid { message: "Unsafe feature source $dir/${file.name}" } }
+            let part = std.sys.Fs.read_text("$dir/${file.name}")?
+            if part.starts_with("namespace api.$module\n") { source.push("\n$part") }
+        }
+    }
+    source
+}
+
+priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: bool) -> (str, Vec<Edit>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Invalid } {
     let tests = files.get("tests") ?? ""
     if feature && files.contains(name) {
         fail Invalid { message: "api/$name.blood already exists. Add a route to that feature instead." }
@@ -480,9 +510,10 @@ priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: b
         if place.check.is_empty() {
             fail Invalid { message: "api/$module.blood registers no .require(...) check, so a new route would have no membership rule. Add one inside routes() first." }
         }
+        let symbols = declarations(root, module, current)?
         for pair in [("handler", name.clone()), ("validator", "validate_$name"), ("contract", draft_name(name))] {
             let (kind, symbol) = pair
-            if declared(current, symbol) {
+            if declared(symbols, symbol) {
                 fail Invalid { message: "The api/$module $kind name '$symbol' is already declared in that namespace." }
             }
         }
@@ -527,13 +558,49 @@ priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: b
     (route, edits)
 }
 
+priv fn extract_part(root: str, files: Map<str, str>, kind: str, selector: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let parts = selector.split(".")
+    let name = parts[0]
+    validate(name, "feature")?
+    if parts.len() != 1 && !(kind == "validator" && parts.len() == 2 && parts[1] == "create") {
+        fail Invalid { message: "Use a feature name or validator FEATURE.create." }
+    }
+    let dir = "api/features/$name"
+    let path = "$dir/routes.blood"
+    let current = files.get(name) ?? ""
+    if !std.sys.Fs.exists("$root/$path")? || !current.starts_with("namespace api.$name\n") {
+        fail Invalid { message: "Run make feature $name first." }
+    }
+    let template = templates(FEATURE_FILE, name, "", "")
+    let (start, stop) = match kind {
+        "validator" => ("priv fn validate_", "priv fn owns_"),
+        "policy" => ("priv fn owns_", "priv fn create("),
+        _ => ("priv fn create(", "pub fn routes("),
+    }
+    let begin = template.find(start) ?? fail Invalid { message: "Missing $kind template" }
+    let end = template.find(stop) ?? fail Invalid { message: "Missing $kind boundary" }
+    let body = template[begin..end].trim()
+    let target = "$dir/$kind.blood"
+    if std.sys.Fs.exists("$root/$target")? || current.split("$body\n\n").len() != 2 {
+        fail Invalid { message: "Already extracted or customized $kind for $name. No changes made." }
+    }
+    let edits = [
+        Edit { path: target.clone(), before: .None, after: "namespace api.$name\n\n$body\n" },
+        Edit { path: path.clone(), before: .Some(current.clone()), after: current.replace("$body\n\n", "") },
+    ]
+    write_all(root, edits.to_vec())?
+    "Extracted $target from $path\n"
+}
+
 priv fn run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Invalid } {
     let root = "."
+    let folder = false
     let items: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
-        if arg == "--root" {
+        if arg == "--folder" { folder = true } else if arg == "--root" {
             i += 1
             if i == args.len() { fail Invalid { message: "Expected a directory after --root." } }
             root = args[i].clone()
@@ -545,7 +612,8 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
         i += 1
     }
     let feature = items.len() == 2 && items[0] == "feature"
-    if !feature && !(items.len() == 3 && items[0] == "route") {
+    let component = items.len() == 2 && (items[0] == "controller" || items[0] == "validator" || items[0] == "policy")
+    if !component && !feature && !(items.len() == 3 && items[0] == "route") {
         fail Invalid { message: "Usage: bloodline-cli add [--root WORKSPACE] {feature NAME|route FEATURE NAME}" }
     }
     if root.starts_with("~/") || root == "~" {
@@ -555,10 +623,42 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     if !std.sys.Fs.exists(root)? || std.sys.Fs.stat(root)?.kind != .Dir { fail Invalid { message: "$root is not a directory" } }
     let files = load(root)?
     let name = items[items.len() - 1]
+    if component { return extract_part(root, files, items[0], name)? }
     validate(name, if feature { "feature" } else { "route" })?
     let module = if feature { "projects" } else { items[1].clone() }
+    if module != "projects" { validate(module, "feature")? }
     let (registered, edits) = edit(root, files, module, name, feature)?
-    write_all(root, edits)?
+    let owner = if feature { name.clone() } else { module.clone() }
+    let dir = "api/features/$owner"
+    let nested = if feature { folder } else { std.sys.Fs.exists("$root/$dir/routes.blood")? }
+    if nested {
+        let test_path = "$dir/${owner}_tests.blood"
+        let original = files.get("tests") ?? ""
+        let added = edits[edits.len() - 1].after
+        let end = original.len()
+        while end > 0 && original.byte(end - 1) == '\n' { end -= 1 }
+        let suffix = added[end..added.len()].clone()
+        let previous: Option<str> = .None
+        if !feature && std.sys.Fs.exists("$root/$test_path")? {
+            if std.sys.Fs.stat("$root/$test_path")?.kind != .File { fail Invalid { message: "Unsafe test path $test_path" } }
+            previous = .Some(std.sys.Fs.read_text("$root/$test_path")?)
+        }
+        let prefix = previous.clone() ?? "namespace api"
+        for e in mut edits {
+            if e.path == "api/$owner.blood" { e.path = "$dir/routes.blood" }
+            if e.path == "api/tests.blood" {
+                e.path = test_path.clone()
+                e.before = previous.clone()
+                e.after = "$prefix$suffix"
+            }
+        }
+    }
+    if feature && folder {
+        if !std.sys.Fs.exists("$root/api/features")? { std.sys.Fs.create_dir("$root/api/features")? }
+        if !std.sys.Fs.exists("$root/$dir")? { std.sys.Fs.create_dir("$root/$dir")? }
+        if !std.sys.Fs.list("$root/$dir")?.is_empty() { fail Invalid { message: "Feature directory $dir is occupied." } }
+        write_all(root, edits)?
+    } else { write_all(root, edits)? }
     let out = "Registered $registered behind the projects guard\n"
     for edit in edits { out.push("  wrote ${edit.path}\n") }
     out.push("Next: blood test && blood check && blood lint\n")

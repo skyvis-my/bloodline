@@ -1,0 +1,189 @@
+namespace market.channels
+
+/// Widest channel identifier the registry takes. It is addressed in one path segment, so it carries the
+/// bound a product id does and never needs an escape to be read back.
+pub const ID_LIMIT: u64 = 64
+
+/// Widest channel name the registry takes, in bytes. A listing returns every name the tenant registered in
+/// one document, so the bound is what keeps that document clear of the response cap.
+pub const NAME_LIMIT: u64 = 256
+
+/// Width of a currency code, in bytes. The same width the store settings and the region codes assume.
+priv const CURRENCY_WIDTH: u64 = 3
+
+/// The kinds a channel may be registered under. `14_channels.sql` repeats this list as a CHECK, so a row
+/// written outside the registry cannot invent a fifth one and a new kind is a change in both places.
+priv const KINDS: [str; 4] = ["online", "retail", "wholesale", "marketplace"]
+
+priv struct Channel { id: str, name: str, kind: str, currency: str }
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// A channel handle a caller may put in a path: lowercase letters, digits, and the two separators that stay
+/// legible in a URL, bounded so one segment always holds it whole. It opens on a letter or a digit, so a
+/// segment never begins on a separator and an id cannot be padded into a second spelling of itself.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    let head = id.byte(0)
+    if !letter(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_kind(kind: str) -> bool {
+    for one in KINDS {
+        if one == kind { return true }
+    }
+    false
+}
+
+/// Exactly three ASCII lowercase letters, measured in bytes rather than characters so a multi-byte code
+/// cannot reach the width a currency column is sized for.
+priv fn valid_currency(currency: str) -> bool {
+    if currency.len() != CURRENCY_WIDTH { return false }
+    for at in 0..currency.len() {
+        if !letter(currency.byte(at)) { return false }
+    }
+    true
+}
+
+/// A create body, read whole or not at all. All four members have to be present, so a draft that leaves out
+/// `currency` is a different request from one that gives it badly, and neither is guessed at.
+priv fn parse(body: [u8]) -> Option<Channel> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 4 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let kind = (doc.get("kind") ?? return .None).as_str() ?? return .None
+    let currency = (doc.get("currency") ?? return .None).as_str() ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT ||
+        !valid_kind(kind) || !valid_currency(currency) { return .None }
+    .Some(Channel { id, name, kind, currency })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('channels', COALESCE(json_agg(c ORDER BY c.id), '[]'::json))
+        FROM (SELECT id, name, kind, currency, created_at FROM market.channels WHERE tenant = $1) c
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('channel', json_build_object(
+            'id', id, 'name', name, 'kind', kind, 'currency', currency, 'created_at', created_at))
+        FROM market.channels WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register a channel under the id the caller named. The primary pair (tenant, id) is the arbiter, so an id
+/// the registry already carries is a conflict rather than a second row, and nothing is overwritten. The row
+/// is read back instead of echoed so the caller receives the timestamp the server stamped.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let channel = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.channels (tenant, id, name, kind, currency) VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(channel.id), pg.Param.text(channel.name),
+              pg.Param.text(channel.kind), pg.Param.text(channel.currency)], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, channel.id)?
+}
+
+priv fn sent(id: str, name: str, kind: str, currency: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"kind\":\"$kind\",\"currency\":\"$currency\"}"
+}
+
+priv fn kept(id: str, name: str, kind: str, currency: str) -> bool {
+    match parse(sent(id, name, kind, currency)) {
+        .Some(read) => read.id == id && read.name == name && read.kind == kind && read.currency == currency,
+        .None => false,
+    }
+}
+
+priv fn refused(id: str, name: str, kind: str, currency: str) -> bool {
+    parse(sent(id, name, kind, currency)).is_none()
+}
+
+test "keeps a channel with the four members it was given" {
+    assert kept("web-store", "Web store", "online", "usd")
+    assert kept("a_1-b", "Counter", "retail", "nzd")
+    assert kept("0", "0", "wholesale", "eur")
+}
+
+test "refuses anything but the four members" {
+    assert parse(r#"{"id":"web","name":"Web","kind":"online"}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":"usd","status":"open"}"#).is_none()
+    assert parse(r#"{"id":"web","id":"pos","name":"Web","kind":"online","currency":"usd"}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":null}"#).is_none()
+    assert parse(r#"{"id":"web","name":"Web","kind":"online","currency":1}"#).is_none()
+    assert parse("{}").is_none()
+    assert parse("").is_none()
+    assert parse(r#"[{"id":"web","name":"Web","kind":"online","currency":"usd"}]"#).is_none()
+    // Ordered differently, still the same four members.
+    assert parse(r#"{"name":"Web","kind":"online","currency":"usd","id":"web"}"#).is_some()
+}
+
+test "refuses an id that is not one path segment" {
+    assert refused("web store", "W", "online", "usd")
+    assert refused("web/store", "W", "online", "usd")
+    assert refused("web.store", "W", "online", "usd")
+    assert refused("Web", "W", "online", "usd")
+    assert refused("web!", "W", "online", "usd")
+    assert refused("wéb", "W", "online", "usd")
+    assert refused("-", "W", "online", "usd")
+    assert refused("_web", "W", "online", "usd")
+    assert refused("-web", "W", "online", "usd")
+    assert refused("", "W", "online", "usd")
+    assert kept("0", "W", "online", "usd")
+    assert kept("web-_1", "W", "online", "usd")
+    assert kept(std.text.repeat("a", ID_LIMIT), "W", "online", "usd")
+    assert refused(std.text.repeat("a", ID_LIMIT + 1), "W", "online", "usd")
+}
+
+test "refuses a kind outside the registry list" {
+    assert kept("web", "W", "online", "usd")
+    assert kept("web", "W", "retail", "usd")
+    assert kept("web", "W", "wholesale", "usd")
+    assert kept("web", "W", "marketplace", "usd")
+    assert refused("web", "W", "", "usd")
+    assert refused("web", "W", "Online", "usd")
+    assert refused("web", "W", "onlin", "usd")
+    assert refused("web", "W", "onlines", "usd")
+    assert refused("web", "W", " online", "usd")
+    assert refused("web", "W", "online ", "usd")
+    assert refused("web", "W", "日本", "usd")
+}
+
+test "refuses a currency that is not three lowercase letters" {
+    assert kept("web", "W", "online", "nzd")
+    assert refused("web", "W", "online", "")
+    assert refused("web", "W", "online", "us")
+    assert refused("web", "W", "online", "usdx")
+    assert refused("web", "W", "online", "usd ")
+    assert refused("web", "W", "online", " usd")
+    assert refused("web", "W", "online", "u d")
+    assert refused("web", "W", "online", "USD")
+    assert refused("web", "W", "online", "us1")
+    assert refused("web", "W", "online", "us_")
+    assert refused("web", "W", "online", "日")
+}
+
+test "refuses a name with nothing to show" {
+    assert refused("web", "", "online", "usd")
+    assert refused("web", " ", "online", "usd")
+    assert refused("web", "   ", "online", "usd")
+    assert refused("web", "\\t", "online", "usd")
+    assert refused("web", "\\n", "online", "usd")
+    assert kept("web", "  Flagship  ", "online", "usd")
+    assert kept("web", std.text.repeat("W", NAME_LIMIT), "online", "usd")
+    assert refused("web", std.text.repeat("W", NAME_LIMIT + 1), "online", "usd")
+}

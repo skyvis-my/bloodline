@@ -13,11 +13,62 @@ The suite measures Bloodline, Elysia, Express, Fastify, Hono, Koa, Polka, tinyht
 
 Each trial captures preparation, readiness and the same 18 protected contract checks after public health. The suite checks response status, JSON, media type, `Cache-Control` and `X-Content-Type-Options`. It tests both the current maximum and the original boundary. Bloodline's OpenAPI schema is checked separately before the unchanged restart control. The report validates the complete trial matrix and reports median milliseconds and ranges. The raw results and per-process logs are kept in the output directory.
 
+For the two-framework run, see the [AdonisJS comparison](../adonis/README.md). It uses a separate pinned npm workspace and the same edit harness.
+
+## Ordinary rebuilds on stock Blood
+
+See the [30-edit layout and concurrency study](reload-results/layouts/README.md) for the isolated orders package, concrete dispatch, changes to handlers and routes, and the stock resident control. These experiments leave the framework API unchanged.
+
+Use a fresh output directory. The budget covers the source write through the final HTTP contract check. It excludes warm-up and the unchanged restart. A failed budget leaves the raw samples available. Omit `--budget-ms` for a diagnostic run, or replace `--profile-startup` with `--bloodline-only` to omit timestamp probes.
+
+```sh
+BLOOD_DAEMON=1 BLOOD_JOBS=4 blood run bench/dx/features/edits.blood -- /tmp/stock-full --profile-startup --budget-ms 350
+```
+
+The [five measured edits](reload-results/stock-full/runs.jsonl) on Darwin arm64 with stock Blood 0.0.25 took a median **637 ms**. The 350 ms goal remains open. Source preparation and compilation took 497 ms. The [startup probes](reload-results/stock-full/phases.jsonl) measured 92 ms from the spawn request to the first marker in main and 2 ms on an unchanged restart. Constructing the feature took 0.8 ms. The remaining 2.5 ms included mounting, opening the listener and polling for health. These are independent medians. The markers include clock and log overhead and cannot identify the OS component responsible for the first launch delay.
+
+A [separate warm compiler profile](reload-results/stock-full/compiler.txt) used `blood build --self-profile api.main --dev -o server` after changing the bound. Emission reported 69 hits and one miss. The compiler still spent 112 ms emitting, 75 ms linking and 69 ms checking. This profile gives no evidence that rewriting generic route APIs would recover the missing time.
+
+The stock static library experiment found duplicate runtime definitions when loading the archive into a resident process. Omitting the runtime object left an unresolved trap guard. The supported resident path uses stock dynamic libraries. Reusing an executable for a literal edit still restarts the process. The hot workload checks an additional untimed GET path move, including the old path, access policy and OpenAPI document.
+
+## Measuring reload latency
+
+The harness probes the complete health response through a native loopback socket. The rebuild workload writes `startup.jsonl` alongside `runs.jsonl`. Each row separates the port check, process spawn and the wait from spawn until a successful HTTP response. The last interval includes OS loading, application initialization and polling. It cannot assign the delay to a specific loader or runtime operation.
+
+Five warm edits per mode on Darwin arm64 produced the following medians. The changed response and all 19 checks must pass. The numeric lane edits a bound. The other rows change GET handler logic.
+
+| Mode | Median | Evidence |
+| --- | ---: | --- |
+| Numeric reuse, stock compiler | 40.5 ms | [Trials](reload-results/hot3/hot.jsonl) |
+| Isolated logic, stock dynamic library | 432.5 ms | [Trials](reload-results/logic/handlers.jsonl) |
+| Isolated logic, patched compiler with LLVM 23 ORC | 108.1 ms | [Trials](reload-results/orc/handlers.jsonl) |
+| Whole application, patched direct ARM64 | 548.0 ms | [Trials](reload-results/patched/handlers.jsonl) |
+
+In the [paired rebuild run](reload-results/stock/startup.jsonl), Bloodline's median first health wait was 347.6 ms and the unchanged restart wait was 3.4 ms. The slow interval followed process creation. See the [full trials](reload-results/stock/runs.jsonl). The SDK and background tests are excluded from the timed workloads.
+
+```sh
+BLOODLINE_HOT_BUDGET_MS=50 sh tests/hot_reload.sh /tmp/hot-edits
+sh tests/dev_reload.sh
+sh tests/resident_reload.sh --auto
+blood run bench/dx/features/edits.blood -- /tmp/isolated --logic
+```
+
+To reproduce the ORC run with the [patched toolchain](../toolchain/README.md), use a fresh output directory.
+
+```sh
+tool="$PWD/bin/bltool7"
+PATH="$tool:$PATH" BLOOD_STD_STORE="$tool/std-store" BLOOD_JOBS=4 \
+  BLOOD_DEV_ORC=1 BLOOD_LIBLLVM=/absolute/path/to/libLLVM.dylib \
+  blood run bench/dx/features/edits.blood -- /tmp/orc-edits --logic --budget-ms 150
+```
+
+The optional budget checks the median after writing the individual samples. Hosted CI checks observable behavior and executable reuse without applying a machine-specific timing threshold.
+
 ## Iteration modes
 
 ### Save to live response
 
-Run `sh tests/hot_reload.sh /tmp/bloodline-hot` with a new output path. This tests literal handling, then runs the actual development watcher with `--hot` and requires five executable reuses. For separate HTTP connections, use `blood run bench/dx/features/edits.blood -- /tmp/bloodline-hot-fresh --hot --fresh`.
+Run `sh tests/hot_reload.sh /tmp/bloodline-hot` with a new output path. This tests literal handling, then runs the actual development watcher with `--hot` and requires six executable reuses across five numeric edits and one route edit. For separate HTTP connections, use `blood run bench/dx/features/edits.blood -- /tmp/bloodline-hot-fresh --hot --fresh`.
 
 The initial build serves the original bound of 10 before timing. Each timer starts before writing the edited Blood source. It includes polling, settling, slot extraction, restart, waiting for the matching OpenAPI schema, health and all 18 protected checks. A previous worker cannot satisfy the new schema. The resulting `hot.jsonl` is separate from the full rebuild report. The watcher log records builds and reuse. The hot lane does not run the unchanged restart control.
 

@@ -47,4 +47,4 @@ Application checks take the request alone and return the same result as require.
 
 Unmatched paths and method misses use application response hooks only. For coverage beyond matched routes use an outer http.App layer. Pair offers its own optional public documentation path. Use explicit App mounts when a multi-feature application needs shared before or after callbacks.
 
-[Scope tests](../bloodline/chain_tests.blood) · [Compiler rejection checks](../tests/verify.sh) · [Benchmark and raw data](../bench/dx/chains/README.md)
+[Scope tests](../bloodline/routing/chain_tests.blood) · [Compiler rejection checks](../tests/verify.sh) · [Benchmark and raw data](../bench/dx/chains/README.md)

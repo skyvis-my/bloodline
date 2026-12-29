@@ -1,0 +1,229 @@
+namespace market.payments
+
+/// Leading text of a payment collection identifier, so one glance at a value says which surface
+/// minted it rather than a cart or an order.
+priv const COLLECTION_PREFIX: str = "paycol_"
+
+/// Leading text of a payment session identifier.
+priv const SESSION_PREFIX: str = "paysess_"
+
+/// Hex characters after either prefix, the same width a cart identifier carries.
+priv const KEY_CHARS: u64 = 32
+
+/// The only provider this release settles an intent against. Like the single region, currency and
+/// delivery rate, an issuer integration is out of scope: a session records that money is expected
+/// to move outside the system, and a settlement workflow is what would later reconcile it.
+priv const PROVIDER: str = "offline"
+
+/// The body of a collection request: one cart, named by the id this market mints for it. A request
+/// carrying an amount is refused rather than reconciled against the cart, because the only amount
+/// this surface will promise is the one the cart's own quote already holds.
+pub fn parse(body: [u8]) -> Option<str> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 1 { return .None }
+    let cart = value.get_view("cart_id") ?? return .None
+    let cart_id = cart.as_str() ?? return .None
+    if !market.keys.cart(cart_id) { return .None }
+    .Some(move cart_id)
+}
+
+/// The body of a session request: `{"provider_id":"offline","offline":true}`. Both halves have to
+/// agree with the provider that is actually wired. A client that believes it is paying through an
+/// issuer is refused rather than quietly enrolled in an offline payment, and `offline` is checked
+/// here instead of stored, because the server already knows how the only provider it has settles.
+pub fn provider_id(body: [u8]) -> Option<str> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 2 { return .None }
+    let named = value.get_view("provider_id") ?? return .None
+    let declared = value.get_view("offline") ?? return .None
+    let taking = declared.as_bool() ?? return .None
+    let provider = named.as_str() ?? return .None
+    if provider != PROVIDER || !taking { return .None }
+    .Some(move provider)
+}
+
+/// An identifier this namespace minted: its own prefix, then exactly `KEY_CHARS` lower-case hex
+/// digits. Read from the path, where a value of any other shape names nothing the caller owns.
+priv fn shaped(id: str, prefix: str) -> bool {
+    if id.len() != prefix.len() + KEY_CHARS { return false }
+    if !id.starts_with(prefix) { return false }
+    std.enc.is_lower_hex(id[prefix.len()..id.len()])
+}
+
+/// `POST /store/payment-collections` — open a collection over the quoted cart the body names,
+/// scoped to the tenant and subject the identity hook returned.
+///
+/// The version, currency and amount come out of `market.carts` in the inserting statement, so the
+/// client never states what it agrees to pay and a collection cannot be pointed at a price the cart
+/// was never given. A cart that has not been quoted is not stale input but an incomplete one, and
+/// is answered the way an unquoted checkout already is.
+pub fn create(mut db: pg.Conn, actor: market.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    let cart_id = parse(body) ?? fail .Invalid
+    let tenant = pg.Param.text(actor.tenant)
+    let subject = pg.Param.text(actor.subject)
+    let cart = pg.Param.text(cart_id)
+    // SHARE, not UPDATE: no column of the cart is written here. The lock is what keeps the version
+    // read below and the version stored below the same one, so a line edited while this request is
+    // in flight lands either before the promise or after it, never between.
+    let quoted = db.query("""
+        SELECT CASE WHEN c.completed THEN 'closed'
+                    WHEN c.quote IS NULL OR c.quote->>'total' IS NULL
+                        OR c.quote->>'currency' IS NULL THEN 'unquoted'
+                    ELSE 'priced' END
+        FROM market.carts c WHERE c.tenant = $1 AND c.subject = $2 AND c.id = $3
+        FOR SHARE
+        """, [tenant.clone(), subject.clone(), cart.clone()], 0, .None)?
+    let state = market.db.row(quoted)?
+    if state == "closed" { fail .Conflict }
+    if state == "unquoted" { fail .Stale }
+    if state != "priced" { fail .Unavailable }
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let id = "${COLLECTION_PREFIX}${uuid.text().replace("-", "")}"
+    // ON CONFLICT replays the request that already priced this version instead of opening a second
+    // claim on the same quote, and the read-back below returns whichever row now exists. A cart
+    // quoted again at a later version gets its own collection, leaving the first one readable as
+    // the promise it was.
+    let _ = db.exec("""
+        INSERT INTO market.payment_collections (tenant, id, cart_id, version, currency, amount)
+        SELECT c.tenant, $4, c.id, c.version, c.quote->>'currency', (c.quote->>'total')::bigint
+        FROM market.carts c WHERE c.tenant = $1 AND c.subject = $2 AND c.id = $3
+          AND NOT c.completed
+        ON CONFLICT (tenant, cart_id, version) DO NOTHING
+        """, [tenant.clone(), subject.clone(), cart.clone(), pg.Param.text(id)], 0, .None)?
+    // c.version = p.version is the currency of the promise: the collection returned is the one
+    // quoting the cart as it now stands, and the unique triple keeps that down to a single row.
+    let result = db.query("""
+        SELECT json_build_object('payment_collection', json_build_object(
+            'id', p.id, 'cart_id', p.cart_id, 'version', p.version, 'currency', p.currency,
+            'amount', p.amount,
+            'sessions', (SELECT COALESCE(json_agg(s ORDER BY s.provider), '[]'::json)
+                FROM (SELECT ss.provider, ss.status FROM market.payment_sessions ss
+                      WHERE ss.tenant = p.tenant AND ss.collection_id = p.id) s)))
+        FROM market.payment_collections p
+        JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id AND c.version = p.version
+        WHERE p.tenant = $1 AND p.cart_id = $2 AND c.subject = $3
+        """, [move tenant, move cart, move subject], 0, .None)?
+    market.db.row(result)?
+}
+
+/// `POST /store/payment-collections/{id}/payment-sessions` — ask the wired provider to move the
+/// amount the collection pinned, for the cart the caller owns.
+///
+/// The collection is re-read against the cart it quotes before anything is written: a promise made
+/// at an older version is refused rather than paid, which is what stops a line added after the
+/// collection from being charged at the price quoted before it.
+pub fn session(mut db: pg.Conn, actor: market.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    if !shaped(id, COLLECTION_PREFIX) { fail .Missing }
+    let want = provider_id(body) ?? fail .Invalid
+    // The status is the offline decision's own wire label, asked for here rather than spelled out
+    // here, so a stored status and the JSON reporting it cannot drift apart by capitalisation.
+    // Nothing in this request speaks to an issuer, so nothing in it reports a settled payment.
+    let status = market.payment.label(.Pending)
+    let tenant = pg.Param.text(actor.tenant)
+    let coll = pg.Param.text(id)
+    let subject = pg.Param.text(actor.subject)
+    let provider = pg.Param.text(want)
+    let held = db.query("""
+        SELECT CASE WHEN c.completed THEN 'closed'
+                    WHEN c.version <> p.version THEN 'moved'
+                    ELSE 'open' END
+        FROM market.payment_collections p
+        JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id
+        WHERE p.tenant = $1 AND p.id = $2 AND c.subject = $3
+        FOR SHARE
+        """, [tenant.clone(), coll.clone(), subject.clone()], 0, .None)?
+    let state = market.db.row(held)?
+    if state == "closed" { fail .Conflict }
+    if state == "moved" { fail .Stale }
+    if state != "open" { fail .Unavailable }
+    let uuid = std.Uuid.v4() ?? fail .Unavailable
+    let new_id = "${SESSION_PREFIX}${uuid.text().replace("-", "")}"
+    // One provider per collection: a replayed request leaves the session that is already open on it
+    // and the read-back below returns it, so asking twice cannot widen what a settlement pass finds.
+    let _ = db.exec("""
+        INSERT INTO market.payment_sessions (tenant, id, collection_id, provider, status)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (tenant, collection_id, provider) DO NOTHING
+        """, [tenant.clone(), pg.Param.text(new_id), coll.clone(), provider.clone(),
+              pg.Param.text(status)], 0, .None)?
+    // The session answers with the amount it is a claim on, read back from the collection rather
+    // than from anything the caller asked to be charged.
+    let result = db.query("""
+        SELECT json_build_object('payment_session', json_build_object(
+            'id', s.id, 'collection_id', s.collection_id, 'provider', s.provider,
+            'status', s.status, 'version', p.version, 'currency', p.currency, 'amount', p.amount))
+        FROM market.payment_sessions s
+        JOIN market.payment_collections p ON p.tenant = s.tenant AND p.id = s.collection_id
+        JOIN market.carts c ON c.tenant = p.tenant AND c.id = p.cart_id AND c.version = p.version
+        WHERE s.tenant = $1 AND s.collection_id = $2 AND s.provider = $3 AND c.subject = $4
+        """, [move tenant, move coll, move provider, move subject], 0, .None)?
+    market.db.row(result)?
+}
+
+priv const CART: str = "cart_0123456789abcdef0123456789abcdef"
+priv const COLLECTED: str = "paycol_0123456789abcdef0123456789abcdef"
+priv const SESSIONED: str = "paysess_0123456789abcdef0123456789abcdef"
+
+priv fn kept(body: str) -> bool { parse(body).is_some() }
+
+test "a collection request carries one cart id and nothing else" {
+    assert kept("{\"cart_id\":\"cart_0123456789abcdef0123456789abcdef\"}")
+    assert kept("{ \"cart_id\" : \"cart_0123456789abcdef0123456789abcdef\" }")
+    let .Some(found) = parse("{\"cart_id\":\"cart_0123456789abcdef0123456789abcdef\"}") else {
+        assert false
+        return
+    }
+    assert found == CART
+    // An amount, a currency or a version in the body is not a price this surface argues with.
+    let priced = "{\"cart_id\":\"${CART}\",\"amount\":1200}"
+    let named = "{\"cart_id\":\"${CART}\",\"currency\":\"usd\"}"
+    let tagged = "{\"cart_id\":\"${CART}\",\"version\":2}"
+    let widened = "{\"cart_id\":\"${CART}0\"}"
+    let upper = "{\"cart_id\":\"cart_0123456789ABCDEF0123456789abcdef\"}"
+    for bad in ["{}", "{\"cart\":\"x\"}", "{\"cart_id\":\"\"}", "{\"cart_id\":3}",
+        "{\"cart_id\":null}", priced, named, tagged, widened, upper,
+        "{\"cart_id\":\"${CART}G\"}", "{\"cart_id\":\"${COLLECTED}\"}",
+        "{\"cart_id\":\"${SESSIONED}\"}", "[]", "null", "\"${CART}\""] {
+        assert !kept(bad)
+    }
+}
+
+priv fn asked(body: str) -> bool { provider_id(body).is_some() }
+
+test "a session request has to agree with the provider that is wired" {
+    assert asked("{\"provider_id\":\"offline\",\"offline\":true}")
+    assert asked("{ \"offline\" : true , \"provider_id\" : \"offline\" }")
+    // Neither key is optional, the two have to agree with each other, and no third one is welcome.
+    // A provider this release cannot settle for is refused instead of stored as a pending promise.
+    for bad in ["{}", "{\"provider_id\":\"offline\"}", "{\"offline\":true}",
+        "{\"provider_id\":\"pp_system_default\",\"offline\":true}",
+        "{\"provider_id\":\"stripe\",\"offline\":false}",
+        "{\"provider_id\":\"offline\",\"offline\":false}",
+        "{\"provider_id\":\"offline\",\"offline\":\"true\"}",
+        "{\"provider_id\":\"offline\",\"offline\":1}", "{\"provider_id\":\"offline\",\"offline\":0}",
+        "{\"provider_id\":\"offline\",\"offline\":null}", "{\"provider_id\":\"OFFLINE\",\"offline\":true}",
+        "{\"provider_id\":\"offline \",\"offline\":true}", "{\"provider_id\":\"\",\"offline\":true}",
+        "{\"provider_id\":\"offline\",\"offline\":true,\"data\":{}}", "[]", "true", "null",
+        "{\"provider_id\":\"offline\"}}"] {
+        assert !asked(bad)
+    }
+}
+
+test "an identifier belongs to the surface whose prefix it carries" {
+    assert shaped(COLLECTED, COLLECTION_PREFIX)
+    assert shaped(SESSIONED, SESSION_PREFIX)
+    // Each prefix claims its own width, so a session id never reads as a collection id.
+    assert !shaped(SESSIONED, COLLECTION_PREFIX)
+    assert !shaped(COLLECTED, SESSION_PREFIX)
+    assert !shaped(CART, COLLECTION_PREFIX)
+    // The width is checked before the alphabet, so a longer value cannot borrow the prefix.
+    let long = "${COLLECTED}0"
+    let upper = "paycol_0123456789ABCDEF0123456789ABCDEF"
+    let spaced = "paycol 0123456789abcdef0123456789abcdef"
+    let wide = "${COLLECTED}é"
+    for bad in ["", "paycol_", COLLECTION_PREFIX, long, upper, spaced, wide] {
+        assert !shaped(bad, COLLECTION_PREFIX)
+    }
+}

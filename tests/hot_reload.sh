@@ -11,7 +11,9 @@ printf '%s\n' 'Package { name: "api", version: "0.1.0", entry: "api.main" }' >"$
 { echo 'namespace api'; cat tools/reload.blood; } >"$tmp/api/main.blood"
 (cd "$tmp" && blood test api)
 
-blood run bench/dx/features/edits.blood -- "$out" --hot
-# The live assertions can also pass via a slow rebuild. Require all five
-# edits to exercise the reuse path without imposing a machine-specific SLA.
-test "$(grep -c 'Reusing compiled worker' "$out/watcher.log")" -eq 5
+set -- "$out" --hot
+if [ -n "${BLOODLINE_HOT_BUDGET_MS:-}" ]; then set -- "$@" --budget-ms "$BLOODLINE_HOT_BUDGET_MS"; fi
+blood run bench/dx/features/edits.blood -- "$@"
+# The live assertions can also pass via a slow rebuild. Require five numeric edits and the route change to
+# exercise the reuse path without imposing a machine-specific SLA.
+test "$(grep -c 'Reusing compiled worker' "$out/watcher.log")" -eq 6

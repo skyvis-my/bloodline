@@ -1,0 +1,185 @@
+namespace market.exchanges
+
+// Tenant is the whole scope: an exchange is an operator's note on an order in their own tenant, not a
+// record the buying subject owns, so there is no subject column and no owner test in any statement here.
+// The admin check is the route's, and a storefront route must not reach these functions.
+
+/// Newest exchange requests an operator is shown in one read. The window is the most recent rows, so an
+/// old request reaches the list only after the newer ones have been read and pruned.
+pub const WINDOW: u64 = 100
+
+/// Widest `note` an exchange may carry, in bytes. The note is the operator's reason for the record; prose
+/// that outgrows this belongs in the ticketing system, not the exchange. Restated as a column CHECK.
+pub const NOTE_LIMIT: u64 = 1024
+
+/// Widest `product_id` or `replacement` a body may name, in bytes: the ceiling a catalog identifier
+/// reaches. Length only, because both values are settled against the catalog and the order in the write,
+/// which refuses a character set no real identifier carries.
+priv const ID_LIMIT: u64 = 64
+
+/// Leading text of an exchange identifier, so one glance at a value says which collection owns it.
+priv const ID_PREFIX: str = "exchange_"
+
+priv struct Draft {
+    order_id: str,
+    product_id: str,
+    replacement: str,
+    quantity: u64,
+    note: str
+}
+
+/// An exchange body, read whole or not at all. All five members must be present and `quantity` must be a
+/// JSON integer, so nothing is inferred for a body that left one out.
+priv fn parse(body: [u8]) -> Option<Draft> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 5 { return .None }
+    let order = doc.get_view("order_id") ?? return .None
+    let product = doc.get_view("product_id") ?? return .None
+    let swap = doc.get_view("replacement") ?? return .None
+    let count = doc.get_view("quantity") ?? return .None
+    let text = doc.get_view("note") ?? return .None
+    let order_id = order.as_str() ?? return .None
+    let product_id = product.as_str() ?? return .None
+    let replacement = swap.as_str() ?? return .None
+    let quantity = count.as_u64() ?? return .None
+    let note = text.as_str() ?? return .None
+    // The order handle arrives in a body, where no route has looked at it. One that cannot name an order
+    // is a bad request, not a row that went missing, and the shape check says which.
+    if !market.keys.cart(order_id) { return .None }
+    if product_id.trim().is_empty() || product_id.len() > ID_LIMIT { return .None }
+    if replacement.trim().is_empty() || replacement.len() > ID_LIMIT { return .None }
+    if quantity < 1 || quantity > market.lines.MAX_QUANTITY { return .None }
+    // Exchanging a good for itself is a re-delivery, and the operator means a claim when they want one.
+    if product_id == replacement { return .None }
+    if note.trim().is_empty() || note.len() > NOTE_LIMIT { return .None }
+    .Some(Draft { order_id, product_id, replacement, quantity, note })
+}
+
+/// `GET /admin/exchanges` — the tenant's newest exchange requests, each with the order it names. Requests
+/// are recorded as they are agreed, so the list is newest first, and `id` breaks a tie inside one instant.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('exchanges',
+            COALESCE(json_agg(e ORDER BY e.created_at DESC, e.id DESC), '[]'::json))
+        FROM (SELECT id, status, version, order_id, product_id, replacement, quantity, note, created_at
+              FROM market.exchanges WHERE tenant = $1 ORDER BY created_at DESC, id DESC LIMIT $2) e
+        """, [pg.Param.text(tenant), pg.Param.text("${WINDOW}")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One exchange request, by the id the create returned. A request under another tenant's id is not there.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('exchange', json_build_object(
+            'id', id, 'status', status, 'version', version, 'order_id', order_id, 'product_id', product_id, 'replacement', replacement,
+            'quantity', quantity, 'note', note, 'created_at', created_at))
+        FROM market.exchanges WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Record an exchange on an order and return it under a freshly issued id. The order is read inside the
+/// same statement that writes the exchange, so the item named is one that order carried, in no more units
+/// than it carried, and the replacement is a product the tenant sells. Several refusals come back from one
+/// statement, and only the read of the order tells them apart: nothing named by `order_id` is missing, and
+/// an order that does not hold that line, or does not sell that replacement, conflicts with it.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { pg.Error, market.db.Error } {
+    let wanted = parse(body) ?? fail market.db.Error.Invalid
+    let order_id = wanted.order_id
+    let product_id = wanted.product_id
+    let replacement = wanted.replacement
+    let quantity = wanted.quantity
+    let note = wanted.note
+    let uuid = std.Uuid.v4() ?? fail market.db.Error.Unavailable
+    let id = "${ID_PREFIX}${uuid.text().replace("-", "")}"
+    let written = db.exec("""
+        INSERT INTO market.exchanges (tenant, id, order_id, product_id, replacement, quantity, note)
+        SELECT $1, $2, o.id, $4, $5, $6::integer, $7
+        FROM market.orders o, jsonb_array_elements(o.items) AS line(item)
+        WHERE o.tenant = $1 AND o.id = $3 AND line.item ->> 'product_id' = $4
+          AND $6::integer <= (line.item ->> 'quantity')::bigint
+          AND EXISTS (SELECT 1 FROM market.products p WHERE p.tenant = $1 AND p.id = $5)
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(order_id),
+              pg.Param.text(product_id), pg.Param.text(replacement), pg.Param.text("${quantity}"),
+              pg.Param.text(note)], 0, .None)?
+    if written != 1 {
+        let seen = db.query("SELECT 1 FROM market.orders WHERE tenant = $1 AND id = $2",
+            [pg.Param.text(tenant), pg.Param.text(order_id)], 0, .None)?
+        if seen.rows.is_empty() { fail market.db.Error.Missing }
+        fail market.db.Error.Conflict
+    }
+    get(mut db, tenant, id)?
+}
+
+priv const ORDER: str = "cart_000000000000000000000000000000ab"
+
+priv fn kept(body: str, order: str, product: str, swap: str, quantity: u64) -> bool {
+    match parse((body)) {
+        .Some(exchange) => exchange.order_id == order && exchange.product_id == product &&
+            exchange.replacement == swap && exchange.quantity == quantity,
+        .None => false,
+    }
+}
+
+priv fn refused(body: str) -> bool { parse((body)).is_none() }
+
+test "a complete exchange is taken whole, in any key order" {
+    assert kept("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":2, \"note\":\"Arrived in the wrong flavour\"}", ORDER, "tea", "mint", 2)
+    assert kept("{\"quantity\":1,\"note\":\"Size\",\"replacement\":\"mug\",\"product_id\":\"cup\",\"order_id\":\"${ORDER}\"}",
+        ORDER, "cup", "mug", 1)
+}
+
+test "a member that is missing, extra or the wrong type is refused" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":2}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":2, \"note\":\"x\",\"id\":\"exchange_x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":\"2\",\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":null,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":1,\"replacement\":\"mint\",\"quantity\":2,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":[\"tea\"],\"replacement\":\"mint\",\"quantity\":2,\"note\":\"x\"}")
+    assert refused("{}")
+    assert refused("")
+}
+
+test "an order handle that cannot name an order is refused as input" {
+    for order in ["", "cart_0", "exchange_000000000000000000000000000000ab",
+        "cart_000000000000000000000000000000AB", "cart_000000000000000000000000000000ab ",
+        "https://example.test/cart/x"] {
+        assert refused("{\"order_id\":\"${order}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":2,\"note\":\"x\"}")
+    }
+}
+
+test "a quantity stays a whole number of units one line can hold" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":0,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":100,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":1.5,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":-1,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":18446744073709551616, \"note\":\"x\"}")
+    assert kept("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":99,\"note\":\"x\"}",
+        ORDER, "tea", "mint", 99)
+}
+
+test "an exchange names two different products with usable identifiers" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"tea\",\"quantity\":1,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"Tea\",\"replacement\":\"Tea\",\"quantity\":1,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"\",\"replacement\":\"mint\",\"quantity\":1,\"note\":\"x\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\" \",\"quantity\":1,\"note\":\"x\"}")
+    let wide = ""; for _ in 0..64 { wide.push("p") }
+    assert kept("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"${wide}\",\"quantity\":1,\"note\":\"x\"}",
+        ORDER, "tea", wide, 1)
+    let past = ""; for _ in 0..65 { past.push("p") }
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"${past}\",\"quantity\":1,\"note\":\"x\"}")
+}
+
+test "a note needs text and stays within its width" {
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":1,\"note\":\"\"}")
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":1,\"note\":\"   \"}")
+    let prose = ""; for _ in 0..1025 { prose.push("n") }
+    assert refused("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":1,\"note\":\"${prose}\"}")
+    let full = ""; for _ in 0..1024 { full.push("n") }
+    assert kept("{\"order_id\":\"${ORDER}\",\"product_id\":\"tea\",\"replacement\":\"mint\",\"quantity\":1,\"note\":\"${full}\"}",
+        ORDER, "tea", "mint", 1)
+}

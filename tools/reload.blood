@@ -62,7 +62,14 @@ priv fn snapshot() -> Vec<FileVersion> needs { std.sys.Fs } fails { std.sys.IoEr
     files
 }
 
-// Reuse the build daemon unless the caller has explicitly configured it.
+// The outer blood run process can exit without forwarding a targeted SIGTERM.
+priv fn departed(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    try { std.sys.Process.kill(pid, 0)?; false } catch {
+        std.os.Errno { code } => code == std.os.ESRCH
+    }
+}
+
 priv fn builder_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for item in std.sys.Env.vars_bytes() {
@@ -80,7 +87,7 @@ priv fn settle(signals: std.sys.SignalWatcher, mut state: Vec<FileVersion>, hot:
     fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     loop {
-        if std.sys.Signals.wait(signals, .Some(if hot { 15_000_000 } else { 40_000_000 }))?.is_some() {
+        if std.sys.Signals.wait(signals, .Some(if hot { 5_000_000 } else { 12_000_000 }))?.is_some() {
             return .None
         }
         let next = snapshot()?
@@ -146,6 +153,28 @@ priv fn simple_name(name: str) -> bool {
     true
 }
 
+// Restrict route slots to plain paths and named segments. Escapes,
+// interpolation, computed paths and handler expressions stay with Blood.
+priv fn route_slot(line: str, mut vars: Vec<str>) -> Option<str> {
+    if !line.ends_with(")") { return .None }
+    let parts = line[0..line.len()-1].clone().split(".add(.")
+    if parts.len() != 2 || !simple_name(parts[0]) { return .None }
+    let args = parts[1].split(", \"")
+    if args.len() != 2 || args[0] != "Get" { return .None }
+    let tail = args[1].split("\", ")
+    if tail.len() != 2 || !simple_name(tail[1]) { return .None }
+    let path = tail[0]
+    if !path.starts_with("/") || path.len() > 1024 { return .None }
+    for segment in path[1..path.len()].clone().split("/") {
+        if simple_name(segment) { continue }
+        if segment.len() < 3 || !segment.starts_with("{") || !segment.ends_with("}") ||
+            !simple_name(segment[1..segment.len()-1]) { return .None }
+    }
+    let key = "BLOODLINE_DEV_SLOT_${vars.len()}"
+    vars.push("$key=$path")
+    .Some("${parts[0]}.add(.Get, provide { std.sys.Host } { std.sys.Env.var(\"$key\") ?? \"\" }, ${tail[1]})")
+}
+
 // Only recognize complete statements. Leave expressions and unusual spelling
 // to the compiler. Preserve whitespace so formatting changes invalidate reuse.
 priv fn lift(line: str, mut vars: Vec<str>) -> str {
@@ -154,6 +183,13 @@ priv fn lift(line: str, mut vars: Vec<str>) -> str {
     let at = line.find(plain) ?? return line.clone()
     let before = line[0..at]
     let after = line[at + plain.len()..line.len()]
+    if plain.contains(".add(.Get,") {
+        if route_slot(plain, mut vars) is .Some(call) { return "$before$call$after" }
+    }
+    if plain.starts_with(".timeout(") && plain.ends_with(")") {
+        let n = decimal(plain[".timeout(".len()..plain.len()-1]) ?? return line.clone()
+        return "$before.timeout(${slot(n, mut vars)})$after"
+    }
     if plain.starts_with(".limit_body(") && plain.ends_with(")") {
         let n = decimal(plain[".limit_body(".len()..plain.len()-1]) ?? return line.clone()
         return "$before.limit_body(${slot(n, mut vars)})$after"
@@ -216,12 +252,24 @@ priv fn image(files: Vec<FileVersion>, package: str, mut vars: Vec<str>) -> Opti
 // a rejected build, so compare against the last write, not the live worker.
 priv fn materialize(plan: Image, dir: str, previous: Option<Image>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if previous is .Some(old) {
-        if old.inputs == plan.inputs && old.app.len() == plan.app.len() {
+        if old.inputs.len() == plan.inputs.len() && old.app.len() == plan.app.len() {
             let same_paths = true
+            for i in 0..plan.inputs.len() {
+                if plan.inputs[i].path != old.inputs[i].path { same_paths = false }
+            }
             for i in 0..plan.app.len() {
                 if plan.app[i].path != old.app[i].path { same_paths = false }
             }
             if same_paths {
+                // Preserve compiler store identity and untouched dependency mtimes.
+                for i in 0..plan.inputs.len() {
+                    if plan.inputs[i] != old.inputs[i] {
+                        let path = plan.inputs[i].path
+                        let dest = std.path.join(dir, path)
+                        std.sys.Fs.remove(dest)?
+                        let _ = std.sys.Fs.copy_file(path, dest)?
+                    }
+                }
                 for i in 0..plan.app.len() {
                     if plan.app[i].text != old.app[i].text {
                         std.sys.write_text(std.path.join(dir, plan.app[i].path), plan.app[i].text)?
@@ -256,18 +304,59 @@ priv fn compile(entry: str, candidate: str, dir: str, env: Vec<str>) -> std.sys.
     std.sys.Process.run_status(build)?.status
 }
 
-priv fn watch(entry: str, port: Option<str>, hot: bool)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock }
+// Let the regular development runner own diagnostics and SDK generation.
+// Coalesce saves while a pass runs and never wait for diagnostics before publishing.
+priv fn background(client: str) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? "."
+    let cmd = std.sys.command("blood")
+    cmd.args = ["run", "$root/skills/bloodline/scripts/dev.blood", "--", "--fast", "--once", "--no-starter"]
+    if !client.is_empty() {
+        cmd.args.push("--client")
+        cmd.args.push(client.clone())
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+priv fn healthy(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 0, nsec: 20000000 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Net.send(fd, std.bytes.of_str("GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"))?
+    let data = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let start = std.sys.Clock.now()
+    while data.len() < 4096 && std.sys.Clock.now() - start < 20_000_000 {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000))? == 0 { return false }
+        if std.sys.Net.recv_upto(fd, mut data, 4096)? == 0 { break }
+        let text = data.to_str() ?? return false
+        if text.contains("\r\n\r\n") { return text.starts_with("HTTP/1.1 200 ") }
+    }
+    false
+}
+
+priv fn watch(entry: str, port: Option<str>, hot: bool, diagnostics: bool, client: str, probe: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock }
     fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("bloodline-reload")?
     defer temp.close_quiet()
     let candidate = std.path.join(temp.path(), "candidate")
     let active = std.path.join(temp.path(), "active")
-    let patchable = std.sys.Env.var("BLOOD_DEV_BACKEND") == .Some("arm64")
+    let selected = std.sys.Env.var("BLOOD_DEV_BACKEND")
+    let patchable = selected == .Some("arm64")
+    let owner = std.num.parse_u64(std.sys.Env.var("BLOODLINE_SUPERVISOR_PID") ?? "") ?? 0
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let running: Option<std.sys.IoChild> = .None
     defer stop(move running)
+    let checks: Option<std.sys.IoChild> = .None
+    defer stop(move checks)
+    let pending: Option<u64> = .None
+    let probing: Option<u64> = .None
     let previous: Option<Vec<FileVersion>> = .None
     let good: Option<Good> = .None
     let builds: u64 = 0
@@ -278,8 +367,11 @@ priv fn watch(entry: str, port: Option<str>, hot: bool)
     let written: Option<Image> = .None
     let dir = std.path.join(temp.path(), "build")
     while std.sys.Signals.try_recv(signals)?.is_none() {
+        if departed(owner) { return }
         let state = snapshot()?
         if previous != .Some(state.clone()) {
+            pending = .None
+            probing = .None
             let detected = std.sys.Clock.now()
             let settled = settle(signals, mut state, hot)?
             let quiet_ms = match settled {
@@ -321,6 +413,7 @@ priv fn watch(entry: str, port: Option<str>, hot: bool)
             } else {
                 // Publish the successfully built candidate before handing off the listener.
                 let swapped = std.sys.Clock.now()
+                let strategy = if reuse { "metadata" } else if plan.is_some() { "incremental mirror" } else { "workspace" }
                 if !reuse {
                     // The direct backend patches the previous output. Keep it
                     // private to the compiler, separate from the running image.
@@ -333,7 +426,7 @@ priv fn watch(entry: str, port: Option<str>, hot: bool)
                     }
                     installed = move plan
                 } else {
-                    std.sys.Stdio.write_out("Reusing compiled worker for numeric edits\n")?
+                    std.sys.Stdio.write_out("Reusing compiled worker for metadata edits\n")?
                 }
                 stop(std.mem.replace(mut running, .None))
                 let worker = std.sys.command(active)
@@ -355,6 +448,9 @@ priv fn watch(entry: str, port: Option<str>, hot: bool)
                 let pid = task.pid().to_u64()
                 live_pid = pid
                 stop(std.mem.replace(mut running, .Some(move task)))
+                if probe > 0 { probing = .Some(detected) }
+                if diagnostics { pending = .Some(std.sys.Clock.now() + 350_000_000) }
+                std.sys.Stdio.write_out("Development build · $strategy · process started, readiness unverified\n")?
                 let swap_ms = (std.sys.Clock.now() - swapped) / 1_000_000
                 let launch_ms = (std.sys.Clock.now() - detected) / 1_000_000
                 good = .Some(Good { build: attempt, pid: pid, build_ms: build_ms, swap_ms: swap_ms, launch_ms: launch_ms })
@@ -376,17 +472,62 @@ priv fn watch(entry: str, port: Option<str>, hot: bool)
                 stop(std.mem.replace(mut running, .Some(move worker)))
             }
         }
-        if std.sys.Signals.wait(signals, .Some(if hot { 20_000_000 } else { 100_000_000 }))?.is_some() {
+        if probing is .Some(began) {
+            let ms = (std.sys.Clock.now() - began) / 1_000_000
+            if live_pid == 0 || ms >= 15000 {
+                probing = .None
+                std.sys.Stdio.eprintln("No verified HTTP readiness on port $probe")
+            } else if healthy(probe) ?? false {
+                probing = .None
+                let total = (std.sys.Clock.now() - began) / 1_000_000
+                std.sys.Stdio.write_out("HTTP /health returned 200 on port $probe after $total ms from edit detection\n")?
+            }
+        }
+        if std.mem.replace(mut checks, .None) is .Some(task) {
+            let job = move task
+            if (job.try_wait() ?? .None).is_some() {
+                let _ = job.close_exit()?
+            } else { stop(std.mem.replace(mut checks, .Some(move job))) }
+        }
+        if pending is .Some(due) {
+            if live_pid != 0 && checks.is_none() && std.sys.Clock.now() >= due {
+                pending = .None
+                stop(std.mem.replace(mut checks, .Some(background(client)?)))
+            }
+        }
+        if std.sys.Signals.wait(signals, .Some(if hot { 8_000_000 } else { 25_000_000 }))?.is_some() {
             return
         }
     }
 }
 
-priv fn host_files() -> Vec<FileVersion> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files = snapshot()?.filter({ f => f.path != "api/live.blood" })
+// The isolated module owns its entire package. Other packages, FFI and
+// manifests belong to the host generation and force a coordinated rebuild.
+priv fn host_files(module: str) -> Vec<FileVersion> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<FileVersion> = []
+    for f in snapshot()? {
+        if module.is_empty() && f.path == "api/live.blood" { continue }
+        files.push(f.clone())
+    }
     record("api/loader.c", mut files)?
     record("logic/workspace.blood", mut files)?
-    record("logic/read/package.blood", mut files)?
+    record("logic/package.lock", mut files)?
+    record("logic/live.module", mut files)?
+    if !module.is_empty() {
+        for entry in std.sys.Fs.list("logic")? {
+            if entry.kind != .Dir || entry.name.starts_with(".") { continue }
+            let dir = "logic/${entry.name}"
+            if entry.name == module { record("$dir/package.blood", mut files)? }
+            else if std.sys.Fs.exists("$dir/package.blood")? { sources(dir, mut files)? }
+        }
+    }
+    files
+}
+
+priv fn module_files(module: str) -> Vec<FileVersion> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<FileVersion> = []
+    if module.is_empty() { record("api/live.blood", mut files)? }
+    else { sources("logic/$module", mut files)? }
     files
 }
 
@@ -399,16 +540,19 @@ priv fn orc_bundle(path: str) -> bool needs { std.sys.Fs } {
 }
 
 // Only the selected live.blood is replaceable. A new host is required for shared ABI changes.
-priv fn resident(logic: bool) -> u8
+priv fn resident(module: str) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock }
     fails { std.sys.IoError } {
-    let source = if logic { "logic/read/live.blood" } else { "api/live.blood" }
-    let entry = if logic { "read.invoke" } else { "api.invoke" }
+    let logic = !module.is_empty()
+    if logic && !simple_name(module) { return 2 }
+    let source = if logic { "logic/$module/live.blood" } else { "api/live.blood" }
+    let entry = if logic { "$module.invoke" } else { "api.invoke" }
     if !std.sys.Fs.exists(source)? {
         std.sys.Stdio.eprintln("Missing resident handler fixture $source")
         return 2
     }
-    let orc = std.sys.Env.var("BLOOD_DEV_ORC") == .Some("1")
+    let selected = std.sys.Env.var("BLOOD_DEV_ORC")
+    let orc = selected == .Some("1")
     if orc {
         let lib = std.sys.Env.var("BLOOD_LIBLLVM") ?? ""
         if !lib.starts_with("/") || !std.sys.Fs.exists(lib)? {
@@ -421,12 +565,14 @@ priv fn resident(logic: bool) -> u8
     let dir = temp.path()
     let env = builder_env().filter({ v => !v.starts_with("BLOOD_DEV_BACKEND=") && !v.starts_with("BLOOD_DEV_STRICT=") && !v.starts_with("BLOODLINE_LIVE_DIR=") })
     env.push("BLOOD_DEV_BACKEND=llvm")
+    if orc { std.sys.Stdio.write_out("Resident handler backend · LLVM ORC\n")? }
     env.push("BLOODLINE_LIVE_DIR=$dir")
+    let owner = std.num.parse_u64(std.sys.Env.var("BLOODLINE_SUPERVISOR_PID") ?? "") ?? 0
     let signals = std.sys.Signals.open([.Term, .Int])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let running: Option<std.sys.IoChild> = .None
     defer stop(move running)
-    let base = host_files()?
+    let base = host_files(module)?
     let host = std.sys.command("blood")
     host.env = .Some(env.clone())
     host.args = ["build", "api.main", "--dev", "--export-rt", "-o", "$dir/host"]
@@ -438,8 +584,9 @@ priv fn resident(logic: bool) -> u8
     let inspected = std.sys.Clock.now()
     loop {
         if std.sys.Clock.now() - inspected >= 250_000_000 {
+            if departed(owner) { return 0 }
             inspected = std.sys.Clock.now()
-            if host_files()? != base {
+            if host_files(module)? != base {
                 std.sys.Stdio.eprintln("Resident host inputs changed, restart required")
                 return 1
             }
@@ -453,10 +600,9 @@ priv fn resident(logic: bool) -> u8
                 stop(std.mem.replace(mut running, .Some(move worker)))
             }
         }
-        let now: Vec<FileVersion> = []
-        record(source, mut now)?
+        let now = module_files(module)?
         if !now.is_empty() && now != previous {
-            if n > 128 || host_files()? != base {
+            if n > 128 || host_files(module)? != base {
                 std.sys.Stdio.eprintln("Restart required after host changes or 128 handler generations")
                 return 1
             }
@@ -469,10 +615,9 @@ priv fn resident(logic: bool) -> u8
             build.stderr = .Inherit
             let start = std.sys.Clock.now()
             if std.sys.Process.run_status(build)?.status == (.Code { code: 0 }) {
-                let after: Vec<FileVersion> = []
-                record(source, mut after)?
+                let after = module_files(module)?
                 if after != previous { continue }
-                if host_files()? != base {
+                if host_files(module)? != base {
                     std.sys.Stdio.eprintln("Host changed during build, restart required")
                     return 1
                 }
@@ -506,15 +651,38 @@ priv fn resident(logic: bool) -> u8
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args == ["api.main", "--resident"] { return resident(false)? }
-        if args == ["api.main", "--logic"] { return resident(true)? }
+        if args == ["api.main", "--resident"] { return resident("")? }
+        if args == ["api.main", "--logic"] { return resident("read")? }
+        if args.len() == 3 && args[0] == "api.main" && args[1] == "--live" {
+            if !simple_name(args[2]) { return 2 }
+            return resident(args[2])?
+        }
         let entry = "sample.catalog.main"
-        let hot = false
+        let hot = true
+        let diagnostics = false
+        let probe: u16 = 0
+        let client = ""
         let has_entry = false
         let port: Option<str> = .None
         let i: u64 = 0
         while i < args.len() {
-            if args[i] == "--hot" {
+            if args[i] == "--health-port" && i + 1 < args.len() {
+                let number = std.num.parse_u64(args[i + 1]) ?? 0
+                if number == 0 || number > 65535 { return 2 }
+                probe = number.to_u16()
+                i += 2
+            } else if args[i] == "--full" {
+                hot = false
+                i += 1
+            } else if args[i] == "--checks" {
+                diagnostics = true
+                i += 1
+            } else if args[i] == "--client" && i + 1 < args.len() {
+                client = args[i + 1].clone()
+                if client != "typescript" && client != "blood" { return 2 }
+                diagnostics = true
+                i += 2
+            } else if args[i] == "--hot" {
                 hot = true
                 i += 1
             } else if args[i] == "--port" && i + 1 < args.len() {
@@ -526,14 +694,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 port = .Some("$number")
                 i += 2
             } else if args[i] == "--help" || args[i] == "-h" {
-                std.sys.Stdio.write_out("Usage: reload [ENTRY] [--port PORT] [--hot]\n")?
+                std.sys.Stdio.write_out("Usage: reload [ENTRY] [--port PORT] [--health-port PORT] [--hot | --full] [--checks] [--client typescript|blood]\n")?
                 return 0
             } else if !has_entry && !args[i].starts_with("-") {
                 entry = args[i].clone()
                 has_entry = true
                 i += 1
             } else {
-                std.sys.Stdio.eprintln("Usage: reload [ENTRY] [--port PORT] [--hot]")
+                std.sys.Stdio.eprintln("Usage: reload [ENTRY] [--port PORT] [--health-port PORT] [--hot | --full] [--checks] [--client typescript|blood]")
                 return 2
             }
         }
@@ -541,7 +709,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("run at the workspace root")
             return 2
         }
-        watch(entry, port, hot)?
+        watch(entry, port, hot, diagnostics, client, probe)?
         0
     }
 }
@@ -559,6 +727,24 @@ test "hot edits preserve layout and bind only complete unsigned literals" {
         assert same == line
     }
     assert vars.len() == 2
+    assert lift(".timeout(250)", mut vars).starts_with(".timeout(provide")
+    assert lift(".timeout(25 * 10)", mut vars) == ".timeout(25 * 10)"
+    assert vars[2] == "BLOODLINE_DEV_SLOT_2=250"
+}
+
+test "route slots preserve the handler and leave computed paths for compilation" {
+    let vars: Vec<str> = []
+    let first = lift("orders.add(.Get, \"/{id}\", read)", mut vars)
+    let next: Vec<str> = []
+    assert first == lift("orders.add(.Get, \"/archive/{id}\", read)", mut next)
+    assert next[0] == "BLOODLINE_DEV_SLOT_0=/archive/{id}"
+    let other: Vec<str> = []
+    assert first != lift("orders.add(.Get, \"/{id}\", preview)", mut other)
+    for line in [r#"orders.add(.Get, "/$prefix/{id}", read)"#, "orders.add(.Get, path, read)",
+        "orders.add(.Get, \"/orders\", factory())", "orders.add(.Get, \"/{id\", read)"] {
+        assert lift(line, mut vars) == line
+    }
+    assert vars.len() == 1
 }
 
 test "the incremental mirror reverts rejected edits and removes renamed files" {

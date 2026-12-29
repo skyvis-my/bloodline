@@ -1,0 +1,78 @@
+namespace critical
+
+test "alternate model binds parent before lock and retains version checks" {
+    for mode in ["missing","revoked","stale","allowed"] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+            BormStore, CommandBackend, Commands(resource(test_actor, ResourcePolicy.standard())) } {
+            sql.RecorderCtrl.push_rows(grant_rows(true))
+            let parent = sql.Rows { columns: ["parent_id"], items: [] }
+            if mode != "missing" { parent.items.push(sql.Record { vals: [sql.text("p")] }) }
+            sql.RecorderCtrl.push_rows(parent)
+            if mode != "missing" {
+                let grants = sql.Rows { columns: ["resource"], items: [] }
+                if mode != "revoked" { grants.items.push(sql.Record { vals: [sql.text("p")] }) }
+                sql.RecorderCtrl.push_rows(grants)
+            }
+            if mode == "stale" || mode == "allowed" {
+                sql.RecorderCtrl.push_exec(1)
+                let version: i64 = if mode == "stale" { 2 } else { 1 }
+                sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version","archived"],
+                    items: [sql.Record { vals: [sql.int(version),sql.bool(false)] }] })
+                if mode == "allowed" { for _ in 0..3 { sql.RecorderCtrl.push_exec(1) } }
+            }
+            let req = lifecycle("/devices/i/state").header("Content-Type","application/json")
+                .body_bytes(std.bytes.of_str(r#"{"enabled":true}"#))
+            let res = http.call_req(req)
+            let calls = sql.RecorderCtrl.calls()
+            if calls[3] is .TxQuery { params: p, sql: q, .. } {
+                assert p == [sql.text("t"),sql.text("devices"),sql.text("i")]
+                assert q.contains("FOR SHARE")
+            } else { assert false }
+            if mode != "missing" {
+                if calls[4] is .TxQuery { params: p, .. } {
+                    assert p.len() == 5
+                    assert p[0] == sql.text("t")
+                    assert p[1] == sql.text("s")
+                    assert p[2] == sql.text("p")
+                    assert p[3] == sql.text("parent.devices.state.write")
+                    assert p[4] == sql.bool(true)
+                } else { assert false }
+            }
+            if mode == "missing" || mode == "revoked" {
+                assert res.status == 403
+                let _ = tx_write_statements(calls, 0)
+                continue
+            }
+            if calls[6] is .TxQuery { params: p, sql: q, .. } {
+                assert p == [sql.text("t"),sql.text("i"),sql.bool(false)]
+                assert q.contains("FOR UPDATE") && q.contains("devices") && q.contains("enabled")
+            } else { assert false }
+            if mode == "stale" {
+                assert res.status == 412
+                let _ = tx_write_statements(calls, 1)
+                assert calls[calls.len()-1] is .Rollback { .. }
+            } else {
+                assert res.status == 200
+                let writes = tx_write_statements(calls, 4)
+                assert writes[1].contains("devices") && writes[1].contains("enabled") && writes[1].contains("version")
+                assert calls[calls.len()-1] is .Commit { .. }
+            }
+        }
+    }
+}
+
+test "alternate model exposes the configured lookup field and denies status without a parent" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+        BormStore, CommandBackend, Commands(resource(test_actor, ResourcePolicy.standard())) } {
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["parent_id"], items: [sql.Record { vals: [sql.text("p")] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["resource"], items: [sql.Record { vals: [sql.text("p")] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version","archived"], items: [sql.Record { vals: [sql.int(4),sql.bool(true)] }] })
+        let res = http.call_req(http.TestReq.get("/devices/i"))
+        assert res.status == 200 && res.body_text()? == r#"{"version":4,"enabled":true}"#
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["parent_id"], items: [] })
+        let status = http.TestReq.get("/devices/i/state/status").header("Idempotency-Key","k").header("If-Match","\"1\"")
+        assert http.call_req(status).status == 403
+    }
+}

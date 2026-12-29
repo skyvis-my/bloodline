@@ -30,7 +30,11 @@ Use `inspect GET /path` and `routes --explain` to find the owner and resolved po
 
 ## Generate and verify changes
 
-Use the checkout's `bloodline-cli` from the target workspace. Run `doctor` to verify the toolchain, `routes` for ownership and `openapi` for machine-readable contracts. In an unmodified starter use `add feature invoices` then `add route invoices deliver`; inspect the generated tests and rerun `test invoices`. An in-process business slice instead uses `add slice finance/invoices`, `add command finance/invoices approve`, `inspect finance/invoices` for JSON, then `routes` and `test finance/invoices` ([business slices](references/business.md)). Use `dev -- --once` for quick feedback. Do not treat a cached local check as release qualification.
+Use the checkout's `bloodline-cli` from the target workspace. Run `doctor` to verify the toolchain, `routes` for ownership and `openapi` for machine-readable contracts. Preserve the existing feature layout. In a REST starter, `make feature invoices` creates `api/features/invoices/routes.blood` and `invoices_tests.blood`. The flat equivalent is `add feature invoices`. Both accept `add route invoices deliver`. Inspect the generated guard and run `test invoices`.
+
+For a folder feature, `make controller invoices`, `make validator invoices.create` and `make policy invoices` move unchanged generated functions into separate files. Keep `namespace api.invoices` for those files and `namespace api` for the shared test fixtures. Preserve customized functions if extraction refuses. Uppercase `make policy EditInvoice` creates a standalone permission type and needs explicit wiring.
+
+An in-process business slice instead uses `add slice finance/invoices`, `add command finance/invoices approve`, `inspect finance/invoices` for JSON, then `routes` and `test finance/invoices` ([business slices](references/business.md)). Use `dev --fast --once` for a single check or `dev` for a watched REST server. Use `dev --reload --full` to exercise ordinary builds. Do not treat a cached local check as release qualification.
 
 The [development guide](../../guides/DEVELOPMENT.md) explains locked, typed composition, request and response contracts, and the in-process client. Use `tools/policy.blood` with a reviewed allowlist in CI. Generic middleware alone does not count as a verifier. Review new public paths and the implementation of each guard separately.
 

@@ -1,0 +1,137 @@
+namespace market.locales
+
+/// Smallest and largest language subtag, in bytes. Two letters is a modern language, three is an
+/// ISO 639-2/B root, and nothing shorter or longer names one on its own.
+priv const LANGUAGE_MIN: u64 = 2
+priv const LANGUAGE_MAX: u64 = 3
+priv const SCRIPT_WIDTH: u64 = 4
+priv const REGION_LETTERS: u64 = 2
+priv const REGION_DIGITS: u64 = 3
+
+/// Widest tag the registry holds, and the point the scan stops at: a three-letter language, a script,
+/// a numeric region and the two hyphens between them, which is exactly what [[.canonical]] goes on to
+/// require. Bounded before it is walked so a long body cannot pay for a scan it will lose.
+priv const MAX_WIDTH: u64 = 12
+
+/// A language, then at most one script and one region. Variants, extensions and private-use subtags are
+/// left out deliberately: a storefront has to know what to do with every piece it stores, and these have
+/// no reading a storefront can be expected to invent.
+priv const MAX_SUBTAGS: u64 = 3
+
+priv const LOWER_A: u8 = 97
+priv const LOWER_Z: u8 = 122
+priv const UPPER_A: u8 = 65
+priv const UPPER_Z: u8 = 90
+priv const ZERO: u8 = 48
+priv const NINE: u8 = 57
+
+/// Every byte inside one ASCII range. Length is the caller's business, so a tag holding a non-ascii byte is
+/// read as the bytes it is and refused on the first of them rather than decoded.
+priv fn runs(tag: str, low: u8, high: u8) -> bool {
+    for at in 0..tag.len() {
+        let byte = tag.byte(at)
+        if byte < low || byte > high { return false }
+    }
+    true
+}
+
+priv fn lower(tag: str, width: u64) -> bool { tag.len() == width && runs(tag, LOWER_A, LOWER_Z) }
+priv fn upper(tag: str, width: u64) -> bool { tag.len() == width && runs(tag, UPPER_A, UPPER_Z) }
+priv fn digit(tag: str, width: u64) -> bool { tag.len() == width && runs(tag, ZERO, NINE) }
+
+priv fn language(tag: str) -> bool { lower(tag, LANGUAGE_MIN) || lower(tag, LANGUAGE_MAX) }
+
+/// Script subtag, titlecase. `Hans` names a script; `HANS` and `hans` are the same word misspelled.
+priv fn script(tag: str) -> bool {
+    if tag.len() != SCRIPT_WIDTH { return false }
+    for at in 0..SCRIPT_WIDTH {
+        let byte = tag.byte(at)
+        let low = if at == 0 { UPPER_A } else { LOWER_A }
+        let high = if at == 0 { UPPER_Z } else { LOWER_Z }
+        if byte < low || byte > high { return false }
+    }
+    true
+}
+
+/// Region subtag: a two-letter country or a three-digit macro-region.
+priv fn region_tag(tag: str) -> bool { upper(tag, REGION_LETTERS) || digit(tag, REGION_DIGITS) }
+
+/// One spelling per locale. `en-US` is stored and `en-us` is not, so a tenant cannot end up serving one
+/// locale out of two rows the storefront has to choose between.
+priv fn canonical(locale: str) -> bool {
+    if locale.is_empty() || locale.len() > MAX_WIDTH { return false }
+    let parts = locale.split("-")
+    let width = parts.len()
+    if width > MAX_SUBTAGS { return false }
+    if !language(parts[0]) { return false }
+    match width {
+        1 => true,
+        2 => region_tag(parts[1]) || script(parts[1]),
+        _ => script(parts[1]) && region_tag(parts[2]),
+    }
+}
+
+/// The body of a registration: one `locale` member naming one tag, and nothing else.
+priv fn parse(body: [u8]) -> Option<str> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 1 { return .None }
+    let tag = (value.get_view("locale") ?? return .None).as_str() ?? return .None
+    if !canonical(tag) { return .None }
+    .Some(tag.clone())
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('locales', COALESCE(json_agg(locale ORDER BY locale), '[]'::json))
+        FROM market.locales WHERE tenant = $1
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let locale = parse(body) ?? fail market.db.Error.Invalid
+    let scoped = pg.Param.text(tenant)
+    let named = pg.Param.text(locale)
+    let written = db.exec("""
+        INSERT INTO market.locales (tenant, locale) VALUES ($1, $2)
+        ON CONFLICT (tenant, locale) DO NOTHING
+        """, [scoped.clone(), named.clone()], 0, .None)?
+    if written != 1 { fail market.db.Error.Conflict }
+    let result = db.query("""
+        SELECT json_build_object('locale', locale) FROM market.locales WHERE tenant = $1 AND locale = $2
+        """, [move scoped, move named], 0, .None)?
+    market.db.row(result)?
+}
+
+test "a tag in its canonical spelling is accepted" {
+    for locale in ["en", "ms", "zho", "en-US", "ms-MY", "sr-419", "zh-Hans", "en-Latn-US", "zho-Hans-152"] {
+        assert canonical(locale)
+    }
+}
+
+test "a tag at the wrong widths is refused" {
+    for locale in ["", "e", "engi", "english", "en-U", "en-USA", "en-usa", "en-1", "en-12", "en-1234",
+        "zh-Han", "zh-Hanss", "zh-Hans-CN-NZ", "zho-Hans-152-419"] {
+        assert !canonical(locale)
+    }
+}
+
+test "a tag carrying anything but its own letters is refused" {
+    for locale in ["EN", "En", "eN", "en-us", "EN-US", "En-Us", "zh-hans", "zh-HANS", "zh-hAns",
+        "en_US", "en US", "en--US", "-en", "en-", "en-US-", "en-US-NZ", "zh-Hans-Hant", "1",
+        "en-1US", "日", "én", "én-US", "en-Usá", "en-Latn-x-private"] {
+        assert !canonical(locale)
+    }
+}
+
+test "a registration carries only the locale and no second member" {
+    assert parse((r#"{"locale":"en-US"}"#)) == .Some("en-US")
+    assert parse((r#"{"locale":"zh-Hans-CN"}"#)) == .Some("zh-Hans-CN")
+    for body in [r#"{"locale":"en-us"}"#, r#"{"locale":"en","default":true}"#, r#"{"default":true}"#,
+        r#"{"lang":"en"}"#, r#"{"locale":""}"#, r#"{"locale":1}"#, r#"{"locale":null}"#, r#"{}"#,
+        r#"["en"]"#, r#""en""#, r#"{"locale":"en"} trailing"#, ""] {
+        assert parse((body)).is_none()
+    }
+}

@@ -1,0 +1,240 @@
+namespace market.regionsadmin
+
+// Admin surface for the regions a tenant ships into. Every statement binds on tenant alone, so, as in
+// market.zones, whether the caller may write policy is settled upstream: nothing here can tell staff from a
+// shopper. The store-facing [[market.regions]] page comes from the delivery configuration and never reads
+// this registry, so a row here is what an operator maintains, not what a buyer is quoted.
+
+/// Widest region identifier the registry takes. It is addressed in one path segment, so it carries the bound
+/// a product id does and never needs an escape to be read back.
+priv const ID_LIMIT: u64 = 64
+
+/// Widest label a region carries, in UTF-8 bytes. Same bound the catalog puts on a product title, and one
+/// `45_regions.sql` restates.
+priv const NAME_LIMIT: u64 = 512
+
+/// Upper bound on a region tax, in basis points per whole. A region at the ceiling charges a line back
+/// unchanged, so it is the same closed range market.tax.calculate accepts and the one market.config checks.
+priv const TAX_CEILING: u64 = 10_000
+
+/// What a registration records: the handle a correction is addressed by, the label an operator reads, the
+/// destination and money the region speaks, and the tax a quote applies there.
+priv struct Region {
+    id: str,
+    name: str,
+    country: str,
+    currency: str,
+    tax_bps: u64,
+}
+
+/// The four members a correction carries: everything a region holds besides the handle that names it.
+priv struct Edit {
+    name: str,
+    country: str,
+    currency: str,
+    tax_bps: u64,
+}
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping. It opens on a letter or a
+/// digit, so a segment never begins on a separator and an id cannot be padded into a second spelling of
+/// itself. Empty is refused here as well as in the column.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    let head = id.byte(0)
+    if id.ends_with("-") || id.ends_with("_") { return false }
+    if !letter(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// The policy half of a region: a label worth showing, a destination and money the store can spell, and a
+/// tax a quote is able to apply. One predicate, so [[.parse]] and [[.parse_edit]] cannot disagree about what
+/// a region is.
+priv fn priced(name: str, country: str, currency: str, tax_bps: u64) -> bool {
+    !name.trim().is_empty() && name.len() <= NAME_LIMIT &&
+        market.region.valid(country, currency) && tax_bps <= TAX_CEILING
+}
+
+/// A registration: the five members it stores, and nothing beside them. A surplus member is a field this
+/// registry does not keep, so it is refused rather than dropped.
+priv fn parse(body: [u8]) -> Option<Region> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 5 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let country = (doc.get("country") ?? return .None).as_str() ?? return .None
+    let currency = (doc.get("currency") ?? return .None).as_str() ?? return .None
+    let tax_bps = (doc.get("tax_bps") ?? return .None).as_u64() ?? return .None
+    if !valid_id(id) || !priced(name, country, currency, tax_bps) { return .None }
+    .Some(Region { id, name, country, currency, tax_bps })
+}
+
+/// A correction: exactly the four members a region holds besides its handle. A body carrying `id` is refused
+/// rather than ignored, so a caller never learns that the row it meant to edit was named elsewhere.
+priv fn parse_edit(body: [u8]) -> Option<Edit> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 4 { return .None }
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let country = (doc.get("country") ?? return .None).as_str() ?? return .None
+    let currency = (doc.get("currency") ?? return .None).as_str() ?? return .None
+    let tax_bps = (doc.get("tax_bps") ?? return .None).as_u64() ?? return .None
+    if !priced(name, country, currency, tax_bps) { return .None }
+    .Some(Edit { name, country, currency, tax_bps })
+}
+
+/// Every region the tenant registered, in handle order. The registry is small and read whole, so there is no
+/// window to page through as there is for events.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('regions', COALESCE(json_agg(r ORDER BY r.id), '[]'::json))
+        FROM (SELECT id, name, country, currency, tax_bps, created_at FROM market.regions WHERE tenant = $1) r
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One region, or `.Missing` when the handle belongs to another tenant. A tenant may register a handle a
+/// different tenant already holds, so the pair is always searched together.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('region', json_build_object(
+            'id', id, 'name', name, 'country', country, 'currency', currency,
+            'tax_bps', tax_bps, 'created_at', created_at))
+        FROM market.regions WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register a area. The handle comes from the body, so re-sending the same registration lands on the row it
+/// already created and reports `.Conflict` rather than rewriting a policy a quote has since priced against.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let area = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.regions (tenant, id, name, country, currency, tax_bps)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(area.id), pg.Param.text(area.name),
+              pg.Param.text(area.country), pg.Param.text(area.currency),
+              pg.Param.text("${area.tax_bps}")], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, area.id)?
+}
+
+/// Rewrite the policy a region carries, under the handle the caller addressed. The handle never comes from
+/// the body, so a correction cannot move a row onto another identifier. Nothing matching is `.Missing`
+/// rather than a create: [[.create]] adds a region, this changes one that is already there.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let edit = parse_edit(body) ?? fail .Invalid
+    let written = db.exec("""
+        UPDATE market.regions SET name = $3, country = $4, currency = $5, tax_bps = $6
+        WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(edit.name),
+              pg.Param.text(edit.country), pg.Param.text(edit.currency),
+              pg.Param.text("${edit.tax_bps}")], 0, .None)?
+    if written != 1 { fail .Missing }
+    get(mut db, tenant, id)?
+}
+
+/// Drop a region, reading back what it was rather than echoing the handle. The answer comes by the same
+/// path [[.get]] takes, so a handle no tenant holds is `.Missing` and a second removal is not the first.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        DELETE FROM market.regions WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('region', json_build_object(
+            'id', id, 'name', name, 'country', country, 'currency', currency, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+priv fn fill(width: u64) -> str { std.text.repeat("a", width) }
+
+priv fn sent(id: str, name: str, country: str, currency: str, tax: str) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"tax_bps\":$tax}")
+}
+
+priv fn patch(name: str, country: str, currency: str, tax: str) -> str {
+    ("{\"name\":\"$name\",\"country\":\"$country\",\"currency\":\"$currency\",\"tax_bps\":$tax}")
+}
+
+test "parse reads a region at the widths the registry stores" {
+    let area = parse(sent("eu", "Europe", "de", "eur", "190")).get()?
+    assert area.id == "eu"
+    assert area.name == "Europe"
+    assert area.country == "de"
+    assert area.currency == "eur"
+    assert area.tax_bps == 190
+    assert parse(sent("a_1", "Nordics", "no", "nok", "0")).is_some()
+    // The tax range is closed at both ends: the ceiling charges a line back unchanged.
+    assert parse(sent("hub", "Hub", "my", "usd", "10000")).is_some()
+    assert parse(sent("hub", "Hub", "my", "usd", "10001")).is_none()
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "eu west", "eu/west", "eu.west", "EU", "eu!", "日本", "-", "_", "eu-", "-eu", "0-"] {
+        assert parse(sent(id, "Europe", "de", "eur", "190")).is_none()
+    }
+    // The bound is bytes, and it is inclusive: 64 land, 65 do not.
+    assert parse(sent(fill(ID_LIMIT), "Europe", "de", "eur", "190")).is_some()
+    assert parse(sent(fill(ID_LIMIT + 1), "Europe", "de", "eur", "190")).is_none()
+    assert parse(sent("0", "Zero", "de", "eur", "190")).is_some()
+    assert parse(sent("eu_1-x", "Europe", "de", "eur", "190")).is_some()
+}
+
+test "parse refuses a destination, money or label that cannot be quoted" {
+    for country in ["", "d", "deu", "DE", "1e", "d ", "日本"] {
+        assert parse(sent("eu", "Europe", country, "eur", "190")).is_none()
+    }
+    for currency in ["", "eu", "euro", "EUR", "e1r", "éur"] {
+        assert parse(sent("eu", "Europe", "de", currency, "190")).is_none()
+    }
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(sent("eu", name, "de", "eur", "190")).is_none()
+    }
+    assert parse(sent("eu", "  Flagship  ", "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(NAME_LIMIT), "de", "eur", "190")).is_some()
+    assert parse(sent("eu", fill(NAME_LIMIT + 1), "de", "eur", "190")).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for text in ["{}", "{\"id\":\"eu\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190,\"x\":1}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":\"190\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":-1}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":null}",
+        "{\"id\":\"eu\",\"id\":\"uk\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":1}",
+        "[]", "\"eu\"", "null", ""] {
+        assert parse(text).is_none()
+    }
+    // Member order carries no meaning.
+    assert parse(r#"{"tax_bps":190,"currency":"eur","country":"de","name":"Europe","id":"eu"}"#).is_some()
+}
+
+test "parse_edit rewrites the policy and never the handle" {
+    let edit = parse_edit(patch("Europe", "de", "eur", "190")).get()?
+    assert edit.name == "Europe"
+    assert edit.country == "de"
+    assert edit.currency == "eur"
+    assert edit.tax_bps == 190
+    assert parse_edit(patch("  Flagship  ", "my", "myr", "0")).is_some()
+    assert parse_edit(patch("Hub", "us", "usd", "10000")).is_some()
+    for text in ["{}", "{\"name\":\"Europe\"}",
+        "{\"id\":\"eu\",\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\"}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":10001}",
+        "{\"name\":\"\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"DE\",\"currency\":\"eur\",\"tax_bps\":190}",
+        "{\"name\":\"E\",\"country\":\"de\",\"currency\":\"eur\",\"tax_bps\":\"190\"}"] {
+        assert parse_edit(text).is_none()
+    }
+    assert parse_edit(r#"{"tax_bps":500,"currency":"usd","country":"us","name":"States"}"#).is_some()
+}

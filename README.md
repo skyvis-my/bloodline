@@ -7,6 +7,8 @@
   <a href="https://skyvis-my.github.io/bloodline/#benchmarks">Interactive benchmarks</a>
 </p>
 
+[Market commerce framework](commerce/README.md) · [Headless shop](commerce/shop/checkout.http) · [Medusa Store API comparison](commerce/BENCHMARK.md)
+
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 [Two-tier application cache](guides/CACHE.md) · Choose local or Redis L2 with cross-worker invalidation and single-flight loading in Redis mode.
 
@@ -75,14 +77,29 @@ curl -i http://127.0.0.1:18481/orders/42  # 403 Forbidden
 Ready to build your own? Generate a standalone workspace with a health check, protected project preview and tests. Run these commands from the repository root.
 
 ```sh
-./bloodline-cli doctor
-./bloodline-cli new ../my-api --template rest
+cli="$PWD/bloodline-cli"
+"$cli" doctor
+"$cli" new ../my-api --template rest
 cd ../my-api
 blood test
 blood run api.main
 ```
 
 Check `curl http://127.0.0.1:18486/health` for `ready`. The generator copies a snapshot of Bloodline into a new directory. See [DX workflows](guides/DX_WORKFLOWS.md) for the minimal and managed templates, contract replay, typed SDKs and the API playground. [Follow the quickstart →](https://skyvis-my.github.io/bloodline/start.html)
+
+## Add a guarded feature
+
+Stop the server and run these commands from the generated REST workspace. Use the same shell so `$cli` still points to the checkout.
+
+```sh
+"$cli" make feature invoices
+"$cli" test invoices
+"$cli" routes
+```
+
+Look for `POST /projects/invoices/{id}`. The route inherits the projects guard. Its tests supply a verified fixture, while the running starter denies access until you connect a verifier. Keep the feature in `api/features/invoices/routes.blood` or [extract its controller, validator and policy](guides/DX_WORKFLOWS.md). Existing flat modules still work with `add route`.
+
+See the [framework source map](bloodline/README.md) for routing, authentication, validation, HTTP, runtime and observability code. They share one `bloodline` package.
 
 ## Optional add-ons
 
@@ -220,7 +237,7 @@ A handler requiring `Member` cannot register on a public group. `sh tests/verify
 
 Copy `bloodline/` into your workspace, add it to `members`, and merge the grants from [workspace.blood](workspace.blood). Add both dependencies from [sample/package.blood](sample/package.blood) to your program's manifest. Keep your program's own name and entry point. Run `blood pkg lock` then `blood test`.
 
-For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For up to four independent contexts, use [typed composition](bloodline/compose.blood) and follow the [sample HTTP layer](sample/main.blood). For manual dispatch keep each mount paired with the app that created it. A scope's prefix and route suffix concatenate literally.
+For a single public feature, use `bloodline.single(move feature)` and the built-in `bloodline.Serve` layer as in [the payload fixture](sample/payload.blood). For up to four independent contexts, use [typed composition](bloodline/routing/compose.blood) and follow the [sample HTTP layer](sample/main.blood). For manual dispatch keep each mount paired with the app that created it. A scope's prefix and route suffix concatenate literally.
 
 ### Migrating from v0.1.0
 

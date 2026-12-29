@@ -1,0 +1,175 @@
+namespace critical
+
+// The caller owns the surrounding transaction. Only a fresh reservation can
+// enter the mutation. Contending requests wait for commit or rollback.
+pub struct Intent {
+    pub tenant: str
+    pub subject: str
+    pub operation: str
+    pub resource: str
+    pub key: str
+    pub expected: i64
+    pub semantic: str
+}
+
+priv fn reserve(mut db: pg.Conn, cmd: Intent, probe: bool) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    let args = [pg.Param.text(cmd.tenant), pg.Param.text(cmd.subject), pg.Param.text(cmd.operation),
+                pg.Param.text(cmd.key), pg.Param.text(cmd.resource), pg.Param.text("${cmd.expected}"),
+                pg.Param.text(cmd.semantic)]
+    if !probe {
+        // Compute the digest once. A concurrent winner can become visible
+        // only to the next statement under READ COMMITTED.
+        let claim = db.query("""
+            WITH payload AS MATERIALIZED (SELECT critical.fingerprint($7,1) AS digest),
+            claimed AS (
+                INSERT INTO critical.commands(tenant,subject,operation,request_key,resource,expected,semantic,semantic_version)
+                SELECT $1,$2,$3,$4,$5,$6::bigint,digest,1 FROM payload WHERE digest IS NOT NULL
+                ON CONFLICT (tenant,subject,operation,request_key) DO NOTHING RETURNING 1
+            )
+            SELECT CASE WHEN digest IS NULL THEN 'invalid'
+                        WHEN EXISTS (SELECT FROM claimed) THEN 'applied' ELSE 'existing' END FROM payload
+            """,args,0,.None)?
+        let state = column(claim,0) ?? return .Unavailable
+        if state == "invalid" { fail .InvalidIntent }
+        if state == "applied" { return .Applied }
+    }
+    let result = db.query("""
+        SELECT resource,expected::text,(semantic=critical.fingerprint($5,semantic_version))::text
+        FROM critical.commands WHERE tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4
+        """,[pg.Param.text(cmd.tenant),pg.Param.text(cmd.subject),pg.Param.text(cmd.operation),
+              pg.Param.text(cmd.key),pg.Param.text(cmd.semantic)],0,.None)?
+    if result.rows.is_empty() { return .Unknown }
+    let resource = column(result,0) ?? return .Unknown
+    let revision = column(result,1) ?? return .Unknown
+    let same = column(result,2) ?? return .Unknown
+    if revision != "${cmd.expected}" { return .Conflict }
+    let matched = compare_receipt(cmd.resource,cmd.expected,resource,cmd.expected,probe || same == "true")
+    if probe { matched } else { replay(matched) }
+}
+
+// Append only metadata. Request bodies, credentials and keys stay out of the journal.
+priv fn record(mut db: pg.Conn, tenant: str, subject: str, operation: str, resource: str) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let stmt = insert(bf_mutations.Insert {
+        table: bf_mutations.Table { schema: .Some("critical"), name: "journal" },
+        cols: ["tenant","subject","operation","resource"],
+        rows: [[.Text(tenant.clone()),.Text(subject.clone()),.Text(operation.clone()),.Text(resource.clone())]]
+    }) ?? return false
+    let written = db.exec(stmt.sql,stmt.params,0,.None)?
+    written == 1
+}
+
+@derive(Copy)
+priv enum Decode { Missing }
+
+priv fn column(result: pg.QueryResult, index: u64) -> str fails { Decode } {
+    let bytes = result.rows[0][index] ?? fail .Missing
+    std.text.from_utf8(bytes) ?? fail .Missing
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Read, Write, Probe }
+
+@derive(Copy)
+pub enum InputError { InvalidIntent }
+
+// Install rollback on the caller's error path before starting. Only Applied
+// permits dispatch. A probe never takes a reservation or runs the handler.
+pub fn begin(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, InputError } {
+    let empty: Vec<pg.Param> = []
+    if !identity_shape_ok(cmd.tenant,96) || !identity_shape_ok(cmd.subject,150) { return .Denied }
+    if cmd.operation.is_empty() || cmd.resource.is_empty() || cmd.expected < 0 { fail .InvalidIntent }
+    let sql = if mode == .Probe { "BEGIN READ ONLY" } else { "BEGIN" }
+    let _ = db.exec(sql,empty,0,.None)?
+    let _ = db.query("SELECT set_config('lock_timeout','2s',true), set_config('statement_timeout','5s',true)",empty,0,.None)?
+    if mode == .Read || (mode == .Write && cmd.key.is_empty()) { return .Applied }
+    if !key_valid(cmd.key) { fail .InvalidIntent }
+    reserve(mut db,cmd,mode == .Probe)?
+}
+
+pub fn rollback(mut db: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("ROLLBACK",empty,0,.None) ?? 0i64
+}
+
+// The command trigger journals keyed writes in the same transaction.
+pub fn finish(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if mode == .Write && cmd.key.is_empty() {
+        if !record(mut db,cmd.tenant,cmd.subject,cmd.operation,cmd.resource)? { return .Unavailable }
+    }
+    let empty: Vec<pg.Param> = []
+    let _ = db.exec("COMMIT",empty,0,.None) ?? return .Unknown
+    .Applied
+}
+
+// Resolve policy from a matched operation before opening its database connection.
+@derive(Copy)
+pub struct Policy {
+    pub mode: Mode
+    pub admin: bool
+    pub body: bool
+    pub query: bool
+    pub key_required: bool
+}
+
+pub fn policy(mode: Mode, admin: bool, body: bool = false, query: bool = false, keyed: bool = false) -> Policy {
+    Policy { mode, admin, body, query, key_required: mode == .Probe || (mode == .Write && keyed) }
+}
+
+// Borm owns identifier quoting, predicates and bind ordering. The PG lease
+// stays with the caller so a command never spans two transaction scopes.
+pub struct Bound {
+    pub sql: str
+    pub params: Vec<pg.Param>
+}
+
+pub fn read<T>(query: bf_select.Select<T>) -> Option<Bound> {
+    let built = query.render(.Postgres) ?? return .None
+    let params: Vec<pg.Param> = []
+    for value in built.binds {
+        match value {
+            .Text(v) => params.push(pg.Param.text(v)),
+            .I64(v) => params.push(pg.Param.text("$v")),
+            .Bool(v) => params.push(pg.Param.text(if v { "true" } else { "false" })),
+            _ => return .None,
+        }
+    }
+    .Some(Bound { sql: built.sql.clone(), params })
+}
+
+priv fn mutation(built: bf_mutations.Query) -> Option<Bound> {
+    let params: Vec<pg.Param> = []
+    for value in built.binds {
+        match value {
+            .Text(v) => params.push(pg.Param.text(v)),
+            .Int(v) => params.push(pg.Param.text("$v")),
+            .Bool(v) => params.push(pg.Param.text(if v { "true" } else { "false" })),
+            _ => return .None,
+        }
+    }
+    .Some(Bound { sql: built.sql.clone(), params })
+}
+
+pub fn insert(query: bf_mutations.Insert) -> Option<Bound> {
+    mutation(query.build(.Postgres) ?? return .None)
+}
+
+pub fn update(query: bf_mutations.Update) -> Option<Bound> {
+    if query.all_rows { return .None }
+    mutation(query.build_strict(.Postgres) ?? return .None)
+}
+
+// A version is a precondition, never a substitute for a resource predicate.
+// Callers must roll back on every decision except Applied.
+pub fn versioned(mut db: pg.Conn, move change: bf_mutations.Update, expected: i64) -> Decision
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    if change.all_rows || change.filters.is_empty() || expected < 1 || expected == std.i64.MAX { return .Internal }
+    let guarded = change.bump_version(.Postgres,"version",expected) ?? return .Internal
+    let stmt = mutation(guarded.query) ?? return .Internal
+    let changed = db.exec(stmt.sql,stmt.params,0,.None)?
+    if changed == 1 { return .Applied }
+    if changed == 0 { .Stale } else { .Internal }
+}

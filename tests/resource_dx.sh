@@ -63,6 +63,9 @@ step "add resource orders writes into the starter"
 blood pkg fetch > "$tmp/fetch2.log" 2>&1 || stop "blood pkg fetch failed after add resource" "$tmp/fetch2.log"
 blood test > "$tmp/test.log" 2>&1 || stop "blood test failed after add resource" "$tmp/test.log"
 step "blood test passes on the generated resource"
+"$cli" test --contracts --execute --boundaries > "$tmp/cases.log" 2>&1 ||
+    stop "generated credentialed cases did not reach resource validation" "$tmp/cases.log"
+step "contract fixtures use the owner of the resource stub"
 
 "$cli" routes > "$tmp/routes" 2>&1 || stop "bloodline-cli routes failed after add resource" "$tmp/routes"
 want "$tmp/routes" '[oO]rders' "the route table lists no orders route"

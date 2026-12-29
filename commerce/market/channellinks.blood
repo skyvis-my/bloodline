@@ -1,0 +1,167 @@
+namespace market.channellinks
+
+/// Widest handle a membership names, on either side of the pair. It is the bound `market.channels` registers a
+/// channel under and the one `market.stocklevels` puts on a product handle, so one ceiling serves both columns
+/// and `49_channels.sql` restates it for each.
+priv const ID_LIMIT: u64 = 64
+/// Most products one update may name for a channel. A listing is replaced whole, so both the body and the
+/// read-back carry every handle: at the widest id that is 256 × 64 bytes of handle, inside the 65536-byte
+/// ceiling `bloodline` puts on one body and on one response. A catalog past this is written in windows, and a
+/// channel that cannot answer in one document is not a listing an operator reads.
+priv const MEMBERS_LIMIT: u64 = 256
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping, opening on a letter or a digit so a
+/// segment never begins on a separator and a handle cannot be padded into a second spelling of itself. The same
+/// bound the channel registry and the stock ledger put on a handle, because a membership is addressed by both.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT { return false }
+    let head = id.byte(0)
+    if !letter(head) && !(head >= '0' && head <= '9') { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// The listing a body names, as the one value the writer sends: every handle, in the order it arrived, joined
+/// on `,`. A handle cannot carry a comma, so the joined text still names exactly the set the caller listed and
+/// one parameter carries a listing of any length instead of one statement per product.
+///
+/// A product named twice is refused rather than collapsed: the writer would have to answer with a listing
+/// shorter than the one it was sent, and silently dropping the second mention is a different request from the
+/// one that was made. An empty listing is kept, because it is the only way to say a channel sells nothing.
+priv fn parse(body: [u8]) -> Option<str> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 1 { return .None }
+    let listed = doc.get_view("products") ?? return .None
+    if !listed.is_array() || listed.len() > MEMBERS_LIMIT { return .None }
+    let joined = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    for at in 0..listed.len() {
+        let item = listed.at_view(at) ?? return .None
+        let id = item.as_str() ?? return .None
+        if !valid_id(id) || seen.contains(id) { return .None }
+        if !joined.is_empty() { joined.push_byte(',') }
+        joined.push_str(id)
+        seen.push(move id)
+    }
+    .Some(joined.to_str() ?? return .None)
+}
+
+/// The products a channel sells, in handle order, or `.Missing` when the channel is not one the tenant
+/// registered. Membership is read a channel at a time, because that is the question an operator asks: what does
+/// this storefront list. A channel with no rows answers with an empty listing rather than an error, since a
+/// channel registered before its catalog is settled is a channel that sells nothing yet.
+pub fn list(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('channellinks', json_build_object(
+            'channel', c.id,
+            'products', COALESCE((SELECT json_agg(m.product_id ORDER BY m.product_id)
+                                  FROM market.channel_products m
+                                  WHERE m.tenant = c.tenant AND m.channel_id = c.id), '[]'::json)))
+        FROM market.channels c WHERE c.tenant = $1 AND c.id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Replace the products a channel sells. A product the body leaves out comes off the channel and one it names
+/// goes on, so a request states the whole listing instead of a delta that would have to be replayed against a
+/// set it no longer matches.
+///
+/// The channel row is held for the rest of the request, which is what makes a replacement safe between two
+/// writers: updates sent to one channel are applied one after the other and the last listing wins, rather than
+/// interleaving into the union of both. The same read carries the existence check, so an unregistered channel
+/// answers `.Missing` without a second round trip.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let products = parse(body) ?? fail .Invalid
+    let account = pg.Param.text(tenant)
+    let channel = pg.Param.text(id)
+    let listing = pg.Param.text(products)
+    let locked = db.query("""
+        SELECT 1 FROM market.channels WHERE tenant = $1 AND id = $2 FOR UPDATE
+        """, [account.clone(), channel.clone()], 0, .None)?
+    if locked.rows.is_empty() { fail .Missing }
+    // Every product is checked against the catalog before anything moves. The foreign keys in
+    // `49_channels.sql` hold the same rule, so this only turns a write that would abort into the answer a
+    // caller can act on, and reaches it while the listing is still wholly unwritten.
+    let absent = db.query("""
+        SELECT count(*)::text FROM unnest(string_to_array($2::text, ',')) AS wanted (product_id)
+        WHERE NOT (EXISTS (SELECT 1 FROM market.products p
+                           WHERE p.tenant = $1 AND p.id = wanted.product_id))
+        """, [account.clone(), listing.clone()], 0, .None)?
+    if market.db.number(absent)? != 0 { fail .Missing }
+    // Written before the removals are taken away, so a listing that changes nothing touches no row: the inserts
+    // land on the pairs they already hold and the delete finds nothing to remove. Deleting first would rewrite
+    // every membership and reset when the channel took each product on.
+    let _ = db.exec("""
+        INSERT INTO market.channel_products (tenant, channel_id, product_id)
+        SELECT $1::text, $2::text, wanted.product_id
+        FROM unnest(string_to_array($3::text, ',')) AS wanted (product_id)
+        ON CONFLICT (tenant, channel_id, product_id) DO NOTHING
+        """, [account.clone(), channel.clone(), listing.clone()], 0, .None)?
+    let _ = db.exec("""
+        DELETE FROM market.channel_products
+        WHERE tenant = $1 AND channel_id = $2
+          AND NOT (product_id = ANY (string_to_array($3::text, ',')))
+        """, [move account, move channel, move listing], 0, .None)?
+    list(mut db, tenant, id)?
+}
+
+/// A body naming the products one update lists, so a test can hand the parser a handle to refuse on its own
+/// terms rather than on the way to something else.
+priv fn request(products: str) -> str { ("{\"products\":$products}") }
+
+/// Distinct product handles, as the array text a body carries, for the width a listing is bounded by.
+priv fn listing(count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"p$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "parse joins the listing in the order it arrived" {
+    assert parse(request(r#"["web-crate","a_1","b-2"]"#)).get()? == "web-crate,a_1,b-2"
+    assert parse(request(r#"["single"]"#)).get()? == "single"
+    assert parse(request(r#"["0","z9","a-b_c"]"#)).is_some()
+    // An empty listing is a request, not a malformed one: it names nothing to sell.
+    assert parse(request("[]")).get()? == ""
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "web store", "web/store", "web.store", "Web", "hub!", "húb", "-", "_", "-hub", "_hub",
+        "hub%", "hub,c"] {
+        assert parse(request("[\"$id\"]")).is_none()
+    }
+    // The bound is bytes, and it is inclusive: 64 land, 65 do not.
+    let widest = std.text.repeat("a", ID_LIMIT)
+    assert parse(request("[\"$widest\"]")).get()? == widest
+    assert parse(request("[\"${widest}x\"]")).is_none()
+}
+
+test "parse refuses a product the listing already names" {
+    assert parse(request(r#"["hub","shelf"]"#)).is_some()
+    assert parse(request(r#"["hub","hub"]"#)).is_none()
+    assert parse(request(r#"["hub","shelf","hub"]"#)).is_none()
+}
+
+test "parse takes a listing up to the ceiling and no further" {
+    assert parse(request(listing(0))).is_some()
+    assert parse(request(listing(1))).is_some()
+    assert parse(request(listing(MEMBERS_LIMIT))).is_some()
+    assert parse(request(listing(MEMBERS_LIMIT + 1))).is_none()
+}
+
+test "parse needs one member and nothing else" {
+    for body in ["{}", "[]", "null", "\"products\"", "", "{\"product\":[\"hub\"]}",
+        "{\"products\":\"hub\"}", "{\"products\":null}", "{\"products\":{}}", "{\"products\":3}",
+        "{\"products\":[\"hub\"],\"active\":true}", "{\"products\":[\"hub\"],\"products\":[\"alt\"]}",
+        "{\"products\":[1]}", "{\"products\":[null]}", "{\"products\":[[\"hub\"]]}",
+        "{\"products\":[{\"id\":\"hub\"}]}", "{\"products\":[\"hub\",1]}"] {
+        assert parse(body).is_none()
+    }
+}

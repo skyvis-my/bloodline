@@ -1,0 +1,133 @@
+namespace market.campaigns
+
+/// Longest campaign code. A code is a path segment and the coupon a buyer types at checkout, so it stays
+/// inside what both surfaces can carry and quote back without escaping.
+pub const MAX_ID_BYTES: u64 = 32
+
+/// Longest title, held to the catalog's product title so one operator payload is not legal for one registry
+/// and refused by the other.
+pub const MAX_TITLE_BYTES: u64 = 512
+
+/// Ceiling on `cap` and `minimum`, in the minor unit. Both are money rather than counters, so they are bounded
+/// by the largest amount the store is willing to price, not by what a column could hold.
+pub const MAX_AMOUNT: u64 = 100_000_000
+
+pub struct Campaign {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub rate_bps: u64
+    pub cap: u64
+    pub minimum: u64
+}
+
+/// The states the registry stores. Any other label carries no agreed meaning, so it is refused at the door
+/// instead of being read back by a client that has to guess what it gates.
+priv fn known_status(status: str) -> bool {
+    status == "draft" || status == "active" || status == "paused"
+}
+
+/// A code is typed by a buyer and put in a path, so it is limited to characters that survive both without
+/// quoting. Case is kept exactly as given: `SAVE10` and `save10` are two campaigns, not one spelled twice.
+priv fn code(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID_BYTES { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let upper = b >= 'A' && b <= 'Z'
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        if !upper && !lower && !digit && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn parse(body: [u8]) -> Option<Campaign> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 6 { return .None }
+    let id = (value.get_view("id") ?? return .None).as_str() ?? return .None
+    let title = (value.get_view("title") ?? return .None).as_str() ?? return .None
+    let status = (value.get_view("status") ?? return .None).as_str() ?? return .None
+    let rate_bps = (value.get_view("rate_bps") ?? return .None).as_u64() ?? return .None
+    let cap = (value.get_view("cap") ?? return .None).as_u64() ?? return .None
+    let minimum = (value.get_view("minimum") ?? return .None).as_u64() ?? return .None
+    if !code(id) || title.trim().is_empty() || title.len() > MAX_TITLE_BYTES ||
+        !known_status(status) || rate_bps > market.promotion.BASIS_POINTS ||
+        cap > MAX_AMOUNT || minimum > MAX_AMOUNT { return .None }
+    .Some(Campaign { id: move id, title: move title, status: move status, rate_bps, cap, minimum })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('campaigns', COALESCE(json_agg(c ORDER BY c.id), '[]'::json))
+        FROM (SELECT id, title, status, rate_bps, cap, minimum FROM market.campaigns WHERE tenant = $1) c
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('campaign', json_build_object(
+            'id', id, 'title', title, 'status', status,
+            'rate_bps', rate_bps, 'cap', cap, 'minimum', minimum))
+        FROM market.campaigns WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register a campaign. A code the tenant already holds is a conflict rather than an update: whoever quotes
+/// `SAVE10` is owed the terms that code was first put up with, and re-pointing it is a separate decision.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let campaign = parse(body) ?? fail market.db.Error.Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.campaigns (tenant, id, title, status, rate_bps, cap, minimum)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(campaign.id), pg.Param.text(campaign.title),
+              pg.Param.text(campaign.status), pg.Param.text("${campaign.rate_bps}"),
+              pg.Param.text("${campaign.cap}"), pg.Param.text("${campaign.minimum}")], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, campaign.id)?
+}
+
+test "a campaign names the rule the discount engine already takes" {
+    let body = r#"{"id":"SAVE10","title":"Ten off","status":"active","rate_bps":1000,"cap":500,"minimum":1000}"#
+    let .Some(c) = parse((body)) else {
+        assert false
+        return
+    }
+    assert c.id == "SAVE10"
+    assert c.status == "active"
+    assert c.rate_bps == 1_000
+    assert c.cap == 500
+    assert c.minimum == 1_000
+    assert market.promotion.discount(2_400, c.rate_bps, c.minimum, c.cap) == .Some(240)
+}
+
+test "a code is one path segment and a title is never blank" {
+    for body in [r#"{"id":"a/b","title":"Tea","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#,
+        r#"{"id":"","title":"Tea","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#,
+        r#"{"id":"SAVE 10","title":"Tea","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#,
+        r#"{"id":"SAVE10","title":"  ","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#,
+        r#"{"id":"012345678901234567890123456789012","title":"T","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#] {
+        assert parse((body)).is_none()
+    }
+    let at_limit = r#"{"id":"01234567890123456789012345678901","title":"T","status":"draft","rate_bps":0,"cap":0,"minimum":0}"#
+    assert parse((at_limit)).is_some()
+}
+
+test "the rate is a basis-point rate and the state is one the registry means" {
+    for body in [r#"{"id":"SAVE10","title":"Tea","status":"draft","rate_bps":10001,"cap":0,"minimum":0}"#,
+        r#"{"id":"SAVE10","title":"Tea","status":"live","rate_bps":1000,"cap":0,"minimum":0}"#,
+        r#"{"id":"SAVE10","title":"Tea","status":"active","rate_bps":1000,"cap":100000001,"minimum":0}"#,
+        r#"{"id":"SAVE10","title":"Tea","status":"active","rate_bps":1000,"cap":0,"minimum":-1}"#,
+        r#"{"id":"SAVE10","title":"Tea","status":"active","rate_bps":1000,"cap":0}"#,
+        r#"{"id":"SAVE10","title":"Tea","status":"active","rate_bps":1000,"cap":0,"minimum":0,"extra":1}"#,
+        r#"[]"#] {
+        assert parse((body)).is_none()
+    }
+    let live = r#"{"id":"SAVE10","title":"Tea","status":"paused","rate_bps":10000,"cap":0,"minimum":0}"#
+    assert parse((live)).is_some()
+}

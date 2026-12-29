@@ -1,0 +1,64 @@
+namespace market.returnadmin
+
+// The operator's read of return requests. Unlike the buyer's own return POST, nothing here filters on a
+// subject, so one tenant argument reaches every request under it, and the staff check belongs to the route:
+// no statement in this module can tell an operator from a buyer. Every payload is built from columns
+// market.returns already has, so the record an operator reads about an order is the record the buyer filed.
+
+/// Cap on how many requests [[.list]] returns in one call. The window is the newest requests, so an older one
+/// reaches an operator only after the newer ones have been read past.
+pub const WINDOW: u64 = 100
+
+/// `GET /admin/returns` — the tenant's newest return requests, each naming the order it was filed on. Requests
+/// are written as they arrive rather than as they are decided, so the list is newest first and `id` breaks a tie
+/// inside one instant. `approved_at` stands exactly when the status says a decision was made, so an open request
+/// carries a null there rather than a second status.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('returns',
+            COALESCE(json_agg(r ORDER BY r.created_at DESC, r.id DESC), '[]'::json))
+        FROM (SELECT id, order_id, status, reason, created_at, approved_at FROM market.returns
+              WHERE tenant = $1 ORDER BY created_at DESC, id DESC LIMIT $2) r
+        """, [pg.Param.text(tenant), pg.Param.text("$WINDOW")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// `GET /admin/returns/{id}` — one request, whichever subject filed it. A request under another tenant's id is
+/// not there.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('return', json_build_object(
+            'id', id, 'order_id', order_id, 'status', status, 'reason', reason,
+            'created_at', created_at, 'approved_at', approved_at))
+        FROM market.returns WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// `POST /admin/returns/{id}/cancel` — withdraw an open request. An id under another tenant is missing, and a
+/// request that is no longer open conflicts instead.
+pub fn cancel(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    // The row is locked before the withdrawal is attempted, so the request that is read as open is the one
+    // removed, and a concurrent approval either lands first and is refused here or waits for this lock.
+    let held = db.query("SELECT order_id FROM market.returns WHERE tenant = $1 AND id = $2 FOR UPDATE",
+        [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    let order_id = market.db.row(held)?
+    // market.returns has two statuses and the schema binds `approved_at` to the second, so a withdrawal has no
+    // third state to move a request into and no honest way back to the first: it removes the row. The status is
+    // tested inside the delete rather than read above, so the writer that loses the race finds nothing to take.
+    // Dropping the row releases (tenant, order_id), which is what lets the buyer file against that order again.
+    let result = db.query("""
+        DELETE FROM market.returns WHERE tenant = $1 AND id = $2 AND status = 'requested'
+        RETURNING json_build_object('return', json_build_object('id', id, 'order_id', order_id,
+            'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    if result.rows.is_empty() { fail .Conflict }
+    let applied = market.db.row(result)?
+    // The answer names the row rather than repeating it, and the order keeps the record of a request whose row
+    // is gone: without this event a withdrawal would read as an order that was never asked to be sent back.
+    market.events.emit(mut db, tenant, order_id, "return.cancelled")?
+    applied
+}

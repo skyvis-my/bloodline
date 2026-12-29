@@ -21,15 +21,17 @@ trap 'exit 1' INT TERM
 apps=bloodline
 case ${2:-} in
     --bloodline-only) ;;
+    --adonis) apps="bloodline adonis" ;;
     ""|--contracts) apps="bloodline elysia express fastify hono koa polka tinyhttp itty h3 hapi" ;;
-    *) echo 'Expected --bloodline-only or --contracts' >&2; exit 2 ;;
+    *) echo 'Expected --bloodline-only, --adonis or --contracts' >&2; exit 2 ;;
 esac
 {
     date -u
     uname -sm
     blood --version
     curl --version | head -1
-    if [ "$apps" != bloodline ]; then node --version; bun --version; fi
+    if [ "$apps" != bloodline ]; then node --version; fi
+    case "$apps" in *elysia*) bun --version ;; esac
 } >"$out/environment.txt"
 blood run skills/bloodline/scripts/new.blood -- "$tmp/workspace"
 (
@@ -46,6 +48,7 @@ for app in $apps; do
     if curl -qs --noproxy '*' --max-time 1 "$url/health" >/dev/null; then echo 'Port 18487 busy' >&2; exit 1; fi
     case "$app" in
         bloodline) set -- "$tmp/server" ;;
+        adonis) set -- node "$here/../adonis/orders.mjs" ;;
         elysia) set -- bun "$here/$app.mjs" ;;
         express|fastify|hono|koa) set -- node "$here/$app.mjs" ;;
         *) set -- node "$here/peers.mjs" "$app" ;;
@@ -72,5 +75,6 @@ for app in $apps; do
 done
 mode=--report
 if [ "$apps" = bloodline ]; then mode=--local; fi
+if [ "$apps" = "bloodline adonis" ]; then mode=--adonis; fi
 blood run "$here/contracts.blood" -- "$mode" "$out" >"$out/report.md"
 cat "$out/report.md"

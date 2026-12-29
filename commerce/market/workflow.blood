@@ -15,8 +15,7 @@ priv fn price(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id: s
         """, [pg.Param.text(actor.tenant), pg.Param.text(id)], 0, .None)?
     if rows.rows.is_empty() { fail market.db.Error.Invalid }
     let amount = market.db.number(rows)?
-    let discount = store.discount
-    let saving = discount(details.coupon, amount) ?? fail market.db.Error.Invalid
+    let saving = savings(mut db, store, actor.tenant, details.coupon, amount)?
     if saving > amount { fail market.db.Error.Invalid }
     let fee = market.shipping.quote(store.delivery, details.country, amount-saving) ?? fail market.db.Error.Invalid
     let quote = market.pricing.quote(amount, saving, fee, store.tax_bps) ?? fail market.db.Error.Invalid
@@ -37,19 +36,17 @@ priv fn evidence(mut db: pg.Conn, actor: market.identity.Actor, id: str, kind: s
     market.events.emit(mut db, actor.tenant, id, kind)?
 }
 
-priv fn complete(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id: str, req: http.Request) -> str
+priv fn complete(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id: str, version: u64) -> str
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
-    let key = market.headers.single(req, "Idempotency-Key") ?? fail market.db.Error.Invalid
-    if !market.keys.valid(key) { fail market.db.Error.Invalid }
-    let tag = market.headers.single(req, "If-Match") ?? fail market.db.Error.Invalid
-    let version = market.headers.version(tag) ?? fail market.db.Error.Invalid
-    let read = req.method() == .Get
-    if !market.receipts.claim(mut db, actor, id, key, version, read)? {
-        return if read { r#"{"decision":"confirmed"}"# } else { r#"{"decision":"replayed"}"# }
-    }
     let cart = db.query("""
         SELECT quote->>'total' FROM market.carts WHERE tenant=$1 AND subject=$2 AND id=$3
-        AND version=$4 AND NOT completed AND quote->>'currency'=$5 FOR UPDATE
+        AND version=$4 AND NOT completed AND quote->>'currency'=$5
+        AND (shipping_address IS NULL OR EXISTS (
+            SELECT 1 FROM market.payment_collections pc
+            JOIN market.payment_sessions ps ON ps.tenant=pc.tenant AND ps.collection_id=pc.id
+            WHERE pc.tenant=$1 AND pc.cart_id=$3 AND pc.version=$4 AND ps.provider='offline'
+              AND ps.status='pending'
+        )) FOR UPDATE
         """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id),
               pg.Param.text("$version"), pg.Param.text(store.currency)], 0, .None)?
     if cart.rows.is_empty() { fail market.db.Error.Stale }
@@ -70,16 +67,35 @@ priv fn complete(mut db: pg.Conn, store: Store, actor: market.identity.Actor, id
         """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id),
               pg.Param.text(market.payment.label(payment)), pg.Param.text(store.currency)], 0, .None)?
     if inserted != 1 { fail market.db.Error.Unavailable }
-    let _ = db.exec("""
-        UPDATE market.carts SET completed=true, version=version+1 WHERE tenant=$1 AND subject=$2 AND id=$3
-        """, [pg.Param.text(actor.tenant), pg.Param.text(actor.subject), pg.Param.text(id)], 0, .None)?
+    let finalize = bf_mutations.Update {
+        table: bf_mutations.Table { name: "carts", schema: .Some("market"), columns: [
+            bf_mutations.Column { name: "tenant", kind: .Text },
+            bf_mutations.Column { name: "subject", kind: .Text },
+            bf_mutations.Column { name: "id", kind: .Text },
+            bf_mutations.Column { name: "completed", kind: .Bool },
+            bf_mutations.Column { name: "version", kind: .Int }
+        ] },
+        sets: [bf_mutations.Assignment.set("completed",.Bool(true))],
+        filters: [bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(actor.tenant.clone())),
+                  bf_mutations.Predicate.cmp(.Eq,"subject",.Text(actor.subject.clone())),
+                  bf_mutations.Predicate.cmp(.Eq,"id",.Text(id.clone())),
+                  bf_mutations.Predicate.cmp(.Eq,"completed",.Bool(false))]
+    }
+    let updated = critical.versioned(mut db,move finalize,version.to_i64())?
+    if updated == .Stale { fail market.db.Error.Stale }
+    if updated != .Applied { fail market.db.Error.Unavailable }
     evidence(mut db, actor, id, "order.placed")?
-    r#"{"decision":"applied"}"#
+    market.receipts.reply(.Applied)
 }
 
 priv fn fulfill(mut db: pg.Conn, actor: market.identity.Actor, id: str, body: [u8]) -> str
     needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
     let next = market.fulfillment.parse(body) ?? fail market.db.Error.Invalid
+    transition(mut db, actor, id, next)?
+}
+
+priv fn transition(mut db: pg.Conn, actor: market.identity.Actor, id: str, next: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
     let locked = db.query("SELECT status FROM market.orders WHERE tenant=$1 AND id=$2 FOR UPDATE",
         [pg.Param.text(actor.tenant), pg.Param.text(id)], 0, .None)?
     if !market.fulfillment.allows(market.db.row(locked)?, next) { fail market.db.Error.Conflict }
@@ -88,4 +104,27 @@ priv fn fulfill(mut db: pg.Conn, actor: market.identity.Actor, id: str, body: [u
         [pg.Param.text(actor.tenant), pg.Param.text(id), pg.Param.text(next)], 0, .None)?
     evidence(mut db, actor, id, "order.$next")?
     market.orders.get(mut db, actor, id)?
+}
+
+priv fn savings(mut db: pg.Conn, store: Store, tenant: str, code: str, amount: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let discount = store.discount
+    if !code.is_empty() {
+        let rows = db.query("""
+            SELECT json_build_object('rate',rate_bps,'minimum',minimum,'cap',cap,'active',active)
+            FROM (SELECT rate_bps,minimum,cap,active,1 AS priority FROM market.price_rules WHERE tenant=$1 AND id=$2
+                  UNION ALL SELECT rate_bps,minimum,cap,status='active',2 FROM market.campaigns WHERE tenant=$1 AND id=$2) r
+            ORDER BY priority LIMIT 1
+            """, [pg.Param.text(tenant),pg.Param.text(code)],0,.None)?
+        if !rows.rows.is_empty() {
+            let raw = market.db.row(rows)?
+            let rule = std.json.Value.parse_bytes(raw) ?? fail market.db.Error.Unavailable
+            if (rule.get("active") ?? fail market.db.Error.Unavailable).as_bool() != .Some(true) { fail market.db.Error.Invalid }
+            let rate = (rule.get("rate") ?? fail market.db.Error.Unavailable).as_u64() ?? fail market.db.Error.Unavailable
+            let minimum = (rule.get("minimum") ?? fail market.db.Error.Unavailable).as_u64() ?? fail market.db.Error.Unavailable
+            let cap = (rule.get("cap") ?? fail market.db.Error.Unavailable).as_u64() ?? fail market.db.Error.Unavailable
+            return market.promotion.discount(amount,rate,minimum,cap) ?? fail market.db.Error.Invalid
+        }
+    }
+    discount(code,amount) ?? fail market.db.Error.Invalid
 }

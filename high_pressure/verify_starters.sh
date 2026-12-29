@@ -22,6 +22,11 @@ if [ "$mode" = --borm ]; then
         exit 1
     fi
     [ ! -e "$work/state" ]
+    if "$cli" new "$work/invalid" --profile high-pressure --critical --crud --state-only; then exit 1; fi
+    for other in --state-only --crud; do
+        if "$cli" new "$work/invalid" --profile high-pressure --critical --with-archive "$other"; then exit 1; fi
+    done
+    [ ! -e "$work/invalid" ]
     (
         cd "$root/high_pressure/contract_check"
         blood pkg fetch
@@ -34,7 +39,9 @@ for kind in high-pressure critical borm; do
     case "$kind" in
         borm) set -- --with borm ;;
         high-pressure) set -- --profile high-pressure ;;
-        critical) set -- --profile high-pressure --critical ;;
+        critical)
+            set -- --profile high-pressure --critical
+            if [ "$mode" = --borm ]; then set -- "$@" --with-archive; fi ;;
     esac
     dest="$work/$kind"
     "$cli" new "$dest" "$@" --db postgres
@@ -44,10 +51,12 @@ for kind in high-pressure critical borm; do
     blood check
     blood lint
     if [ "$kind" = critical ]; then
+        test ! -e critical/resource.blood
+        test ! -e critical/resource_tests.blood
         blood test bloodline_borm
         blood test critical
         # Separate consumer package must not be able to call the coordinator.
-        for sym in run_atomic Command ScopedProject grant_allowed fleet_charge record_query; do
+        for sym in run_atomic Command ScopedProject grant_allowed fleet_charge record_query insert_project delete_project lookup_query; do
             case "$sym" in
                 Command|ScopedProject) printf 'namespace hp\npriv fn forbidden(value: critical.%s) {}\n' "$sym" ;;
                 *) printf 'namespace hp\npriv fn forbidden() { let _ = critical.%s }\n' "$sym" ;;
@@ -66,6 +75,10 @@ for kind in high-pressure critical borm; do
         "$cli" openapi >openapi.json
         "$cli" routes >routes.txt
         "$cli" policy check >policy.json
+        if [ "$kind" = critical ]; then
+            "$cli" critical check >enforcement.json
+            cmp enforcement.json "$root/high_pressure/contract_check/critical.json"
+        fi
         "$work/verify-contract" "$kind" "$root/high_pressure/critical"
         if [ "$kind" = critical ]; then
             "$work/verify-contract-tests" "$work/verify-contract-dev" "$work/verify-contract" "$root/high_pressure/critical"
@@ -81,7 +94,7 @@ for kind in high-pressure critical borm; do
     grep -q '"count": 0' "$dest/repeat.json"
     echo "Verified migrations for $kind"
     if [ "$kind" = critical ]; then
-        path=/projects/i/status
+        path=/projects/i/state/status
         grants='GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
         # Fleet quota is opt-in provisioning, so the durable ledger is only opened to the API role
         # when the profile ships it.
@@ -107,14 +120,57 @@ for kind in high-pressure critical borm; do
     echo "$kind startup, migration replay, health and default denial verified"
 done
 if [ "$mode" = --borm ]; then
-    "$cli" new "$work/state-only" --profile high-pressure --critical --state-only --db postgres
-    cd "$work/state-only"
-    blood pkg fetch
-    blood check
+    "$cli" new "$work/explicit-state" --profile high-pressure --critical --state-only
+    for profile in critical-state critical-crud; do
+        case "$profile" in
+            critical-state) set -- ;;
+            critical-crud) set -- --crud ;;
+        esac
+        "$cli" new "$work/$profile" --profile high-pressure --critical "$@" --db postgres
+        if [ "$profile" = critical-state ]; then
+            cmp "$work/explicit-state/hp/main.blood" "$work/$profile/hp/main.blood"
+        fi
+        cd "$work/$profile"
+        if grep -nE 'project\.(archive|restore)|archiveProject|restoreProject|ProjectCommand\.Archive|^//%' critical/*.blood hp/*.blood; then exit 1; fi
+        if [ "$profile" = critical-state ]; then
+            if grep -nE 'ResourcePolicy|ProjectView|createProject|deleteProject|readProject|project\.(create|delete|read)|insert_project|delete_project|lookup_query' critical/*.blood hp/*.blood; then exit 1; fi
+        fi
+        blood pkg fetch
+        blood test critical
+        blood check
+        blood test hp
+        "$cli" openapi >openapi.json
+        "$cli" routes >routes.txt
+        "$cli" policy check >policy.json
+        "$cli" critical check >enforcement.json
+        cmp enforcement.json "$root/high_pressure/contract_check/$profile.json"
+        "$work/verify-contract" "$profile" "$root/high_pressure/critical"
+    done
+    blood build hp.main --release -o server
+    if HP_QUOTA_MODE=private-sentinel "$cli" critical check >invalid.json; then exit 1; fi
+    grep -q '"ok":false' invalid.json
+    grep -q 'C38.quota' invalid.json
+    if grep -q 'private-sentinel' invalid.json; then exit 1; fi
+    if HP_DATABASE_URL= HP_REQUEST_TIMEOUT_MS=250 HP_POOL_WAIT_MS=250 ./server >refusal.log 2>&1; then exit 1; fi
+    grep -q 'C38.deadline' refusal.log
+    cp "$root/high_pressure/contract_check/devices_tests.in" critical/devices_tests.blood
+    sed -e 's/MODEL_NAME: str = "projects"/MODEL_NAME: str = "devices"/' -e 's/"archived"/"enabled"/' \
+        -e 's/REQUIRE_PARENT: bool = false/REQUIRE_PARENT: bool = true/' \
+        -e 's/LOCK_WRITES: bool = false/LOCK_WRITES: bool = true/' critical/model.blood >device-model
+    mv device-model critical/model.blood
+    blood test critical -k 'alternate model'
     blood test hp
-    "$cli" openapi >openapi.json
-    "$cli" routes >routes.txt
-    "$cli" policy check >policy.json
-    "$work/verify-contract" critical-state "$root/high_pressure/critical"
-    echo "state-only critical default denial and state contract verified"
+    "$cli" critical check >devices.json
+    "$cli" openapi >device-api.json
+    "$cli" routes >device-routes
+    grep -Fq 'devices.state.write' devices.json
+    grep -q '"parent_required":true' devices.json
+    grep -q '"lock_writes":true' devices.json
+    grep -q '/devices/' device-routes
+    grep -q '"enabled"' device-api.json
+    if grep -E 'archived|/projects/|Project|project[.]' devices.json device-api.json device-routes; then exit 1; fi
+    sed 's/"enabled"/"deleted"/' critical/model.blood >bad-model
+    mv bad-model critical/model.blood
+    if "$cli" critical check >invalid-model.json; then exit 1; fi
+    grep -q 'C41.model' invalid-model.json
 fi

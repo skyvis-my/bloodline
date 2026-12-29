@@ -34,9 +34,11 @@ The current adapter targets PostgreSQL. Database grants and migrations remain sp
 
 ## Critical execution
 
-Use `bloodline-cli new app --profile high-pressure --critical --state-only` to generate only health and the guarded state pair. The [C23–C30 guide](CRITICAL_IMPLEMENTATION.md#c23c30-implementation) covers optional fleet quotas, deadlines, worker lifecycle and CI.
+Generate the [guarded project resource](CRITICAL_IMPLEMENTATION.md#c31c40-implementation) with `bloodline-cli new app --profile high-pressure --critical --crud`. Inside the generated app, `bloodline-cli critical check` emits the enforcement inventory as JSON without opening a database connection.
 
-The [C15–C22 guide](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all five migrations before starting a new Critical server.
+By default, `--critical` installs health, a versioned state write and its receipt lookup. Set `archived` to true or false to archive or restore a project. The generated Critical package omits the legacy archive handlers, CRUD mappings and their tests. Existing scripts can keep `--state-only`. To regenerate the previous route set, add `--with-archive`. The [C23–C30 guide](CRITICAL_IMPLEMENTATION.md#c23c30-implementation) covers optional fleet quotas, deadlines, worker lifecycle and CI.
+
+The [C15–C22 guide](CRITICAL_IMPLEMENTATION.md#c15c22-implementation) shows how to select complete command pairs. Archive preserves the original bodyless contract. The state pair accepts one boolean, projects successful results into closed JSON and checks stored permissions under a Borm transaction lock. Apply all generated migrations before starting a new Critical server.
 
 The [command adapter](critical/command.in) verifies the request shape and accepts only a server-authorized actor. The [transaction coordinator](critical/atomic.in) reserves the scoped key, executes the scoped change and persists audit and outbox records through [Borm builders](critical/records.in). A conflicting reservation reads the receipt without repeating the change. Failed writes roll back and uncertain outcomes trigger a fresh read.
 

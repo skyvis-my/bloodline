@@ -4,6 +4,7 @@ Start with the [quickstart](../site/start.md) or [choose a deployment level](../
 
 | I want to… | Read |
 | --- | --- |
+| Find the framework module that owns a change | [Framework source map](../bloodline/README.md) |
 | Generate a feature or reload a handler | [Development workflows](DX_WORKFLOWS.md) |
 | Inspect routes, contracts or service lifecycle | [CLI and contracts](DEVELOPMENT.md) |
 | Compose checks and response hooks | [Middleware](MIDDLEWARE.md) |

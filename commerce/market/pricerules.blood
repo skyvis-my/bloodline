@@ -1,0 +1,172 @@
+namespace market.pricerules
+
+/// Longest code the registry files, in UTF-8 bytes. It is the width [[market.campaigns]] already gives a
+/// promotion code, so one operator payload names a code the same way in either registry, and it stays well
+/// inside the 64-byte coupon [[market.checkout.parse]] carries, so no filed code is one a buyer cannot send.
+pub const MAX_ID_BYTES: u64 = 32
+
+/// Ceiling on `minimum` and `cap`, in the minor unit: the largest unit price [[market.catalog]] files. Both are
+/// money rather than counters, so they are bounded by the amount the store is willing to price at all and not by
+/// what a `bigint` could hold; a limit above that cannot bind a line, so it reads as a typo.
+pub const MAX_AMOUNT: u64 = 100_000_000
+
+/// One filed promotion code. The three numbers are [[market.promotion.discount]]'s arguments, in the order it
+/// takes them, so a row reads as a discount the engine already knows how to apply.
+pub struct Rule {
+    /// The code, spelled exactly as the buyer must type it.
+    pub id: str
+    /// Rate off the goods, in basis points of one whole.
+    pub rate_bps: u64
+    /// Goods value that has to survive the discount, which is what keeps a code from clearing a cart.
+    pub minimum: u64
+    /// Ceiling on the saving. Zero asks for no ceiling, which is the engine's own spelling.
+    pub cap: u64
+    /// Whether the code may be redeemed. Retiring one leaves the row readable.
+    pub active: bool
+}
+
+/// A code is typed by a buyer into a form and quoted back in a path segment, so it is limited to the characters
+/// that survive both without quoting. Case is kept exactly as filed: [[market.checkout.parse]] hands the discount
+/// hook the buyer's coupon untouched, so folding on the write would only produce a code reachable by a client
+/// that happens to fold the same way.
+priv fn code(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID_BYTES { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// The body is exactly the five members, with no defaults taken on the admin's behalf: a rule that arrives
+/// silently unlimited, unbounded or live discounts differently than the one the operator meant to file.
+priv fn parse(body: [u8]) -> Option<Rule> {
+    let value = std.json.Value.parse_bytes(body) ?? return .None
+    if !value.is_object() || value.len() != 5 { return .None }
+    let id = (value.get_view("id") ?? return .None).as_str() ?? return .None
+    let rate_bps = (value.get_view("rate_bps") ?? return .None).as_u64() ?? return .None
+    let minimum = (value.get_view("minimum") ?? return .None).as_u64() ?? return .None
+    let cap = (value.get_view("cap") ?? return .None).as_u64() ?? return .None
+    let active = (value.get_view("active") ?? return .None).as_bool() ?? return .None
+    if !code(id) || rate_bps > market.promotion.BASIS_POINTS { return .None }
+    if minimum > MAX_AMOUNT || cap > MAX_AMOUNT { return .None }
+    .Some(Rule { id, rate_bps, minimum, cap, active })
+}
+
+/// The registry as an operator reads it: codes in order, retired entries included.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('price_rules', COALESCE(json_agg(p ORDER BY p.id), '[]'::json))
+        FROM (SELECT id, rate_bps, minimum, cap, active, created_at
+              FROM market.price_rules WHERE tenant = $1) p
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Reads one code as filed. The match is on the exact bytes, so a caller that has not settled on a spelling gets
+/// [[market.db.Error.Missing]] rather than a near neighbour, which is what the checkout asks for anyway.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('price_rule', json_build_object(
+            'id', id, 'rate_bps', rate_bps, 'minimum', minimum, 'cap', cap,
+            'active', active, 'created_at', created_at))
+        FROM market.price_rules WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Files one code. A code the tenant already holds is [[market.db.Error.Conflict]] rather than a replacement:
+/// nothing here retires or edits a row in place, so re-pointing a code would silently reprice whatever the rule
+/// it replaced was quoted against.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let rule = parse(body) ?? fail market.db.Error.Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.price_rules (tenant, id, rate_bps, minimum, cap, active)
+        VALUES ($1, $2, $3, $4, $5, $6::boolean)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(rule.id), pg.Param.text("${rule.rate_bps}"),
+              pg.Param.text("${rule.minimum}"), pg.Param.text("${rule.cap}"),
+              pg.Param.text(if rule.active { "true" } else { "false" })], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, rule.id)?
+}
+
+test "a filed code names the rule the discount engine already takes" {
+    let .Some(rule) = parse((
+        r#"{"id":"SAVE10","rate_bps":1000,"minimum":1000,"cap":500,"active":true}"#)) else {
+        assert false
+        return
+    }
+    assert rule.id == "SAVE10"
+    assert rule.rate_bps == 1_000
+    assert rule.minimum == 1_000
+    assert rule.cap == 500
+    assert rule.active
+    // Two teas at 2,400 cents, priced from the registry's own row: the README's worked example.
+    assert market.promotion.discount(2_400, rule.rate_bps, rule.minimum, rule.cap) == .Some(240)
+}
+
+test "a retired code is still a rule, and reads back retired" {
+    let .Some(rule) = parse((
+        r#"{"id":"DRAFT01","rate_bps":0,"minimum":0,"cap":0,"active":false}"#)) else {
+        assert false
+        return
+    }
+    assert !rule.active
+    assert rule.rate_bps == 0
+    assert rule.cap == 0
+}
+
+test "the rate takes the engine's whole range and nothing past it" {
+    assert parse((r#"{"id":"SAVE10","rate_bps":0,"minimum":0,"cap":0,"active":true}"#)).is_some()
+    assert parse((r#"{"id":"SAVE10","rate_bps":10000,"minimum":0,"cap":0,"active":true}"#)).is_some()
+    for body in [r#"{"id":"SAVE10","rate_bps":10001,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":18446744073709551615,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":"1000","minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1000.5,"minimum":0,"cap":0,"active":true}"#] {
+        assert parse((body)).is_none()
+    }
+}
+
+test "an amount the store would never price is refused before the write" {
+    for body in [r#"{"id":"SAVE10","rate_bps":1,"minimum":100000001,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":100000001,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":-1,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":18446744073709551616,"active":true}"#] {
+        assert parse((body)).is_none()
+    }
+    let .Some(widest) = parse((
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":100000000,"active":true}"#)) else {
+        assert false
+        return
+    }
+    assert widest.cap == MAX_AMOUNT
+}
+
+test "the body is exactly the five members and no defaults are taken" {
+    for body in [r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":0}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"active":true}"#,
+        r#"{"rate_bps":1,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":0,"active":true,"title":"campaign"}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":0,"active":"true"}"#,
+        r#"{"id":"SAVE10","rate_bps":1,"minimum":0,"cap":0,"active":1}"#,
+        r#"{"id":"SAVE10","rate_bps":true,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":10,"rate_bps":1,"minimum":0,"cap":0,"active":true}"#,
+        r#"[]"#, r#"{"id":"SAVE10"}"#, r#""SAVE10""#, "", "not json"] {
+        assert parse((body)).is_none()
+    }
+}
+
+test "a code is one path segment, kept in the case it was filed" {
+    for id in ["", "a/b", "SAVE 10", " SAVE10", "SAVE10\n", "SAVE.10", "SAVE%10", "SAVE10é", "セーブ",
+        std.text.repeat("a", MAX_ID_BYTES + 1)] {
+        assert !code(id)
+    }
+    for id in ["A", "SAVE10", "save10", "Save10", "SPRING_25", "new-year-26", "_", "-",
+        std.text.repeat("a", MAX_ID_BYTES)] {
+        assert code(id)
+    }
+}

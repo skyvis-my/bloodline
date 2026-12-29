@@ -1,0 +1,242 @@
+namespace market.translations
+
+/// Widest handle a string may be filed under. It names one path segment when the row is read back, so it
+/// carries the bound a product id does and never needs an escape to be addressed.
+priv const ID_LIMIT: u64 = 64
+/// Widest locale tag a translation may be filed in. A three-letter language, a hyphen and a numeric region
+/// is the longest spelling [[.valid_locale]] goes on to require.
+priv const LOCALE_MAX: u64 = 7
+/// Widest translated string, in UTF-8 bytes. A listing returns every string the tenant filed in one
+/// document, so this is the bound that keeps the document clear of the response cap.
+priv const VALUE_LIMIT: u64 = 1024
+/// Widths [[.language]] and [[.region]] read a tag at, and the subtag counts [[.valid_locale]] splits on.
+priv const LANGUAGE_MIN: u64 = 2
+priv const LANGUAGE_MAX: u64 = 3
+priv const REGION_LETTERS: u64 = 2
+priv const REGION_DIGITS: u64 = 3
+priv const SUBTAGS: u64 = 2
+
+/// What a filing records: the handle a caller addresses it by, the locale the string reads in, and the
+/// string itself.
+priv struct Translation {
+    id: str,
+    locale: str,
+    value: str,
+}
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+priv fn upper(byte: u8) -> bool { byte >= 'A' && byte <= 'Z' }
+priv fn number(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping. Empty is refused here as well as
+/// in the column, so a body never reaches the writer carrying a handle that cannot be read back.
+priv fn valid_id(id: str) -> bool {
+    if id == "-" || id == "_" || id.is_empty() || id.len() > ID_LIMIT { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !letter(b) && !number(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+/// Two or three lowercase letters: the language subtag [[market.locales]] puts first in a tag.
+priv fn language(tag: str) -> bool {
+    if tag.len() < LANGUAGE_MIN || tag.len() > LANGUAGE_MAX { return false }
+    for at in 0..tag.len() {
+        if !letter(tag.byte(at)) { return false }
+    }
+    true
+}
+
+/// Region subtag: two uppercase letters, or three digits for a macro-region.
+priv fn region_tag(tag: str) -> bool {
+    if tag.len() == REGION_LETTERS {
+        for at in 0..REGION_LETTERS {
+            if !upper(tag.byte(at)) { return false }
+        }
+        return true
+    }
+    if tag.len() == REGION_DIGITS {
+        for at in 0..REGION_DIGITS {
+            if !number(tag.byte(at)) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// The language-and-region form of a locale tag, in the one spelling [[market.locales]] stores it in. The
+/// script subtag is left out: `zh-Hans` and `zh` are filed as one audience by a storefront, so accepting
+/// both would let a tenant translate a string twice into the language it serves.
+priv fn valid_locale(locale: str) -> bool {
+    if locale.is_empty() || locale.len() > LOCALE_MAX { return false }
+    let parts = locale.split("-")
+    if parts.len() > SUBTAGS || !language(parts[0]) { return false }
+    match parts.len() {
+        1 => true,
+        _ => region_tag(parts[1]),
+    }
+}
+
+/// The three members a filing carries, and nothing beside them. A surplus member is a field this registry
+/// does not store, so it is refused rather than dropped.
+priv fn parse(body: [u8]) -> Option<Translation> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 3 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let locale = (doc.get("locale") ?? return .None).as_str() ?? return .None
+    let value = (doc.get("value") ?? return .None).as_str() ?? return .None
+    if !valid_id(id) || !valid_locale(locale) || value.trim().is_empty() || value.len() > VALUE_LIMIT {
+        return .None
+    }
+    .Some(Translation { id, locale, value })
+}
+
+/// A correction. The handle came from the path, so the body carries the two members an edit can move.
+priv fn amend(body: [u8]) -> Option<Translation> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 2 { return .None }
+    let locale = (doc.get("locale") ?? return .None).as_str() ?? return .None
+    let value = (doc.get("value") ?? return .None).as_str() ?? return .None
+    if !valid_locale(locale) || value.trim().is_empty() || value.len() > VALUE_LIMIT { return .None }
+    .Some(Translation { id: "", locale, value })
+}
+
+/// Every string the tenant filed, grouped by locale and in handle order within it. A storefront reads one
+/// locale's whole set to draw a page, so the document arrives already in the order it is looked up in. The
+/// registry is small and read whole, so there is no window to page through as there is for events.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('translations', COALESCE(json_agg(t ORDER BY t.locale, t.id), '[]'::json))
+        FROM (SELECT id, locale, value, created_at, updated_at FROM market.translations WHERE tenant = $1) t
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One string, or `.Missing` when the handle belongs to another tenant. A tenant may file a handle a
+/// different tenant already holds, so the pair is always searched together.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('translation', json_build_object(
+            'id', id, 'locale', locale, 'value', value, 'created_at', created_at, 'updated_at', updated_at))
+        FROM market.translations WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// File a string. The handle comes from the body, so re-sending the same filing lands on the row it already
+/// created and reports `.Conflict` rather than rewriting wording a page has since rendered.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let draft = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.translations (tenant, id, locale, value) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(draft.id), pg.Param.text(draft.locale),
+              pg.Param.text(draft.value)], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, draft.id)?
+}
+
+/// Rewrite one string. The handle is the key and is never moved, so a correction lands on the row a page
+/// already renders rather than becoming a second handle for the same slot. Re-filing under another locale is
+/// an edit, not a new translation: the handle stays, and the row changes language with it. No row under the
+/// pair is `.Missing`, whether the handle was never filed or belongs to another tenant.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let draft = amend(body) ?? fail .Invalid
+    let result = db.query("""
+        UPDATE market.translations SET locale = $3, value = $4, updated_at = CURRENT_TIMESTAMP
+        WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('translation', json_build_object(
+            'id', id, 'locale', locale, 'value', value, 'created_at', created_at, 'updated_at', updated_at))
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(draft.locale),
+              pg.Param.text(draft.value)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Retire a string. The answer names the row and does not repeat it: the wording was the caller's own
+/// payload, and one that just deleted it has no reason to read it back.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        DELETE FROM market.translations WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('translation', json_build_object('id', id, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+priv fn filing(id: str, locale: str, value: str) -> str {
+    ("{\"id\":\"$id\",\"locale\":\"$locale\",\"value\":\"$value\"}")
+}
+
+test "parse reads a string at the widths the registry stores" {
+    let filed = parse(filing("cart_title", "en-US", "Cart")).get()?
+    assert filed.id == "cart_title"
+    assert filed.locale == "en-US"
+    assert filed.value == "Cart"
+    assert parse(filing("a_1", "zho", "Troli")).is_some()
+    assert parse(filing("z9", "ms", "  Baucar  ")).is_some()
+}
+
+test "parse keeps a handle inside one path segment" {
+    // A dotted key is the usual spelling for a translation slot, and it is refused: the handle names one
+    // segment, so a slot is filed under "cart_title" and read back by that name.
+    for id in ["", "cart title", "cart/title", "cart.title", "Cart", "c!", "cúb", "-", "_", "a%"] {
+        assert parse(filing(id, "en", "Cart")).is_none()
+    }
+    // The bound is bytes, and it is inclusive: 64 land, 65 do not.
+    assert parse(filing(std.text.repeat("a", ID_LIMIT), "en", "Cart")).is_some()
+    assert parse(filing(std.text.repeat("a", ID_LIMIT + 1), "en", "Cart")).is_none()
+}
+
+test "parse takes a locale in one spelling only" {
+    for locale in ["en", "zho", "en-US", "ms-MY", "zho-419"] {
+        assert parse(filing("x", locale, "Cart")).is_some()
+    }
+    for locale in ["", "e", "engi", "EN", "En", "en-us", "en-USA", "en-12", "en-1234", "en--US", "-en",
+        "en-", "en-US-NZ", "zh-Hans", "en_Latn_US", "én", "日本", "en US"] {
+        assert parse(filing("x", locale, "Cart")).is_none()
+    }
+    // The ceiling is the widest tag the grammar allows, "zho-419", and it is checked before the tag is
+    // split, so a long body cannot pay for a scan it will lose.
+    assert parse(filing("x", "zho-419", "Cart")).is_some()
+    assert parse(filing("x", std.text.repeat("a", LOCALE_MAX + 1), "Cart")).is_none()
+}
+
+test "parse needs a string that says something" {
+    for value in ["", " ", "  ", "\t", "\n"] {
+        assert parse(filing("x", "en", value)).is_none()
+    }
+    assert parse(filing("x", "en", std.text.repeat("W", VALUE_LIMIT))).is_some()
+    assert parse(filing("x", "en", std.text.repeat("W", VALUE_LIMIT + 1))).is_none()
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in ["{}", "{\"id\":\"x\"}", "{\"id\":\"x\",\"locale\":\"en\"}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":\"Cart\",\"active\":true}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":\"Cart\",\"id\":\"y\"}",
+        "[]", "\"x\"", "null", "",
+        "{\"id\":1,\"locale\":\"en\",\"value\":\"Cart\"}",
+        "{\"id\":\"x\",\"locale\":1,\"value\":\"Cart\"}",
+        "{\"id\":\"x\",\"locale\":\"en\",\"value\":null}"] {
+        assert parse((body)).is_none()
+    }
+    // Member order carries no meaning.
+    assert parse(("{\"value\":\"Cart\",\"locale\":\"en\",\"id\":\"x\"}")).is_some()
+}
+
+test "amend moves the locale and the string and refuses a handle in the body" {
+    let edit = amend("{\"locale\":\"ms\",\"value\":\"Troli\"}").get()?
+    assert edit.id == ""
+    assert edit.locale == "ms"
+    assert edit.value == "Troli"
+    assert amend("{\"locale\":\"ms\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"Troli\",\"id\":\"x\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"  \"}").is_none()
+    assert amend("{\"locale\":\"ms-ms\",\"value\":\"Troli\"}").is_none()
+    assert amend("{\"locale\":\"ms\",\"value\":\"Troli\",\"extra\":1}").is_none()
+    assert amend("{}").is_none()
+}

@@ -1,0 +1,101 @@
+namespace critical
+
+priv fn lifecycle(path: str) -> http.TestReq {
+    http.TestReq.post(path).header("Idempotency-Key","private-key").header("If-Match","\"1\"")
+}
+
+test "resource reads bind verified scope and project only approved fields" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+        BormStore, CommandBackend, Commands(projects(test_actor, ResourcePolicy.standard())) } {
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version","archived"],
+            items: [sql.Record { vals: [sql.int(7),sql.bool(true)] }] })
+        let res = http.call_req(http.TestReq.get("/projects/i").header("X-Tenant","other"))
+        assert res.status == 200
+        assert res.body_text()? == r#"{"version":7,"archived":true}"#
+        uncacheable(res)
+        let calls = sql.RecorderCtrl.calls()
+        if calls[2] is .TxQuery { params: p, .. } { assert p[3] == sql.text("project.read") } else { assert false }
+        if calls[3] is .TxQuery { params: p, sql: q, .. } {
+            assert p == [sql.text("t"),sql.text("i"),sql.bool(false)]
+            assert q.contains("\"deleted\"")
+        } else { assert false }
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["version","archived"], items: [] })
+        assert http.call_req(http.TestReq.get("/projects/i")).status == 404
+    }
+}
+
+test "create and delete persist through the command evidence transaction" {
+    for path in ["/projects/i/create","/projects/i/delete"] {
+        provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+            BormStore, CommandBackend, Commands(projects(test_actor, ResourcePolicy.standard())) } {
+            sql.RecorderCtrl.push_rows(grant_rows(true))
+            for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+            assert http.call_req(lifecycle(path)).status == 200
+            let calls = sql.RecorderCtrl.calls()
+            let writes = tx_write_statements(calls, 4)
+            assert calls[calls.len()-1] is .Commit { .. }
+            if calls[4] is .TxExec { params: values, .. } {
+                if path.ends_with("/create") {
+                    assert writes[1].contains("ON CONFLICT")
+                    assert values == [sql.text("t"),sql.text("i"),sql.int(1),sql.bool(false),sql.bool(false)]
+                } else {
+                    assert writes[1].contains("\"deleted\"") && writes[1].contains("\"version\"")
+                    assert values == [sql.bool(true),sql.text("t"),sql.text("i"),sql.bool(false),sql.int(1)]
+                }
+            } else { assert false }
+        }
+    }
+}
+
+test "each resource action requires a stored grant before any project access" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+        BormStore, CommandBackend, Commands(projects(test_actor, ResourcePolicy.standard())) } {
+        for path in ["/projects/i/create","/projects/i/delete"] {
+            sql.RecorderCtrl.push_rows(grant_rows(false))
+            assert http.call_req(lifecycle(path)).status == 403
+        }
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        assert http.call_req(http.TestReq.get("/projects/i")).status == 403
+        assert tx_reads(sql.RecorderCtrl.calls()) == 3
+        let _ = tx_write_statements(sql.RecorderCtrl.calls(), 0)
+    }
+}
+
+test "review refuses storage fields and unimplemented transaction policies" {
+    let policy = ResourcePolicy.standard()
+    policy.readable.push(.Tenant)
+    policy.writable.push(.Deleted)
+    policy.isolation = .Serializable
+    policy.retries = 1
+    let site = projects(test_actor, move policy)
+    assert !site.valid() && site.inventory().is_empty()
+    let report = site.report()
+    for code in ["C33.read","C33.write","C35.isolation","C35.retry"] { assert report.contains(code) }
+    assert !report.contains("createProject")
+}
+
+test "a read-only declaration removes mutations and their receipt routes" {
+    let site = projects(test_actor, ResourcePolicy.read_only())
+    assert site.valid()
+    let ops = site.operations()
+    assert ops.len() == 1 && ops[0] == .Lookup
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+        BormStore, CommandBackend, Commands(move site) } {
+        assert http.call_req(lifecycle("/projects/i/create")).status == 404
+        assert http.call_req(state_get()).status == 404
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "creation refuses another initial version and caller-owned storage fields before Borm" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+        BormStore, CommandBackend, Commands(projects(test_actor, ResourcePolicy.standard())) } {
+        let req = http.TestReq.post("/projects/i/create").header("If-Match","\"2\"").header("Idempotency-Key","key")
+        assert http.call_req(req).status == 422
+        assert http.call_req(lifecycle("/projects/i/create").body_bytes(std.bytes.of_str("{}"))).status == 413
+        assert http.call_req(state_post(r#"{"archived":true,"deleted":false}"#)).status == 422
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}

@@ -107,7 +107,7 @@ the same bounded shutdown path as EOF, then exit `2`.
   is reported as `http://host/v1/traces`.
 - A non-loopback endpoint is refused with exit `1` and the reader disables redirects and environment proxies. Only
   `127.0.0.0/8`, `::1` and `localhost` names count as loopback, and no DNS lookup is performed.
-- Spans carry what [`bloodline/observe.blood`](../bloodline/observe.blood) put in them: method, matched
+- Spans carry what [`bloodline/observability/observe.blood`](../bloodline/observability/observe.blood) put in them: method, matched
   route template, status, `url.scheme`, and `error.type` for 5xx. Keep secrets out of route and service
   names, and set `span_percent` to limit volume.
 

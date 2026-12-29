@@ -23,6 +23,8 @@ Run `curl -i http://127.0.0.1:18487/health` in another terminal. Expect HTTP 200
 
 ## Add a feature
 
+For a REST starter with the projects mount, run the checkout launcher from the application root. Use `make feature invoices` for a folder under `api/features/` or `add feature invoices` for the existing flat layout. Run `test invoices` and check `routes` for guarded `POST /projects/invoices/{id}`. The minimal template has no projects mount. Define the group directly there.
+
 Follow the [route guide](https://skyvis-my.github.io/bloodline/routing.html). Trace application registration to the owning group. Declare public access explicitly. For private data, wire a verified typed context, check ownership against the captured ID and limit the body before decoding. Keep the default denial until the verifier is connected.
 
 ## Prove the contract

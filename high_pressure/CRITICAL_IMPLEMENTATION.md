@@ -4,11 +4,21 @@
 
 The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use the [generated starter guide](starter/README.md#critical-commands) for the current API. The task descriptions below retain the broader design goals.
 
+## PostgreSQL commands in Market
+
+The [shared adapter](critical/postgres.in) coordinates ordinary reads, writes and read-only receipt probes. See [Market dispatch](../commerce/market/server.blood) for the transaction boundary and [request preparation](../commerce/market/receipts.blood) for application policy. Authenticate and authorize before calling `begin`. Install rollback on errors, dispatch only on `Applied`, and roll back any other decision before returning it. Call `finish` once after a successful handler. A failed commit acknowledgment leaves the outcome unknown. Reconcile with the original key before retrying.
+
+The adapter requires the commands and journal tables in [migration 28](../commerce/sql/28_critical.sql) and the fingerprint and journal trigger in [migration 50](../commerce/sql/50_command_evidence.sql). The legacy receipt import in migration 28 is Market-specific. A handler must use the same connection for all writes. External effects require a separate delivery mechanism. The two-second lock timeout bounds individual lock waits, not total request duration.
+
+The PostgreSQL adapter now imports `bf_select` and `bf_mutations` from the [pinned Borm revision](../commerce/borm/REVISION). It accepts text, signed integer and boolean binds. Unsupported values fail before SQL execution. Both `update` and `versioned` reject explicit whole-table writes. The caller supplies tenant and resource predicates. For `versioned`, Borm adds the expected version filter and increment. Zero affected rows returns `Stale`. More than one row returns `Internal` and requires rollback. See [checkout](../commerce/market/workflow.blood) and [after-sales requests](../commerce/market/aftersales.blood).
+
+Market shares a two-connection pool between its two workers. A lease covers the full command including rollback, so no handler opens a nested connection. Probes run in read-only transactions. The adapter uses transaction-local two-second lock and five-second statement limits. The application still owns authorization and the lifetime of the pool.
+
 ## Implementation status
 
 | Area | Shipped in the generator | Remaining scope |
 |---|---|---|
-| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](contract_check/verify_contract.blood) | Archive and state pairs ship by default. Restore is a fixture. |
+| C1 | [Closed registry](critical/registry.in), final mount check and [independent contract gate](contract_check/verify_contract.blood) | State ships by default. Archive requires `--with-archive`. Restore is a fixture. |
 | C2 | [Identity and policy hooks](starter/critical.in) and private resource grants | Application identity verification and issuer mapping. |
 | C3 | [Private coordinator](critical/atomic.in) and [tenant-scoped update](critical/archive.in) | New mutation types and state-dependent ACL policies require reviewed mappings. |
 | C4 | [Bodyless input and closed results](critical/command.in) and no-store tests | Only the state write accepts a payload. Applications supply the observer sink. |
@@ -21,11 +31,11 @@ The [ten-framework review](CRITICAL_RESEARCH.md) motivated the tasks below. Use 
 | C11 | [Tenant and principal quotas](critical/admission.in), separate probes and reserved status capacity | Local by default, with optional shared Borm quotas. |
 | C12 | Bodyless archive and versioned state payload | Review new input formats separately. |
 | C13 | [Lease-aware publication](critical/delivery.in) with a bounded timeout | Publisher must enforce the timeout and consumers must deduplicate. |
-| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all five migrations. Verify runtime grants separately. |
+| C14 | [Version probe](critical/compatibility.in) before serving | Migration owner applies all generated migrations. Verify runtime grants separately. |
 
 ## C15–C22 implementation
 
-The generated [application](starter/critical.in) selects reviewed pairs with `critical.project_commands(verify, [critical.ProjectCommand.Archive, .SetState])`. Use just `[critical.ProjectCommand.SetState]` if every mutation needs a stored grant. Update the independent expected route inventory when intentionally changing the generated default.
+The generated [application](starter/critical.in) uses `critical.project_commands(verify, [critical.ProjectCommand.SetState])` by default. Use `--with-archive` to include the original bodyless archive pair. Update the independent expected route inventory when intentionally changing the generated default.
 
 | Primitive | Enforcement | Regression check |
 |---|---|---|
@@ -52,6 +62,42 @@ The generated [application](starter/critical.in) selects reviewed pairs with `cr
 | C30 CI | [Starter gate](verify_starters.sh) builds the contract checker and tests both presets with pinned Borm. | Private coordinator, quota and evidence calls must fail from the consumer. Mutated contracts must fail in dev and release. |
 
 See the [runtime and rollout guide](starter/README.md) for settings, audit compatibility and worker ownership.
+
+## C41–C50 · Borm resources
+
+The CRUD starter binds one versioned resource per generated package. Change the declaration in [model.in](critical/model.in) in the generated application, then review the emitted inventory. Keep the archive compatibility preset on its original model.
+
+| Primitive | Enforcement | Acceptance check |
+|---|---|---|
+| C41 Model shape | Validate the typed Borm table, schema, identifiers and five non-null columns before registration. | A reserved flag or foreign schema fails review. |
+| C42 Resource routing | Derive the mount, operation IDs and permissions from the resource. | The devices fixture has no project routes. |
+| C43 Scoped persistence | Use verified tenant and matched ID in Borm inserts, reads, updates and tombstones. | A request cannot select a tenant or assign a storage field. |
+| C44 Parent binding | Resolve one provisioned parent under a shared lock in the same transaction. | A missing mapping prevents receipt reservation. |
+| C45 Relationship grants | Require the ordinary grant plus a distinct parent grant for that action and subject. | Revocation denies access before a write or replay. |
+| C46 Write locking | Optionally lock existing rows after reservation and before the versioned mutation. | Stale versions roll back the reservation. Creation retains insert-on-conflict semantics. |
+| C47 Input contract | Decode exactly one declared boolean, including escaped key comparisons. | Duplicate keys and other fields fail parsing. |
+| C48 Response projection | Expose only the version and declared flag on lookup. | The lookup schema and payload use the same field. |
+| C49 Policy inventory | Report model, parent requirement, write locking and projected fields through critical check. | Invalid configurations emit findings and no operations. |
+| C50 Regression gate | [Starter checks](verify_starters.sh) exercise a second model with the Borm recorder and compare default inventories. | Run `sh high_pressure/verify.sh --borm` without a database. |
+
+## C31–C40 implementation
+
+Generate the optional project lifecycle with `--profile high-pressure --critical --crud`. All Critical deployments need the full migration sequence before starting the new build.
+
+| Primitive | Implementation | What to verify |
+|---|---|---|
+| C31 Resource declarations | [ResourcePolicy](critical/resource.in) selects complete create, state, delete and status pairs. | A read-only declaration leaves only health and project lookup. |
+| C32 Tenant isolation | [Scoped writes](critical/archive.in) and [lookup](critical/resource.in) bind verified tenant and route ID. | Changing a tenant header never changes the bound tenant. |
+| C33 Field authorization | The reviewed view exposes version and archived. The only writable property is archived. | The [review](critical/review.in) rejects storage columns. |
+| C34 Input contracts | [Preparation](critical/command.in) and [decoder](critical/enforcement.in) reject extra fields and bodies on bodyless commands. | Invalid input makes no Borm calls. |
+| C35 Transactions | [Coordinator](critical/atomic.in) uses grant locks, a receipt, version guards and mandatory evidence. | Reject unsupported isolation and automatic retries before registration. |
+| C36 Authorization | The generated policy hook checks the exact resource, then a transaction checks its live grant. | A missing grant allows no project query or mutation. |
+| C37 Sensitive data | [Records](critical/records.in) restrict client keys to receipts. Audit and outbox use the generated event ID. | Check bindings and the exact serialized response and observation shapes. |
+| C38 Configuration | [Startup](starter/critical.in) checks capacity, deadlines, quota mode, port and connection settings. | Invalid settings fail before opening the listener. |
+| C39 Diagnostics | [Offline checker](starter/enforcement.in) emits stable codes and remediation text. | Configuration values stay out of diagnostic output. |
+| C40 Regression gate | [CI](verify_starters.sh) compares reviewed JSON reports, OpenAPI, route and policy contracts. | Review a changed baseline against the intended grant, fields and transaction behavior before accepting it. |
+
+The typed mapping covers projects. To add another model, supply its own reviewed Borm mapping, declarations and tests. The [starter guide](starter/README.md#project-lifecycle) describes the HTTP contract and rollout.
 
 ### Adding a command
 
@@ -124,7 +170,7 @@ Before enabling bodies require an explicit media type, byte and nesting bounds, 
 
 ## C5 · P1 · Limit work before side effects
 
-**Requires C2 and C3. Own** [pool.blood](hp/pool.blood), [critical.in](starter/critical.in) and the coordinator. Reuse [Budget](../bloodline/budget.blood), [capacity controls](../bloodline/capacity.blood) and [weighted quota](../addons/weighted-quota/addon_weighted_quota.blood). Include required add-ons only in Critical.
+**Requires C2 and C3. Own** [pool.blood](hp/pool.blood), [critical.in](starter/critical.in) and the coordinator. Reuse [Budget](../bloodline/runtime/budget.blood), [capacity controls](../bloodline/runtime/capacity.blood) and [weighted quota](../addons/weighted-quota/addon_weighted_quota.blood). Include required add-ons only in Critical.
 
 Bound unauthenticated concurrency before expensive identity work. Charge server-defined costs to verified tenant and principal with bounded key storage. Reserve capacity for authorized status recovery. Validate finite worker, pool, queue and time budgets at startup. State the scope of each limit and account for workers and replicas. A process-local counter cannot enforce a fleet-wide quota.
 

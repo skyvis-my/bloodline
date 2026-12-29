@@ -1,0 +1,226 @@
+namespace market.taxrates
+
+/// Widest handle a rate may be registered under. It names one path segment when the row is read back, so it
+/// carries the bound a product id does and never needs an escape to be addressed.
+priv const ID_LIMIT: u64 = 64
+/// Widest label a rate carries, in UTF-8 bytes. Same bound the catalog puts on a product title, and one the
+/// `36_taxrates.sql` CHECK restates.
+priv const NAME_LIMIT: u64 = 512
+/// Widest classification a rate carries, in UTF-8 bytes. It is read back beside the label rather than
+/// addressed, so it needs a label's bound and not a handle's grammar.
+priv const CODE_LIMIT: u64 = 64
+/// Width of a country code, in UTF-8 bytes. The two-letter form `market.region` takes for a destination.
+priv const COUNTRY_WIDTH: u64 = 2
+/// Highest rate the registry stores, in basis points per whole. A rate at the ceiling charges a line back
+/// unchanged, the same closed range `market.tax.calculate` accepts.
+pub const RATE_CEILING: u64 = 10_000
+
+/// What a registration records: the handle the rate is read back under, the label an operator reads, the
+/// classification it groups with, the destination it is offered for, and the charge in basis points.
+priv struct TaxRate {
+    id: str,
+    name: str,
+    code: str,
+    country: str,
+    rate: u64,
+}
+
+priv fn letter(byte: u8) -> bool { byte >= 'a' && byte <= 'z' }
+
+/// Lowercase letters, digits, and the two separators that need no escaping, no longer than `limit`. Empty is
+/// refused here as well as in the column, so a body never reaches the writer carrying a token that cannot be
+/// read back, and a token made of separators alone names nothing.
+priv fn token(text: str, limit: u64) -> bool {
+    if text == "-" || text == "_" || text.is_empty() || text.len() > limit { return false }
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if !letter(b) && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn valid_id(id: str) -> bool { token(id, ID_LIMIT) }
+
+priv fn valid_code(code: str) -> bool { token(code, CODE_LIMIT) }
+
+/// Exactly two ASCII lowercase letters. Bytes are compared rather than folded, so `MY` is refused instead of
+/// becoming a second spelling of a destination the store already serves.
+priv fn valid_country(country: str) -> bool {
+    if country.len() != COUNTRY_WIDTH { return false }
+    for at in 0..COUNTRY_WIDTH {
+        if !letter(country.byte(at)) { return false }
+    }
+    true
+}
+
+/// The five members a registration carries, and nothing beside them. A surplus member is a field this
+/// registry does not store, so it is refused rather than dropped, and a rate wider than the whole is refused
+/// rather than clamped to it.
+priv fn parse(body: [u8]) -> Option<TaxRate> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 5 { return .None }
+    let id = (doc.get("id") ?? return .None).as_str() ?? return .None
+    let name = (doc.get("name") ?? return .None).as_str() ?? return .None
+    let code = (doc.get("code") ?? return .None).as_str() ?? return .None
+    let country = (doc.get("country") ?? return .None).as_str() ?? return .None
+    let rate = (doc.get("rate") ?? return .None).as_u64() ?? return .None
+    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT || !valid_code(code) ||
+        !valid_country(country) || rate > RATE_CEILING { return .None }
+    .Some(TaxRate { id, name, code, country, rate })
+}
+
+/// Every rate the tenant registered, in destination order with the classification and then the handle
+/// breaking a tie. The registry is small and read whole, so there is no window to page through as there is
+/// for events.
+pub fn list(mut db: pg.Conn, tenant: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('taxrates',
+            COALESCE(json_agg(t ORDER BY t.country, t.code, t.id), '[]'::json))
+        FROM (SELECT id, name, code, country, rate, created_at, updated_at
+              FROM market.taxrates WHERE tenant = $1) t
+        """, [pg.Param.text(tenant)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// One rate, or `.Missing` when the handle belongs to another tenant. A tenant may register a handle a
+/// different tenant already holds, so the pair is always searched together.
+pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('taxrate', json_build_object(
+            'id', id, 'name', name, 'code', code, 'country', country, 'rate', rate,
+            'created_at', created_at, 'updated_at', updated_at))
+        FROM market.taxrates WHERE tenant = $1 AND id = $2
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Register a rate. The handle comes from the body, so re-sending the same registration lands on the row it
+/// already created and reports `.Conflict` rather than repointing a handle an operator holds.
+pub fn create(mut db: pg.Conn, tenant: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let record = parse(body) ?? fail .Invalid
+    let inserted = db.exec("""
+        INSERT INTO market.taxrates (tenant, id, name, code, country, rate)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (tenant, id) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(record.id), pg.Param.text(record.name),
+              pg.Param.text(record.code), pg.Param.text(record.country),
+              pg.Param.text("${record.rate}")], 0, .None)?
+    if inserted != 1 { fail .Conflict }
+    get(mut db, tenant, record.id)?
+}
+
+/// Correct one rate without replacing its handle. The body is the whole record, so a handle in the path that
+/// disagrees with the one in the document names two rows and is refused rather than resolved. Nothing is
+/// unique beside the key, so the write has no collision to report: the row either resolves under the tenant
+/// or it is `.Missing`.
+pub fn update(mut db: pg.Conn, tenant: str, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let record = parse(body) ?? fail .Invalid
+    if record.id != id { fail .Invalid }
+    let result = db.query("""
+        UPDATE market.taxrates SET name = $3, code = $4, country = $5, rate = $6,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('taxrate', json_build_object(
+            'id', id, 'name', name, 'code', code, 'country', country, 'rate', rate,
+            'created_at', created_at, 'updated_at', updated_at))
+        """, [pg.Param.text(tenant), pg.Param.text(id), pg.Param.text(record.name),
+              pg.Param.text(record.code), pg.Param.text(record.country),
+              pg.Param.text("${record.rate}")], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Forget a rate. The answer names the row and does not repeat it: the fields were the caller's own payload,
+/// and one that just deleted them has no reason to read them back.
+pub fn remove(mut db: pg.Conn, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        DELETE FROM market.taxrates WHERE tenant = $1 AND id = $2
+        RETURNING json_build_object('taxrate', json_build_object('id', id, 'deleted', true))
+        """, [pg.Param.text(tenant), pg.Param.text(id)], 0, .None)?
+    market.db.row(result)?
+}
+
+priv fn request(id: str, name: str, code: str, country: str, rate: u64) -> str {
+    ("{\"id\":\"$id\",\"name\":\"$name\",\"code\":\"$code\",\"country\":\"$country\",\"rate\":${rate}}")
+}
+
+/// A body whose rate is the one under test, spelled exactly as the caller wrote it.
+priv fn priced(rate: str) -> str {
+    ("{\"id\":\"gst\",\"name\":\"GST\",\"code\":\"standard\",\"country\":\"my\",\"rate\":$rate}")
+}
+
+test "parse reads a rate at the widths the registry stores" {
+    let rate = parse(request("gst-my", "General Sales Tax", "standard", "my", 1_000)).get()?
+    assert rate.id == "gst-my"
+    assert rate.name == "General Sales Tax"
+    assert rate.code == "standard"
+    assert rate.country == "my"
+    assert rate.rate == 1_000
+    assert parse(request("a_1", "Zero Rated", "zero", "nz", 0)).is_some()
+    assert parse(request("z9", "Whole", "std-9", "zz", RATE_CEILING)).is_some()
+}
+
+test "parse keeps an identifier inside one path segment" {
+    for id in ["", "gst my", "gst/my", "gst.my", "GST", "gst!", "gú", "-", "_", "a%"] {
+        assert parse(request(id, "GST", "standard", "my", 100)).is_none()
+    }
+    // The bound is bytes, and it is inclusive: 64 land, 65 do not.
+    assert parse(request(std.text.repeat("a", ID_LIMIT), "GST", "standard", "my", 100)).is_some()
+    assert parse(request(std.text.repeat("a", ID_LIMIT + 1), "GST", "standard", "my", 100)).is_none()
+}
+
+test "parse bounds a classification by its own width" {
+    for code in ["", " ", "Standard", "stan dard", "st/ndard", "-", "_", "stándard"] {
+        assert parse(request("gst", "GST", code, "my", 100)).is_none()
+    }
+    assert parse(request("gst", "GST", std.text.repeat("a", CODE_LIMIT), "my", 100)).is_some()
+    assert parse(request("gst", "GST", std.text.repeat("a", CODE_LIMIT + 1), "my", 100)).is_none()
+}
+
+test "parse refuses a country that is not two lowercase letters" {
+    for country in ["", "m", "myi", "MY", "My", "1y", "m ", " m", "é", "日本", "mm ", "--"] {
+        assert parse(request("gst", "GST", "standard", country, 100)).is_none()
+    }
+    assert parse(request("gst", "GST", "standard", "zz", 100)).is_some()
+}
+
+test "parse needs a label that reads as something" {
+    for name in ["", " ", "  ", "\t", "\n"] {
+        assert parse(request("gst", name, "standard", "my", 100)).is_none()
+    }
+    assert parse(request("gst", "  Standard  ", "standard", "my", 100)).is_some()
+    assert parse(request("gst", std.text.repeat("W", NAME_LIMIT), "standard", "my", 100)).is_some()
+    assert parse(request("gst", std.text.repeat("W", NAME_LIMIT + 1), "standard", "my", 100)).is_none()
+}
+
+test "parse takes a rate no wider than the whole" {
+    assert parse(request("gst", "GST", "standard", "my", 0)).is_some()
+    assert parse(request("gst", "GST", "standard", "my", RATE_CEILING)).is_some()
+    assert parse(request("gst", "GST", "standard", "my", RATE_CEILING + 1)).is_none()
+    assert parse(request("gst", "GST", "standard", "my", std.u64.MAX)).is_none()
+    // A rate written as text, as a fraction of a whole, or as nothing at all is not the number the column
+    // holds, so it is refused rather than rounded into one.
+    for rate in ["\"1000\"", "null", "true", "-1"] {
+        assert parse(priced(rate)).is_none()
+    }
+}
+
+test "parse takes exactly the members it stores and nothing else" {
+    for body in [r#"{}"#, r#"{"id":"gst"}"#,
+        r#"{"id":"gst","name":"GST","code":"standard","country":"my"}"#,
+        r#"{"name":"GST","code":"standard","country":"my","rate":1000}"#,
+        r#"{"id":"gst","name":"GST","code":"standard","country":"my","rate":1000,"active":true}"#,
+        r#"{"id":"gst","name":"GST","code":"standard","country":"my","rate":1000,"id":"alt"}"#,
+        "[]", r#""gst""#, "null", "",
+        r#"{"id":1,"name":"GST","code":"standard","country":"my","rate":1000}"#,
+        r#"{"id":"gst","name":"GST","code":1,"country":"my","rate":1000}"#,
+        r#"{"id":"gst","name":"GST","code":"standard","country":1,"rate":1000}"#] {
+        assert parse((body)).is_none()
+    }
+    // Member order carries no meaning.
+    assert parse(r#"{"rate":1000,"country":"my","code":"standard","name":"GST","id":"gst"}"#).is_some()
+}

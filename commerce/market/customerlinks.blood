@@ -1,0 +1,212 @@
+namespace market.customerlinks
+
+priv const HANDLE_LIMIT: u64 = 64
+
+priv const SIDE_LIMIT: u64 = 256
+
+priv const GROUPS_LIMIT: u64 = 64
+
+/// One batch, as the two sets the writer sends: the groups to take the customer into and the groups to take them
+/// out of, each in the order it arrived.
+priv struct Change {
+    add: Vec<str>,
+    remove: Vec<str>,
+}
+
+priv fn valid_handle(id: str) -> bool {
+    if id.is_empty() || id.len() > HANDLE_LIMIT { return false }
+    for at in 0..id.len() {
+        let b = id.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn parse(body: [u8]) -> Option<Change> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !doc.is_object() || doc.len() != 2 { return .None }
+    let adding = doc.get("add") ?? return .None
+    let taking = doc.get("remove") ?? return .None
+    if !adding.is_array() || !taking.is_array() { return .None }
+    if adding.len() > SIDE_LIMIT || taking.len() > SIDE_LIMIT { return .None }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    for at in 0..adding.len() {
+        let id = (adding.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_handle(id) || add.contains(id) { return .None }
+        add.push(move id)
+    }
+    for at in 0..taking.len() {
+        let id = (taking.at(at) ?? return .None).as_str() ?? return .None
+        if !valid_handle(id) || remove.contains(id) || add.contains(id) { return .None }
+        remove.push(move id)
+    }
+    if add.is_empty() && remove.is_empty() { return .None }
+    .Some(Change { add, remove })
+}
+
+pub fn list(mut db: pg.Conn, tenant: str, subject: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let result = db.query("""
+        SELECT json_build_object('customer', c.subject, 'groups',
+            COALESCE((SELECT json_agg(g ORDER BY g.id)
+                      FROM (SELECT m.group_id AS id, gr.name
+                            FROM market.group_members m
+                            JOIN market.groups gr ON gr.tenant = m.tenant AND gr.id = m.group_id
+                            WHERE m.tenant = c.tenant AND m.subject = c.subject) g), '[]'::json))
+        FROM market.customers c WHERE c.tenant = $1 AND c.subject = $2
+        """, [pg.Param.text(tenant), pg.Param.text(subject)], 0, .None)?
+    market.db.row(result)?
+}
+
+/// Every group the batch names, on either side, in handle order. The two sides are already disjoint, so this is
+/// the set to lock and to settle existence against rather than a question of which side a handle came from.
+priv fn named(change: Change) -> Vec<str> {
+    let union: Vec<str> = []
+    for at in 0..change.add.len() { union.push(change.add[at].clone()) }
+    for at in 0..change.remove.len() { union.push(change.remove[at].clone()) }
+    union.sort()
+    union
+}
+
+priv fn apply(mut db: pg.Conn, tenant: str, subject: str, change: Change) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    let union = named(change)
+    // Encoded once, into values that outlive every statement, because each parameter is a borrow of the text.
+    let joining = std.json.encode(change.add)
+    let leaving = std.json.encode(change.remove)
+    let holding = std.json.encode(union)
+    let owned = db.query("""
+        SELECT 1 FROM market.customers WHERE tenant = $1 AND subject = $2
+        """, [pg.Param.text(tenant), pg.Param.text(subject)], 0, .None)?
+    if owned.rows.is_empty() { fail .Missing }
+    let held = db.query("""
+        SELECT id FROM market.groups
+        WHERE tenant = $1 AND id IN (SELECT g.id FROM jsonb_array_elements_text($2::jsonb) AS g (id))
+        ORDER BY id FOR UPDATE
+        """, [pg.Param.text(tenant), pg.Param.text(holding)], 0, .None)?
+    if held.rows.len() != union.len() { fail .Missing }
+    let carried = db.query("""
+        SELECT count(*)::text FROM (
+            SELECT kept.group_id AS id FROM market.group_members kept
+            WHERE kept.tenant = $1 AND kept.subject = $2
+              AND NOT (kept.group_id IN (SELECT g.id FROM jsonb_array_elements_text($4::jsonb) AS g (id)))
+            UNION
+            SELECT wanted.id FROM jsonb_array_elements_text($3::jsonb) AS wanted (id)) settled
+        """, [pg.Param.text(tenant), pg.Param.text(subject), pg.Param.text(joining),
+              pg.Param.text(leaving)], 0, .None)?
+    if market.db.number(carried)? > GROUPS_LIMIT { fail .Invalid }
+    let _ = db.exec("""
+        INSERT INTO market.group_members (tenant, group_id, subject)
+        SELECT $1, g.id, $2
+        FROM jsonb_array_elements_text($3::jsonb) AS g (id)
+        ON CONFLICT (tenant, group_id, subject) DO NOTHING
+        """, [pg.Param.text(tenant), pg.Param.text(subject), pg.Param.text(joining)], 0, .None)?
+    let _ = db.exec("""
+        DELETE FROM market.group_members
+        WHERE tenant = $1 AND subject = $2
+          AND group_id IN (SELECT g.id FROM jsonb_array_elements_text($3::jsonb) AS g (id))
+        """, [pg.Param.text(tenant), pg.Param.text(subject), pg.Param.text(leaving)], 0, .None)?
+    list(mut db, tenant, subject)?
+}
+
+pub fn run(mut db: pg.Conn, actor: market.identity.Actor, req: http.Request) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, market.db.Error } {
+    if !actor.admin { fail market.db.Error.Denied }
+    let subject = req.param(0) ?? fail market.db.Error.Invalid
+    let change = parse(req.body_bytes()) ?? fail market.db.Error.Invalid
+    if !valid_handle(subject) { fail market.db.Error.Invalid }
+    apply(mut db, actor.tenant, subject, change)?
+}
+
+/// The body a batch arrives in, with each side handed over as the array text it is read from.
+priv fn request(add: str, remove: str) -> str { ("{\"add\":$add,\"remove\":$remove}") }
+
+/// Distinct handles, as the array text a side carries, for the width a side is bounded by. The prefix keeps two
+/// lists built by this helper disjoint from each other.
+priv fn listing(prefix: str, count: u64) -> str {
+    let items: Vec<str> = []
+    for at in 0..count { items.push("\"$prefix$at\"") }
+    let inner = std.text.join(items, ",")
+    ("[$inner]")
+}
+
+test "a batch names both sides in the order they arrived" {
+    let .Some(change) = parse(request(r#"["group_b","group_a"]"#, r#"["group_c"]"#)) else {
+        assert false
+        return
+    }
+    assert change.add.len() == 2 && change.add[0] == "group_b"
+    assert change.remove.len() == 1 && change.remove[0] == "group_c"
+    // One side empty is a batch that only does the other thing, and it is not a clear of anything.
+    assert parse(request(r#"["group_a"]"#, "[]")).get()?.remove.is_empty()
+    assert parse(request("[]", r#"["group_a"]"#)).get()?.add.is_empty()
+}
+
+test "a batch that names no group asks for no change" {
+    assert parse(request("[]", "[]")).is_none()
+}
+
+test "a group is named once across both sides" {
+    assert parse(request(r#"["group_a","group_b"]"#, r#"["group_c"]"#)).is_some()
+    assert parse(request(r#"["group_a","group_a"]"#, "[]")).is_none()
+    assert parse(request("[]", r#"["group_a","group_a","group_a"]"#)).is_none()
+    // The batch is one delta, so a group put on and taken off in the same call names no set to write, whichever
+    // side it first appears on.
+    assert parse(request(r#"["group_a"]"#, r#"["group_a"]"#)).is_none()
+    assert parse(request(r#"["group_a","group_b"]"#, r#"["group_b"]"#)).is_none()
+    assert parse(request(r#"["group_b"]"#, r#"["group_a","group_b"]"#)).is_none()
+}
+
+test "each side carries handles either registry issues" {
+    for id in ["", "group a", "group/a", "group.a", "group%", "group,c", "group#1", "group?a", "súb", "北",
+        " ", "\""] {
+        assert parse(request("[\"$id\"]", "[]")).is_none()
+        assert parse(request("[]", "[\"$id\"]")).is_none()
+    }
+    // Both cases land, and a separator is a handle as far as the registry is concerned.
+    assert parse(request(r#"["Group_A","group-a","0","g1","-","_"]"#, "[]")).is_some()
+    // The bound is bytes, and it is inclusive: 64 land, 65 do not.
+    let widest = std.text.repeat("g", HANDLE_LIMIT)
+    assert parse(request("[\"$widest\"]", "[]")).is_some()
+    assert parse(request("[\"${widest}x\"]", "[]")).is_none()
+}
+
+test "a body carries the two sides and no other spelling of them" {
+    for body in ["{}", "[]", "null", "\"add\"", "", "3",
+        r#"{"adds":["g"],"remove":[]}"#, r#"{"joins":["g"],"removes":[]}"#, r#"{"groups":["g"],"remove":[]}"#,
+        r#"{"add":["g"]}"#, r#"{"remove":["g"]}"#, r#"{"add":["g"],"mode":"replace"}"#,
+        r#"{"add":["g"],"remove":["g"],"extra":1}"#,
+        r#"{"add":"group_a","remove":[]}"#, r#"{"add":null,"remove":[]}"#, r#"{"add":3,"remove":[]}"#,
+        r#"{"add":{},"remove":[]}"#, r#"{"add":[1],"remove":[]}"#, r#"{"add":[null],"remove":[]}"#,
+        r#"{"add":[["group_a"]],"remove":[]}"#, r#"{"add":[{"id":"group_a"}],"remove":[]}"#,
+        r#"{"add":["group_a",1],"remove":[]}"#] {
+        assert parse(body).is_none()
+    }
+    // Member order carries no meaning, in either the lists or the keys beside them.
+    assert parse(r#"{"remove":["group_b"],"add":["group_a"]}"#).is_some()
+}
+
+test "each side takes the ceiling and no further" {
+    assert parse(request(listing("g", 0), listing("h", 1))).is_some()
+    assert parse(request(listing("g", SIDE_LIMIT), "[]")).is_some()
+    assert parse(request("[]", listing("g", SIDE_LIMIT))).is_some()
+    assert parse(request(listing("g", SIDE_LIMIT + 1), "[]")).is_none()
+    assert parse(request("[]", listing("g", SIDE_LIMIT + 1))).is_none()
+    // The ceiling is per side, so both may be full at once, and two full sides stay disjoint.
+    assert parse(request(listing("a", SIDE_LIMIT), listing("b", SIDE_LIMIT))).is_some()
+}
+
+test "the lock runs over both sides together" {
+    let change = parse(request(listing("a", 3), listing("b", 2))).get()?
+    let union = named(change)
+    // Every handle the batch named, and no more: the two sides are disjoint, so nothing collapses here.
+    assert union.len() == 5
+    assert union[0] == "a0" && union[4] == "b1"
+    // A full side alone is still a body this module accepts; the ceiling on the set a batch leaves behind is
+    // settled by [[.apply]] against the stored rows, not by the shape of the request.
+    assert parse(request(listing("a", GROUPS_LIMIT), "[]")).is_some()
+    let joined = parse(request(r#"["group_a"]"#, "[]")).get()?
+    let split = parse(request("[]", r#"["group_a"]"#)).get()?
+    assert named(joined).len() == 1 && named(split).len() == 1
+}
