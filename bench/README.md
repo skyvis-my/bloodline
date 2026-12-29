@@ -10,6 +10,8 @@
 | Guarded routes, middleware and uploads | [Integration workloads](next/README.md) |
 | Earlier published comparisons | [Historical reports](reports/README.md) |
 
+For the GitHub Pages chart, [prepare the fixtures](comparison/README.md#reproduce), then run `sh bench/comparison/run.sh bench/local/comparison`. Append `--check` for a quick response check without load.
+
 Put fresh runs under `bench/local/`, which Git ignores. Keep reproducible
 workload source, published summaries and the raw evidence they reference
 with the corresponding benchmark.

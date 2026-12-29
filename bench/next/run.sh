@@ -40,10 +40,7 @@ for suite in "$@"; do
         sh bench/dx/bench.sh report uploads "$out/uploads" "$out/nesting" >"$out/uploads.md"
         ;;
     comparison)
-        peer=${BLUST_DIR:-bin/compare}
-        blood build --release sample.comparison.main -o "$peer/bench/.deps/bin/bloodline"
-        BLUST_DIR="$peer" sh bench/run.sh "$out/comparison" --comparison
-        sh bench/report.sh comparison-detail "$out/comparison" >"$out/comparison/RESULTS.md"
+        sh bench/comparison/run.sh "$out/comparison"
         ;;
     scale|payload)
         sh bench/run.sh "$out/$suite" "--$suite"
