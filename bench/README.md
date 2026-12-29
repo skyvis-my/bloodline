@@ -16,6 +16,24 @@ Put fresh runs under `bench/local/`, which Git ignores. Keep reproducible
 workload source, published summaries and the raw evidence they reference
 with the corresponding benchmark.
 
+## Machine load before timing
+
+Before creating a run directory, `sh bench/run.sh` checks the one-minute
+load average from `uptime` against 0.60 times the online CPU count from
+`getconf _NPROCESSORS_ONLN`. The comparison wrapper uses the same check.
+On 14 logical CPUs the limit is 8.40. This scheduling heuristic differs from
+a CPU utilization percentage. Missing or invalid readings stop the run.
+Use `--check` for contract checks without this timing requirement.
+
+The seven-framework comparison repeats the check before rounds 2–5.
+Readings and mid-run rejections appear in the console and `env.jsonl`. If load rises
+above the limit, the runner exits with the reading and leaves partial
+measurements for diagnosis. Wait for the host to settle and start a full
+run in a fresh directory. A rejected preflight leaves the original path
+available. Short bursts can still affect a round, so review the ranges.
+
+Run the parser and threshold tests with `(cd bench/harness && blood test run_load_tests.blood)`.
+
 ## Core, scale and payload experiments
 
 Run from the project root on a quiet machine with Blood 0.0.25, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
