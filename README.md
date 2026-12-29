@@ -2,7 +2,7 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**205,196 JSON requests/s** · **2.5 MiB RSS** · **6 ms to first response** in our [five-round loopback benchmark](#performance).
+**166,899 JSON requests/s** · **2.5 MiB RSS** · **8 ms to first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.4.0 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
@@ -127,11 +127,11 @@ See the [security regression report](https://github.com/skyvis-my/bloodline/blob
 
 [Managed API latency](#managed-api-latency) · [.NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
-Bloodline and Blust were close on 30 December 2026. Their median JSON rates were **205,196** and **202,103** requests/s respectively. The [five-round ranges](bench/comparison/RESULTS.md) overlapped on this shared Apple M4 Pro.
+On 30 December 2026, Bloodline and Blust served **166,899** and **171,269** JSON requests/s respectively. See the [five-round ranges](bench/comparison/RESULTS.md) for variation on this shared Apple M4 Pro.
 
-[![Median JSON requests per second on an M4 Pro. Bloodline 205,196, Blust 202,103, Axum 170,598, Gin 130,377, Fastify 114,214, Hono 107,044, Express 77,624.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
+[![Median JSON requests per second on an M4 Pro. Blust 171,269, Bloodline 166,899, Axum 146,403, Gin 108,671, Fastify 92,503, Hono 82,771, Express 71,833.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.49 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **1.03 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
 
