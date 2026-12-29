@@ -4,10 +4,10 @@ export CATALOG_IMAGE=${1:-bloodline-catalog}
 mib=${CATALOG_MEMORY_MIB:-32}
 limit=${CATALOG_MAX_CONNECTIONS:-auto}
 if [ "$limit" = auto ]; then limit=$((mib * 16)); fi
-compose() { docker compose -p "catalog-test-$$" -f examples/docker/compose.yaml "$@"; }
+compose() { docker compose -p "catalog-test-$$" -f deploy/compose.yaml "$@"; }
 probe="bloodline-catalog-probe:$$"
 trap 'compose down --timeout 6; docker image rm "$probe" >/dev/null 2>&1 || :' EXIT
-docker build --target probe -f examples/docker/Catalog.Dockerfile -t "$probe" .
+docker build --target probe -f deploy/Catalog.Dockerfile -t "$probe" .
 compose up --no-build -d
 cid=$(compose ps -q catalog)
 test "$(docker inspect -f '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' "$cid")" = "65532:65532 true $((mib * 1048576)) 16"

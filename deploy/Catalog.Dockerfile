@@ -24,12 +24,12 @@ FROM toolchain AS build
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY bloodline/package.blood bloodline/
-COPY sample/package.blood sample/
-COPY plain/package.blood plain/
+COPY examples/sample/package.blood examples/sample/
+COPY examples/plain/package.blood examples/plain/
 RUN /tool/blood pkg fetch
 COPY bloodline/ bloodline/
-COPY sample/ sample/
-COPY plain/ plain/
+COPY examples/sample/ examples/sample/
+COPY examples/plain/ examples/plain/
 RUN /tool/blood build --release sample.catalog.main -o /catalog && strip --strip-unneeded /catalog
 
 FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
