@@ -27,6 +27,19 @@ The recorder exercises transaction ordering. For database evidence follow the [e
 
 In hp/main.blood implement `identify` from verified claims and `permit` for the exact principal, action and resource. Check Submit and Status separately on every attempt, including replay. Test revocation after success. Preserve stable identities across deployments.
 
+## Reuse Borm and Critical
+
+Check the application's pinned signatures first. For an existing service, keep its transaction owner. In versions that expose it after 0.4.1, `critical.run` manages the lease, transaction and retries. Enter the authorized scope inside each attempt before reading replay data or applying a change. Use the supplied connection throughout. A retry can repeat the callback, so enqueue external work in the transaction and deliver it separately.
+
+| Operation | Existing helper |
+|---|---|
+| Tenant-scoped query or mutation | Build with `bf_select` or `bf_mutations` and bind with `critical.tenant_read`, `tenant_update` or `tenant_delete`. Check the expected row count. |
+| Stored function with plain parameters | `critical.tenant_call(tenant, "shop", "enter_scope", params)` reserves the first slot for the verified tenant. Supply only the remaining parameters. |
+| Function needing SQL casts or expressions | Use `critical.tenant_plan` with a `bf_pg_tx.Plan` and fixed `.Call` arguments. Keep schema, function and SQL expressions in trusted code. Pass request values as bound parameters. |
+| Result cell containing an unsigned decimal | Use `bf_pg_tx.cell` then `bf_pg_tx.whole` if leading zeros are valid. Apply the domain ceiling separately. |
+
+Keep the SQL and parameters from the same bound statement. Test two tenants sharing a resource ID and verify denial leaves the database unchanged. When simplifying a write, preserve the original receipt comparison fields and conflict precedence. The database payload can differ from the evidence used for replay.
+
 ## Exercise a lost response
 
 Send a bodyless POST to `/projects/p1/archive` with a fresh opaque Idempotency-Key and strong `If-Match: "1"` for a version-one fixture. Race identical submissions. Verify one version increment, one matching receipt, one audit entry and one outbox event in the same transaction. Expect a conflict for the same key with a different expected version. Use a fresh key to test a stale precondition.

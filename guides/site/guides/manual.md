@@ -25,7 +25,7 @@ New to Bloodline? [Run your first API](start.md). If you already have a project,
 | Operate a service | [Reference app](https://skyvis-my.github.io/bloodline/operations.html) and [Kubernetes](https://skyvis-my.github.io/bloodline/kubernetes.html) | [Release checklist](release.md) |
 | Diagnose an unexpected response | [Troubleshooting](diagnose.md) | [Security and telemetry](https://skyvis-my.github.io/bloodline/security.html) |
 
-These guides cover Bloodline 0.4.0 on Blood 0.0.26. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
+These guides cover Bloodline 0.4.1 on Blood 0.0.26. Generated applications contain a snapshot of the library. Check your copy before using a newer example.
 
 ## Look up an interface
 

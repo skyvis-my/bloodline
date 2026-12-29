@@ -19,6 +19,12 @@ Work from the consumer root. Inspect its workspace.blood, application package.bl
 3. Merge the http and bloodline dependency declarations from the matching examples/sample/package.blood into the application manifest. For a snapshot, bloodline resolves locally and http uses the Blood registry. Keep the library's own transitive dependencies in its manifest.
 4. Run `blood pkg lock` for changed manifests, review the lockfile diff, then run `blood pkg fetch`. Inspect `blood map --sig 'bloodline.*'` before adapting examples. For older APIs compare the source README migration section with the installed signatures.
 
+## Reuse the application's Borm setup
+
+Check the manifest and the active database adapter before copying an example. The PostgreSQL starter uses `bf_select`, `bloodline_borm.read` and `bf_transactions.transaction`. Extend its typed projection and bound filters inside the existing transaction scope. Critical services using `bf_pg_tx` have a different connection and transaction API. Keep one transaction owner and reuse the adapter already present.
+
+For a comparison project, `bloodline-cli new inventory --starter borm --db postgres` fetches released packages through the generated lockfile. The separate `--with-borm` workflow copies local Borm sources. Preserve the consumer's chosen dependency model. Verify that the tenant comes from authenticated context and that two tenants with the same resource ID see only their own data.
+
 ## Connect and prove a route
 
 Follow examples/sample/payload.blood for a single public group and examples/sample/main.blood for typed composition. Reuse the host listener. Put handlers, validation and registration with the owning feature. Provide the application's backend, or bloodline.Unconfigured when there are no service routes. For protected routes use a typed verifier and keep test identities out of live wiring.

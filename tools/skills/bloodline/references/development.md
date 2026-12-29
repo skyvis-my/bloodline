@@ -19,6 +19,10 @@ A single Feature<Public> can use `bloodline.single(move feature)` and `bloodline
 
 - `bloodline.param(req, "id")?` yields a raw UTF-8 string. `bloodline.number(req, "id")?` parses u64 and rejects overflow.
 - `bloodline.json<Draft>(req, validate)?` requires application/json and a type deriving std.Json. The validator returns `Result<(), bloodline.Fault>`. Derived decoders may ignore extra keys. Map only declared fields to domain operations.
+- For a strict body, use `bloodline.decode<T>(body, shape)`. On 0.4.1, build the shape with `bloodline.Shape.new().text_bytes("message", 1, 512)`. If your CLI advertises `--body-only`, generate all three with `bloodline-cli model --body-only --namespace api.orders --name Note --field message:text_bytes:1:512`. Review the output before saving it. Byte bounds apply after JSON decoding. A zero minimum permits an empty value. On CLIs with optional field support, allow omission with `message:text_bytes:0:512:optional`. Enforce media type and request size at the HTTP boundary.
+- For an object you already parsed, use `bloodline.json_member_text`, `bloodline.json_uint` or `bloodline.json_count` with inclusive bounds. Preserve any exact-key checks. Test missing, unexpected and incorrectly typed fields.
+- Use `bloodline.QuerySchema { allowed: ["q", "limit"], max_fields: 2 }.read(req)` for a bounded query. Declare repeatable fields explicitly. Use `.parse(raw)` when the input is already a string.
+- Choose the ID rule by testing edge cases. All three helpers take the value and maximum byte length and accept lowercase ASCII letters, digits, hyphens and underscores. `bloodline.identifier_token` accepts any nonempty combination. `bloodline.identifier_part` also rejects a lone hyphen or underscore. `bloodline.identifier` requires a letter or digit first. Preserve a separate rule for case-sensitive IDs that allow uppercase.
 - Default statuses are TooLarge 413, Invalid and Field 422, Denied 403, Missing 404, Method 405 and Internal 500. Use `app.map_errors` for client-safe codes and selected field labels. Preserve Allow on 405.
 - Feature hooks run in registration order after fault mapping, including on denials. Use `bloodline.header(mut res, name, value)` for replacement. Matched hooks do not run on router misses.
 
@@ -30,7 +34,7 @@ For a single guarded feature use `bloodline.locked(move feature)` and the [start
 
 For a strict JSON contract use `.contract(spec)` before `.handle` or `.write`. The [project example](../assets/starter/api/projects.blood) declares a closed request and response schema once. Use a typed guard and ownership check before validation. For an explicit public feature and a typed feature without automatic public allowlist checks use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
 
-For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument instead of parsing the body again. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive. For multiple fields keep a derived input type and `bloodline.json`.
+For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument directly. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive.
 
 ## Per-route checks
 
