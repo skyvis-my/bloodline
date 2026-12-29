@@ -87,7 +87,7 @@ for kind in borm-cache critical borm; do
     database="example_$(echo "$kind" | tr - _)"
     createdb "$database"
     export BORM_DB_URL="postgresql://$PGUSER:$PGPASSWORD@127.0.0.1:$PGPORT/$database?sslmode=disable"
-    (cd "$work/borm-src" && blood pkg fetch)
+    test ! -e "$dest/transactions" && test ! -e "$dest/adapters" || exit 1
     "$borm" migrate --directory sql --allow-destructive --json > "$dest/first.json" || { cat "$dest/first.json"; exit 1; }
     "$borm" migrate --directory sql --json > "$dest/repeat.json" || { cat "$dest/repeat.json"; exit 1; }
     grep -q '"count": 0' "$dest/repeat.json"

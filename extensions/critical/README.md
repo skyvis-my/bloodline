@@ -8,7 +8,7 @@ For an existing standard API starter, run `bloodline-cli extensions enable criti
 then `blood pkg fetch` and `blood check`. This installs Borm, receipts and
 weighted quota, adds the command package and stages [migrations](migrations/)
 under `sql/`. It leaves routes, authorization, and database changes to the application.
-Set `BORM_ROOT` to a local checkout containing the [pinned revision](../borm/borm.rev).
+Blood fetches Borm v0.1.0 from GitHub using the generated lockfile.
 
 The [command coordinator](starter/commands/atomic.in) owns durable receipt claims
 and settlement in the business transaction. Use the receipts module for separate

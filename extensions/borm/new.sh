@@ -3,7 +3,6 @@ set -eu
 root=$BLOODLINE_ROOT
 src=$root/extensions/borm
 pack=$root/extensions/critical
-borm=${BORM_ROOT:-$HOME/Projects/borm}
 fail() { echo "bloodline-cli: $*" >&2; exit 2; }
 dry=no
 profile=
@@ -55,7 +54,6 @@ if [ "$archive" = yes ]; then
 elif [ "$critical" = yes ] && [ "$crud" = no ]; then
     state_only=yes
 fi
-git -C "$borm" cat-file -e "$(cat "$src/borm.rev"):transactions/state.blood" 2>/dev/null || fail "set BORM_ROOT to a Borm checkout with TxState.Live"
 [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "destination exists: $dest"
 plan="$profile -> $dest (Bloodline, Borm builders, transactions and runtime, borm.json, sql/, routes, openapi, policy check)"
 [ "$critical" = no ] || plan="$plan, receipts and weighted-quota"
@@ -68,7 +66,6 @@ mkdir "$dest"
 trap 'rm -rf "$dest"' EXIT
 trap 'exit 1' INT TERM
 mkdir "$dest/hp" "$dest/sql"
-sh "$src/snapshot.sh" "$dest" transactions select mutations relations expressions adapters/sql
 cp -R "$src/runtime" "$root/bloodline" "$src/borm.rev" "$src/workspace.blood" "$src/package.lock" "$src/borm.json" "$root/LICENSE" "$dest/"
 cp "$src/hp/package.blood" "$src/hp/pool.blood" "$dest/hp/"
 cp "$src/starter/inventory.in" "$dest/hp/inventory.blood"

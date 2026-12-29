@@ -4,10 +4,9 @@ The Borm starter reads one project title from PostgreSQL. Use two tenants with t
 
 ## Generate and inspect
 
-Set `BORM_ROOT` to a local Bloodflow Git checkout that contains the pinned commit. From the Bloodline root run the following.
+From the Bloodline root, generate a starter with the released Borm dependencies.
 
 ```sh
-git -C "$BORM_ROOT" cat-file -e "$(cat extensions/borm/borm.rev)^{commit}"
 cli="$PWD/bloodline-cli"
 "$cli" new ../inventory --with borm --with-cache --db postgres
 cd ../inventory
@@ -79,7 +78,7 @@ The shared ID returned each tenant’s own title. The missing row stayed hidden 
 
 Seven tests passed in the generated package with the [Redis fixtures](../../../extensions/borm/starter/projects/project_cache_test.in) installed. Separate Redis clients exercised remote invalidation, one retry after a superseded read and a direct store read after a second invalidation. Those tests used a fixture store. The HTTP exercise above used PostgreSQL. Neither measured propagation time across deployed replicas.
 
-From the framework checkout, run the suites separately with PostgreSQL tools, Redis, Blood 0.0.25 and the pinned Bloodflow checkout available.
+From the framework checkout, run the suites separately with PostgreSQL tools, Redis, Blood 0.0.26 and the pinned Bloodflow checkout available.
 
 ```sh
 sh extensions/borm/verify.sh --starters

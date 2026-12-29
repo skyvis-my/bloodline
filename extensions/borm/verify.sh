@@ -37,16 +37,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 if [ "${1:-}" != --sql ] && [ "${1:-}" != --borm ]; then
-    mkdir "$work/borm-src"
-    sh snapshot.sh "$work/borm-src"
+    sh fetch-cli.sh "$work/borm-src"
     borm="$work/borm-src/bin/borm"
     export HP_BORM_CLI="$borm"
-    (cd "$work/borm-src" && blood pkg fetch)
 fi
 if [ "$#" = 0 ] || [ "$1" = --bench ] || [ "$1" = --pool ]; then
     cp -R hp runtime workspace.blood package.lock ../../bloodline "$work/"
     cp -R finance/hp/. "$work/hp/"
-    sh snapshot.sh "$work" transactions select mutations relations expressions adapters/sql
     cd "$work"
     blood pkg fetch
     blood check

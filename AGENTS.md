@@ -1,6 +1,6 @@
 # Working on Bloodline
 
-Run commands from this directory with Blood 0.0.25. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
+Run commands from this directory with Blood 0.0.26. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
 
 | Task | Start here | Verify |
 | --- | --- | --- |

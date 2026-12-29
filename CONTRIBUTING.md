@@ -2,7 +2,7 @@
 
 Write developer tools, test clients and benchmark drivers in Blood. Keep shell wrappers thin and comparison dependencies separate from the library. Run `sh tests/native_only.sh` to catch accidental Python dependencies.
 
-Use Blood 0.0.25 from the repository root. Keep the library independent of the fixtures. Put a feature's schema, guard, handlers and registration together. Cover accepted and rejected requests in an in-memory `http.call_req` test. Check that unrelated routes are unaffected.
+Use Blood 0.0.26 from the repository root. Keep the library independent of the fixtures. Put a feature's schema, guard, handlers and registration together. Cover accepted and rejected requests in an in-memory `http.call_req` test. Check that unrelated routes are unaffected.
 
 Keep a test when a plausible mistake would fail it and no other test would. Name the mistake before adding a case. When consolidating tests, move any unique assertions into the retained scenario. Keep distinct execution contexts when they exercise different behavior.
 

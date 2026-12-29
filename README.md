@@ -4,7 +4,7 @@
 
 **199,771 JSON requests/s** · **2.5 MiB RSS** · **7 ms to first response** in our [five-round loopback benchmark](#performance).
 
-Experimental 0.3.0 development build · [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
+Experimental 0.3.0 development build · [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
 - [Run your first API](#run-your-first-api)
 - [Build or deploy an API](guides/README.md)
@@ -44,11 +44,11 @@ let routes = deals.commands("/{id}").require(owns)
 
 See the [development guide](guides/DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
 
-Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching standard library and Clang 16 or newer.
+Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and Clang 16 or newer.
 
 **The CLI, starter and server use Blood.** The launcher uses a POSIX shell. The optional OTLP forwarder uses curl for transport. Building the documentation requires Pandoc 3.
 
-Already using Blood? Run `blood toolchain install 0.0.25` to install the pinned version alongside your current one. The workspace selects it automatically.
+Already using Blood? Run `blood toolchain install 0.0.26` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git
@@ -131,7 +131,7 @@ Bloodline ranked **second of eight** for median JSON throughput on 29 December 2
 
 [![Median JSON requests per second on an M4 Pro. Blust 211,754, Bloodline 199,771, Axum 164,465, Gin 128,681, Fastify 124,019, Hono 115,057, Polka 100,513, Express 78,156.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.50 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.25 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+The ratio divides Bloodline’s throughput by each framework’s throughput. The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.50 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/guarded.md) · [Middleware chains](bench/next/chains.md) · [Uploads and cookies](bench/next/uploads.md)
 

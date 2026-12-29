@@ -25,7 +25,7 @@ See the [local verification record](README.md) for evidence across milestones 0â
 ## 0. Preserve minimal applications
 
 - Keep SQL dependencies and capability grants out of the core package. Reuse guarded service routes, Locked registration and the existing Backend service. Keep the process-local revision backend restricted to its current use.
-- The generator and test harness snapshot Borm at the commit in borm.rev. External packages are locked. Pin the Bloodline source revision in CI before publishing.
+- The lockfile and migration CLI pin the release commit in borm.rev. External packages are locked. Pin the Bloodline source revision in CI before publishing.
 - Capture the current starter's dependency graph, route inventory, release size, startup time and HTTP benchmark. Compare these artifacts after CLI changes. Reject any default SQL dependency, newly public route or unexplained regression. Test the default starter without PostgreSQL installed.
 
 ## 1. Borm integration

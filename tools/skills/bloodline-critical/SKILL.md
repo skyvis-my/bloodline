@@ -9,7 +9,7 @@ Use Critical for a versioned write whose caller may lose the response after comm
 
 ## Generate and verify
 
-Use Blood 0.0.25 and set BORM_ROOT to the Bloodflow checkout containing the revision in extensions/borm/borm.rev. From the Bloodline checkout run the following for a fresh application.
+Use Blood 0.0.26. The generated starter fetches Borm v0.1.0 through its lockfile. Run the following from the Bloodline checkout.
 
 ```sh
 ./bloodline-cli new commands --with critical --with-archive --db postgres

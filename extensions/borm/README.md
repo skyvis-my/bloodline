@@ -22,7 +22,9 @@ Run one of these commands from the Bloodline checkout. Each requires a fresh des
 ./bloodline-cli --dry-run new preview --with critical
 ```
 
-The PostgreSQL options need Blood 0.0.25 and a Git checkout at BORM_ROOT (default $HOME/Projects/borm) containing the commit in [borm.rev](borm.rev). Generation copies local Bloodline sources and extracts Borm transactions, select, mutations, expressions, relations and the SQL adapter using git archive. Migration checks build the Borm CLI from the same commit. Uncommitted Borm edits stay outside both snapshots.
+The PostgreSQL starters use Blood 0.0.26. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.1.0](https://github.com/skyvis-my/borm/releases/tag/v0.1.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
+
+For migrations, run `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the framework root with a fresh destination. The script checks the release against [borm.rev](borm.rev) and builds the CLI. Run `/tmp/borm-cli/bin/borm` from your generated project. To upgrade, change both manifests, refresh the plain and Redis lockfiles, update the CLI tag and revision together, and run `sh extensions/borm/verify.sh --starters`.
 
 Follow the generated README to provision roles and review migrations. Keep BORM_DB_URL for migration ownership separate from HP_DATABASE_URL for the application. The generated server listens on 127.0.0.1:18526. Health is public and protected requests are denied until the application supplies a verifier.
 

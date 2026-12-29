@@ -5,7 +5,7 @@ out=${1:?usage: sh tests/reload/hot_reload.sh NEW_OUTPUT_DIRECTORY}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/api"
-printf '%s\n' 'Workspace { toolchain: "0.0.25", members: ["api"] }' >"$tmp/workspace.blood"
+printf '%s\n' 'Workspace { toolchain: "0.0.26", members: ["api"] }' >"$tmp/workspace.blood"
 printf '%s\n' 'Package { name: "api", version: "0.1.0", entry: "api.main" }' >"$tmp/api/package.blood"
 { echo 'namespace api'; cat tools/reload.blood; } >"$tmp/api/main.blood"
 (cd "$tmp" && blood test api)
