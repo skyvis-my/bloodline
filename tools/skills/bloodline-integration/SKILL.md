@@ -11,6 +11,12 @@ Keep the host application's workspace, package name, entry point and service own
 
 Work from the consumer root. Inspect its workspace.blood, application package.blood, package.lock, active toolchain and existing HTTP entry point. Run baseline tests when possible. Locate the intended Bloodline source via the project's existing dependency, a supplied checkout or the checkout containing this skill under tools/skills/. Verify the source contains bloodline/package.blood, examples/sample/package.blood and workspace.blood. Record its revision and local changes. Respect the project's chosen version.
 
+## Check the host boundary
+
+When adopting route limits, derive admission from the final mounted application. Reorder two routes in a test and confirm the capped operation still refuses excess work while its sibling succeeds. Verify audit delivery with the host sink. See [mounted policies](../../../guides/ROUTE_POLICIES.md).
+
+For [cursor lists](../../../extensions/borm/WORKLOADS.md), share a dedicated random cursor key of at least 32 bytes across serving instances. Authorize every continuation. Verify that a token issued on one instance works on another with the same identity and query. Keep sensitive values out of readable sort keys.
+
 ## Wire the dependency
 
 1. Follow the consumer's existing dependency convention. For the local snapshot layout, copy the source checkout's `bloodline/` tree recursively, including the nested source directories, into a free workspace member path and retain the MIT license and attribution. On upgrade, compare the existing snapshot with its baseline and merge local modifications deliberately. Never overwrite the host workspace with a starter.

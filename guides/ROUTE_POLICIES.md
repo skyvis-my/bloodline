@@ -37,6 +37,8 @@ also installs the [admission layer](DEVELOPMENT.md) and the
 An unset per-route limit still shares the global ceiling. A declared audit
 label alone does not emit records.
 
+Try the [collaboration API](../examples/collaboration/README.md#verify) to see these policies together. Its tests hold both upload permits while a member lists posts. The listener check holds two event streams open and expects a third to receive 503. A stream needs its own permit because it can outlive the handler.
+
 ## Skip unchanged reads
 
 For GET and HEAD, end a route chain with

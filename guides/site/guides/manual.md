@@ -18,6 +18,9 @@ New to Bloodline? [Run your first API](start.md). If you already have a project,
 | Wire a verifier and backend | [Routes and services](https://skyvis-my.github.io/bloodline/routing.html) | [Request lifecycle](lifecycle.md) |
 | Apply checks to nested routes | [Middleware](https://skyvis-my.github.io/bloodline/middleware.html) | Test a protected child and a public sibling |
 | Accept a form or session cookie | [Uploads and sessions](https://skyvis-my.github.io/bloodline/files.html) | Check limits, origin, expiry and CSRF |
+| Share a decision between HTTP and a worker | [Business operations](../../../extensions/operations/README.md) | Compare both callers and check the stored result after retry |
+| Page through tenant data | [Cursor lists and query budgets](../../../extensions/borm/WORKLOADS.md) | Continue across equal sort keys and reject a changed tenant |
+| Keep reads available during uploads | [Collaboration API](../../../examples/collaboration/README.md) | Run the saturation and listener checks |
 | Dispatch named actions | [Business APIs](https://skyvis-my.github.io/bloodline/business.html) | Check replay after a revision change |
 | Add a persistent store | [Database profiles](https://skyvis-my.github.io/bloodline/profiles.html) | [Runbook](https://skyvis-my.github.io/bloodline/starter.html) |
 | Select optional modules | [Extension catalog](../../../extensions/CATALOG.md) | `bloodline-cli extensions list` and `bloodline-cli packs list` |

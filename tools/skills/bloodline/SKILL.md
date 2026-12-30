@@ -30,6 +30,12 @@ Use `inspect GET /path` and `routes --explain` to find the owner and resolved po
 - **Framework, benchmark or CI change** — Read [repository verification](references/verification.md). Only run the experiments implicated by the task.
 - **Nested routes, cookies or uploads** — Read `guides/FILES.md` in the framework checkout. Follow `examples/sample/features/nested.blood` and `examples/sample/transport/files.blood`. Check inherited limits, denial before parsing, no-store headers and sibling isolation. Keep storage authorization explicit on the separate streaming listener. Use `Sessions.authorize` or the `Guarded` layer for session cookies. Verify CSRF and expiry with the injected clock.
 
+## Connect routes to storage
+
+- For a protected list, use `Chain.cursor<C,H>()` and pass the authorized window’s limit and cursor to Borm’s `Page.new` and `Page.list`. Keep filters and order stable. Test equal sort keys, a changed tenant and the final page. See [query budgets and cursors](../../../extensions/borm/WORKLOADS.md).
+- For a write shared by HTTP and workers, follow the [operation guide](../../../extensions/operations/README.md). Verify both callers independently and check the committed effect after replay.
+- Review `routes --policies` alongside the mounted admission layer and audit sink. Exercise saturation and recovery using the [collaboration checks](../../../examples/collaboration/README.md#verify).
+
 ## Generate and verify changes
 
 Use the checkout's `bloodline-cli` from the target workspace. Run `doctor` to verify the toolchain, `routes` for ownership and `openapi` for machine-readable contracts. Preserve the existing feature layout. For new business actions use the slice workflow below. Preserve existing feature layouts when extending older apps.

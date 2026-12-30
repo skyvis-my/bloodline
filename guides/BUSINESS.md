@@ -4,6 +4,12 @@ For new actions, [generate a slice](#generate-a-vertical-slice). Define each dec
 
 The following example covers an existing API with a shared command URL. A protected command takes a verified identity, an operation and a resource. Bloodline checks the caller before it reads a command, then applies the permission and contract for the selected action. The [runnable example](../examples/sample/features/business.blood) handles one synthetic deal and advances one in-memory revision. It has no external effects, database or durable state.
 
+## Choose what survives a restart
+
+For a preview, call the same decision from HTTP and a worker with independently verified context. For a durable write, follow [Make a decision stateful](../extensions/operations/README.md#make-a-decision-stateful). Retry the same intent and inspect the stored result. If an external service may already have acted, [check its outcome](../extensions/operations/README.md#recover-an-external-action) before sending again.
+
+For a protected collection, [page through the tenant’s records](../extensions/borm/WORKLOADS.md#page-through-a-tenants-records). Recheck access on every page. A cursor tells the query where to resume. A command key identifies a retry, and an ETag identifies a representation or revision. Keep those values separate.
+
 ## Try a retry
 
 Run from the checkout with Blood 0.0.27.
