@@ -1,10 +1,12 @@
 # Bloodline with Borm
 
-Use Blood 0.0.26 and Borm. Fetch packages with `blood pkg fetch`, then run `blood test hp` and `blood build hp.main --release -o server`. Bloodline is included locally. Blood fetches the Borm v0.3.0 packages from GitHub using `package.lock`. Use the matching migration CLI built by `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the Bloodline checkout. Add `/tmp/borm-cli/bin` to PATH. No credentials or database are needed for these steps.
+Use Blood 0.0.27 and Borm. Fetch packages with `blood pkg fetch`, then run `blood test hp` and `blood build hp.main --release -o server`. Bloodline is included locally. Blood fetches the Borm v0.3.0 packages from GitHub using `package.lock`. Use the matching migration CLI built by `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the Bloodline checkout. Add `/tmp/borm-cli/bin` to PATH. No credentials or database are needed for these steps.
 
 Run `bloodline-cli routes`, `bloodline-cli openapi` and `bloodline-cli policy check` from this directory to inspect the registered application. Only health is public.
 
 Startup settings in `hp/settings.blood` use Bloodline `EnvConfig`. Set `HP_DATABASE_URL` to a `postgres://` or `postgresql://` URL with a host. The server validates settings before opening the pool. Redis settings apply only to a cached starter with HP_REDIS_URL set. An empty value does not select the default.
+
+The generated `hp/main.blood` supplies `tls.Disabled` and `crypto.Unaudited` for local development. The crypto layer supports PostgreSQL SCRAM authentication. For production, supply vetted providers and configure PostgreSQL and Redis to require and verify TLS.
 
 ## Extending the application
 
@@ -52,6 +54,8 @@ The Borm starter generated with `--with-cache` enables Redis caching when you se
 export HP_REDIS_URL=redis://127.0.0.1:6379/0
 export HP_CACHE_PREFIX=inventory.dev
 ```
+
+A `rediss://` URL fails closed with the generated TLS layer.
 
 With Redis configured, `HP_CACHE_MODE` accepts `tiered` (default), `redis` (Redis only), or `adaptive` (two tiers with direct PostgreSQL reads for frequently invalidated titles). Unknown modes fail startup. Adaptive mode still invalidates after every committed write. Benchmark your own read and write mix before enabling it.
 

@@ -4,7 +4,7 @@ This directory preserves the original transfer workflow and its historical verif
 
 ## Optional database integration checks
 
-Run as an unprivileged user with Blood 0.0.26, OpenSSL, curl and PostgreSQL server and client tools. Set PG_BIN to select a version. Each invocation creates and removes disposable loopback databases.
+Run as an unprivileged user with Blood 0.0.27, OpenSSL, curl and PostgreSQL server and client tools. Set PG_BIN to select a version. Each invocation creates and removes disposable loopback databases.
 
 ```sh
 export PG_BIN=/opt/homebrew/opt/postgresql@18/bin

@@ -4,7 +4,7 @@ A client sends a project change and loses the connection. Did the server commit?
 
 ## Check the generated application
 
-Use Blood 0.0.26 and follow the [database starter guide](../../../extensions/borm/README.md) to install the matching Borm migration CLI. From the framework root run the following.
+Use Blood 0.0.27 and follow the [database starter guide](../../../extensions/borm/README.md) to install the matching Borm migration CLI. From the framework root run the following.
 
 ```sh
 cli="$PWD/bloodline-cli"

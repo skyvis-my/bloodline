@@ -21,6 +21,10 @@ await_line() {
 }
 await_line 'Ready to accept connections' "$tmp/log"
 url="redis://127.0.0.1:$port/0"
+if "$tmp/worker" "rediss://127.0.0.1:$port/0" basic >"$tmp/tls.log" 2>&1; then
+    echo "The disabled TLS layer accepted rediss:// against a plaintext Redis server"
+    exit 1
+fi
 "$tmp/worker" "$url" background "$tmp" >"$tmp/background.log" 2>&1 &
 probe=$!
 await_line warm "$tmp/background.log"

@@ -4,7 +4,7 @@ A protected command takes a verified identity, an operation and a resource. Bloo
 
 ## Try a retry
 
-Run from the checkout with Blood 0.0.26.
+Run from the checkout with Blood 0.0.27.
 
 ```sh
 blood run sample.business.main

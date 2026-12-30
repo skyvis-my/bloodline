@@ -1,6 +1,6 @@
 # Run the PostgreSQL examples
 
-Run these commands from the Bloodline checkout with Blood 0.0.26, PostgreSQL
+Run these commands from the Bloodline checkout with Blood 0.0.27, PostgreSQL
 server and client tools on your PATH, and OpenSSL. The examples were verified
 with PostgreSQL 19. Use an unused PostgreSQL port and keep the cluster on
 loopback. Each example gets a separate fixture database.

@@ -2,7 +2,7 @@
 
 This disposable example runs a Bloodline HTTP listener and a private PostgreSQL cluster.
 It uses the [ledger](../../extensions/ledger/) and [approval controls](../../extensions/controls/)
-without adding dependencies to the default server. Use Blood 0.0.26, PostgreSQL with
+without adding dependencies to the default server. Use Blood 0.0.27, PostgreSQL with
 `initdb`, `pg_ctl` and `psql`, OpenSSL and curl. Run as a non-root user from the repository root.
 
 ```sh

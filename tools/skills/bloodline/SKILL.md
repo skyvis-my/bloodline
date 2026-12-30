@@ -5,7 +5,7 @@ description: Build, extend, debug and test Bloodline HTTP APIs in Blood. Use for
 
 # Bloodline development
 
-Start from the project's declared Blood version, package dependencies and actual framework surface. This skill targets the typed-feature API on Blood 0.0.26. The original v0.1.0 release has a different API. A package version alone may not distinguish them.
+Start from the project's declared Blood version, package dependencies and actual framework surface. This skill targets the typed-feature API on Blood 0.0.27. The original v0.1.0 release has a different API. A package version alone may not distinguish them.
 
 ```sh
 blood --version

@@ -6,11 +6,11 @@ Run the sample, inspect a protected response, then generate a standalone API. Bl
 
 ## Install the toolchain
 
-Install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with its matching standard library and Clang 16 or newer.
+Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) with its matching standard library and Clang 16 or newer.
 
 Use Git to clone the repository and Blood to build, verify and run the sample. Build tools for optional workflows are listed in their respective guides.
 
-Already using Blood? Run `blood toolchain install 0.0.26` to install the pinned version alongside your current one. The workspace selects it automatically.
+Already using Blood? Run `blood toolchain install 0.0.27` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git
