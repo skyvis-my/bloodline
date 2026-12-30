@@ -36,13 +36,19 @@ cache access and recheck it before executing work that needs current grants.
 Use `Page.list` for new lists. Construct a `CursorKey` at startup from at
 least 32 random secret bytes and share it across instances of the application.
 After authenticating and authorizing each request, pass the verified identity
-and the same bound query on every page.
+and the same bound query on every page. Register a guarded GET with
+`.cursor_service<Member, Member>()` and implement `bloodline.CursorPrepare<Member>`
+on your member type. Its `prepare` method receives the request, verified member
+and validated `bloodline.CursorWindow`. Encode the verified identity and window
+into the backend key, as the project lookup does for its ID. In
+`bloodline.Backend.execute`, use the window limit for the page size and its
+cursor for `after`.
 
 ```blood
 @derive(Copy, sql.Row)
 priv struct EventItem { pub id: i64 }
 
-// Inside the authorized handler, with pool, budget, identity and key in scope.
+// Inside the authorized backend, with pool, budget, identity and key in scope.
 let page = bloodline_borm.Page.new("tenant", "created_at", "id", 20).get()?
 let query = bf_select.Select.new(bf_select.row2(
     bf_select.column<i64>("id"), bf_select.column<i64>("created_at")))

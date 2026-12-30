@@ -316,3 +316,46 @@ BEGIN
     RETURN result;
 END;
 $$;
+
+CREATE FUNCTION shop.api_get_variant_images(t text, who text, rid text, handle text, third_id text, filters jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    product_key text;
+    variant_key text;
+    page_limit integer;
+    page_offset integer;
+    allowed CONSTANT text[] := ARRAY['id','url','rank','metadata','created_at','updated_at'];
+    fields text[] := allowed;
+    result jsonb;
+BEGIN
+    PERFORM shop.catalog_variant_check_query(filters - 'order');
+    IF filters ? 'q' OR coalesce(filters->>'order', 'rank') NOT IN ('rank','-rank') THEN
+        PERFORM shop.reject(400);
+    END IF;
+    IF filters ? 'fields' THEN
+        fields := string_to_array(filters->>'fields', ',');
+        IF cardinality(fields) = 0 OR NOT fields <@ allowed THEN PERFORM shop.reject(400); END IF;
+    END IF;
+    page_limit := coalesce((filters->>'limit')::integer, 50);
+    page_offset := coalesce((filters->>'offset')::integer, 0);
+    product_key := (shop.catalog_variant_parent(t, rid, false)).id;
+    SELECT v.id INTO variant_key FROM public.product_variant v
+    WHERE v.product_id = product_key AND v.deleted_at IS NULL AND v.metadata->>'external_id' = handle;
+    WITH linked AS (
+        SELECT i.*, CASE WHEN filters->>'order' = '-rank' THEN -i.rank ELSE i.rank END AS sort_rank
+        FROM public.image i
+        JOIN public.product_variant_product_image l ON l.image_id = i.id
+        WHERE l.variant_id = variant_key AND i.product_id = product_key
+          AND l.deleted_at IS NULL AND i.deleted_at IS NULL
+    ), page AS (
+        SELECT * FROM linked ORDER BY sort_rank, id LIMIT page_limit OFFSET page_offset
+    )
+    SELECT jsonb_build_object('count', (SELECT count(*) FROM linked),
+        'limit', page_limit, 'offset', page_offset, 'images', coalesce(jsonb_agg(
+            (SELECT jsonb_object_agg(f.key, f.value) FROM jsonb_each(to_jsonb(p) ||
+                jsonb_build_object('id', substr(p.id, length(shop.pid(t, '')) + 1))) f
+             WHERE f.key = ANY(fields)) ORDER BY p.sort_rank, p.id), '[]'::jsonb))
+    INTO result FROM page p;
+    RETURN result;
+END;
+$$;

@@ -29,7 +29,7 @@ Managed variants draw from active stock levels owned by the tenant. A cart with 
 
 The [variant checkout test](http/variant_checkout.blood) exercises split allocations, competing checkouts, reservation protection, and channel changes. Cancellation restores the quantities consumed from the original levels. Returns use those levels by default and can specify a receiving location. Dispatch location remains an explicit fulfillment choice.
 
-[Draft conversion](checks/draft_stock.sql) reserves available units on the supplying inventory levels. Order edits replace these holds atomically, and cancellation releases them. The first shipment of each fulfillment consumes its units. Additional labels leave stock unchanged. Whole-order shipping uses the supplying warehouse. For reservations across locations, create a fulfillment at each supplying location. A shipment that exceeds its warehouse's hold returns HTTP 409.
+[Draft conversion](checks/draft_stock.sql) reserves available units on the supplying inventory levels. Order edits replace these holds atomically, and cancellation releases them. The first shipment of each fulfillment consumes its units. Additional labels leave stock unchanged. Whole-order shipping uses the supplying warehouse. For reservations across locations, create a fulfillment at each supplying location. Each warehouse must supply all components for every unit it ships. If the first allocation splits a unit, the allocator tries other eligible warehouses, prioritizing required lines before backorders. It stops after 8,192 search steps to bound work under stock locks. An impossible allocation or exhausted search returns 409 and rolls back the reservation. A shipment that exceeds its warehouse's hold returns HTTP 409.
 
 The [member pricing tests](admin/pricing/checkout.blood) cover price-list eligibility, mixed product taxes and redemption limits. Linking the customer determines which group prices apply. Coupon usage and campaign budgets update inside the checkout transaction, so a stock failure rolls back the redemption.
 
@@ -41,7 +41,7 @@ With providers disabled, email and webhook notifications remain pending after lo
 
 ## Verification
 
-* `sh examples/commerce/run.sh verify` runs [shared checkout scenarios](../prototype/checks/), [storefront tests](http/), the six admin suites and [database assertions](checks/). The [coverage check](../checks/coverage.blood) compares the operation numbers observed by the server with all 512 registered operations. The trace contains only numbers. A request can exercise a denial or a success, so coverage alone does not imply complete Medusa behavior.
+* `sh examples/commerce/run.sh verify` runs [shared checkout scenarios](../prototype/checks/), [storefront tests](http/), the six admin suites and [database assertions](checks/). The [coverage check](../checks/coverage.blood) compares the operation numbers observed by the server with all 513 registered operations. The trace contains only numbers. A request can exercise a denial or a success, so coverage alone does not imply complete Medusa behavior.
 * [Injected failures](fault.sql) interrupt checkout and capture. Two transaction-unavailable messages are expected. HTTP tests include concurrent commands, multi-item checkout, replay after shipment, stale versions and denied cross-tenant access.
 * [Worker checks](worker/checks/) cover rollback, competing leases, retries, quarantine, inbox retirement and restart after the notification commits but before acknowledgment.
 * `sh examples/commerce/run.sh models` also performs a [fresh upstream migration and service comparison](../prototype/medusa/README.md). The service read runs before the additional admin scenarios mutate the checkout fixtures.
@@ -70,6 +70,12 @@ Use one of the following promotion fields.
 
 * `coupons` accepts up to 16 distinct explicit codes. Merchandise offers apply before delivery offers. Within each group, explicit codes apply in request order and eligible automatic offers follow in code order. An empty array applies only automatic offers. The returned `quote.promotions` shows the discount for each offer. Medusa allows one shipping adjustment per method version, so multiple delivery discounts share that row.
 * `coupon` preserves the original single-offer behavior. An explicit code takes priority. An empty string picks the highest eligible automatic discount, with ties resolved by code.
+
+Once a cart has checkout details, send `{"promo_codes":["CAD-GOODS"]}` to
+`POST /store/carts/{id}/promotions` to add codes or to `DELETE /store/carts/{id}/promotions`
+to remove only the listed codes. Send the same body to `POST /store/carts/{id}` to replace
+the selection. Use an empty array on replacement to clear it. These requests reprice the cart
+and return a new quote. Send contact changes separately.
 
 Buy-get offers apply to units already in the cart. Campaign budgets can count uses or spending across the campaign or by customer ID or normalized email. Checkout recalculates eligibility and redeems the offers in the same transaction as the order.
 

@@ -1,4 +1,4 @@
-# Admin and Medusa 2.25.6 route coverage
+# Admin and Medusa 2.25.8 route coverage
 
 This inventory compares [Medusa’s published package](https://www.npmjs.com/package/@medusajs/medusa/v/2.25.6) with [Admin registrations](../admin/routes.blood) and [admin registrations](../admin/admin/adminroutes.blood). It counts exported GET, POST, DELETE, PUT and PATCH handlers in dist/api/{store,admin}/**/route.js, replacing path parameter names with :id. It includes conditional routes. A match only establishes that Admin registers the same method and path. No SDK or response schema equivalence is implied.
 
@@ -17,7 +17,7 @@ The [upstream suite](../upstream/README.md) checks 311 original Medusa examples 
 
 The [source check](../upstream/check.mjs) matches the file and line of each excerpt against literal `it(`, `test(`, `it.each(` and `test.each(` declarations at the start of lines in the pinned HTTP specs. A parameterized declaration counts once. Dynamic registrations and skipped declarations can differ from what a test runner discovers. These counts exclude module unit tests and custom Admin checks.
 
-The route audit compared the installed Medusa 2.25.6 exports with Admin registrations. The 512 Admin routes include 48 routes specific to Admin. All 464 Medusa routes match by method and normalized path. The tables below track registration only.
+The route audit compared the installed Medusa 2.25.6 exports with Admin registrations. The [2.25.8 release](https://github.com/medusajs/medusa/compare/v2.25.6...v2.25.8) adds the variant image list. The example registers all 465 method and path pairs plus 48 local operations. The schema and confirmed behavior tests remain pinned to 2.25.6. The tables below track registration only.
 
 [Admin integration cases](../storefront/admin/admin_modules.blood) exercise catalog variants, option values, audit entries, scoped addresses, inventory, service zones, campaign links, group membership, translation batches, payment capture, refund requests and versioned claim and exchange transitions, item batches and shipping changes. [Database checks](../storefront/sql/evidence.sql) verify the resulting writes and rollback behavior.
 
@@ -120,7 +120,7 @@ The checkout benchmark runs against a real Medusa server. Its timing covers the 
 
 ## admin
 
-409 of 409 method and path pairs match.
+410 of 410 method and path pairs match.
 
 | Method and path | Admin route |
 |---|---|
@@ -272,6 +272,7 @@ The checkout benchmark runs against a real Medusa server. Its timing covers the 
 | `GET admin/products/:id/options` | Present |
 | `GET admin/products/:id/variants` | Present |
 | `GET admin/products/:id/variants/:id` | Present |
+| `GET admin/products/:id/variants/:id/images` | Present |
 | `GET admin/promotions` | Present |
 | `GET admin/promotions/:id` | Present |
 | `GET admin/promotions/:id/:id` | Present |

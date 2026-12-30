@@ -10,6 +10,7 @@ DECLARE
     outcome text;
     dispatch text;
     site text;
+    third_site text;
 BEGIN
     FOREACH outcome IN ARRAY ARRAY['cancelled','shipped','split'] LOOP
         SELECT * INTO STRICT start_level FROM public.inventory_level WHERE id = 'ilevel_tea';
@@ -75,6 +76,20 @@ BEGIN
         #>> '{stock_location,id}';
     PERFORM shop.api_post_inventory_items_id_location_levels('demo','admin','draft-local','','',
         jsonb_build_object('location_id',site,'stocked_quantity',1));
+    -- A fulfillment ships whole line units from one site, including every component.
+    PERFORM shop.catalog_inventory_link_change('demo','variant_mug','draft-local',1,'create');
+    oid := shop.api_drafts_create('demo','admin','','','',
+        '{"region_id":"reg_us","items":[{"variant_id":"variant_mug","quantity":1}]}')
+        #>> '{draft_order,id}';
+    BEGIN
+        PERFORM shop.api_draft_convert('demo','admin',oid,'','','{}');
+        RAISE EXCEPTION 'Converted an unshippable bundle with components in different warehouses';
+    EXCEPTION WHEN SQLSTATE 'BC409' THEN NULL;
+    END;
+    IF EXISTS (SELECT FROM public.reservation_item WHERE metadata->>'order' = oid)
+       OR NOT EXISTS (SELECT FROM public."order" WHERE id = oid AND is_draft_order)
+    THEN RAISE EXCEPTION 'Rejected bundle conversion must leave the draft and stock unchanged'; END IF;
+
     oid := shop.api_drafts_create('demo','admin','','','',
         '{"region_id":"reg_us","items":[{"variant_id":"variant_draft-local","quantity":1}]}')
         #>> '{draft_order,id}';
@@ -96,6 +111,78 @@ BEGIN
         AND location_id = shop.catalog_inventory_location('demo',site)) THEN
         RAISE EXCEPTION 'Dispatch must record the warehouse that supplied the reserved stock';
     END IF;
+
+    -- The default site has a mug but no second component. The other site
+    -- can supply both. Reserve the complete unit there and ship it.
+    PERFORM shop.api_post_inventory_items_id_location_levels('demo','admin','mug','','',
+        jsonb_build_object('location_id',site,'stocked_quantity',1));
+    PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','draft-local',site,'','{"stocked_quantity":1}');
+    oid := shop.api_drafts_create('demo','admin','','','',
+        '{"region_id":"reg_us","items":[{"variant_id":"variant_mug","quantity":1}]}')
+        #>> '{draft_order,id}';
+    PERFORM shop.api_draft_convert('demo','admin',oid,'','','{}');
+    IF (SELECT count(*) FROM public.reservation_item WHERE metadata->>'order' = oid
+        AND location_id = shop.catalog_inventory_location('demo', site) AND quantity = 1) <> 2
+    THEN RAISE EXCEPTION 'Expected both components at the alternative warehouse'; END IF;
+    PERFORM shop.fulfill('demo','admin',oid,'{"status":"shipped"}');
+    IF EXISTS (SELECT FROM public.reservation_item WHERE metadata->>'order' = oid AND deleted_at IS NULL)
+        OR EXISTS (SELECT FROM public.inventory_level WHERE location_id = shop.catalog_inventory_location('demo', site)
+            AND (stocked_quantity <> 0 OR reserved_quantity <> 0))
+    THEN RAISE EXCEPTION 'Alternative shipment must consume both components'; END IF;
+
+    -- Splitting two complete units across the same sites is valid.
+    PERFORM shop.api_fulfillmentcfg_location_providers('demo','admin',site,'','','{"add":["manual_manual"]}');
+    PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','mug',site,'','{"stocked_quantity":1}');
+    PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','draft-local',site,'','{"stocked_quantity":1}');
+    PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','draft-local','main','','{"stocked_quantity":1}');
+    oid := shop.api_drafts_create('demo','admin','','','',
+        '{"region_id":"reg_us","items":[{"variant_id":"variant_mug","quantity":2}]}')
+        #>> '{draft_order,id}';
+    PERFORM shop.api_draft_convert('demo','admin',oid,'','','{}');
+    IF (SELECT count(*) FROM public.reservation_item WHERE metadata->>'order' = oid AND quantity = 1) <> 4
+    THEN RAISE EXCEPTION 'Expected two complete bundles at two sites'; END IF;
+    SELECT min(line_item_id) INTO line_key FROM public.reservation_item WHERE metadata->>'order' = oid;
+    FOREACH outcome IN ARRAY ARRAY['loc_demo',site] LOOP
+        dispatch := shop.fulfilladmin_create('demo','admin','',jsonb_build_object(
+            'order_id',oid,'location_id',outcome,'provider_id','manual_manual',
+            'items',jsonb_build_array(jsonb_build_object('id',line_key,'quantity',1))))
+            #>> '{fulfillment,id}';
+        PERFORM shop.fulfilladmin_transition('demo','admin',oid,dispatch,'ship','{"labels":[]}');
+    END LOOP;
+    IF EXISTS (SELECT FROM public.reservation_item WHERE metadata->>'order' = oid AND deleted_at IS NULL)
+    THEN RAISE EXCEPTION 'Split shipment left active reservations'; END IF;
+
+    -- Two mug bundles can use only the first two sites. Three tea bundles
+    -- each need two mugs, one bundle per site. Taking both mug bundles at
+    -- the first site leaves room for only two tea bundles, so undo that choice.
+    third_site := shop.api_locations_create('demo','admin','','','','{"name":"Tea warehouse"}')
+        #>> '{stock_location,id}';
+    PERFORM shop.catalog_inventory_link_change('demo','variant_tea','mug',2,'create');
+    FOREACH outcome IN ARRAY ARRAY['main',site] LOOP
+        PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','mug',outcome,'','{"stocked_quantity":3}');
+        PERFORM shop.api_post_inventory_items_id_location_levels_location('demo','admin','draft-local',outcome,'','{"stocked_quantity":2}');
+    END LOOP;
+    PERFORM shop.api_post_inventory_items_id_location_levels('demo','admin','mug','','',
+        jsonb_build_object('location_id',third_site,'stocked_quantity',2));
+    FOREACH outcome IN ARRAY ARRAY[site,third_site] LOOP
+        PERFORM shop.api_post_inventory_items_id_location_levels('demo','admin','tea','','',
+            jsonb_build_object('location_id',outcome,'stocked_quantity',1));
+    END LOOP;
+    oid := shop.api_drafts_create('demo','admin','','','',
+        '{"region_id":"reg_us","items":[{"variant_id":"variant_mug","quantity":2},
+        {"variant_id":"variant_tea","quantity":3},{"variant_id":"variant_draft-local","quantity":3,"allow_backorder":true}]}')
+        #>> '{draft_order,id}';
+    PERFORM shop.api_draft_convert('demo','admin',oid,'','','{}');
+    IF (SELECT count(*) FROM public.reservation_item WHERE metadata->>'order' = oid
+        AND inventory_item_id = 'iitem_mug' AND quantity = 2) <> 3
+        OR EXISTS (SELECT FROM public.inventory_level WHERE inventory_item_id IN ('iitem_mug','iitem_draft-local')
+            AND reserved_quantity <> stocked_quantity)
+        OR (SELECT count(*) FROM public."order" o, jsonb_array_elements(o.metadata->'checkout_inventory') a
+            WHERE o.id = oid AND a @> '{"required":1,"consumed":0,"item_id":"iitem_draft-local"}') <> 1
+    THEN RAISE EXCEPTION 'Shared stock must cover all strict bundles and backorder only the last loose item'; END IF;
+    PERFORM shop.fulfill('demo','admin',oid,'{"status":"cancelled"}');
+    IF EXISTS (SELECT FROM public.reservation_item WHERE metadata->>'order' = oid AND deleted_at IS NULL)
+    THEN RAISE EXCEPTION 'Shared stock cancellation left active reservations'; END IF;
     RAISE NOTICE 'Verified draft reservations, order edit, cancellation, split shipments and warehouse selection';
 END $$;
 ROLLBACK;

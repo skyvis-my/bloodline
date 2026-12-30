@@ -8,20 +8,22 @@ const manifest = JSON.parse(read("sources.json"))
 const git = path => execFileSync("git", ["-C",process.argv[2],"show",manifest.commit+":"+path], {encoding:"utf8"})
 const sources = new Map()
 const used = new Set()
-function verify(file, cases) {
+function verify(file, cases, seen = used) {
   const original = cases.map(([path,start,end]) => {
     const key = path+"#"+start
-    assert(!used.has(key), "Duplicate case "+key)
-    used.add(key)
+    assert(!seen.has(key), "Duplicate case "+key)
+    seen.add(key)
     if (!sources.has(path)) sources.set(path, git(path).split("\n"))
     const block = sources.get(path).slice(start-1,end)
     assert.equal(block.length, end-start+1)
     assert.match(block[0], /^ +it(?:\("|\.each\()/)
-    assert.equal(block.at(-1), block[0].match(/^ +/)[0]+"})")
+    const indent = block[0].match(/^ +/)[0]
+    const multiline = block[0].trimStart().startsWith("it.each(") && block.at(-2).trim() === "}"
+    assert.equal(block.at(-1), indent + (multiline ? ")" : "})"))
     return block.join("\n")+"\n"
   }).join("")
   const local = read(file)
-  assert.equal(local.slice(local.search(/^ +it\("/m)),original+"}\n")
+  assert.equal(local.slice(local.search(/^ +it\("/m)),original+"}\n", file)
 }
 verify("cases.mjs",manifest.cases)
 verify("catalog/collection-writes.mjs",manifest.collectionWrites)
@@ -77,7 +79,8 @@ assert.equal(confirmed.size, names.length, "Repeated confirmed suite")
 for (const suite of readdirSync(new URL("./parity/", import.meta.url)).sort()) {
   if (!/^[a-z0-9-]+$/.test(suite)) continue
   const dir = "parity/"+suite+"/"
-  const missing = ["ranges.json","cases.mjs","run.test.mjs"].filter(file =>
+  const bodies = existsSync(new URL(dir+"cases.mjs", import.meta.url)) ? "cases.mjs" : "cases.mts"
+  const missing = ["ranges.json",bodies,"run.test.mjs"].filter(file =>
     !existsSync(new URL(dir+file, import.meta.url)))
   if (missing.length) {
     console.error(suite, "missing", missing.join(", "))
@@ -86,9 +89,15 @@ for (const suite of readdirSync(new URL("./parity/", import.meta.url)).sort()) {
   }
   const ranges = JSON.parse(read(dir+"ranges.json"))
   assert(ranges.length > 0, suite)
-  verify(dir+"cases.mjs",ranges)
+  // Standalone candidates reuse paired fixtures. Only confirmed suites share
+  // the coverage counter. Each candidate must still be internally unique.
+  const seen = confirmed.has(suite) ? used : new Set()
+  const files = suite === "store-shipping"
+    ? [[bodies, ranges.slice(0, 3)], ["pickup.mjs", ranges.slice(3)]]
+    : [[bodies, ranges]]
+  for (const [file, cases] of files) verify(dir+file,cases,seen)
   assert(read(dir+"run.test.mjs").includes("directories("),suite)
-  for (const file of ["cases.mjs","run.test.mjs"]) {
+  for (const file of [...files.map(([file]) => file),"run.test.mjs"]) {
     execFileSync(process.execPath, ["--check", new URL(dir+file, import.meta.url).pathname])
   }
   if (confirmed.delete(suite)) allCases.push(...ranges)
@@ -101,6 +110,14 @@ console.log(allCases.length,"original test bodies and license verified",manifest
 
 const files = execFileSync("git",["-C",process.argv[2],"ls-tree","-r","--name-only",
   manifest.commit,"integration-tests/http/__tests__"],{encoding:"utf8"}).split("\n")
+const universe = new Map()
+for (const row of read("universe.tsv").trimEnd().split("\n").slice(1)) {
+  const [lane, spec, scope, count] = row.split("\t")
+  const path = "integration-tests/http/__tests__/"+spec
+  assert(!universe.has(path), "Duplicate spec "+path)
+  universe.set(path, {lane, scope, count: Number(count)})
+}
+const lanes = new Map()
 const represented = new Set(allCases.map(([path]) => path))
 for (const scope of ["store","admin"]) {
   const specs = files.filter(path => path.split("/")[4] === scope && path.endsWith(".spec.ts"))
@@ -115,8 +132,26 @@ for (const scope of ["store","admin"]) {
   }))
   const selected = allCases.filter(([path]) => specs.includes(path))
   for (const [path,n] of selected) assert(declarations.has(path+"#"+n),path+"#"+n)
+  for (const path of specs) {
+    const entry = universe.get(path)
+    assert(entry, "Unassigned spec "+path)
+    assert.equal(entry.scope, scope, path)
+    const count = [...declarations].filter(key => key.startsWith(path+"#")).length
+    assert.equal(entry.count, count, path)
+    const totals = lanes.get(entry.lane) ?? {selected: 0, count: 0}
+    totals.count += count
+    totals.selected += selected.filter(([file]) => file === path).length
+    lanes.set(entry.lane, totals)
+    universe.delete(path)
+  }
   console.log(scope,selected.length,"of",declarations.size,"literal test declarations selected")
 
+}
+
+assert.equal(universe.size, 0, "Unknown specs: "+[...universe.keys()].join(", "))
+for (const [lane, {selected, count}] of [...lanes].sort()) {
+  console.log(lane, selected, "of", count, "confirmed declarations")
+  if (process.argv.includes("--require-full") && selected !== count) process.exitCode = 1
 }
 
 for (const spec of ["payment-collection/store/payment-session-region","fulfillment/admin/fulfillment-provider","stock-location/admin/fulfillment-provider","customer-group/admin/customer-group","store/store/locale","product-variant/store/product-variant","cart/store/delete-line-item-ownership","cart/store/cart-allowed-fields","region/store/region","collection/admin/collection", "collection/store/collection",

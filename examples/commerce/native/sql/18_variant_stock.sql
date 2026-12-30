@@ -164,6 +164,105 @@ BEGIN
 END;
 $$;
 
+-- Called only for a fragmented reservation, with the eligible levels locked.
+-- Each candidate is one complete unit at one site, or an allowed backorder.
+CREATE FUNCTION shop.plan_whole_units(t text, hold_order text, demand_rows shop.stock_demand[], sites text[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    options jsonb;
+    units text[];
+    choice integer[] := '{}';
+    used jsonb := '{}';
+    depth integer := 1;
+    candidate jsonb;
+    undo boolean;
+    result jsonb;
+BEGIN
+    -- Match the draft and edit limits before expanding at most 20 × 99 units.
+    -- Each demanded component must resolve to exactly one live order line.
+    IF (SELECT count(DISTINCT d.line_id) FROM unnest(demand_rows) d) NOT BETWEEN 1 AND 20
+        OR EXISTS (
+            SELECT FROM unnest(demand_rows) d
+            LEFT JOIN public.order_item i ON i.order_id = hold_order AND i.item_id = d.line_id AND i.deleted_at IS NULL
+            GROUP BY d.line_id, d.item_id
+            HAVING count(i.id) <> 1 OR d.item_id IS NULL
+                OR NOT bool_and(i.quantity BETWEEN 1 AND 99 AND i.quantity = trunc(i.quantity))
+        )
+    THEN PERFORM shop.reject(409); END IF;
+
+    WITH components AS (
+        SELECT d.line_id, d.item_id, d.required / i.quantity AS amount, i.quantity AS ordered,
+            d.allow_backorder, count(*) OVER (PARTITION BY d.line_id) AS parts
+        FROM unnest(demand_rows) d
+        JOIN public.order_item i ON i.order_id = hold_order AND i.item_id = d.line_id AND i.deleted_at IS NULL
+    ), candidates AS (
+        SELECT c.line_id, l.location_id, jsonb_agg(jsonb_build_object(
+            'item_id', c.item_id, 'level_id', l.level_id, 'location_id', l.location_id,
+            'amount', c.amount, 'available', l.available) ORDER BY c.item_id COLLATE "C") AS items
+        FROM components c JOIN shop.stock_levels(sites) l ON l.item_id = c.item_id AND l.available >= c.amount
+        GROUP BY c.line_id, l.location_id, c.parts HAVING count(*) = c.parts
+        UNION ALL
+        SELECT c.line_id, NULL, jsonb_agg(jsonb_build_object('item_id', c.item_id, 'amount', c.amount)
+            ORDER BY c.item_id COLLATE "C")
+        FROM components c WHERE c.allow_backorder GROUP BY c.line_id
+    ), lines AS (
+        SELECT c.line_id, c.ordered, c.allow_backorder,
+            coalesce(jsonb_agg(a.items ORDER BY (a.location_id = 'loc_' || t) DESC NULLS LAST,
+                a.location_id COLLATE "C") FILTER (WHERE a.items IS NOT NULL), '[]') AS choices
+        FROM (SELECT DISTINCT line_id, ordered, allow_backorder FROM components) c
+        LEFT JOIN candidates a USING (line_id)
+        GROUP BY c.line_id, c.ordered, c.allow_backorder
+    )
+    SELECT (SELECT jsonb_object_agg(line_id, choices) FROM lines),
+        ARRAY(SELECT line_id FROM lines, generate_series(1, ordered::integer)
+            ORDER BY allow_backorder, jsonb_array_length(choices), line_id COLLATE "C")
+    INTO options, units;
+
+    -- Search strict lines first, starting with the fewest choices. Skip
+    -- permutations of identical units. Bound work while holding stock locks.
+    FOR step IN 1..8192 LOOP
+        IF depth > cardinality(units) THEN EXIT; END IF;
+        IF choice[depth] IS NULL THEN
+            choice[depth] := CASE WHEN units[depth] = units[depth-1] THEN choice[depth-1] ELSE 0 END;
+        END IF;
+        candidate := options->units[depth]->choice[depth];
+        undo := candidate IS NULL;
+        IF undo THEN
+            choice[depth] := NULL;
+            depth := depth - 1;
+            IF depth = 0 THEN PERFORM shop.reject(409); END IF;
+            candidate := options->units[depth]->choice[depth];
+        ELSIF EXISTS (
+            SELECT FROM jsonb_to_recordset(candidate) AS x(level_id text, amount numeric, available numeric)
+            WHERE coalesce((used->>x.level_id)::numeric, 0) + x.amount > x.available
+        ) THEN
+            choice[depth] := choice[depth] + 1;
+            CONTINUE;
+        END IF;
+        SELECT used || coalesce(jsonb_object_agg(x.level_id,
+            coalesce((used->>x.level_id)::numeric, 0) + CASE WHEN undo THEN -x.amount ELSE x.amount END), '{}')
+        INTO used FROM jsonb_to_recordset(candidate) AS x(level_id text, amount numeric)
+        WHERE x.level_id IS NOT NULL;
+        IF undo THEN choice[depth] := choice[depth] + 1;
+        ELSE depth := depth + 1; END IF;
+    END LOOP;
+    IF depth <= cardinality(units) THEN PERFORM shop.reject(409); END IF;
+
+    SELECT jsonb_agg(to_jsonb(s) ORDER BY s.line_id COLLATE "C", s.item_id COLLATE "C",
+        (s.location_id = 'loc_' || t) DESC NULLS LAST, s.location_id COLLATE "C")
+    INTO result FROM (
+        SELECT units[n] AS line_id, x.item_id, x.level_id, x.location_id, sum(x.amount) AS required,
+            CASE WHEN x.level_id IS NULL THEN 0 ELSE sum(x.amount) END AS consumed
+        FROM generate_subscripts(units, 1) n
+        CROSS JOIN LATERAL jsonb_to_recordset(options->units[n]->choice[n])
+            AS x(item_id text, level_id text, location_id text, amount numeric)
+        GROUP BY units[n], x.item_id, x.level_id, x.location_id
+    ) s;
+    IF result IS NULL THEN PERFORM shop.reject(409); END IF;
+    RETURN result;
+END;
+$$;
+
 CREATE FUNCTION shop.allocate_stock(t text, channel text, demand_rows shop.stock_demand[],
     previous public."order" DEFAULT NULL, reserve_for text DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
@@ -282,6 +381,26 @@ BEGIN
 
     IF shortage THEN PERFORM shop.reject(409); END IF;
     IF hold_order IS NOT NULL THEN
+        -- A dispatch takes whole line units from one warehouse. Each site must
+        -- hold the same whole number of units of every component of that line.
+        IF EXISTS (
+            WITH components AS (
+                SELECT d.*, count(*) OVER (PARTITION BY d.line_id) AS component_count
+                FROM unnest(demand_rows) d
+            )
+            SELECT FROM jsonb_to_recordset(inventory)
+                AS a(line_id text, item_id text, location_id text, consumed numeric)
+            JOIN components d USING (line_id, item_id)
+            JOIN public.order_item i ON i.order_id = hold_order AND i.item_id = a.line_id AND i.deleted_at IS NULL
+            WHERE a.consumed > 0
+            GROUP BY a.line_id, a.location_id, d.component_count
+            HAVING count(*) <> d.component_count
+                OR bool_or(mod(a.consumed * i.quantity, d.required) <> 0)
+                OR min(a.consumed * i.quantity / d.required) <> max(a.consumed * i.quantity / d.required)
+        ) THEN
+            inventory := shop.plan_whole_units(t, hold_order, demand_rows, eligible_locations);
+        END IF;
+
         WITH holds AS (
             SELECT x.*, shop.uid('res_') AS handle
             FROM jsonb_to_recordset(inventory) AS x(line_id text, item_id text, location_id text, consumed numeric)

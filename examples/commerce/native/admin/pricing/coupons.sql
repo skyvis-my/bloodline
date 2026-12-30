@@ -296,7 +296,7 @@ $$;
 
 CREATE FUNCTION shop.pricing_stack(
     held public.cart, details jsonb, area text, codes jsonb, facts jsonb,
-    identity jsonb, lines jsonb, subtotal numeric
+    identity jsonb, lines jsonb, subtotal numeric, merchandise_only boolean DEFAULT false
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     t text := held.metadata->>'tenant';
@@ -342,6 +342,7 @@ BEGIN
         IF candidate.position IS NOT NULL AND (candidate.promotion).is_automatic THEN
             PERFORM shop.reject(400);
         END IF;
+        CONTINUE WHEN merchandise_only AND candidate.ships;
         IF candidate.ships AND delivery IS NULL THEN
             delivery := shop.delivery_option(held, details, subtotal, subtotal - merchandise_discount, area);
         END IF;

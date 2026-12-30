@@ -32,7 +32,7 @@ Use `inspect GET /path` and `routes --explain` to find the owner and resolved po
 
 ## Connect routes to storage
 
-- For a protected list, use `Chain.cursor<C,H>()` and pass the authorized window’s limit and cursor to Borm’s `Page.new` and `Page.list`. Keep filters and order stable. Test equal sort keys, a changed tenant and the final page. See [query budgets and cursors](../../../extensions/borm/WORKLOADS.md).
+- For a protected Borm list, use `Chain.cursor_service<C,H>()` with `CursorPrepare<C>`. Forward the guard identity and validated window to the backend for `Page.new` and `Page.list`. Use `Chain.cursor<C,H>()` for in-memory handlers. Keep filters and order stable. Test equal sort keys, a changed tenant and the final page. See [query budgets and cursors](../../../extensions/borm/WORKLOADS.md).
 - For a write shared by HTTP and workers, follow the [operation guide](../../../extensions/operations/README.md). Verify both callers independently and check the committed effect after replay.
 - Review `routes --policies` alongside the mounted admission layer and audit sink. Exercise saturation and recovery using the [collaboration checks](../../../examples/collaboration/README.md#verify).
 

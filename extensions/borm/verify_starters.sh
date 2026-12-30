@@ -125,10 +125,10 @@ for kind in borm-cache critical borm; do
         psql -Xq -v ON_ERROR_STOP=1 -d "$database" <<'SQL'
 INSERT INTO hp.projects (tenant,id) VALUES ('test','item');
 INSERT INTO hp.grants (tenant,subject,resource,permission,enabled)
-VALUES ('test','worker','item','project.state.write',true), ('test','other-worker','item','project.state.write',true);
+VALUES ('test','worker','item','project.state.read',true),
+       ('test','worker','item','project.state.write',true), ('test','other-worker','item','project.state.write',true);
 SQL
-        cp "$root/tests/runtime/critical_operation.blood" hp/operation_check.blood
-        blood run hp.operation_check.main
+        sh "$root/tests/runtime/critical_http.sh" "$root" "$database"
         state=$(psql -XqAt -v ON_ERROR_STOP=1 -d "$database" -c "
             SELECT version, archived,
               (SELECT count(*) FROM hp.receipts WHERE tenant='test'),

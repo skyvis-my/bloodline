@@ -1,7 +1,7 @@
 # Medusa parity universe
 
 Derived from the pinned Medusa commit `099ee0fc6e36300f7b5d654fbfd157ab573014e9` (the 2.25.6
-release that [`upstream/sources.json`](../upstream/sources.json) pins) by reading the source tree
+release that [`upstream/sources.json`](../../upstream/sources.json) pins) by reading the source tree
 directly, not a summary:
 
 ```sh
@@ -16,30 +16,30 @@ gh api "repos/medusajs/medusa/git/trees/099ee0fc6e36300f7b5d654fbfd157ab573014e9
 | Exported HTTP handlers (`export const GET/POST/DELETE/PUT/PATCH = async (`) | 464 = 228 POST + 164 GET + 72 DELETE |
 | Distinct `METHOD /normalized/path` pairs | 464 (409 admin, 55 store) |
 | Pairs missing from Bloodline registrations | **0** |
-| Bloodline pairs registered | 511 (450 admin, 61 store) |
+| Bloodline pairs registered | 512 (451 admin, 61 store), plus signed upload |
 
-Normalization matches [`checks/medusa.blood`](../checks/medusa.blood): a bracketed path segment
-collapses to `:id`. `upstream/routes.txt` reproduces the 464 pairs exactly. The 47 pairs beyond
-Medusa's set are Bloodline-only surfaces such as claim and exchange transitions that Medusa exposes
-through workflows rather than HTTP.
-
-Route registration parity is therefore a completed, reproduced measurement. It says nothing about
-behavior: a registered path can still accept different input or return different units.
+The [route inventory](../../upstream/routes.txt) includes the 464 pinned pairs and
+[variant image listing added in 2.25.8](https://github.com/medusajs/medusa/compare/v2.25.6...v2.25.8).
+The native preflight normalizes parameter names and checks 410 Admin and 55 Store routes.
+Registration alone cannot establish response or workflow equivalence.
 
 ## Behavioral target
 
-Behavior is measured against the upstream HTTP integration specs at the same commit, counted with
-the same literal-declaration rule as [`upstream/check.mjs`](../upstream/check.mjs)
-(`^ +(it|test)(("|'\`|\.each\()`)):
+Run `node examples/commerce/upstream/check.mjs /path/to/medusa --require-full`
+from the repository root to fail if any lane has unconfirmed declarations.
+The checker compares each spec count with the pinned Git tree and counts each literal
+`it(`, `test(`, `it.each(` or `test.each(` declaration once. Candidate fixtures and
+lane design notes do not contribute to confirmed counts. The command verifies excerpt
+identity and inventory only. Run the paired server suites to establish runtime behavior.
 
 | Scope | Spec files | Declarations |
 | --- | ---: | ---: |
-| Admin | 96 | 1,181 |
+| Admin | 96 | 1,183 |
 | Store | 29 | 383 |
-| **Total** | **125** | **1,564** |
+| **Total** | **125** | **1,566** |
 
-Full upstream coverage means all 1,564 declarations have an equivalent Bloodline check that passes
-in the native profile, and every lane ledger agrees with it. [`upstream/universe.tsv`](../upstream/universe.tsv)
+Full upstream coverage means all 1,566 declarations have an equivalent Bloodline check that passes
+in the native profile, and every lane ledger agrees with it. [`upstream/universe.tsv`](../../upstream/universe.tsv)
 assigns each spec file to exactly one lane so the total partitions without gaps or double counting:
 
 | Lane | Spec files | Declarations |
@@ -63,13 +63,13 @@ assigns each spec file to exactly one lane so the total partitions without gaps 
 | p17_workspace | 5 | 24 |
 | p18_identity | 7 | 86 |
 | p19_workflow | 8 | 33 |
-| p20_catalog | 10 | 68 |
+| p20_catalog | 10 | 70 |
 
 `p01_rbac` owns every `*rbac*.spec.ts` file across features, because those declarations test the
 role and policy engine rather than their surrounding resource. `p11_aftersales` and `p06_search`
 look small here because Medusa ships no HTTP specs for claims, exchanges or the search module;
 their remaining work is measured against the module families in
-[`COVERAGE.md`](COVERAGE.md), not against this table.
+[`COVERAGE.md`](../COVERAGE.md), not against this table.
 
 ## Reproducing the cache
 

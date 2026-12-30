@@ -107,6 +107,9 @@ DECLARE
     details jsonb;
     destination jsonb := body->'shipping_address';
 BEGIN
+    IF body ? 'promo_codes' AND body - 'promo_codes' = '{}'::jsonb THEN
+        RETURN shop.cart_change_promotion_codes(t, who, rid, 'replace', body->'promo_codes');
+    END IF;
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body = '{}'::jsonb
        OR body - ARRAY['email', 'shipping_address', 'billing_address'] <> '{}'::jsonb
        OR (body ? 'email' AND (jsonb_typeof(body->'email') <> 'string'

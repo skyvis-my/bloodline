@@ -149,3 +149,29 @@ After release, denied and authorized requests returned 403 and 200.
 Run `blood test bloodline/runtime/limits/route_concurrency_tests.blood`
 (3/3) and `sh examples/collaboration/verify.sh` for live stream admission.
 This measures correctness under saturation, without a throughput claim.
+
+### Operation and stock checks
+
+2026-12-30, Blood 0.0.27, baseline 3432d995 with the new
+[Core assertions](../../../bloodline_core/work_tests.blood).
+`blood test bloodline_core/work_tests.blood` passed 4/6 before and 6/6
+after plan binding (one cached). Check both a foreign reviewer and a
+different policy on the same numeric scope. Matching work must still settle.
+
+On disposable PostgreSQL 19, run `psql -v ON_ERROR_STOP=1 -f native/checks/draft_stock.sql`
+from the Commerce example against a seeded test database. The
+[bundle case](../../../examples/commerce/native/checks/draft_stock.sql)
+converted on the baseline. The candidate rejected it with 409, kept the
+draft and left no reservations. Two complete bundles across two sites passed.
+With a complete bundle at another site the initial check still returned 409.
+The bounded search passed alternate shipment, split dispatch, shared stock
+and cancellation in `sh examples/commerce/run.sh verify`. Search can return
+409 after 8,192 steps.
+
+Run `sh extensions/borm/verify.sh --workloads` for the
+[HTTP cursor test](../../../tests/runtime/cursor_http.sh). Two pages returned
+four distinct IDs with two event queries. The cross-tenant and malformed
+cursors returned 422. Run `sh extensions/borm/verify.sh --starters` for the
+[HTTP and worker replay](../../../tests/runtime/critical_http.sh). One write
+produced one receipt, claim, audit record and outbox event. Revocation
+denied both retries and status reads.

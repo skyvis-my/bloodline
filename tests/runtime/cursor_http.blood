@@ -1,0 +1,70 @@
+namespace hp.cursor_http
+
+// Disposable workload identities only. The generated starter stays deny-by-default.
+priv struct Member { tenant: str }
+
+priv fn verify(req: http.Request) -> Result<Member, bloodline.Fault> {
+    match req.header("Authorization") {
+        .Some("Bearer test-north") => .Ok(Member { tenant: "north" }),
+        .Some("Bearer test-south") => .Ok(Member { tenant: "south" }),
+        _ => .Err(.Denied),
+    }
+}
+
+@derive(std.Json)
+priv struct Lookup { tenant: str, limit: u64, cursor: Option<str> }
+
+impl bloodline.CursorPrepare<Member> for Member {
+    fn prepare(req: http.Request, who: Member, move window: bloodline.CursorWindow) -> Result<str, bloodline.Fault> {
+        .Ok(std.json.encode(Lookup { tenant: who.tenant.clone(), limit: window.limit, cursor: window.cursor }))
+    }
+}
+
+@derive(Copy, sql.Row, std.Json)
+priv struct Event { pub id: i64 }
+
+@derive(std.Json)
+priv struct Reply { items: Vec<Event>, next_cursor: Option<str> }
+
+priv layer Events(pool: bloodline_borm.Pool, key: bloodline_borm.CursorKey): bloodline.Backend
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    fn execute(prepared: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let lookup = std.json.decode<Lookup>(prepared) ?? return .Err(.Internal)
+        let who = bloodline_borm.VerifiedIdentity.from_verified("alice", "test", lookup.tenant) ?? return .Err(.Internal)
+        let page = bloodline_borm.Page.new("tenant", "created_at", "id", lookup.limit) ?? return .Err(.Internal)
+        let budget = bloodline_borm.Budget.new(128) ?? return .Err(.Internal)
+        let query = bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("events")
+            .project(bf_select.column<i64>("created_at"))
+            .r#where(bf_select.compare(bf_select.column<i64>("id"), .Ge, .I64(99994)))
+        let result: Result<bloodline_borm.PageResult<Event>, sql.Error> =
+            try page.list(pool, budget, who, key, move query, lookup.cursor)
+        match result {
+            .Err(.Usage) => .Err(.Field { field: "cursor" }),
+            .Err(_) => .Err(.Internal),
+            .Ok(found) => .Ok(http.Response.json(200, Reply { items: found.items.clone(), next_cursor: found.next_cursor.clone() })),
+        }
+    }
+}
+
+priv layer App(move site: bloodline.Locked<Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+pub fn main() fails { std.os.Errno, sql.Error, std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let env = bloodline.EnvConfig.new()
+        let port = env.port("HP_PORT", .None)
+        let listen = bloodline.EnvConfig.finish<u16>(move env, port)?
+        let url = std.sys.Env.var("HP_CURSOR_URL") ?? fail sql.Error.Usage
+        let pool = bloodline_borm.Pool.open(url, "1", "250")?
+        defer pool.close()
+        let key = bloodline_borm.CursorKey.new(std.sys.Random.bytes(32)?) ?? fail sql.Error.Usage
+        let routes = bloodline.guarded<Member>("events", "/events", verify).get("").cursor_service<Member, Member>()
+        provide { Events(pool, key), App(bloodline.locked(move routes)) } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(listen), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+        }
+    }
+}

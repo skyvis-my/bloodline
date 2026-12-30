@@ -96,3 +96,17 @@ mounted app. A positional vector can move the limit when registration order
 changes. Keep the low-level constructor for callers that own the ordering.
 A declaration still requires the matching admission layer. See the
 [reordering check](../project-goals/SKILL.md#route-admission).
+
+2026-12-30 — A reviewer grant or worker ticket applies to the plan that
+issued it. Matching numeric scope alone cannot establish that the workspace,
+model, policy and related resources match. Check these before settlement.
+For Commerce, require each warehouse to hold complete units of a bundle
+when fulfillment can only dispatch whole units there. See the
+[operation and stock checks](../project-goals/SKILL.md#operation-and-stock-checks).
+
+Keep database effects in the backend when adapting a typed cursor route.
+Carry the verified identity and validated window together. Verify retries
+across HTTP and worker entry points against the same persisted state, including
+access after revocation. For fragmented reservations, try whole units at
+eligible sites before rejecting, with a finite search budget under lock.
+See the [live checks](../project-goals/SKILL.md#operation-and-stock-checks).

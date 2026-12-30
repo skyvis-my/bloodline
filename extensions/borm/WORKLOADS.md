@@ -63,8 +63,15 @@ Index keys, retention, partitioning, compression and replica routing require wor
 
 ## Page through a tenant's records
 
-Use `Chain.cursor<C,H>()` on a protected list route. Its typed handler receives a
-`CursorWindow` after authorization. The only query arguments are an optional
+For database lists use `Chain.cursor_service<C,H>()` on a protected route.
+Implement `bloodline.CursorPrepare<C>` on `H` to pass the verified identity and
+validated `CursorWindow` to `bloodline.Backend.execute`. Keep database effects in
+the backend. For an in-memory response, `Chain.cursor<C,H>()` passes the same
+window to a typed handler. Both paths authorize before validating the query.
+See the [live example](../../tests/runtime/cursor_http.blood) and run
+`sh extensions/borm/verify.sh --workloads` for the HTTP and PostgreSQL checks.
+
+The only query arguments are an optional
 `limit` (default 20, range 1–100) and a single optional `cursor` (up to 2048 bytes).
 Use the window limit in `Page.new` and pass the window cursor to
 [`Page.list`](starter/README.md#cursor-pagination-for-lists). This primary read

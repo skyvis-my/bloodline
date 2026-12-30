@@ -2,12 +2,24 @@ namespace hp.operation_check
 
 // Installed only in the disposable PostgreSQL starter test workspace.
 priv fn policy(p: critical.Principal, action: critical.Action, resource: str) -> bool {
-    p.tenant == "test" && (p.subject == "worker" || p.subject == "other-worker") && resource == "item" && action == .SetState
+    p.tenant == "test" && (p.subject == "worker" || p.subject == "other-worker") &&
+        resource == "item" && (action == .SetState || action == .StateStatus)
 }
 
-pub fn main() fails { sql.Error, std.sys.IoError } {
+priv fn identify(req: http.Request) -> critical.Identity {
+    if req.header("Authorization") != .Some("Bearer test-worker") { return .Denied }
+    .Verified(critical.Principal { tenant: "test", subject: "worker" })
+}
+
+priv fn verify(req: http.Request) -> Result<critical.Actor, bloodline.Fault> {
+    critical.authorize(req, identify, policy)
+}
+
+pub fn main() fails { sql.Error, std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, crypto.Unaudited } {
         let env = bloodline.EnvConfig.new()
+        let serve = std.sys.Env.var("CRITICAL_TEST_PORT").is_some()
+        let port = env.port("CRITICAL_TEST_PORT", .Some("18526"))
         let value = env.url("HP_DATABASE_URL", .None, ["postgres", "postgresql"])
         let url = bloodline.EnvConfig.finish<str>(move env, move value) ?? fail sql.Error.Usage
         let state = critical.limits(2, 2, 250)?
@@ -17,9 +29,20 @@ pub fn main() fails { sql.Error, std.sys.IoError } {
         let actor = critical.Principal { tenant: "test", subject: "worker" }
         let input = critical.OperationInput { business_id: "order-17", key: "once", expected: 1, state_value: .Some(true) }
         provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            if serve {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                provide { critical.Silent, critical.Server(critical.commands(verify), state) } {
+                    http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+                }
+                return
+            }
             assert critical.execute_operation(state, actor, .SetState, "other", input.clone(), policy) is .Err(.Denied)
-            assert critical.execute_operation(state, actor, .SetState, "item", input.clone(), policy) is .Ok(.Applied)
-            assert critical.execute_operation(state, actor, .SetState, "item", input.clone(), policy) is .Ok(.Replayed)
+            assert critical.execute_operation(state, actor, .SetState, "item", move input, policy) is .Ok(.Replayed)
+            let status = critical.OperationInput { business_id: "order-17", key: "once", expected: 1 }
+            assert critical.execute_operation(state, actor, .StateStatus, "item", move status, policy) is .Ok(.Confirmed)
+            let different = critical.OperationInput { business_id: "order-18", key: "once", expected: 1, state_value: .Some(true) }
+            assert critical.execute_operation(state, actor, .SetState, "item", move different, policy) is .Ok(.Conflict)
             let changed = critical.OperationInput { business_id: "order-17", key: "once", expected: 1, state_value: .Some(false) }
             assert critical.execute_operation(state, actor, .SetState, "item", move changed, policy) is .Ok(.Conflict)
             let peer = critical.Principal { tenant: "test", subject: "other-worker" }

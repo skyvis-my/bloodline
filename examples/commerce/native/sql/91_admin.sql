@@ -118,6 +118,7 @@ BEGIN
         WHEN 424 THEN result := shop.api_get_inventory_items_one(t,who,rid,sub_id,third_id,filters);
         WHEN 508 THEN result := shop.api_get_inventory_items_id_location_levels(t,who,rid,sub_id,third_id,filters);
         WHEN 513 THEN result := shop.api_get_products_id_variants(t,who,rid,sub_id,third_id,filters);
+        WHEN 1199 THEN result := shop.api_get_variant_images(t,who,rid,sub_id,third_id,filters);
         WHEN 514 THEN result := shop.api_get_products_id_variants_variant(t,who,rid,sub_id,third_id,filters);
         WHEN 515 THEN result := shop.api_get_product_variants(t,who,rid,sub_id,third_id,filters);
         WHEN 516 THEN result := shop.api_get_product_options(t,who,rid,sub_id,third_id,filters);

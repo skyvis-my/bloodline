@@ -69,13 +69,16 @@ request 204 team/posts/1 -H "@$tmp/moderator" -X DELETE -H 'If-Match: "2"'
 member 200 team/posts
 test "$(cat "$tmp/body")" = '[]'
 create 410 '{"text":"hello"}'
+request 403 'team/events?after=0'
+member 403 'staff/events?after=0'
+member 422 'team/events?after=4'
 # Keep two real streams open while unrelated requests run.
 stream() {
-    curl -q --noproxy '*' --max-time 10 -fsSN -H "@$tmp/member" "$base/team/events?after=0" > "$tmp/$1"
+    curl -q --noproxy '*' --max-time 10 -fsSN -H "@$tmp/member" "$base/team/events?after=$2" > "$tmp/$1"
 }
-stream first &
+stream first 0 &
 first=$!
-stream second &
+stream second 0 &
 second=$!
 tries=0
 until grep -q deleted "$tmp/first" 2>/dev/null && grep -q deleted "$tmp/second" 2>/dev/null; do
@@ -95,6 +98,17 @@ for action in edited deleted; do test "$(grep -c "^event: *$action" "$tmp/first"
 for file in first second; do
     test "$(grep -c '^event: *created' "$tmp/$file")" = 2
     grep -q '^id: *4' "$tmp/$file"
+done
+# Both completed streams release their slots. Resume strictly after the last seen ID.
+stream resumed_first 3 &
+first=$!
+stream resumed_second 3 &
+second=$!
+wait "$first"
+wait "$second"
+for file in resumed_first resumed_second; do
+    test "$(grep -c '^event:' "$tmp/$file")" = 1
+    grep -q '^id: *4$' "$tmp/$file"
 done
 grep -q '^posts.moderate 403' "$tmp/log"
 grep -q '^posts.moderate 204' "$tmp/log"

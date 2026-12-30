@@ -15,5 +15,5 @@ BEGIN
         END IF;
         seen := array_append(seen, binding[1]::int);
     END LOOP;
-    IF cardinality(seen) <> 437 THEN RAISE EXCEPTION 'Unexpected admin operation count %', cardinality(seen); END IF;
+    IF cardinality(seen) <> 438 THEN RAISE EXCEPTION 'Unexpected admin operation count %', cardinality(seen); END IF;
 END $$;

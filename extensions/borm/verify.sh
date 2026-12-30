@@ -122,6 +122,7 @@ SQL
     export SECONDARY_URL="postgresql://hp_test:$password@127.0.0.1:$port/secondary?sslmode=disable"
     "$work/governed" > "$work/index.sql"
     db -f "$work/index.sql"
+    sh "$base/../../tests/runtime/cursor_http.sh" "$base/../.."
     db -c "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT id FROM events WHERE tenant='north' ORDER BY created_at,id LIMIT 20 OFFSET 45000" > "$work/offset.json"
     db -c "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT id FROM events WHERE tenant='north' AND (created_at,id)>(9000,90000) ORDER BY created_at,id LIMIT 20" > "$work/seek.json"
     "$cli" db analyze "$work/seek.json"

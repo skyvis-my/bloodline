@@ -229,6 +229,9 @@ DECLARE
     details jsonb;
     code text := body->>'code';
 BEGIN
+    IF body ? 'promo_codes' AND body - 'promo_codes' = '{}'::jsonb THEN
+        RETURN shop.cart_change_promotion_codes(t, who, rid, 'add', body->'promo_codes');
+    END IF;
     IF jsonb_typeof(body->'code') IS DISTINCT FROM 'string' OR code = '' OR body - 'code' <> '{}' THEN
         PERFORM shop.reject(400);
     END IF;
@@ -249,6 +252,9 @@ LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     details jsonb;
 BEGIN
+    IF body ? 'promo_codes' AND body - 'promo_codes' = '{}'::jsonb THEN
+        RETURN shop.cart_change_promotion_codes(t, who, rid, 'remove', body->'promo_codes');
+    END IF;
     IF body <> '{}' THEN PERFORM shop.reject(400); END IF;
     details := shop.delivery_details(shop.owned(t, who, rid));
     IF details ? 'coupons' THEN
