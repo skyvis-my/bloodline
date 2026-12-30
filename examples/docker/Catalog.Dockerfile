@@ -27,10 +27,12 @@ FROM toolchain AS build
 WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY bloodline/package.blood bloodline/
+COPY bloodline_core/package.blood bloodline_core/
 COPY examples/sample/package.blood examples/sample/
 COPY examples/plain/package.blood examples/plain/
 RUN /tool/blood pkg fetch
 COPY bloodline/ bloodline/
+COPY bloodline_core/ bloodline_core/
 COPY examples/sample/ examples/sample/
 COPY examples/plain/ examples/plain/
 RUN /tool/blood build --release sample.catalog.main -o /catalog && strip --strip-unneeded /catalog

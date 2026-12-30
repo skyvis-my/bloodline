@@ -71,7 +71,7 @@ For each advisory affecting a deployed component, record the affected and fixed 
 
 ## Blood advisory review
 
-The [upstream Blood notices](https://github.com/anomalyco/blood/security/advisories) contained 16 published records on 29 December 2026 UTC. Seven list 0.0.23 as patched and nine list 0.0.24. The reviewed toolchain is 0.0.26. None of these records supplied a CVE identifier. The [review snapshot](blood-review.json) records each GHSA ID and modification timestamp.
+The [upstream Blood notices](https://github.com/anomalyco/blood/security/advisories) contained 16 published records on 29 December 2026 UTC. Seven list 0.0.23 as patched and nine list 0.0.24. The review snapshot pins Blood 0.0.27. The workspace now includes the local `bloodline_core` package, which declares no dependencies. The capability grants are unchanged. None of these records supplied a CVE identifier. The [review snapshot](blood-review.json) records each GHSA ID and modification timestamp.
 
 - [GHSA-28cp-gxh2-gvj6](https://github.com/anomalyco/blood/security/advisories/GHSA-28cp-gxh2-gvj6)
 - [GHSA-3fm7-8g2x-5g6g](https://github.com/anomalyco/blood/security/advisories/GHSA-3fm7-8g2x-5g6g)
