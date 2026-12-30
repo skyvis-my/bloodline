@@ -9,6 +9,7 @@ priv struct Problem {
 
 priv struct Options {
     file: str = "",
+    allowlist: str = "",
     strict: bool = false,
     json: bool = false,
     indent: u64 = 2,
@@ -152,6 +153,9 @@ priv fn remedy(code: str) -> str {
         "operation_structure" => "Every method member of a path item must be an operation object."
         "unguarded_operation" => "Register the route behind a verifier and mark it ${GUARD_KEY}: true, or review it as public and mark it false."
         "guard_metadata" => "Write ${GUARD_KEY} as a JSON boolean; an ambiguous marker is not evidence of a guard."
+        "allowlist_invalid" => "Write each reviewed public operation once as METHOD /path."
+        "stale_exception" => "Remove approvals that no longer match an explicitly public operation."
+        "public_unlisted" => "Guard this operation or review its exact method and path before adding it to the allowlist."
         "dangling_ref" => "Point $$ref at a component that exists in this document, or inline the schema; external references are never fetched."
         "missing_schema" => "Give every parameter, request body and response media type a schema (or a $$ref) so validation and generated cases stay derivable."
         "undeclared_required" => "List a member in `required` only when `properties` describes it, or drop it from `required`."
@@ -333,7 +337,36 @@ priv struct Tally {
     exempt: u64
 }
 
-priv fn check_path(mut findings: Vec<Finding>, doc: std.json.Value, path: str, item: std.json.Value, mut ids: Map<str, u64>, mut tally: Tally) {
+priv struct Approvals {
+    enabled: bool
+    remaining: Map<str, u64>
+}
+
+priv fn approvals(text: Option<str>, mut findings: Vec<Finding>) -> Approvals {
+    let remaining: Map<str, u64> = Map.new()
+    if text is .Some(raw) {
+        let lines = raw.lines()
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() || line.starts_with("#") { continue }
+            let fields = std.text.split_whitespace(line)
+            if fields.len() != 2 || !is_method(std.text.ascii_lower_str(fields[0])) || !fields[1].starts_with("/") {
+                push(mut findings, "allowlist_invalid", "error", "", "", "", "expected METHOD /path on allowlist line ${i + 1}")
+                continue
+            }
+            let method = std.text.ascii_upper_str(fields[0])
+            let key = "$method ${fields[1]}"
+            if remaining.lookup(key) is .Some(previous) {
+                push(mut findings, "allowlist_invalid", "error", method, fields[1], "", "allowlist line ${i + 1} duplicates line $previous")
+            } else {
+                remaining.insert(move key, i + 1)
+            }
+        }
+    }
+    Approvals { enabled: text.is_some(), remaining: move remaining }
+}
+
+priv fn check_path(mut findings: Vec<Finding>, doc: std.json.Value, path: str, item: std.json.Value, mut ids: Map<str, u64>, mut tally: Tally, mut reviewed: Approvals) {
     let at = "/paths/${token(path)}"
     if !path.starts_with("/") {
         push(mut findings, "path_template", "error", "", path, at, "path key must start with '/'")
@@ -361,7 +394,7 @@ priv fn check_path(mut findings: Vec<Finding>, doc: std.json.Value, path: str, i
         let marked = marker.is_some()
         let guarded_flag: Option<bool> = if marker is .Some(value) { value.as_bool() } else { .None }
         let operation_id = prop(operation, "operationId").as_str() ?? ""
-        let healthy = path == "/health" && (method == "GET" || method == "HEAD")
+        let healthy = !reviewed.enabled && path == "/health" && (method == "GET" || method == "HEAD")
         let native = operation.get_view("x-bloodline-owner").is_some()
         if native && (method == "POST" || method == "PUT" || method == "PATCH") &&
             operation.get_view("requestBody").is_none() {
@@ -375,6 +408,12 @@ priv fn check_path(mut findings: Vec<Finding>, doc: std.json.Value, path: str, i
             push(mut findings, "guard_metadata", "error", method, path, spot, "$GUARD_KEY is not a JSON boolean")
         } else if guarded_flag ?? false {
             tally.guarded += 1
+        } else if reviewed.enabled {
+            if reviewed.remaining.remove("$method $path").is_some() {
+                tally.exempt += 1
+            } else {
+                push(mut findings, "public_unlisted", "error", method, path, spot, "public operation absent from the allowlist")
+            }
         } else if healthy { tally.exempt += 1 } else {
             push(mut findings, "unguarded_operation", "warn", method, path, spot, "$GUARD_KEY is false on a path that is not a health endpoint")
         }
@@ -477,7 +516,7 @@ priv fn finish(move findings: Vec<Finding>, source: str, strict: bool, version: 
     let warnings: u64 = 0
     let unguarded: u64 = 0
     for entry in findings {
-        if entry.code == "unguarded_operation" { unguarded += 1 }
+        if entry.code == "unguarded_operation" || entry.code == "public_unlisted" { unguarded += 1 }
         if entry.severity == "error" { errors += 1 } else { warnings += 1 }
     }
     let by_code: Map<str, u64> = Map.new()
@@ -507,8 +546,9 @@ priv fn finish(move findings: Vec<Finding>, source: str, strict: bool, version: 
     }
 }
 
-priv fn report(doc: std.json.Value, move source: str, strict: bool) -> Report {
+priv fn report(doc: std.json.Value, move source: str, strict: bool, allowlist: Option<str> = .None) -> Report {
     let findings: Vec<Finding> = []
+    let reviewed = approvals(allowlist, mut findings)
     let tally = Tally { operations: 0, guarded: 0, exempt: 0 }
     let ids: Map<str, u64> = Map.new()
     let empty = Tally { operations: 0, guarded: 0, exempt: 0 }
@@ -541,7 +581,11 @@ priv fn report(doc: std.json.Value, move source: str, strict: bool) -> Report {
             push(mut findings, "operation_structure", "error", "*", path, "/paths/${token(path)}", "path item is not a JSON object")
             continue
         }
-        check_path(mut findings, doc, path, item, mut ids, mut tally)
+        check_path(mut findings, doc, path, item, mut ids, mut tally, mut reviewed)
+    }
+    for key in reviewed.remaining.keys_view() {
+        let fields = key.split(" ")
+        push(mut findings, "stale_exception", "error", fields[0], fields[1], "/paths", "approval has no matching explicitly public operation")
     }
     let walked = walk(doc)
     for entry in walked.findings { findings.push(entry.clone()) }
@@ -552,13 +596,14 @@ priv fn report(doc: std.json.Value, move source: str, strict: bool) -> Report {
     finish(move findings, source, strict, version, list.len(), tally, ids)
 }
 
-priv fn render(report: Report) -> str {
+priv fn render(report: Report, reviewed: bool) -> str {
     let counts = report.counts
     let openapi = if report.openapi.is_empty() { "unknown" } else { report.openapi.clone() }
     let verdict = if report.ok { "PASS" } else { "FAIL" }
     let gate = if report.strict { "strict" } else { "default" }
     let output = "bloodline-check: $verdict\nDocument: ${report.source} (openapi $openapi)\n"
-    output.push("${counts.paths} paths, ${counts.operations} operations: ${counts.guarded} guarded, ${counts.unguarded} unguarded, ${counts.exempt} health-exempt\n")
+    let exemption = if reviewed { "reviewed public" } else { "health-exempt" }
+    output.push("${counts.paths} paths, ${counts.operations} operations: ${counts.guarded} guarded, ${counts.unguarded} unguarded, ${counts.exempt} $exemption\n")
     output.push("${counts.errors} errors, ${counts.warnings} warnings (gate: $gate)\n")
     if report.findings.is_empty() {
         output.push("no findings\n")
@@ -612,7 +657,7 @@ priv fn options(args: Vec<str>, mut opts: Options) fails { Problem } {
         if arg.starts_with("--") {
             let split = arg.find("=") ?? arg.len()
             let name = arg[0..split]
-            if name != "--indent" { fail Problem { message: "unexpected argument $arg", hint: "run with --help for the accepted flags" } }
+            if name != "--indent" && name != "--allowlist" { fail Problem { message: "unexpected argument $arg", hint: "run with --help for the accepted flags" } }
             let value = if split < arg.len() {
                 arg[split + 1..arg.len()].clone()
             } else {
@@ -620,6 +665,13 @@ priv fn options(args: Vec<str>, mut opts: Options) fails { Problem } {
                 let next = args[index]
                 index += 1
                 next.clone()
+            }
+            if name == "--allowlist" {
+                if !opts.allowlist.is_empty() || value.is_empty() || value.starts_with("--") {
+                    fail Problem { message: "expected one file for --allowlist" }
+                }
+                opts.allowlist = move value
+                continue
             }
             let parsed = std.num.parse_u64(value) catch {
                 std.Malformed { .. } => fail Problem { message: "invalid integer \"$value\" for --indent" }
@@ -644,8 +696,9 @@ priv fn run(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std
     let document = std.json.Value.parse(raw) catch {
         problem => return failure(Problem { message: "cannot parse $label: ${problem.format()}", hint: "the document must be RFC 8259 JSON" }, opts)
     }
-    let payload = report(document, label, opts.strict)
-    if opts.json { emit(encode(payload, opts.indent)) } else { emit(render(payload).trim()) }
+    let reviewed: Option<str> = if opts.allowlist.is_empty() { .None } else { .Some(std.sys.Fs.read_text(opts.allowlist)?) }
+    let payload = report(document, label, opts.strict, reviewed)
+    if opts.json { emit(encode(payload, opts.indent)) } else { emit(render(payload, reviewed.is_some()).trim()) }
     if payload.ok { 0 } else { 1 }
 }
 
@@ -704,10 +757,10 @@ test "a guarded document with a health endpoint reports nothing" {
     assert payload.counts.guarded == 1
 }
 
-test "unmarked operations fail while health stays exempt" {
+test "unmarked operations including status fail outside the health exemption" {
     let payload = report(parse(DOC_BAD), "inline", false)
     assert !payload.ok
-    assert payload.counts.exempt == 1
+    assert payload.counts.exempt == 0
     assert has(payload, "unguarded_operation")
     assert has(payload, "guard_metadata")
     assert !has(payload, "openapi_structure")
@@ -752,6 +805,34 @@ test "strict turns warnings into failures and default leaves them open" {
     assert tight.strict
 }
 
+test "only exact public approvals clear strict warnings" {
+    let doc = parse(DOC_OK.replace("/health", "/public").replace("\"operationId\":\"health\"", "\"x-bloodline-guarded\":false,\"operationId\":\"health\""))
+    assert !report(doc, "inline", true).ok
+    let accepted = report(doc, "inline", true, .Some("# reviewed\nget /public\n"))
+    assert accepted.ok
+    assert accepted.counts.exempt == 1
+    assert accepted.counts.guarded == 1
+    let wrong = report(doc, "inline", false, .Some("POST /public\nGET /public/sub\nGET /things"))
+    assert has(wrong, "public_unlisted")
+    assert wrong.counts.errors == 4
+    assert has(wrong, "stale_exception")
+}
+
+test "reviewed health requires explicit false and preserves other warnings" {
+    let missing = report(parse(DOC_OK), "inline", true, .Some("GET /health"))
+    assert has(missing, "unguarded_operation")
+    assert has(missing, "stale_exception")
+    let doc = parse(DOC_WARN.replace("\"operationId\":\"health\"", "\"x-bloodline-guarded\":false,\"operationId\":\"health\""))
+    let drift = report(doc, "inline", true, .Some("GET /health"))
+    assert !drift.ok
+    assert drift.counts.total == 1
+    assert has(drift, "unused_schema")
+    assert has(report(doc, "inline", false, .Some("")), "public_unlisted")
+    let invalid = report(doc, "inline", false, .Some("GET /health\nget /health\n* /health\nGET"))
+    assert invalid.counts.errors == 3
+    assert has(invalid, "allowlist_invalid")
+}
+
 test "findings are ordered and byte-stable across runs" {
     let first = report(parse(DOC_BAD), "inline", true)
     let second = report(parse(DOC_BAD), "inline", true)
@@ -763,4 +844,4 @@ test "findings are ordered and byte-stable across runs" {
         severity = entry.severity.clone()
     }
 }
-priv const USAGE: str = "Usage: blood run tools/check.blood -- OPENAPI_FILE [--strict] [--json] [--indent N]\nLint a Bloodline OpenAPI document for missing schemas, unguarded operations and metadata drift.\nExit codes: 0 clean, 1 findings, 2 could not run.\n"
+priv const USAGE: str = "Usage: blood run tools/check.blood -- OPENAPI_FILE [--allowlist FILE] [--strict] [--json] [--indent N]\nLint a Bloodline OpenAPI document for missing schemas, unguarded operations and metadata drift.\nWith --allowlist, require explicit guard metadata and one reviewed METHOD /path per public operation, including health.\nExit codes: 0 clean, 1 findings, 2 could not run.\n"

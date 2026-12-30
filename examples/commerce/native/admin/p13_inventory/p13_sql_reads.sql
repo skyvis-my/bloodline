@@ -1,0 +1,74 @@
+-- p13 Inventory Items, Levels, Exports and Reservations -- SQL Reads
+-- Lane: p13_inventory
+-- Role: IMPLEMENTER - sql_reads
+--
+-- Audit result: All READ paths for this lane are already COVERED by existing SQL functions.
+-- No new shop.p13_* SQL functions are required.
+--
+-- Existing implementations (all tenant-scoped, verified in 02-native-audit.md):
+--
+-- 1. GET /admin/inventory-items/:id/location-levels
+--    Function: shop.api_get_inventory_items_id_location_levels (levels.sql:279)
+--    Response: { inventory_item_id, location_levels, inventory_levels, count, limit, offset }
+--    Filters: location_id[] array parameter
+--    Pagination: limit (max 100), offset (max 10000), default limit=50
+--    Status: COVERED
+--
+-- 2. GET /admin/inventory-items (list)
+--    Function: shop.api_get_inventory_items (inventory.sql:131)
+--    Response: { inventory_items, count, limit, offset }
+--    Filters: q (searches sku/title/description), id[], sku[], origin_country[], mid_code[],
+--             hs_code[], material[], requires_shipping, location_levels[location_id][]
+--    Ordering: id, -id, sku, -sku, title, -title, created_at, -created_at, updated_at, -updated_at
+--    Field projection: via fields parameter with +/- prefix syntax
+--    Pagination: limit (max 100), offset (max 10000), default limit=20
+--    Status: COVERED
+--
+-- 3. GET /admin/inventory-items/:id (retrieve)
+--    Function: shop.api_get_inventory_items_one (inventory.sql:103)
+--    Response: { inventory_item } with full document including location_levels, stocked_quantity, reserved_quantity
+--    Field projection: via fields parameter
+--    Status: COVERED
+--
+-- 4. GET /admin/reservations (list)
+--    Function: shop.api_get_reservations (inventory.sql:460)
+--    Response: { reservations, count, limit, offset }
+--    Default fields: id, quantity, created_at, updated_at, product_id, inventory_item_id, location_id,
+--                    line_item_id, description, metadata, inventory_item
+--    Filters:
+--      - location_id[] (array filter)
+--      - inventory_item_id[] (array filter)
+--      - line_item_id[] (array filter)
+--      - created_by[] (array filter)
+--      - q (free text search on description and SKU)
+--      - description (exact match)
+--      - description[$like], description[$ilike], description[$re] (pattern matching)
+--      - quantity[$eq], quantity[$ne], quantity[$gt], quantity[$gte], quantity[$lt], quantity[$lte]
+--      - created_at[$gte], created_at[$lte], etc. (date bounds)
+--      - updated_at[$gte], updated_at[$lte], etc. (date bounds)
+--    Field expansion: *inventory_item to include full inventory item document
+--    Pagination: limit (max 100), offset (max 10000), default limit=20
+--    Ordering: id, -id, created_at, -created_at, updated_at, -updated_at, quantity, -quantity
+--    Status: COVERED
+--
+-- 5. GET /admin/reservations/:id (retrieve)
+--    Function: shop.api_get_reservations_one (inventory.sql:546)
+--    Response: { reservation } with optional *inventory_item.location_levels expansion
+--    Field options: {} (default) or {"fields":"*inventory_item.location_levels"}
+--    Status: COVERED
+--
+-- Supporting helper functions:
+--   - shop.catalog_inventory_document (inventory.sql:35): builds full inventory item JSON with levels
+--   - shop.catalog_inventory_fields (inventory.sql:66): parses field projection syntax
+--   - shop.catalog_inventory_project (inventory.sql:98): applies field projection to document
+--   - shop.catalog_inventory_filter (inventory.sql:117): validates filter arrays
+--   - shop.catalog_level_doc (levels.sql:32): builds level JSON document
+--   - shop.catalog_reservation_document (inventory.sql:440): builds reservation JSON
+--   - shop.admin_order_matches: handles comparison operators for numeric/date/text filters
+--   - shop.owner_filter: validates array filter parameters
+--   - shop.edits_page: handles pagination logic
+--   - shop.edits_fields: handles field selection with expansion syntax
+--   - shop.edits_project: applies field projection
+--
+-- Conclusion: This lane's READ requirements are fully satisfied by existing code.
+-- No new p13_ prefixed SQL functions are needed.

@@ -1,7 +1,8 @@
 # Projects with Bloodline and Borm
 
 Create a guarded PostgreSQL service with `bloodline-cli new projects --with-borm`.
-Add `--tenant` for tenant isolation. Both variants use the same handler in
+Use `bloodline-cli new projects --with multi-tenant` for tenant isolation.
+The older `--with-borm --tenant` flags remain supported. Both variants use the same handler in
 `hp/handler.blood`. It needs only `Projects` and calls `Projects.find(id)`.
 The verifier in `hp/main.blood` denies access until you implement authentication
 and authorize the requested action. Resolve membership from trusted claims.
@@ -27,7 +28,8 @@ blood test hp
 
 The policy check compares the model and policy with generated bindings and
 initial SQL. It does not inspect live grants or authorize requests. For tenant
-projects run `bloodline-cli test isolation` with `HP_TEST_DATABASE_URL` set to
+projects, `blood test hp` alone skips live isolation. Run
+`bloodline-cli test isolation` with `HP_TEST_DATABASE_URL` set to
 a disposable TCP PostgreSQL admin URI. The runner creates and removes its own
 database and role. Keep that credential separate from the application.
 

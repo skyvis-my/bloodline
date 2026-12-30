@@ -61,7 +61,7 @@ other command presets remain outside this comparison.
 
 2026-12-29, dirty f8542be9, Blood 0.0.26, Borm v0.2.0, PostgreSQL 19.0.
 In disposable copies, use `sh examples/commerce/run.sh serve` with the
-[seed](../../../examples/commerce/storefront/sql/seed.sql). POST quantity 3
+[seed](https://github.com/skyvis-my/bloodline/blob/1d06bebb/examples/commerce/storefront/sql/seed.sql). POST quantity 3
 twice as admin to `/admin/products/tea/stock`, first without keys and then
 twice with the same key. Read stock, critical.commands and critical.journal
 after each request. The baseline unkeyed pair added 6 units and two journal
@@ -106,3 +106,33 @@ All 19 passed, including Core, 14 individual extensions, three packs and the
 mixed upload example. The suite exercises the unavailable service branches.
 Use the [PostgreSQL walkthrough](../../../examples/extensions/POSTGRES.md)
 and a dedicated Redis instance to verify real persistence and cache hits.
+
+### Commerce policy trial
+
+2026-12-30, dirty b6b18e19, Blood 0.0.26. In a disposable copy, run
+`sh examples/commerce/run.sh blood test admin/route_contract_tests.blood`
+and repeat with `legacy` before `blood`. Baseline and typed constructors each
+passed 6/6 per profile. Compare mode, admin, body, query and key_required
+against a renamed copy of the original policy for each of the
+[512 registrations](../../../examples/commerce/admin/route_contract_tests.blood#L22).
+All matched. The 21 calls shrank from 1,095 to 731 bytes including trailing
+commas and newlines, excluding indentation and match patterns. Helpers
+increased the file by 24 lines. In the native profile, setting keyed=true
+on the filtered admin read still passed 6/6 with the original helper.
+Adding a third argument to read or exchanging Body and Admin on write
+failed compilation. Giving STOCK the authenticated audience compiled and
+failed 3/6 original tests. This trial covers declarations only.
+
+### Commerce orchestration trial
+
+2026-12-30, dirty 2b650b0c, Blood 0.0.26. In a copy, replace numeric patterns
+from [policy](../../../examples/commerce/admin/policy.blood) with variants from
+[binding](../../../examples/commerce/admin/operations.blood#L520) in a parallel
+typed_policy function. Remove the fallback. Compare all five fields for each
+ID with the original using `sh examples/commerce/run.sh blood test admin/typed.blood`
+and the legacy equivalent. All 512 matched in each profile. Omitting Complete
+failed compilation. Omitting COMPLETE from the original let all six route tests
+execute and four failed. A separate `blood run` probe with a linear struct and
+consuming finish rejected drop, double use, early return and unguarded failure
+propagation. An errdefer consuming on failure and finish on success passed both
+paths. No real lease, transaction or HTTP flow was exercised by that probe.

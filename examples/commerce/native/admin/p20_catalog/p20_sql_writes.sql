@@ -1,0 +1,76 @@
+-- P20 Catalog: SQL Write Operations Audit
+-- All write paths from Medusa 2.25.6 upstream specs are already implemented.
+-- This file documents the existing coverage and adds no new functions.
+
+-- ============================================================================
+-- Admin Collections (taxonomy.sql lines 518-541)
+-- ============================================================================
+-- shop.api_taxonomy_createcollection    -> POST /admin/collections
+-- shop.api_post_collections_one         -> POST /admin/collections/:id (update)
+-- shop.api_delete_collections_one       -> DELETE /admin/collections/:id
+-- shop.catalog_groups_change            -> POST /admin/collections/:id/products (batch link)
+-- All COVERED per 02-native-audit.md rows 15-20.
+
+-- ============================================================================
+-- Admin Product Categories (taxonomy.sql lines 543-566)
+-- ============================================================================
+-- shop.api_taxonomy_createcategory      -> POST /admin/product-categories
+-- shop.api_post_product_categories_one  -> POST /admin/product-categories/:id (update)
+-- shop.api_delete_product_categories_one -> DELETE /admin/product-categories/:id
+-- shop.catalog_groups_change            -> POST /admin/product-categories/:id/products (batch link)
+-- All COVERED per 02-native-audit.md rows 28-33.
+
+-- ============================================================================
+-- Admin Product Tags (taxonomy.sql lines 568-591)
+-- ============================================================================
+-- shop.api_taxonomy_createtag           -> POST /admin/product-tags
+-- shop.api_post_product_tags_one        -> POST /admin/product-tags/:id (update)
+-- shop.api_delete_product_tags_one      -> DELETE /admin/product-tags/:id
+-- All COVERED per 02-native-audit.md rows 41-45.
+-- Note: Upstream spec only tests GET list (3 declarations), but native provides full CRUD.
+
+-- ============================================================================
+-- Admin Product Types (taxonomy.sql lines 593-616)
+-- ============================================================================
+-- shop.api_taxonomy_createtype          -> POST /admin/product-types
+-- shop.api_post_product_types_one       -> POST /admin/product-types/:id (update)
+-- shop.api_delete_product_types_one     -> DELETE /admin/product-types/:id
+-- All COVERED per 02-native-audit.md rows 51-55.
+-- Note: Upstream spec only tests GET list/get (4 declarations), but native provides full CRUD.
+
+-- ============================================================================
+-- Admin Product Options (options.sql lines 178-511)
+-- ============================================================================
+-- shop.api_optionbatch_create           -> POST /admin/product-options (create with values/ranks)
+-- shop.api_option_change                -> POST /admin/product-options/:id (update is_exclusive/metadata/ranks)
+-- shop.api_option_delete                -> DELETE /admin/product-options/:id
+-- shop.api_option_value_change          -> POST /admin/product-options/:id/values/:value (rename/update)
+-- shop.api_option_value_delete          -> DELETE /admin/product-options/:id/values/:value
+-- shop.api_optionbatch_products_id_options_batch -> POST /admin/products/:id/options/batch
+-- All COVERED per 02-native-audit.md rows 61-71.
+
+-- ============================================================================
+-- Admin Product Variants (variants.sql lines 621-771)
+-- ============================================================================
+-- shop.api_variants_create              -> POST /admin/products/:id/variants (create)
+-- shop.api_post_products_id_variants_variant -> POST /admin/products/:id/variants/:id (update)
+-- shop.api_delete_products_id_variants_variant -> DELETE /admin/products/:id/variants/:id
+-- shop.api_variantbatch_post_products_id_variants_batch -> POST /admin/products/:id/variants/batch
+-- All COVERED per 02-native-audit.md rows 77-84.
+
+-- ============================================================================
+-- Conclusion
+-- ============================================================================
+-- Every write operation declared in the 11 upstream spec files for p20_catalog
+-- (collection/admin, collection/store, product-category/admin, product-category/store,
+-- product-tag/admin, product-tag/store, product-type/admin, product-type/store,
+-- product-variant/store, product-option, product-option-translation) is already
+-- implemented in the native SQL layer.
+--
+-- The five gaps identified in 02-native-audit.md are all READ-side issues:
+-- 1. Admin product-options list/detail missing title and is_exclusive fields
+-- 2. Store product-options missing title field and filtering
+-- 3. Product option translation support (locale)
+-- These do not affect write behavior and are outside the scope of sql_writes.
+--
+-- No new p20_ SQL functions are required for write parity.

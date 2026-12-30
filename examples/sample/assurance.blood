@@ -1,0 +1,114 @@
+namespace sample.orders
+
+priv struct Grant { order: u64, can_read: bool }
+
+priv enum LookupError { Unknown, Offline }
+
+priv fn lookup(actor: str) -> Result<Grant, LookupError> {
+    match actor {
+        "ada" => .Ok(Grant { order: 42, can_read: true })
+        "bea" => .Ok(Grant { order: 42, can_read: false })
+        "cal" => .Ok(Grant { order: 43, can_read: true })
+        _ => .Err(.Unknown)
+    }
+}
+
+priv fn unavailable(actor: str) -> Result<Grant, LookupError> { .Err(.Offline) }
+
+priv fn authorize(req: http.Request, permissions: fn(str) -> Result<Grant, LookupError>) -> Result<Member, bloodline.Fault> {
+    let .Some(actor) = req.header("x-fixture-account") else { return .Err(.Denied) }
+    let .Ok(grant) = permissions(actor) else { return .Err(.Denied) }
+    if !grant.can_read || grant.order != bloodline.number(req, "id")? { return .Err(.Denied) }
+    .Ok(Member { actor })
+}
+
+priv fn available_guard(req: http.Request) -> Result<Member, bloodline.Fault> { authorize(req, lookup) }
+priv fn offline_guard(req: http.Request) -> Result<Member, bloodline.Fault> { authorize(req, unavailable) }
+
+priv fn dispatch(account: str, offline: bool) -> http.TestRes {
+    let home = bloodline.public_group("home", "")
+    home.add(.Get, "/", sample.hello)
+    let feature = if offline { guarded_orders(offline_guard) } else { guarded_orders(available_guard) }
+    let site = sample.Site { app: bloodline.compose3(move home, sample.users.routes(), move feature) }
+    provide { bloodline.Unconfigured, sample.Live(move site) } {
+        let request = http.TestReq.get("/orders/42")
+        if account.is_empty() { return http.call_req(request) }
+        http.call_req(request.header("x-fixture-account", account))
+    }
+}
+
+priv fn withheld(response: http.TestRes) -> bool {
+    if response.error.is_some() || response.header("cache-control") != .Some("no-store") ||
+        (response.body_text() ?? "") != r#"{"error":"denied"}"# { return false }
+    for pair in response.headers {
+        if pair.0.eq_ignore_ascii_case("content-type") && pair.1 == "application/json" { continue }
+        if pair.0.eq_ignore_ascii_case("content-length") && pair.1 == "${response.body.len()}" { continue }
+        if pair.0.eq_ignore_ascii_case("cache-control") && pair.1 == "no-store" { continue }
+        if pair.0.eq_ignore_ascii_case("x-content-type-options") && pair.1 == "nosniff" { continue }
+        if pair.0.eq_ignore_ascii_case("date") && pair.1.len() == 29 && pair.1.ends_with(" GMT") { continue }
+        return false
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Case {
+    method: str
+    path: str
+    scenario: str
+    expected_statuses: Vec<u64>
+    require_no_disclosure: bool
+    require_unchanged: bool
+}
+
+@derive(std.Json)
+priv struct Plan { schema_version: u64, cases: Vec<Case> }
+
+@derive(std.Json)
+priv struct Observation { method: str, path: str, scenario: str, status: u64, no_disclosure: Option<bool> }
+
+@derive(std.Json)
+priv struct Report { schema_version: u64, started_at: u64, finished_at: u64, cases: Vec<Observation> }
+
+priv fn measure(plan: Plan) -> Option<Report> needs { std.sys.Clock } {
+    if plan.schema_version != 1 || plan.cases.len() != 5 { return .None }
+    let started_at = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let cases: Vec<Observation> = []
+    let seen: Set<str> = Set.new()
+    for item in plan.cases {
+        if item.method != "GET" || item.path != "/orders/{id}" || item.require_unchanged ||
+            !seen.insert(item.scenario.clone()) || item.require_no_disclosure != (item.scenario != "allow") {
+            return .None
+        }
+        let account = match item.scenario {
+            "allow" | "permission_unavailable" => "ada"
+            "anonymous" => ""
+            "wrong_permission" => "bea"
+            "wrong_resource" => "cal"
+            _ => return .None
+        }
+        let response = dispatch(account, item.scenario == "permission_unavailable")
+        let body = response.body_text() ?? return .None
+        if item.scenario == "allow" && body != r#"{"id":42,"actor":"ada","total_cents":2599}"# { return .None }
+        cases.push(Observation { method: item.method.clone(), path: item.path.clone(),
+            scenario: item.scenario.clone(), status: response.status.to_u64(),
+            no_disclosure: if item.require_no_disclosure { .Some(withheld(response)) } else { .None } })
+    }
+    .Some(Report { schema_version: 1, started_at,
+        finished_at: std.sys.Clock.wall().ns.to_u64() / 1_000_000_000, cases: move cases })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let plan = std.json.decode<Plan>(std.sys.Fs.read_text(args[0])?)?
+        let .Some(report) = measure(plan) else {
+            std.sys.Stdio.eprintln("authorization: unsupported plan or unexpected sample response")
+            return 1
+        }
+        let output = std.json.encode(report)
+        std.sys.Stdio.write_out("$output\n")?
+        0
+    }
+}

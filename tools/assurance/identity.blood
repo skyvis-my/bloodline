@@ -1,0 +1,158 @@
+// Usage: blood run tools/assurance/identity.blood -- ARTIFACT|-
+@derive(std.Json)
+priv struct Identity {
+    schema: str = "bloodline-assurance-identity/1"
+    revision: str
+    dirty: bool
+    workspace_sha256: str
+    compiler_version: str
+    artifact_sha256: Option<str>
+}
+
+priv struct Problem { message: str }
+
+priv const CACHE_DIRS: [str; 8] = [
+    ".git", ".blood", ".bloodline-evidence", "bin", "node_modules", "__pycache__", ".ruff_cache", ".qoder"
+]
+
+priv fn run(argv: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 30_000_000_000
+    std.sys.run_bytes(cmd, 67_108_864)?
+}
+
+priv fn output(result: std.sys.BytesOutput, label: str) -> str fails { Problem, std.Malformed } {
+    if result.spawn.is_some() || result.status != (.Code { code: 0 }) {
+        let detail = (result.stderr.to_str() ?? "").trim()
+        fail Problem { message: "$label failed $detail".trim() }
+    }
+    result.stdout.to_str()?
+}
+
+priv fn add_scope(mut args: Vec<str>, artifact: str) {
+    args.push("--")
+    args.push(".")
+    for name in CACHE_DIRS {
+        args.push(":(exclude,glob)**/$name/**")
+    }
+    args.push(":(exclude,glob)bench/local/**")
+    args.push(":(exclude,glob)**/.DS_Store")
+    if !artifact.is_empty() { args.push(":(exclude,literal)$artifact") }
+}
+
+priv fn cache_dir(name: str) -> bool {
+    for candidate in CACHE_DIRS {
+        if candidate == name { return true }
+    }
+    false
+}
+
+priv fn files(directory: str, artifact: str, mut paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(directory)? {
+        let name = entry.name
+        let path = if directory == "." { name.clone() } else { "$directory/$name" }
+        if path == artifact || name == ".git" || name == ".DS_Store" { continue }
+        if entry.kind == .Dir {
+            if !cache_dir(name) && path != "bench/local" { files(path, artifact, mut paths)? }
+        } else {
+            paths.push(move path)
+        }
+    }
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if std.sys.Fs.stat(path)?.kind != .File { fail Problem { message: "expected a regular file at $path" } }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    if std.sys.Fs.stat_fd(file)?.kind != .File { fail Problem { message: "expected a regular file at $path" } }
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let count = std.sys.Fs.read_at(file, offset, 1_048_576, mut chunk)?
+        if count == 0 { break }
+        hash.update(chunk.view_of())
+        chunk.clear()
+        offset += count
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn workspace_sha256(mut paths: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    paths.sort()
+    let hash = std.crypto.Sha256.new()
+    let previous = ""
+    for path in paths {
+        if path.is_empty() || path == previous { continue }
+        previous = path.clone()
+        let stat = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind, path: bad_path } => {
+                if kind == .NotFound { continue }
+                fail std.sys.IoError { kind, path: move bad_path }
+            },
+        }
+        let entry = match stat.kind {
+            .File => "file\0${file_sha256(path)?}",
+            .Symlink => "symlink\0${std.sys.Fs.read_link(path)?}",
+            _ => fail Problem { message: "unsupported workspace input $path" },
+        }
+        hash.update(std.bytes.of_str("$path\0$entry\0"))
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn identify(artifact: str) -> Identity needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let root = std.sys.Fs.resolve(".")?
+    let artifact_sha256: Option<str> = if artifact == "-" { .None } else { .Some(file_sha256(artifact)?) }
+    let relative = if artifact_sha256.is_some() { std.path.relative(root, std.sys.Fs.resolve(artifact)?) } else { "" }
+    let artifact_path = if relative == ".." || relative.starts_with("../") { "" } else { move relative }
+    let compiler = std.sys.Env.var("BLOODLINE_BLOOD") ?? "blood"
+    let compiler_version = output(run([compiler, "--version"])?, "compiler version")?.trim()
+    if !compiler_version.starts_with("blood ") { fail Problem { message: "compiler version is missing or invalid" } }
+
+    let revision = "unknown"
+    let dirty = true
+    let paths: Vec<str> = []
+    let probe = run(["git", "rev-parse", "--is-inside-work-tree"])?
+    if probe.status == (.Code { code: 0 }) && output(probe, "git work tree")?.trim() == "true" {
+        let head = run(["git", "rev-parse", "--verify", "HEAD"])?
+        if head.status == (.Code { code: 0 }) { revision = output(head, "git revision")?.trim() }
+
+        let status_args: Vec<str> = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]
+        add_scope(mut status_args, artifact_path)
+        dirty = !output(run(status_args)?, "git status")?.is_empty()
+
+        let list_args: Vec<str> = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+        add_scope(mut list_args, artifact_path)
+        for path in output(run(list_args)?, "git workspace inputs")?.split("\0") {
+            if !path.is_empty() { paths.push(path.clone()) }
+        }
+    } else {
+        files(".", artifact_path, mut paths)?
+    }
+
+    Identity { revision: move revision, dirty, workspace_sha256: workspace_sha256(mut paths)?,
+        compiler_version: move compiler_version, artifact_sha256: move artifact_sha256 }
+}
+
+priv fn reject(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("identity: $message")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { return reject("usage: identity.blood ARTIFACT|-") }
+        let identity = identify(args[0]) catch {
+            Problem { message } => return reject(message),
+            std.sys.IoError { kind, path } => return reject("$path: $kind"),
+            std.Malformed { .. } => return reject("workspace paths and compiler output must be UTF-8"),
+        }
+        std.sys.Stdio.write_out("${std.json.encode(identity)}\n") ?? return reject("could not write identity")
+        0
+    }
+}

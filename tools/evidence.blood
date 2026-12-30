@@ -1,0 +1,528 @@
+priv const DIR: str = ".bloodline-evidence"
+priv const REPORT: str = ".bloodline-evidence/report.json"
+priv const HELP: str = r#"Usage: bloodline-cli evidence COMMAND [OPTIONS]
+  init                        Print a guarded-operation test plan
+  collect                     Record all checks, including gaps
+  check                       Collect and require passing technical checks
+  verify                      Verify inventory, freshness and local input identity
+  export --profile PROFILE    Verify and render a Markdown review on stdout
+
+  --artifact FILE             Bind a binary (repeat when verifying)
+  --init-review DIR           Start a blank review beside the verified signed evidence
+  --review-dir DIR            Export all assessed decisions for this exact signed report
+  --sign-key FILE             Sign the collected report with an external private key
+  --public-key FILE           Require a matching signature on verify/export
+  --max-age SECONDS           Maximum age on verify/export (default 86400)
+  --require ID,ID             Gate check or verify on named results (component.ID for component scope)
+Profiles: asvs ssdf iso27001 soc2 financial payments healthcare quality privacy continuity all
+Run only in trusted workspaces. Evidence does not confer certification."#
+
+@derive(std.Json)
+priv struct Check { id: str, status: str, detail: str }
+@derive(std.Json)
+priv struct Attachment { name: str, sha256: str }
+@derive(std.Json)
+priv struct Observation {
+    method: str
+    path: str
+    scenario: str
+    status: u64
+    no_disclosure: Option<bool>
+    unchanged: Option<bool>
+}
+@derive(std.Json)
+priv struct Observations {
+    schema_version: u64
+    started_at: u64
+    finished_at: u64
+    cases: Vec<Observation>
+}
+@derive(std.Json)
+priv struct Report {
+    schema: str
+    created: u64
+    checks: Vec<Check>
+    files: Vec<Attachment>
+    signed: bool
+}
+priv struct Options {
+    action: str
+    artifact: str = "-"
+    signing: str = ""
+    key: str = ""
+    profile: str = "all"
+    review_dir: str = ""
+    init_review: str = ""
+    age: u64 = 86400
+    required: str = ""
+}
+priv struct Problem { message: str }
+priv fn require(ok: bool, reason: str) fails { Problem } {
+    if !ok { fail Problem { message: reason.clone() } }
+}
+priv fn parse(args: Vec<str>) -> Options fails { Problem } requires args.len() > 0 {
+    let o = Options { action: args[0].clone() }
+    let reading = o.action == "verify" || o.action == "export"
+    require(reading || o.action == "init" || o.action == "collect" || o.action == "check", "Unknown action. See evidence --help.")?
+    let i: u64 = 1
+    let seen: Vec<str> = []
+    while i < args.len() {
+        let flag = args[i]
+        require(!seen.contains(flag), "Repeated option $flag")?
+        seen.push(flag.clone())
+        let value = args.get_cloned(i + 1) ?? ""
+        require(!value.is_empty() && !value.starts_with("--"), "Expected value for $flag")?
+        match flag {
+            "--artifact" if o.action != "init" => { o.artifact = value.clone() },
+            "--sign-key" if o.action == "collect" || o.action == "check" => { o.signing = value.clone() },
+            "--public-key" if reading => { o.key = value.clone() },
+            "--profile" if o.action == "export" => { o.profile = value.clone() },
+            "--review-dir" if o.action == "export" => { o.review_dir = value.clone() },
+            "--init-review" if o.action == "export" => { o.init_review = value.clone() },
+            "--require" if o.action == "check" || o.action == "verify" => { o.required = value.clone() },
+            "--max-age" if reading => {
+                o.age = std.num.parse_u64(value) ?? 0
+                require(o.age > 0, "Expected a positive maximum age")?
+            },
+            _ => fail Problem { message: "Unexpected option $flag for ${o.action}" },
+        }
+        i += 2
+    }
+    if !o.review_dir.is_empty() || !o.init_review.is_empty() {
+        require(o.profile == "all" && (o.review_dir.is_empty() || o.init_review.is_empty()),
+            "Select one review directory option with the full questionnaire")?
+        require(!o.key.is_empty(), "A review requires --public-key for the signed report")?
+    }
+    o
+}
+priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } requires argv.len() > 0 {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Code { code: 127 }, stdout: "", stderr: "could not start" }
+}
+priv fn ok(output: std.sys.Output) -> bool { output.status == (.Code { code: 0 }) }
+priv fn helper(root: str, name: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } {
+    let argv: Vec<str> = ["blood", "run", "$root/tools/assurance/$name.blood", "--"]
+    for a in args { argv.push(a.clone()) }
+    run(argv)
+}
+priv fn now() -> u64 needs { std.sys.Clock } fails { Problem } {
+    let t = std.sys.Clock.wall().ns / 1_000_000_000
+    require(t > 0, "Cannot read UTC clock")?
+    t.to_u64()
+}
+priv fn digest(data: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(data))
+    std.enc.hex_32(h.finish())
+}
+priv fn save(mut files: Vec<Attachment>, name: str, data: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_new("$DIR/$name", data)?
+    files.push(Attachment { name: name.clone(), sha256: digest(data) })
+}
+priv fn write_new(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer { std.sys.Fs.close_quiet(move file) }
+    std.sys.Fs.write_all(file, std.bytes.of_str(data))?
+}
+priv fn add(mut checks: Vec<Check>, id: str, state: str, detail: str) {
+    checks.push(Check { id: id.clone(), status: state.clone(), detail: detail.clone() })
+}
+priv fn policy(root: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["$root/bloodline-cli", "policy", "check"]
+    if std.sys.Fs.exists("assurance/public.txt") ?? false {
+        args.push("--allowlist")
+        args.push("assurance/public.txt")
+    }
+    run(args)
+}
+priv fn identity(root: str, o: Options) -> str needs { std.sys.Process } fails { Problem } {
+    let result = helper(root, "identity", [o.artifact.clone()])
+    require(ok(result) && !result.stdout.is_empty(), "Cannot identify source or artifact. ${result.stderr}")?
+    result.stdout
+}
+priv const OPTIONAL: [str; 6] = ["privacy", "isolation", "controls", "recovery", "quality", "deployment"]
+priv const SIG: str = ".bloodline-evidence/report.sig"
+
+priv fn state(success: bool) -> str { if success { "passed" } else { "failed" } }
+
+priv fn record(mut checks: Vec<Check>, mut files: Vec<Attachment>, id: str, result: std.sys.Output)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(result.stdout)
+    let valid = parsed.is_some()
+    if valid { save(mut files, "$id.json", result.stdout)? }
+    add(mut checks, id, state(ok(result) && valid), if valid { "$id.json" } else { "No valid JSON produced. Run the check directly." })
+}
+
+// An independently tested component does not establish behavior of the supplied binary.
+priv fn scopes_for(kind: str) -> Map<str, str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "assurance/$kind.json"
+    let scopes: Map<str, str> = Map.new()
+    if !std.sys.Fs.exists(path)? { return scopes }
+    let raw = std.sys.Fs.read_text(path) ?? fail Problem { message: "Cannot read $path" }
+    let doc = std.json.Value.parse(raw) ?? fail Problem { message: "Invalid $path" }
+    let .Object { keys, values: _ } = doc else { fail Problem { message: "Expected a scope object at $path" } }
+    for id in keys.view_of() {
+        let component = id == "controls" || id == "isolation" || id == "recovery" || id == "privacy"
+        require(component || (kind == "artifacts" && (id == "quality" || id == "deployment")), "Invalid $kind entry $id")?
+        let scope = (doc.get(id) ?? .Null).as_str() ?? ""
+        require(!scope.trim().is_empty() && !scopes.contains(id), "Missing or duplicate scope for $id")?
+        scopes.insert(id.clone(), scope.clone())
+    }
+    scopes
+}
+
+priv fn gate(checks: Vec<Check>, required: str, scopes: Map<str, str>) -> bool fails { Problem } {
+    let pass = true
+    for check in checks {
+        if check.status == "failed" || (check.id == "authorization" && check.status != "passed") { pass = false }
+    }
+    if required.is_empty() { return pass }
+    for id in required.split(",") {
+        let found = false
+        for check in checks {
+            let name = if scopes.contains(check.id) { "component.${check.id}" } else { check.id.clone() }
+            if id == name {
+                found = true
+                if check.status != "passed" { pass = false }
+            }
+        }
+        require(found, "Unknown or incorrectly scoped required check $id")?
+    }
+    pass
+}
+
+priv fn plan(root: str, path: str) -> std.sys.Output needs { std.sys.Process } {
+    helper(root, "authorization", ["scaffold", path.clone()])
+}
+
+priv fn authorize(root: str, mut checks: Vec<Check>, mut files: Vec<Attachment>)
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let policy_file = "$DIR/policy.json"
+    let scaffold = plan(root, policy_file)
+    if !ok(scaffold) {
+        add(mut checks, "authorization", "incomplete", "A reviewed policy with guarded operations is required.")
+        return
+    }
+    save(mut files, "plan.json", scaffold.stdout)?
+    let runner = if std.sys.Fs.exists("assurance/authorization.blood")? { "assurance/authorization.blood" }
+        else if std.sys.Fs.exists("api/authorization.blood")? { "api.authorization.main" }
+        else { "" }
+    if runner.is_empty() {
+        add(mut checks, "authorization", "incomplete", "Implement assurance/authorization.blood using plan.json")
+        return
+    }
+    let started = std.sys.Clock.wall().ns / 1_000_000_000
+    let results = run(["blood", "run", runner, "--", "$DIR/plan.json"])
+    if !ok(results) {
+        add(mut checks, "authorization", "failed", "Application runner did not complete.")
+        return
+    }
+    let scratch = std.r#test.TempDir.with_prefix("bloodline-authz-")?
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    let path = std.path.join(scratch.path(), "results.json")
+    std.sys.write_text(path, results.stdout)?
+    let checked = helper(root, "authorization", ["check", policy_file, path])
+    let observations: Option<Observations> = try std.json.decode(results.stdout)
+    if ok(checked) && observations is .Some(data) {
+        if data.started_at >= started.to_u64() {
+            save(mut files, "authorization.json", std.json.encode(data))?
+            add(mut checks, "authorization", "passed", "Application test fixture. ${checked.stdout.trim()}")
+            return
+        }
+    }
+    add(mut checks, "authorization", "failed", "Fresh runner results did not satisfy plan.json")
+}
+
+priv fn collect(root: str, o: Options) -> u8
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let created = now()?
+    let scopes = scopes_for("components")?
+    let artifacts = scopes_for("artifacts")?
+    for id in OPTIONAL {
+        require(!(scopes.contains(id) && artifacts.contains(id)), "Conflicting scopes for $id")?
+    }
+    let source = identity(root, o)?
+    std.sys.Fs.make_dir_all(DIR)?
+    require(std.sys.Fs.lstat(DIR)?.kind == .Dir, "Expected a local evidence directory")?
+    for name in ["report.json", "report.sig", "identity.json", "plan.json", "policy.json", "contracts.json",
+        "sbom.json", "tests.json", "authorization.json", "privacy.json", "isolation.json", "recovery.json",
+        "controls.json", "quality.json", "deployment.json"] {
+        let path = "$DIR/$name"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    let checks: Vec<Check> = []
+    let files: Vec<Attachment> = []
+    save(mut files, "identity.json", source)?
+    let bound = o.artifact != "-"
+    add(mut checks, "artifact", if bound { "passed" } else { "incomplete" }, if bound { "SHA-256 in identity.json" } else { "Supply --artifact FILE" })
+    let exposure = policy(root)
+    record(mut checks, mut files, "policy", exposure)?
+    let contract: Vec<str> = ["$root/bloodline-cli", "check", "--strict", "--json"]
+    if std.sys.Fs.exists("assurance/public.txt")? {
+        contract.push("--allowlist")
+        contract.push("assurance/public.txt")
+    }
+    record(mut checks, mut files, "contracts", run(contract))?
+    record(mut checks, mut files, "sbom", helper(root, "sbom", []))?
+    record(mut checks, mut files, "tests", helper(root, "tests", []))?
+    authorize(root, mut checks, mut files)?
+    for id in OPTIONAL {
+        if std.sys.Fs.exists("assurance/$id.blood")? {
+            let component = scopes.contains(id)
+            if !bound && (artifacts.contains(id) || id == "quality" || id == "deployment") {
+                add(mut checks, id, "incomplete", "Supply --artifact FILE for the candidate")
+                continue
+            }
+            let target = if component { "-" } else { o.artifact.clone() }
+            let result = helper(root, "technical", [id.clone(), target])
+            let success = ok(result) && !result.stdout.is_empty()
+            if success { save(mut files, "$id.json", result.stdout)? }
+            let scope = if component { "Component only: ${scopes.lookup(id) ?? ""}" }
+                else if bound { "Candidate artifact: ${artifacts.lookup(id) ?? id}" } else { "Workspace" }
+            let detail = if success { "$scope ($id.json)" } else { "$scope failed. Run technical.blood $id directly." }
+            add(mut checks, id, state(success), detail)
+        } else {
+            add(mut checks, id, "incomplete", "No assurance/$id.blood runner")
+        }
+    }
+    let signed = !o.signing.is_empty()
+    add(mut checks, "signature", if signed { "passed" } else { "incomplete" }, if signed { "Verify report.sig with independently trusted public key" } else { "Unsigned local evidence" })
+    require(identity(root, o)? == source, "Workspace or artifact changed during collection. Rerun on stable inputs.")?
+    let pass = gate(checks, o.required, scopes)?
+    for check in checks {
+        if check.id != "signature" { std.sys.Stdio.eprintln("${check.status}  ${check.id}  ${check.detail}") }
+    }
+    let report = Report { schema: "bloodline-evidence/1", checks: move checks, files: move files, created: created, signed: signed }
+    write_new(REPORT, std.json.encode_pretty(report))?
+    if signed {
+        let res = helper(root, "sign", ["sign", REPORT, o.signing.clone(), SIG])
+        if !ok(res) {
+            std.sys.Fs.remove(REPORT)?
+            fail Problem { message: "Signing failed. Check OpenSSL and the signing key." }
+        }
+        std.sys.Stdio.eprintln("passed  signature  Verify report.sig with an independently trusted public key")
+    } else {
+        std.sys.Stdio.eprintln("incomplete  signature  Unsigned local evidence")
+    }
+    std.sys.Stdio.write_out("$REPORT\n")?
+    if o.action == "check" && !pass { 1 } else { 0 }
+}
+priv fn inventory(report: Report) fails { Problem } {
+    let ids: Vec<str> = ["artifact", "policy", "contracts", "sbom", "tests", "authorization", "signature"]
+    for id in OPTIONAL { ids.push(id.clone()) }
+    let checks: Vec<str> = []
+    let allowed: Vec<str> = ["identity.json", "plan.json"]
+    let required: Vec<str> = ["identity.json"]
+    for check in report.checks {
+        let id = check.id
+        require(ids.contains(id) && !checks.contains(id), "Unexpected or repeated check $id")?
+        checks.push(id.clone())
+        require(check.status == "passed" || check.status == "failed" || check.status == "incomplete", "Invalid result for $id")?
+        if id == "signature" {
+            require(report.signed == (check.status == "passed"), "Inconsistent signature status")?
+        } else if id != "artifact" {
+            allowed.push("$id.json")
+            if check.status == "passed" { required.push("$id.json") }
+            if id == "authorization" && check.status == "passed" { required.push("plan.json") }
+        }
+    }
+    require(checks.len() == ids.len(), "Missing evidence checks")?
+    let names: Vec<str> = []
+    for file in report.files {
+        require(allowed.contains(file.name) && !names.contains(file.name), "Unexpected or duplicate attachment")?
+        names.push(file.name.clone())
+    }
+    for name in required { require(names.contains(name), "Missing attachment $name")? }
+}
+
+@derive(std.Json)
+priv struct ReviewScope {
+    report_sha256: str
+    questionnaire_sha256: str
+    assessed_on: str
+    reviewer: str
+}
+
+@derive(std.Json)
+priv struct Assessment {
+    id: str
+    prompt: Option<str>
+    finding: str
+    evidence: Vec<str>
+    assessment: str
+    remaining: str
+}
+
+priv const PROFILES: [str; 10] = ["asvs", "ssdf", "iso27001", "soc2", "financial", "payments", "healthcare", "quality", "privacy", "continuity"]
+
+priv fn questions(questionnaire: str) -> Vec<str> fails { Problem } {
+    let prompts: Vec<str> = []
+    for line in questionnaire.split("\n") {
+        if line.starts_with("- [ ] **") { prompts.push(line[6..].clone()) }
+    }
+    require(prompts.len() == 22, "Unexpected review questionnaire. Update the profile index.")?
+    prompts
+}
+
+priv fn size_of_profile(profile: str) -> u64 {
+    if profile == "asvs" || profile == "ssdf" { 3 } else { 2 }
+}
+
+priv fn start_review(dir: str, raw: str, questionnaire: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let prompts = questions(questionnaire)?
+    require(!std.sys.Fs.exists(dir)?, "Review directory already exists. Choose a new directory.")?
+    let parent = std.sys.Fs.resolve(std.path.parent(dir) ?? ".")?
+    let local = std.path.relative(std.sys.Fs.resolve(".")?, parent)
+    require(local == ".." || local.starts_with("../") || local == DIR || local.starts_with("$DIR/"),
+        "Keep review files outside measured inputs. Use .bloodline-evidence/my-review or a new directory outside the workspace.")?
+    std.sys.Fs.make_dir_all(dir)?
+    let scope = ReviewScope { report_sha256: digest(raw), questionnaire_sha256: digest(questionnaire),
+        assessed_on: "", reviewer: "" }
+    write_new("$dir/questionnaire.md", questionnaire)?
+    let index: u64 = 0
+    for profile in PROFILES {
+        let rows: Vec<Assessment> = []
+        for i in 0..size_of_profile(profile) {
+            rows.push(Assessment { id: "$profile.${i + 1}", prompt: .Some(prompts[index].clone()),
+                finding: "pending", assessment: "", remaining: "", evidence: [] })
+            index += 1
+        }
+        write_new("$dir/$profile.json", std.json.encode_pretty(rows))?
+    }
+    write_new("$dir/scope.json", std.json.encode_pretty(scope))?
+}
+
+// Review notes are separate from signed observations. Never turn a finding
+// into an approval or use a previous release's decisions for a new build.
+priv fn assessed(dir: str, raw: str, report: Report, questionnaire: str) -> str
+    needs { std.sys.Fs } fails { std.Malformed, Problem, std.sys.IoError } {
+    let metadata = std.sys.Fs.read_text("$dir/scope.json")?
+    let scope: ReviewScope = std.json.decode(metadata) ?? fail Problem { message: "Invalid review scope" }
+    require(report.signed && scope.report_sha256 == digest(raw) && scope.questionnaire_sha256 == digest(questionnaire),
+        "Review belongs to a different signed report or questionnaire")?
+    let prompts = questions(questionnaire)?
+    let names: Vec<str> = []
+    for file in report.files { names.push(file.name.clone()) }
+    let notes = ""
+    let supported: u64 = 0
+    let partial: u64 = 0
+    let missing: u64 = 0
+    let pending: u64 = 0
+    let index: u64 = 0
+    for profile in PROFILES {
+        let source = std.sys.Fs.read_text("$dir/$profile.json")?
+        let rows: Vec<Assessment> = std.json.decode(source) ?? fail Problem { message: "Invalid review file for $profile" }
+        let count = size_of_profile(profile)
+        require(rows.len() == count, "Incomplete review for $profile")?
+        notes.push("\n## ${std.text.ascii_upper_str(profile)}\n")
+        for i in 0..count {
+            let item = rows[i]
+            let id = "$profile.${i + 1}"
+            require(item.id == id && index < prompts.len(), "Missing or misplaced review $id")?
+            require((item.prompt ?? prompts[index]) == prompts[index], "Changed prompt for $id")?
+            if item.finding == "pending" {
+                require(item.assessment.is_empty() && item.remaining.is_empty() && item.evidence.is_empty(),
+                    "Select a finding for $id before adding notes")?
+                pending += 1
+                notes.push("\n### $id · pending\n\n${prompts[index]}\n")
+                index += 1
+                continue
+            }
+            require(!scope.assessed_on.trim().is_empty() && !scope.reviewer.trim().is_empty(), "Missing reviewer or review date")?
+            require(!item.assessment.trim().is_empty() && !item.remaining.trim().is_empty() && !item.evidence.is_empty(),
+                "Incomplete assessment for $id")?
+            for name in item.evidence { require(names.contains(name), "Unknown attachment $name for $id")? }
+            match item.finding {
+                "supported" => { supported += 1 },
+                "partial" => { partial += 1 },
+                "unverified" => { missing += 1 },
+                _ => fail Problem { message: "Invalid assessment status for $id" },
+            }
+            notes.push("\n### $id · ${item.finding}\n\n${prompts[index]}\n\n${item.assessment}\n\n")
+            let label = if item.finding == "supported" { "Scope limit" } else { "Still needed" }
+            notes.push("**$label** — ${item.remaining}\n\nSigned attachments — ${std.text.join(item.evidence, ", ")}\n")
+            index += 1
+        }
+    }
+    require(index == prompts.len(), "Unexpected number of review prompts")?
+    let author = if pending == index { "Awaiting review" } else { "${scope.assessed_on} · ${scope.reviewer}" }
+    let summary = "# Bloodline evidence assessment\n\n$author\n\n**$supported supported in scope · $partial partial · $missing unverified · $pending pending**\n\n"
+    summary.push("Each finding applies only to the measured scope. The signature covers the original evidence. Review notes are separate and confer no organizational approval or certification.\n\n")
+    summary.push("Report SHA-256 `${scope.report_sha256}`\n\nRecord the accountable reviewer, supporting record, date and decision before accepting or excluding any requirement. Resolve open items before relying on them for a release.\n")
+    summary.push(notes)
+    summary
+}
+
+priv fn verify(root: str, o: Options) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.Malformed, Problem, std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(REPORT)?
+    let parsed: Option<Report> = try std.json.decode(raw)
+    let report = parsed ?? fail Problem { message: "Invalid evidence report" }
+    require(report.schema == "bloodline-evidence/1", "Unexpected report schema")?
+    inventory(report)?
+    if report.signed || !o.key.is_empty() {
+        require(report.signed && !o.key.is_empty(), "Signed reports require --public-key and an existing signature")?
+        require(ok(helper(root, "sign", ["verify", REPORT, o.key.clone(), SIG])), "Signature verification failed")?
+    } else {
+        std.sys.Stdio.eprintln("Unsigned evidence. Integrity checks cannot authenticate the publisher.")
+    }
+    let current = now()?
+    require(current >= report.created && current - report.created <= o.age, "Expired or future report")?
+    for file in report.files {
+        require(digest(std.sys.Fs.read_text("$DIR/${file.name}")?) == file.sha256, "Changed attachment ${file.name}")?
+    }
+    require(std.sys.Fs.read_text("$DIR/identity.json")? == identity(root, o)?, "Workspace, toolchain or artifact changed")?
+    if !o.required.is_empty() && !gate(report.checks, o.required, scopes_for("components")?)? {
+        std.sys.Stdio.eprintln("Evidence is intact but the required checks did not pass.")
+        return 1
+    }
+    if o.action == "export" {
+        let result = helper(root, "map", [o.profile.clone(), REPORT])
+        require(ok(result), "Cannot render profile. ${result.stderr}")?
+        if !o.init_review.is_empty() {
+            start_review(o.init_review, raw, result.stdout)?
+            std.sys.Stdio.write_out("Created 22 pending decisions in ${o.init_review}. Start with scope.json and questionnaire.md.\n")?
+        } else if !o.review_dir.is_empty() {
+            std.sys.Stdio.write_out(assessed(o.review_dir, raw, report, result.stdout)?)?
+        } else { std.sys.Stdio.write_out(result.stdout)? }
+    } else { std.sys.Stdio.write_out("Verified evidence integrity and freshness. Review check outcomes separately.\n")? }
+    0
+}
+
+priv fn main_command(root: str, args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.Malformed, Problem, std.sys.IoError } {
+    if args.is_empty() || args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("$HELP\n")?
+        return 0
+    }
+    let o = parse(args)?
+    if o.action == "init" {
+        let scratch = std.r#test.TempDir.with_prefix("bloodline-evidence-")?
+        defer { std.r#test.TempDir.close_quiet(move scratch) }
+        let path = std.path.join(scratch.path(), "policy.json")
+        let exposure = policy(root)
+        require(ok(exposure), "Policy failed. Review bloodline-cli policy check and assurance/public.txt.")?
+        std.sys.write_text(path, exposure.stdout)?
+        let result = plan(root, path)
+        require(ok(result), "Cannot scaffold. ${result.stderr}")?
+        std.sys.Stdio.write_out(result.stdout)?
+        return 0
+    }
+    if o.action == "verify" || o.action == "export" { return verify(root, o)? }
+    collect(root, o)?
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        main_command(std.sys.Env.var("BLOODLINE_ROOT") ?? ".", std.os.args()) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("evidence: invalid UTF-8")
+                2 },
+            Problem { message } => { std.sys.Stdio.eprintln("evidence: $message")
+                2 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("evidence: $path: $kind")
+                2 },
+        }
+    }
+}

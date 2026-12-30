@@ -1,0 +1,356 @@
+namespace storefront.verify
+
+priv fn coverage_routes() needs { http.Client } fails { Failure } {
+    let products = "/store/products"
+    let _ = call("unknown", .Get, "/unregistered", 403)?
+    let _ = call("alice", .Get, "/unregistered", 404)?
+    let _ = call("alice", .Delete, products, 404)?
+
+    let mixed = request("alice", .Get, products, "", "", 0)?
+    let _ = mixed.headers.set("Cookie", "session=ignored") ?? fail Failure { detail: "cookie" }
+    let denied = http.Client.execute(mixed) ?? fail Failure { detail: "mixed credentials transport" }
+    if denied.status != 403 { fail Failure { detail: "mixed credentials must return 403, received ${denied.status}" } }
+    require_guarded(protective_gap(denied), denied.status, products, "mixed credentials")?
+
+    let signup = http.ClientRequest.new(.Post, "$BASE/store/customers")
+    let anonymous = http.Client.execute(signup) ?? fail Failure { detail: "anonymous registration transport" }
+    if anonymous.status != 401 { fail Failure { detail: "anonymous registration must return 401, received ${anonymous.status}" } }
+    require_guarded(protective_gap(anonymous), anonymous.status, "/store/customers", "anonymous registration")?
+
+    for path in [
+        "/admin/events",
+        "/admin/stock-levels",
+        "/admin/reservations",
+        "/admin/users",
+        "/admin/invites",
+        "/admin/stores",
+        "/admin/tax-rates",
+        "/admin/shipping-option-types",
+        "/admin/refund-reasons",
+        "/admin/notes",
+        "/admin/fulfillment-sets",
+        "/admin/customers",
+        "/admin/payments",
+        "/admin/returns",
+        "/admin/translations",
+        "/admin/price-preferences",
+        "/admin/order-edits",
+        "/admin/regions",
+        "/admin/shipping-options",
+        "/admin/uploads",
+        "/admin/order-changes",
+        "/admin/collections",
+        "/admin/product-categories",
+        "/admin/product-tags",
+        "/admin/product-types",
+        "/admin/products",
+        "/admin/inventory-items",
+        "/admin/return-reasons",
+        "/admin/locales",
+        "/admin/orders",
+        "/admin/stock-locations",
+        "/admin/sales-channels",
+        "/admin/customer-groups",
+        "/admin/price-lists",
+        "/admin/notifications",
+        "/admin/campaigns",
+        "/admin/claims",
+        "/admin/exchanges",
+        "/admin/draft-orders",
+        "/admin/refunds",
+        "/admin/promotions",
+        "/admin/shipping-profiles",
+        "/admin/tax-regions",
+    ] {
+        let _ = call("alice", .Get, path, 403)?
+        let _ = call("admin", .Get, path, 200)?
+    }
+    for path in [
+        "/store/products",
+        "/store/orders",
+        "/store/regions",
+        "/store/shipping-options",
+        "/store/customers/me",
+        "/store/customers/me/addresses",
+        "/store/return-reasons",
+        "/store/locales",
+        "/store/store-credit-accounts",
+        "/store/product-categories",
+        "/store/collections",
+        "/store/product-tags",
+        "/store/product-types",
+        "/store/currencies",
+        "/store/payment-providers",
+        "/store/product-variants",
+        "/store/product-options",
+    ] {
+        let _ = call("alice", .Get, path, 200)?
+    }
+}
+
+priv fn coverage_cart_id(doc: std.json.Value) -> str fails { Failure } {
+    let id = field(field(doc, "cart")?, "id")?.as_str() ?? fail Failure { detail: "keyed reply omitted the cart ID" }
+    if id.is_empty() { fail Failure { detail: "keyed reply returned an empty cart ID" } }
+    id
+}
+
+priv fn coverage_cart_replays() needs { http.Client } fails { Failure } {
+    let fresh = call("alice",.Post,"/store/carts",200,"","cart-retry",0,true)?
+    let duplicate = call("alice",.Post,"/store/carts",200,"","cart-retry",0,true,true)?
+    if fresh.encode() != duplicate.encode() || field(field(fresh,"cart")?,"id")?.as_str().is_none() {
+        fail Failure { detail: "keyed cart creation must recover the original cart" }
+    }
+    let summary = call("alice",.Post,"/store/carts",200,"","cart-retry",0,false,true)?
+    if field(summary,"decision")?.as_str() != .Some("replayed") { fail Failure { detail: "unrequested representation" } }
+    let _ = call("alice",.Post,"/store/carts",503,"","retry-exhausted")?
+    let path = "/store/carts"
+    let key = "coverage-cart"
+    let requests: Vec<http.ClientRequest> = []
+    for _ in 0..2 {
+        let req = request("alice", .Post, path, "", key, 0)?
+        let _ = req.headers.set("Prefer", "return=representation") ?? fail Failure { detail: "cart replay preference" }
+        requests.push(move req)
+    }
+    let replies = http.Client.execute_all(requests, 2)
+    if replies.len() != 2 { fail Failure { detail: "expected two concurrent cart responses" } }
+    let identities: Vec<str> = []
+    let replays = 0u64
+    for i in 0..2 {
+        let .Ok(response) = replies[i] else { fail Failure { detail: "concurrent cart transport" } }
+        if response.status != 200 { fail Failure { detail: "concurrent cart returned ${response.status}" } }
+        let doc = std.json.Value.parse_bytes(response.bytes()) ?? fail Failure { detail: "invalid concurrent cart reply" }
+        identities.push(coverage_cart_id(doc)?)
+        if response.headers.get("Idempotent-Replayed") == .Some("true") { replays += 1 }
+    }
+    if replays != 1 || identities[0] != identities[1] {
+        fail Failure { detail: "concurrent cart creation must return one identity and one replay" }
+    }
+
+    let owners = ["alice", "bob", "admin", "second-admin", "other"]
+    let carts: Vec<str> = []
+    for actor in owners {
+        let opened = call(actor, .Post, path, 200, "", key, 0, true)?
+        let id = coverage_cart_id(opened)?
+        for index in 0..carts.len() {
+            if carts[index] == id { fail Failure { detail: "shared key resolved to another actor's cart for $actor" } }
+        }
+        if actor == "alice" && id != identities[0] {
+            fail Failure { detail: "Alice's retry did not recover the concurrent cart" }
+        }
+        let shown = "$path/$id"
+        let landed = read_state(actor, shown, "cart", ["id", "version"])?
+        let replay = call(actor, .Post, path, 200, "", key, 0, true, true)?
+        if replay.encode() != opened.encode() {
+            fail Failure { detail: "representation replay changed the cart for $actor" }
+        }
+        let summary = call(actor, .Post, path, 200, "", key, 0, false, true)?
+        expect_replayed_only(summary, "keyed cart without representation")?
+        expect_state_holds(read_state(actor, shown, "cart", ["id", "version"])?, landed, "$actor replayed $key")?
+        carts.push(move id)
+    }
+    for owner in 0..owners.len() {
+        for viewer in 0..owners.len() {
+            let expected = if viewer == owner { 200u16 } else { 404u16 }
+            let _ = call(owners[viewer], .Get, "$path/${carts[owner]}", expected)?
+        }
+    }
+}
+
+priv fn coverage_search() needs { http.Client } fails { Failure } {
+    let path = "/store/products"
+    let key = "coverage-search"
+    let term = r#"{"q":"Tea","limit":1,"offset":0}"#
+    let before = call("alice", .Post, "/store/search", 200, term, key)?
+    let _ = native_page(before, 1, 1, 0, 1)?
+    let cart = call("alice", .Post, "/store/carts", 200, "", key, 0, true)?
+    let id = coverage_cart_id(cart)?
+    let _ = call("alice", .Get, "/store/carts/$id", 200)?
+    let repeat = call("alice", .Post, "/store/search", 200, term, key)?
+    if repeat.encode() != before.encode() { fail Failure { detail: "keyed write changed the search response" } }
+    let replay = call("alice", .Post, "/store/carts", 200, "", key, 0, true, true)?
+    if replay.encode() != cart.encode() { fail Failure { detail: "search changed the cart receipt" } }
+
+    let _ = native_page(call("alice", .Get, "$path?q=Tea&limit=1&offset=10000", 200)?, 1, 1, 10000, 0)?
+    let _ = native_page(call("alice", .Get, "$path?limit=1&offset=10000", 200)?, 2, 1, 10000, 0)?
+}
+
+priv fn coverage_stock_probes() needs { http.Client } fails { Failure } {
+    let path = "/admin/products/tea/stock"
+    let key = "coverage-stock"
+    let payload = r#"{"quantity":3}"#
+    let applied = field(call("admin", .Post, path, 200, payload, key)?, "product")?
+    if !bloodline.expect_uint(applied, "stock", 103) { fail Failure { detail: "restock must add three units to the seeded 100" } }
+    let replay = call("admin", .Post, path, 200, payload, key, 0, false, true)?
+    expect_replayed_only(replay, "confirmed restock")?
+    let _ = call("admin", .Post, path, 409, r#"{"quantity":4}"#, key)?
+    let _ = call("alice", .Post, path, 403, payload, key)?
+
+    probe("admin", "POST", path, 200, "confirmed", "", key)?
+    probe("admin", "POST", path, 200, "confirmed", r#"{ "quantity": 3 }"#, key)?
+    probe("admin", "POST", path, 409, "conflict", r#"{"quantity":4}"#, key)?
+    probe("admin", "POST", path, 400, "", r#"{"quantity":3,"quantity":3}"#, key)?
+    probe("alice", "POST", path, 403, "", payload, key)?
+    probe("second-admin", "POST", path, 503, "outcome_unknown", payload, key)?
+    probe("admin", "DELETE", path, 503, "outcome_unknown", "", key)?
+    probe("admin", "POST", "/admin/products/mug/stock", 409, "conflict", "", key)?
+    probe("second-admin", "POST", path, 503, "outcome_unknown", "", key)?
+    probe("alice", "POST", path, 403, "", "", key)?
+    probe("admin", "GET", path, 400, "", "", key)?
+    let _ = call("admin", .Post, path, 400, r#"{"quantity":1,"quantity":3}"#, key)?
+    let stored = field(call("admin", .Get, "/admin/products/tea", 200)?, "product")?
+    if !bloodline.expect_uint(stored, "stock", 103) { fail Failure { detail: "probing or replaying the restock changed inventory" } }
+}
+
+priv fn coverage_line_replays() needs { http.Client } fails { Failure } {
+    let id = open_cart()?
+    let cart = "/store/carts/$id"
+    let lines = "$cart/line-items"
+    let add_key = "coverage-line-add"
+    let line_key = "coverage-line-change"
+    let applied = field(call("alice", .Post, lines, 200, TEA, add_key)?, "cart")?
+    let tea = array_field(applied, "items")?.at(0) ?? fail Failure { detail: "keyed cart write left no line" }
+    let tea_id = field(tea, "id")?.as_str() ?? fail Failure { detail: "tea line ID missing" }
+    let line = "$lines/$tea_id"
+    let saved = members(applied, ["version", "items"])?
+    for body in [r#"{"quantity":2,"product_id":"tea"}"#, r#"{ "product_id" : "tea", "quantity" : 2 }"#] {
+        let replay = call("alice", .Post, lines, 200, body, add_key, 0, false, true)?
+        expect_replayed_only(replay, "equivalent cart line payload")?
+    }
+    let _ = call("alice", .Post, lines, 409, r#"{"product_id":"tea","quantity":3}"#, add_key)?
+    expect_state_holds(read_state("alice", cart, "cart", ["version", "items"])?, saved, "replayed cart line")?
+
+    let four_units = r#"{"quantity":4}"#
+    let denied = call("bob", .Post, line, 404, four_units)?
+    if !bloodline.expect_text(denied, "message", "Line item with id: $tea_id was not found") {
+        fail Failure { detail: "foreign update did not return the line-item not-found message" }
+    }
+    let _ = call("bob", .Delete, line, 404)?
+    let edited = field(call("alice", .Post, line, 200, four_units, line_key)?, "cart")?
+    let updated = array_field(edited, "items")?.at(0) ?? fail Failure { detail: "updated tea line missing" }
+    if !bloodline.expect_uint(updated, "quantity", 4) { fail Failure { detail: "keyed update must store four units" } }
+    let _ = call("alice", .Post, lines, 200, MUG)?
+    let removed = field(call("alice", .Delete, line, 200, "", line_key)?, "cart")?
+    let items = array_field(removed, "items")?
+    let mug = items.at(0) ?? fail Failure { detail: "keyed delete removed the wrong line" }
+    if items.len() != 1 || !bloodline.expect_text(mug, "product_id", "mug") {
+        fail Failure { detail: "DELETE must keep the mug when its key matches the prior POST" }
+    }
+    let mug_id = field(mug, "id")?.as_str() ?? fail Failure { detail: "mug line ID missing" }
+    let _ = call("alice", .Delete, line, 404)?
+    let delete_replay = call("alice", .Delete, line, 200, "", line_key, 0, false, true)?
+    expect_replayed_only(delete_replay, "keyed delete after removal")?
+    let post_replay = call("alice", .Post, line, 200, four_units, line_key, 0, false, true)?
+    expect_replayed_only(post_replay, "keyed update after removal")?
+    let _ = call("alice", .Delete, "$lines/$mug_id", 409, "", line_key)?
+    let last = read_state("alice", cart, "cart", ["version", "items"])?
+    expect_state_holds(last, members(removed, ["version", "items"])?, "retried line changes")?
+}
+
+pub fn native_regression() -> u8 needs { http.Client, std.sys.Stdio } {
+    run_native_regression() catch { Failure { detail } => { std.sys.Stdio.eprintln(detail); return 1 } }
+    0
+}
+
+priv fn run_native_regression() needs { http.Client } fails { Failure } {
+    coverage_routes()?
+    coverage_cart_replays()?
+    read_scope()?
+    coverage_search()?
+    coverage_line_replays()?
+    delete_retry()?
+    method_scope()?
+    coverage_stock_probes()?
+    let _ = call("admin", .Post, "/admin/products", 200, r#"{"id":"mint","title":"Mint","unit_price":250,"stock":2}"#)?
+    let _ = call("other", .Get, "/store/products/mint", 404)?
+    stock_race()?
+    shipping_scope()?
+    credit_replay()?
+    rollback_retry()?
+    semantic_retry()?
+    payment_retry()?
+    catalogwrite()?
+    reasonedit()?
+    productgroups()?
+    taxrules()?
+    accept_invite()?
+    upload_grant()?
+    localecfg()?
+    property_checks()?
+    shippingrules()?
+    pricebatch()?
+    viewconfig()?
+    variantbatch()?
+    optionbatch()?
+    revise_options()?
+    indexjobs()?
+    staffroles()?
+    variantlinks()?
+    featureinfo()?
+    fulfillmentcfg()?
+    imagelinks()?
+    layoutconfig()?
+    check_limits()?
+    regression_fixtures()?
+    regression_orders()?
+    variant_draft()?
+    admin_drafts()?
+    review_checks()?
+    fulfilladmin()?
+    admin_changes()?
+    batch_changes()?
+    productimport()?
+    keyadmin()?
+    dataexports()?
+    reservation_retry()?
+    orderops()?
+    customerremove()?
+    orderowner()?
+}
+
+priv fn regression_fixtures() needs { http.Client } fails { Failure } {
+    let _ = call("admin", .Post, "/admin/products/tea/variants", 200, r#"{"id":"large","sku":"tea-large","title":"Large","unit_price":1500,"options":{"size":"large"}}"#)?
+    let _ = call("admin", .Post, "/admin/stock-locations", 200, r#"{"id":"west","name":"West","country":"us"}"#)?
+    let _ = call("admin", .Post, "/admin/fulfillment-sets", 200, r#"{"id":"west","name":"West","country":"us"}"#)?
+    let _ = call("admin", .Post, "/admin/fulfillment-sets", 200, r#"{"id":"east","name":"East","country":"us"}"#)?
+    let _ = call("admin", .Post, "/admin/shipping-options", 200, r#"{"id":"dispatch","name":"Dispatch","country":"us","currency":"usd","amount":400}"#)?
+    let _ = call("admin", .Post, "/admin/campaigns", 200, r#"{"id":"spring","name":"Spring","campaign_identifier":"spring"}"#)?
+    let _ = call("admin", .Post, "/admin/campaigns", 200, r#"{"id":"autumn","name":"Autumn","campaign_identifier":"autumn"}"#)?
+    let _ = call("admin", .Post, "/admin/promotions", 200, r#"{"id":"TEA25","rate_bps":2500,"minimum":0,"cap":0,"active":true}"#)?
+}
+
+priv fn regression_orders() needs { http.Client } fails { Failure } {
+    for state in ["delivered", "cancelled", "placed"] {
+        let id = open_cart()?
+        let path = "/store/carts/$id"
+        let _ = call("alice", .Post, "$path/line-items", 200, TEA)?
+        let _ = call("alice", .Post, "$path/customer", 200)?
+        let cart = field(call("alice", .Post, "$path/quote", 200, GUEST)?, "cart")?
+        let version = field(cart, "version")?.as_u64() ?? fail Failure { detail: "quote version" }
+        let _ = call("alice", .Post, "$path/complete", 200, "{}", "fixture-$state", version)?
+        let ship = "/admin/orders/$id/fulfillment"
+        if state == "delivered" {
+            let _ = call("admin", .Post, ship, 200, r#"{"status":"shipped"}"#)?
+            let _ = call("admin", .Post, ship, 200, r#"{"status":"delivered"}"#)?
+        }
+        if state == "cancelled" {
+            let _ = call("admin", .Post, ship, 200, r#"{"status":"cancelled"}"#)?
+            let _ = call("admin", .Post, "/admin/orders/$id/transfer", 409, r#"{"customer_id":"bob"}"#)?
+            let _ = call("admin", .Post, "/admin/orders/$id/transfer/cancel", 404)?
+        }
+    }
+}
+
+pub fn native_operations() -> u8 needs { http.Client, std.sys.Stdio } {
+    run_native_operations() catch { Failure { detail } => { std.sys.Stdio.eprintln(detail); return 1 } }
+    0
+}
+
+priv fn run_native_operations() needs { http.Client } fails { Failure } {
+    let _ = call("admin", .Post, "/admin/products", 200, r#"{"id":"mint","title":"Mint","unit_price":250,"stock":6}"#)?
+    regression_fixtures()?
+    regression_orders()?
+    payadmin()?
+    order_actions()?
+    levelbatch()?
+    promorules()?
+}

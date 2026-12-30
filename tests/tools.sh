@@ -14,6 +14,9 @@ for suite in policy contract_cases cli add slice inspect_slices openapi_diff siz
     case "$suite" in cli|add|slice|inspect_slices|dev) dir=cli ;; *) dir=contracts ;; esac
     blood run "tests/$dir/${suite}_test.blood"
 done
+blood run tests/assurance/modules.blood
+blood run tests/assurance/map_scope.blood
+sh tests/assurance/recovery.sh
 sh tests/dx/feature_layout.sh
 sh tests/runtime/slice_cli.sh
 blood build sample.traced.main -o bin/traced

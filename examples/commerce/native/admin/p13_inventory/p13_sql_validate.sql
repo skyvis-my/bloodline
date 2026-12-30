@@ -1,0 +1,84 @@
+-- p13 Inventory Items, Levels, Exports and Reservations -- SQL Validation Audit
+-- Lane: p13_inventory
+-- Role: IMPLEMENTER - sql_validate
+--
+-- This file audits the validation and error contract coverage for the p13 lane.
+-- All core validation is already implemented in native/admin/catalog/inventory.sql
+-- and native/admin/catalog/levels.sql. No new shop.p13_* SQL functions are required
+-- because the existing implementations already provide correct validation behavior.
+--
+-- Validation coverage summary:
+--
+-- 1. Required field validation
+--    Location: shop.catalog_inventory_validate (inventory.sql:226)
+--    Validates: sku format, string lengths, numeric ranges, boolean types, metadata object
+--    Rejects unknown fields with shop.reject(400)
+--    Status: COVERED
+--
+-- 2. Invalid enum / value validation
+--    Location: shop.catalog_level_handle (levels.sql:9), shop.catalog_inventory_sku (inventory.sql:202)
+--    Validates: handle format ^[a-z0-9_-]{1,64}$, SKU format ^[A-Za-z0-9._@~-]+( [A-Za-z0-9._@~-]+)*$
+--    Status: COVERED
+--
+-- 3. Unknown ID validation (404 errors)
+--    Location: Multiple functions using shop.reject(404) or shop.api_error(404, 'not_found', ...)
+--    Gap identified: Some 404 responses use shop.reject(404) which produces generic message
+--         instead of shop.api_error with Medusa-formatted detail strings.
+--    See PATCHES.md for proposed changes to inventory.sql lines 111, 360, 433, 440.
+--    Status: PARTIAL (requires edits to files outside this lane)
+--
+-- 4. Cross-tenant access validation
+--    Location: shop.catalog_inventory_items (inventory.sql:1), shop.catalog_inventory_location (inventory.sql:25)
+--    All queries filter by tenant metadata AND verify external_id mapping
+--    Status: COVERED
+--
+-- 5. Idempotency and replay
+--    Location: Reservation creation uses ON CONFLICT DO UPDATE with deleted_at IS NOT NULL check (inventory.sql:632)
+--    Batch operations use advisory locks for serialization (inventory.sql:89)
+--    Status: COVERED
+--
+-- 6. Negative quantity validation
+--    Location: shop.catalog_level_quantity (levels.sql:20), shop.catalog_inventory_count (inventory.sql:208)
+--    Error format: shop.api_error(400, 'invalid_data', 'Invalid request: Value for field ... too small, expected at least: ...')
+--    Matches Medusa expectation at inventory.spec.ts:563-567
+--    Status: COVERED
+--
+-- 7. Insufficient stock validation
+--    Location: shop.catalog_reservation_shortage (inventory.sql:569)
+--    Error format: shop.api_error(400, 'not_allowed', 'Not enough stock available for item {id} at location {loc}')
+--    Matches Medusa expectation at reservations.spec.ts:122-125
+--    Status: COVERED
+--
+-- 8. Reservation blocks delete validation
+--    Location: shop.catalog_retire_inventory (inventory.sql:394)
+--    Error format: shop.api_error(400, 'not_allowed', 'Cannot remove following inventory item(s) since they have reservations: [{id}].')
+--    Matches Medusa expectation at inventory.spec.ts:1065-1067
+--    Status: COVERED
+--
+-- 9. Level delete with reservations validation
+--    Location: shop.catalog_level_remove (levels.sql:195)
+--    Error format: shop.api_error(400, 'not_allowed', 'Cannot remove Inventory Level {item} at Location {place} because there are reservations at location')
+--    Matches Medusa expectation at inventory.spec.ts:439
+--    Status: COVERED
+--
+-- 10. Batch delete with stocked items validation
+--     Location: shop.catalog_level_remove (levels.sql:195)
+--     Error format: shop.api_error(400, 'not_allowed', 'Cannot remove Inventory Levels for {place} because there are stocked items at the locations. Use force flag to delete anyway.')
+--     Matches Medusa expectation at inventory.spec.ts:255
+--     Status: COVERED
+--
+-- 11. Non-existing location validation
+--     Location: shop.catalog_level_insert (levels.sql:109)
+--     Error format: shop.api_error(404, 'not_found', 'Stock locations with ids: {place} was not found')
+--     Matches Medusa expectation at inventory.spec.ts:624-627
+--     Status: COVERED
+--
+-- 12. Level not stocked at location validation
+--     Location: shop.catalog_level_adjust (levels.sql:168), api_post_inventory_items_id_location_levels_location (levels.sql:351)
+--     Error format: shop.api_error(404, 'not_found', 'Item {item} is not stocked at location {place}')
+--     Matches Medusa expectation at inventory.spec.ts:525-528, 544-547
+--     Status: COVERED
+--
+-- Conclusion: 11 of 12 validation behaviors are fully COVERED. One behavior (inventory item 404
+-- with specific message format) requires changing shop.reject(404) to shop.api_error(404, 'not_found', ...)
+-- in inventory.sql. This is recorded in PATCHES.md as it affects a file outside this lane.

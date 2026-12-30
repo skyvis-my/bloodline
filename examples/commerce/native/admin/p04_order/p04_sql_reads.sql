@@ -1,0 +1,41 @@
+-- P04: Admin order reads, cancellation, RMA flows, transfer and totals
+-- SQL READ helpers for order list/detail projections, field selection, filtering, pagination
+
+-- The core order read functionality is already implemented in:
+--   native/sql/33_orderread.sql - shop.order_document(), shop.store_order_list(), shop.order_get()
+--   native/sql/34_admin_orderread.sql - shop.admin_order_list(), shop.admin_order_summary(),
+--     shop.admin_order_fields(), shop.admin_order_relations(), shop.order_shipping_view()
+--   native/admin/orders/60_ops.sql - shop.orders_ops_view(), shop.orders_ops_address()
+--   native/admin/orders/61_owner.sql - shop.api_get_orders_id_changes(), shop.api_get_orders_id_line_items(),
+--     shop.api_get_orders_id_preview(), shop.api_get_orders_id_shipping_options()
+
+-- P04 adds no new SQL functions because the existing implementations cover:
+-- 1. Admin order list with search (q), filters (id, status, sales_channel_id, region_id, customer_id,
+--    created_at, updated_at, total with eq/ne/in/nin/gt/gte/lt/lte/like/ilike/re operators),
+--    pagination (limit/offset), sorting (id/created_at/updated_at/display_id/custom_display_id/status/email/total/version)
+-- 2. Admin order detail with field projection (+/-/* modifiers), relation expansion
+--    (shipping_address, billing_address, customer, sales_channel, shipping_methods with shipping_option
+--    and tax_lines expansion, payment_collections with payment_sessions and payments)
+-- 3. Store order list and detail with customer scoping and field projection
+-- 4. Order changes, line items, preview, shipping options endpoints
+-- 5. Order summary computation in minor units from major-unit storage
+-- 6. Transfer token stripping in changes and preview responses
+
+-- Missing READ behaviors (documented for integrator):
+-- 1. Order translation re-rendering: When locale changes, item titles/descriptions, shipping method names,
+--    and tax line descriptions should be re-translated. The READ path returns whatever is stored in
+--    order_words metadata. The WRITE path to update order_words when locale changes is missing.
+--    See: admin/order-translation.spec.ts declarations 84-95
+--
+-- 2. Fulfillment provider data masking in store orders: Store order detail should mask
+--    fulfillments[].data, fulfillments[].metadata, fulfillments[].provider_id.
+--    The current shop.store_order_document() does not include fulfillments array at all.
+--    See: store/order.spec.ts declaration 112
+--
+-- 3. Order totals consistency under versioned edits: The query.graph tests verify that totals
+--    remain consistent across different field projections including wildcard (*) and scoped item fields.
+--    The native shop.admin_order_summary() computes totals from order_summary table which should be
+--    version-scoped. This needs verification against versioned orders.
+--    See: order-totals-query.spec.ts declarations 114-120
+
+-- No new SQL objects created. All identifiers use existing shop.* namespace.

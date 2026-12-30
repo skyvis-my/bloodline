@@ -82,9 +82,15 @@ if [ "${1:-}" = --multi-tenant ]; then
     db -c "CREATE ROLE isolation_admin LOGIN CREATEDB CREATEROLE PASSWORD '$password'"
     admin_url="postgresql://isolation_admin:$password@127.0.0.1:$port/postgres?sslmode=disable"
     unset HP_TEST_URL PGPASSWORD PGUSER PGDATABASE PGHOST PGPORT HP_ISOLATION_DATABASE_URL
-    "$cli" new "$work/tenant" --with-borm --tenant
+    "$cli" new "$work/tenant" --with multi-tenant
     cd "$work/tenant"
     blood pkg fetch --frozen
+    "$cli" extensions list | grep -F 'multi-tenant: enabled'
+    for name in multi-tenant borm; do
+        if "$cli" extensions disable "$name" 2>"$work/refusal"; then exit 1; fi
+        grep -F 'requires a schema migration' "$work/refusal"
+    done
+    grep -Fx multi-tenant .bloodline-extensions
     "$cli" policy check
     blood test hp
     HP_TEST_DATABASE_URL="$admin_url" "$cli" test isolation

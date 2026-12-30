@@ -32,9 +32,9 @@ cp "$src/project.md" "$dest/README.md"
 cp "$src/savepoints.in" "$dest/hp/savepoints.blood"
 cp "$src/server/handler.in" "$dest/hp/handler.blood"
 cp "$root/extensions/borm/starter/inventory.in" "$dest/hp/inventory.blood"
-variant=ordinary
+variant=$src/server/ordinary
 if [ "$profile" = borm-tenant ]; then
-    variant=tenant
+    variant=$root/extensions/multi-tenant/tenant
     cp "$src/adapter.in" "$dest/hp/adapter.blood"
     cp "$src/jobs.in" "$dest/hp/jobs.blood"
     mkdir "$dest/isolation"
@@ -45,9 +45,9 @@ if [ "$profile" = borm-tenant ]; then
 ' "$dest/hp/package.blood" > "$dest/hp/package.tmp"
     mv "$dest/hp/package.tmp" "$dest/hp/package.blood"
 fi
-cp "$src/server/$variant.in" "$dest/hp/main.blood"
-cp "$src/server/$variant.model" "$dest/hp/model.blood"
-cp "$src/server/$variant.json" "$dest/hp/model.borm.json"
+cp "$variant.in" "$dest/hp/main.blood"
+cp "$variant.model" "$dest/hp/model.blood"
+cp "$variant.json" "$dest/hp/model.borm.json"
 # Resolve the vendored graph before the native installer supplies Bloodline.
 cp -R "$root/bloodline" "$dest/bloodline"
 (cd "$dest" && tools/repository generate && blood pkg lock)

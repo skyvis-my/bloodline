@@ -68,7 +68,7 @@ combined selection before changing the workspace. See the
 
 Advisory follow-up, 2026-12-30. When comparing commerce adapters, keep the
 same Critical coordinator, HTTP identity checks, database grants and stock
-fixtures. Test rollback at the [outbox insert](../../../examples/commerce/prototype/sql/fault.sql)
+fixtures. Test rollback at the [outbox insert](https://github.com/skyvis-my/bloodline/blob/1d06bebb/examples/commerce/prototype/sql/fault.sql)
 before retrying the original command. A replay response alone cannot show
 whether inventory was restored. See the [paired trial](../project-goals/SKILL.md#inventory-and-checkout-trial).
 
@@ -77,3 +77,15 @@ server and show a request someone can send. Keep the handler and listener
 visible in [minimal.blood](../../../examples/sample/minimal.blood).
 Test-only fixtures do not meet this requirement. Verify the served API
 separately with the [wire checks](../../../tests/runtime/extension_examples.sh).
+
+Advisory observation, 2026-12-30. In [commerce policy declarations](../../../examples/commerce/admin/policy.blood),
+separate constructors can exclude a key argument on reads and require a key
+decision on writes. Keep an independent audience check. A valid audience can
+still be wrong for the operation. Measure helper code as well as call sites
+before sharing this API beyond commerce. See the [policy trial](../project-goals/SKILL.md#commerce-policy-trial).
+
+Advisory observation, 2026-12-30. Use the closed commerce Operation enum for
+exhaustive policy selection before binding. Preserve stable numeric IDs for
+persistence. A linear owner can enforce consumption on normal and failing
+paths. It cannot establish what PostgreSQL committed. Keep ambiguous outcomes
+and replay authorization explicit. See the [compiler trial](../project-goals/SKILL.md#commerce-orchestration-trial).

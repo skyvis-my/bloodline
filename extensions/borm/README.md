@@ -10,11 +10,11 @@
 
 Core starts with HTTP alone. The Borm-backed starters use the external Borm packages pinned in [borm.rev](borm.rev). This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. See the [Critical example](../../examples/critical/README.md) for guarded versioned commands with synthetic data.
 
-[Opt into PostgreSQL tenant requests with local Borm](context/README.md).
+[Multi-tenant extension](../multi-tenant/README.md) · [Request adapter](context/README.md)
 
 For a self-contained local Borm project lookup starter, run
-`bloodline-cli new DEST --with-borm`. Add `--tenant` for tenant integration
-and isolation checks. The generated app includes its Borm sources, a default-
+`bloodline-cli new DEST --with-borm`. Use `bloodline-cli new DEST --with multi-tenant`
+for tenant integration and isolation checks. The generated app includes its Borm sources, a default-
 deny `Projects` service and its typed model and SQL migration. See the
 [generated project guide](context/project.md) for `BORM_ROOT` discovery,
 inspection commands and the opt-in `HP_TEST_DATABASE_URL` test.
