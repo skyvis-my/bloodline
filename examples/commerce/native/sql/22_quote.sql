@@ -29,6 +29,9 @@ BEGIN
     IF NOT body ? 'option_id' AND held.metadata->'details' ? 'option_id' THEN
         body := body || jsonb_build_object('option_id', held.metadata->'details'->'option_id');
     END IF;
+    IF NOT body ?| ARRAY['coupon','coupons'] AND held.metadata->'details' ? 'coupons' THEN
+        body := body || jsonb_build_object('coupons', held.metadata#>'{details,coupons}');
+    END IF;
     body := shop.quote_destination(held, body);
     prices := shop.pricing_snapshot(held, body);
     IF prices->'quote' ? 'delivery_name' THEN

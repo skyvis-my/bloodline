@@ -1,6 +1,7 @@
 -- A STABLE calculation keeps all policy reads on the same statement snapshot.
 -- Quote and checkout both hold the cart lock before asking for this calculation.
-CREATE FUNCTION shop.pricing_snapshot(held public.cart, details jsonb, shipping_preview boolean DEFAULT false)
+CREATE FUNCTION shop.pricing_snapshot(held public.cart, details jsonb, shipping_preview boolean DEFAULT false,
+    merchandise_preview boolean DEFAULT false)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     t text := held.metadata->>'tenant';
@@ -30,7 +31,10 @@ DECLARE
     shipping numeric;
     total numeric;
 BEGIN
-    area := shop.cart_pricing_region(held, destination);
+    -- Before an address exists, use the cart's selected region for price rules.
+    -- Checkout still validates the destination against the region.
+    area := CASE WHEN merchandise_preview AND destination IS NULL THEN held.region_id
+        ELSE shop.cart_pricing_region(held, destination) END;
     SELECT jsonb_build_array(r.id, r.metadata->>'external_id') INTO region_aliases
     FROM public.region r WHERE r.id = area AND r.metadata->>'tenant' = t AND r.deleted_at IS NULL;
     region_aliases := coalesce(region_aliases, CASE WHEN area IS NOT NULL THEN jsonb_build_array(area) END);
@@ -66,6 +70,7 @@ BEGIN
     HAVING count(amount) = (
         SELECT count(*) FROM public.cart_line_item WHERE cart_id = held.id AND deleted_at IS NULL
     );
+    IF subtotal IS NULL AND merchandise_preview THEN RETURN NULL; END IF;
     IF subtotal IS NULL THEN PERFORM shop.reject(400); END IF;
     IF shipping_preview THEN RETURN jsonb_build_object('subtotal', subtotal); END IF;
 
@@ -79,6 +84,10 @@ BEGIN
     ));
     identity := jsonb_build_object('customer_id', customer_aliases->>0,
         'email', lower(btrim(coalesce(customer_email, details->>'email'))));
+    IF merchandise_preview THEN
+        coupon := shop.pricing_stack(held, details, area, codes, facts, identity, lines, subtotal, true);
+        RETURN jsonb_build_object('units', units, 'applied', coupon);
+    END IF;
     IF codes IS NULL THEN
         delivery := shop.delivery_option(held, details, subtotal, subtotal, area);
         coupon := shop.pricing_coupon(t, details->>'coupon', subtotal, held.currency_code,

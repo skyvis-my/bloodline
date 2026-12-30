@@ -365,7 +365,8 @@ BEGIN
             applied := NULL;
         END IF;
         IF applied IS NULL THEN
-            IF candidate.position IS NOT NULL THEN PERFORM shop.reject(400); END IF;
+            -- A retired or newly ineligible code cannot make a saved cart unreadable.
+            IF candidate.position IS NOT NULL AND NOT merchandise_only THEN PERFORM shop.reject(400); END IF;
             CONTINUE;
         END IF;
         savings := (applied->>'discount')::numeric;

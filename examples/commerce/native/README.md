@@ -8,6 +8,8 @@ See [workload budgets](../../../extensions/borm/WORKLOADS.md) to opt into per-tr
 
 [Bloodline](../admin/server.blood) resolves the registered route, actor and policy. Critical opens the transaction, handles command receipts and replay, and commits the business effects with the evidence. The runner stages [storage.blood](storage.blood) and [admin_bridge.blood](admin_bridge.blood) in the Admin package. Both pass bound parameters through Borm on the transaction connection.
 
+For `POST /admin/orders/{id}/fulfillment`, send a single string field such as `{"status":"shipped"}`. The [Blood parser](../admin/fulfillment/fulfillment.blood) checks the body shape. Critical binds the tenant and Borm sends the actor, order ID and status as separate parameters. [PostgreSQL](sql/50_fulfill.sql) locks the order before checking the transition. Reuse the same `Idempotency-Key` for a retry and choose a new key for delivery. Reusing the shipping key for delivery returns HTTP 409.
+
 [Storefront operations](sql/90_request.sql) and [admin operations](sql/91_admin.sql) write the Medusa tables in `public`. The admin dispatcher selects functions by the registered operation number. Path segments, headers, query filters and payloads are data. Critical handles the three command status operations. The private `shop` schema holds functions and sequences. The native profile never installs `market`.
 
 The API validates publishable key handles against their active sales channels. Creating a scoped cart records the chosen channel. A detached key loses access to that cart. Tenant and shopper checks rely on the application's shared runtime role and the SQL functions. The example uses public fixture tokens.

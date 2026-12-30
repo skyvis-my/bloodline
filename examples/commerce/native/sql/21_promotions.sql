@@ -126,7 +126,15 @@ DECLARE
     next_codes jsonb;
 BEGIN
     held := shop.owned(t, who, rid);
-    details := shop.delivery_details(held);
+    details := coalesce(nullif(held.metadata->'details', 'null'::jsonb), '{}'::jsonb);
+    IF change <> 'remove' AND EXISTS (
+        SELECT FROM jsonb_array_elements_text(requested) AS r(code)
+        WHERE code <> 'SAVE10' AND NOT EXISTS (
+            SELECT FROM public.promotion p WHERE p.code = t || ':' || r.code
+              AND p.metadata #>> '{_bloodline,tenant}' = t AND p.deleted_at IS NULL
+              AND p.status = 'active' AND NOT p.is_automatic
+        )
+    ) THEN PERFORM shop.reject(400); END IF;
     saved := coalesce(details->'coupons', CASE WHEN details->>'coupon' <> ''
         THEN jsonb_build_array(details->'coupon') ELSE '[]'::jsonb END);
     CASE change
@@ -140,6 +148,14 @@ BEGIN
         ELSE PERFORM shop.reject(400);
     END CASE;
     IF jsonb_array_length(next_codes) > 16 THEN PERFORM shop.reject(400); END IF;
+    IF jsonb_typeof(held.metadata->'quote') IS DISTINCT FROM 'object' THEN
+        PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
+        UPDATE public.cart SET metadata = held.metadata || jsonb_build_object(
+            'details', (details - 'coupon') || jsonb_build_object('coupons', next_codes),
+            'version', (held.metadata->>'version')::bigint + 1),
+            updated_at = statement_timestamp() WHERE id = held.id;
+        RETURN shop.cart_get(t, who, rid, '{}'::jsonb);
+    END IF;
     -- Reprice the entire selection in one transaction. A failed offer must
     -- leave both the cart version and the previous quote untouched.
     RETURN shop.quote(t, who, rid, (details - 'coupon') || jsonb_build_object('coupons', next_codes));

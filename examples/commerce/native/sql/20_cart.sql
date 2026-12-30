@@ -14,8 +14,22 @@ CREATE FUNCTION shop.cart_get(t text, who text, rid text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     result jsonb;
+    held public.cart;
+    preview jsonb;
+    applied jsonb;
 BEGIN
+    SELECT * INTO held FROM public.cart c
+    WHERE c.id = rid AND c.deleted_at IS NULL AND c.metadata->>'tenant' = t
+      AND c.metadata->>'subject' = who;
+    IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    IF jsonb_typeof(held.metadata->'quote') = 'object' THEN
+        applied := held.metadata->'pricing_applied';
+    ELSIF held.metadata->'details' ? 'coupons' THEN
+        preview := shop.pricing_snapshot(held, held.metadata->'details', false, true);
+        applied := preview->'applied';
+    END IF;
     SELECT jsonb_build_object('cart', jsonb_build_object(
+        'promotions', shop.cart_promotion_rows(t, applied),
         'id', c.id,
         'region_id', (SELECT coalesce(r.metadata->>'external_id', r.id)
             FROM public.region r WHERE r.id = c.region_id),
@@ -24,8 +38,11 @@ BEGIN
         'completed', c.completed_at IS NOT NULL,
         'quote', c.metadata->'quote',
         'items', COALESCE(lines.items, '[]'::jsonb)
-    ) || shop.checkout_totals(c.metadata->'quote', lines.total)) INTO result
-    FROM public.cart c
+    ) || shop.checkout_totals(c.metadata->'quote', lines.total) ||
+        CASE WHEN preview IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+            'discount_total', (applied->>'discount')::numeric,
+            'total', lines.total - (applied->>'discount')::numeric) END) INTO result
+    FROM (SELECT held.*) c
     CROSS JOIN LATERAL (
         SELECT jsonb_agg(jsonb_build_object(
             'id', l.id,
@@ -39,6 +56,7 @@ BEGIN
                 THEN l.is_tax_inclusive ELSE false END,
             'metadata', COALESCE(l.metadata, '{}'::jsonb),
             'subtotal', amounts.gross,
+            'adjustments', shop.cart_promotion_adjustments(t, l.id, applied, NULL),
             'discount_total', amounts.discount,
             'tax_total', amounts.tax,
             'total', amounts.gross - amounts.discount + amounts.tax
@@ -55,26 +73,18 @@ BEGIN
         CROSS JOIN LATERAL (
             -- An invalidated quote can leave its member prices on stored lines.
             SELECT CASE WHEN jsonb_typeof(c.metadata->'quote') = 'object' THEN l.unit_price
-                ELSE base.amount
+                ELSE coalesce((preview->'units'->>l.id)::numeric, base.amount)
                 END AS unit_price
         ) pricing
         CROSS JOIN LATERAL (
             SELECT (pricing.unit_price * l.quantity * 100)::bigint AS gross,
-                CASE WHEN jsonb_typeof(c.metadata->'quote') = 'object'
-                    THEN coalesce((c.metadata->'pricing_line_discounts'->>l.id)::numeric::bigint, 0)
-                    ELSE 0 END AS discount,
+                coalesce((applied->'line_discounts'->>l.id)::numeric::bigint, 0) AS discount,
                 CASE WHEN jsonb_typeof(c.metadata->'quote') = 'object'
                     THEN coalesce((c.metadata->'pricing_line_taxes'->l.id->>'amount')::numeric::bigint, 0)
                     ELSE 0 END AS tax
         ) amounts
         WHERE l.cart_id = c.id AND l.deleted_at IS NULL
-    ) lines
-    WHERE c.id = rid AND c.deleted_at IS NULL
-        AND c.metadata->>'tenant' = t AND c.metadata->>'subject' = who;
-
-    IF NOT FOUND THEN
-        PERFORM shop.reject(404);
-    END IF;
+    ) lines;
     RETURN result;
 END;
 $$;
