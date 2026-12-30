@@ -1,0 +1,282 @@
+// Wire and access-log observations for the locked sample. The draft has no
+// durable store. Its expiry is sampled through later requests on reused and
+// fresh connections, which cannot establish memory erasure or database deletion.
+priv const PORT: u16 = 18481
+priv const LIMIT: u64 = 16_384
+priv const STEP_NS: u64 = 3_000_000_000
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Metrics {
+    collection_cases: u64 = 0
+    disclosure_cases: u64 = 0
+    nonretention_cases: u64 = 0
+    unexpected_disclosures: u64 = 0
+    retained_records: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1
+    check: str = "privacy"
+    started_at: u64
+    finished_at: u64
+    cases: u64
+    passed: u64
+    failed: u64 = 0
+    missing: u64 = 0
+    skipped: u64 = 0
+    metrics: Metrics
+    artifact_sha256: str
+}
+
+priv struct Scenario {
+    label: str
+    method: str = "GET"
+    path: str
+    route: str
+    payload: str = ""
+    status: u64
+    body: str
+    collects: bool = false
+    expiry: bool = false
+    fresh: bool = false
+    demo_role: bool = false
+}
+
+priv struct Access {
+    id: str
+    method: str
+    route: str
+    status: u64
+}
+
+priv fn require(ok: bool, message: str) fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+priv fn plan(marker: str) -> Vec<Scenario> {
+    [
+        Scenario { label: "allowed draft", method: "POST", path: "/users?draft=$marker", route: "/users",
+            payload: "{\"name\":\"$marker-name\",\"age\":26,\"unused\":\"$marker-unused\"}",
+            status: 201, body: "{\"name\":\"$marker-name\",\"age\":26}", collects: true },
+        Scenario { label: "draft expiry on reused connection", path: "/users/42", route: "/users/{id}",
+            status: 200, body: r#"{"id":42,"name":"Ada"}"#, expiry: true },
+        Scenario { label: "guarded denial", path: "/orders/42?order=$marker", route: "/orders/{id}",
+            status: 403, body: r#"{"error":"denied"}"#, demo_role: true },
+        Scenario { label: "unmatched path", path: "/missing-$marker?query=$marker", route: "",
+            status: 404, body: r#"{"error":"missing"}"# },
+        Scenario { label: "invalid draft", method: "POST", path: "/users", route: "/users",
+            payload: "{\"name\":\"$marker-invalid\",\"age\":131}",
+            status: 422, body: r#"{"error":"invalid"}"#, collects: true },
+        Scenario { label: "draft expiry on fresh connection", path: "/users/42", route: "/users/{id}",
+            status: 200, body: r#"{"id":42,"name":"Ada"}"#, expiry: true, fresh: true },
+    ]
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    require(std.sys.Fs.stat(path)?.kind == .File, "expected a regular sample executable")?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let count = std.sys.Fs.read_at(file, offset, 1_048_576, mut bytes)?
+        if count == 0 { break }
+        hash.update(bytes.view_of())
+        bytes.clear()
+        offset += count
+    }
+    require(offset > 0, "expected a nonempty sample executable")?
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn connect() -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Problem } {
+    let address = std.sys.SocketAddr.localhost(PORT)
+    let deadline = std.sys.Clock.now() + STEP_NS
+    loop {
+        let attempt = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))
+        if move attempt is .Ok(fd) { return move fd }
+        require(std.sys.Clock.now() < deadline, "sample listener unavailable")?
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+}
+
+priv fn request(fd: std.os.Fd, item: Scenario, marker: str) -> Access
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let headers = "Host: localhost\r\n"
+    if !item.expiry { headers.push("X-Privacy-Probe: $marker-header\r\n") }
+    if item.demo_role { headers.push("X-Demo-Role: member\r\n") }
+    if item.method == "POST" {
+        headers.push("Content-Type: application/json\r\nContent-Length: ${item.payload.len()}\r\n")
+    }
+    std.sys.Net.send(fd, "${item.method} ${item.path} HTTP/1.1\r\n$headers\r\n${item.payload}")?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + STEP_NS
+    loop {
+        let now = std.sys.Clock.now()
+        require(now < deadline && bytes.len() < LIMIT, "sample response timed out or exceeded its bound")?
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { continue }
+        require(std.sys.Net.recv_upto(fd, mut bytes, 4096)? > 0, "sample response ended early")?
+        let raw = bytes.to_str()?
+        let end = raw.find("\r\n\r\n") ?? continue
+        let head = raw[..end].clone()
+        let length: Option<u64> = .None
+        let id = ""
+        let private_reply = false
+        let nosniff = false
+        for field in head.split("\r\n") {
+            let colon = field.find(":") ?? continue
+            let tag = std.text.ascii_lower_str(field[..colon].clone())
+            let value = field[colon + 1..].trim()
+            match tag {
+                "content-length" => {
+                    require(length.is_none(), "duplicate content length")?
+                    length = .Some(std.num.parse_u64(value) ?? fail Problem { message: "invalid content length" })
+                },
+                "x-request-id" => {
+                    require(id.is_empty(), "duplicate request ID")?
+                    id = move value
+                },
+                "cache-control" => private_reply = value == "no-store",
+                "x-content-type-options" => nosniff = value == "nosniff",
+                "set-cookie" | "location" => fail Problem { message: "unexpected response header" },
+                _ => {},
+            }
+        }
+        let expected = length ?? fail Problem { message: "missing content length" }
+        let body = raw[end + 4..]
+        if body.len() < expected { continue }
+        require(body.len() == expected && body == item.body && raw.starts_with("HTTP/1.1 ${item.status} "),
+            "unexpected HTTP status or representation for ${item.label}")?
+        require(!head.contains(marker) && nosniff && (item.status < 400 || private_reply), "unexpected HTTP disclosure or protection header for ${item.label}")?
+        return Access { id: move id, method: item.method.clone(), route: item.route.clone(), status: item.status }
+    }
+}
+
+priv fn sample_requests(items: Vec<Scenario>, marker: str, mut accesses: Vec<Access>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    let fd = connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    for item in items {
+        if item.fresh {
+            let fresh = connect()?
+            defer std.sys.Net.close_quiet(move fresh)
+            accesses.push(request(fresh, item, marker)?)
+        } else {
+            accesses.push(request(fd, item, marker)?)
+        }
+    }
+}
+
+priv fn observe(items: Vec<Scenario>, marker: str, mut accesses: Vec<Access>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Problem } {
+    sample_requests(items, marker, mut accesses) catch {
+        Problem { message } => fail Problem { message: move message },
+        std.sys.IoError { .. } => fail Problem { message: "sample request I/O failure" },
+        std.Malformed { .. } => fail Problem { message: "invalid HTTP response encoding" },
+    }
+}
+
+priv fn diagnostics(stderr: str, stdout: str, marker: str, accesses: Vec<Access>)
+    fails { Problem, std.json.Bad } {
+    require(stderr.len() < LIMIT && stdout.len() < LIMIT && !stderr.contains(marker) && !stdout.contains(marker),
+        "sample diagnostics contain private input or exceed their bound")?
+    for access in accesses {
+        require(access.id.len() == 16 && std.enc.is_lower_hex(access.id), "missing or invalid response request ID")?
+    }
+    let seen: Set<str> = Set.new()
+    for line in stderr.trim().split("\n") {
+        let log = std.json.Cursor.new(line)
+        let id = log.field("span_id")?.as_str()?
+        require(seen.insert(id.clone()), "duplicate access record")?
+        let matched = false
+        for access in accesses {
+            if access.id != id { continue }
+            matched = log.field("method")?.as_str()? == access.method
+                && log.field("route")?.as_str()? == access.route
+                && log.field("status")?.as_u64()? == access.status
+        }
+        require(matched, "access record disagrees with HTTP observation")?
+    }
+    require(seen.len() == accesses.len(), "missing correlated request diagnostics")?
+}
+
+priv fn timestamp() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+priv fn run(args: Vec<str>) -> Report needs { std.sys.Host }
+    fails { Problem, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    require(args.len() == 1 && args[0] != "-", "usage: privacy.blood SAMPLE_EXECUTABLE")?
+    let started_at = timestamp()
+    let path = if args[0].starts_with("/") {
+        args[0].clone()
+    } else {
+        "./${args[0]}"
+    }
+    let artifact_sha256 = digest(path)?
+    let draw = std.sys.Random.bytes(12) ?? fail Problem { message: "could not generate a fresh test marker" }
+    let marker = "privacy-${std.enc.hex_str(draw)}"
+    let items = plan(marker)
+    let metrics = Metrics {}
+    for item in items {
+        if item.collects { metrics.collection_cases += 1 }
+        if item.expiry { metrics.nonretention_cases += 1 }
+        metrics.disclosure_cases += 1
+    }
+
+    let occupied = try std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT),
+        .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))
+    if move occupied is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail Problem { message: "sample port is already in use" }
+    }
+    let cmd = std.sys.command(path)
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false,
+    })?
+    let accesses: Vec<Access> = []
+    let observed = try observe(items, marker, mut accesses)
+    let stopped = try std.sys.Process.kill(child.pid().to_u64(), 15)
+    if stopped.is_err() {
+        std.sys.IoChild.abort(move child)
+        stopped?
+        fail Problem { message: "could not stop sample executable" }
+    }
+    if (child.wait_within(STEP_NS) ?? .None).is_none() {
+        std.sys.IoChild.abort(move child)
+        fail Problem { message: "sample executable did not exit before the teardown deadline" }
+    }
+    let output = std.sys.IoChild.close(move child)?
+    observed?
+    let passed = accesses.len() + 1
+    diagnostics(output.stderr, output.stdout, marker, accesses)?
+    require(digest(path)? == artifact_sha256, "sample executable changed during the probe")?
+    let cases = items.len() + 1
+    Report { started_at, finished_at: timestamp(), cases, passed, metrics: move metrics, artifact_sha256: move artifact_sha256 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let report = run(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("privacy: $message"); return 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("privacy: I/O failure"); return 1 },
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("privacy: could not stop sample executable"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("privacy: invalid response encoding"); return 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("privacy: invalid request diagnostics"); return 1 },
+        }
+        let result = std.json.encode(report)
+        if (try std.sys.Stdio.write_out("$result\n")).is_err() { return 1 }
+        0
+    }
+}

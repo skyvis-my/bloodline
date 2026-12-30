@@ -21,6 +21,7 @@ root_checks() {
     blood build sample.contract.main -o "$tmp/contract"
     "$tmp/contract" >"$tmp/sample.json"
     blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi "$tmp/sample.json"
+    blood run tools/check.blood -- "$tmp/sample.json" --strict --allowlist tests/public-allowlist.txt --json
     blood build sample.managed.main --dev -o "$tmp/managed"
     blood run tests/runtime/managed.blood -- "$tmp/managed"
     blood run tests/runtime/graceful.blood -- "$tmp/managed"

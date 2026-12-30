@@ -1,0 +1,138 @@
+namespace api.authorization
+
+priv const PREVIEW_PATH: str = "/projects/{id}/preview"
+priv const PREVIEW_DRAFT: str = r#"{"name":"Assurance fixture preview"}"#
+
+@derive(std.Json)
+priv struct AuthorizationCase { method: str, path: str, scenario: str }
+
+@derive(std.Json)
+priv struct AuthorizationPlan { schema_version: u64, cases: Vec<AuthorizationCase> }
+
+@derive(std.Json)
+priv struct AuthorizationObservation {
+    method: str,
+    path: str,
+    scenario: str,
+    status: u16,
+    @std.Json(omit_empty: true) no_disclosure: Option<bool>,
+}
+
+@derive(std.Json)
+priv struct AuthorizationBlock { method: str, path: str, scenario: str, reason: str }
+
+@derive(std.Json)
+priv struct AuthorizationResults {
+    schema_version: u64,
+    started_at: i64,
+    finished_at: i64,
+    cases: Vec<AuthorizationObservation>,
+    blocked: Vec<AuthorizationBlock>,
+}
+
+priv fn assurance_owner(req: http.Request) -> Result<api.projects.Member, bloodline.Fault> {
+    .Ok(api.projects.Member { project_id: 7 })
+}
+
+priv fn assurance_other_owner(req: http.Request) -> Result<api.projects.Member, bloodline.Fault> {
+    .Ok(api.projects.Member { project_id: 8 })
+}
+
+priv layer FixtureHttp(move app: bloodline.Locked<api.projects.Member>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { app.handle(req) }
+}
+
+priv fn assurance_preview(project: u64, move app: bloodline.Locked<api.projects.Member>) -> bloodline.Reply {
+    provide { bloodline.Unconfigured, FixtureHttp(move app) } {
+        bloodline.Client.new().post("/projects/$project/preview").json(PREVIEW_DRAFT).send()
+    }
+}
+
+priv fn assurance_fixture(guard: fn(http.Request) -> Result<api.projects.Member, bloodline.Fault>) -> bloodline.Locked<api.projects.Member> {
+    bloodline.locked(api.projects.routes(guard))
+}
+
+priv fn assurance_expected_preview(reply: bloodline.Reply) -> bool fails { std.Malformed } {
+    reply.status() == 200 && reply.text()? == PREVIEW_DRAFT
+}
+
+priv fn assurance_safe_denial(reply: bloodline.Reply) -> bool fails { std.Malformed } {
+    let body = r#"{"error":"denied"}"#
+    reply.status() == 403 && reply.text()? == body &&
+        reply.content_type() == .Some("application/json") &&
+        reply.header("Cache-Control") == .Some("no-store") &&
+        reply.header("X-Content-Type-Options") == .Some("nosniff") &&
+        reply.location().is_none() && reply.header("Set-Cookie").is_none()
+}
+
+priv fn assurance_observe(row: AuthorizationCase, reply: bloodline.Reply) -> AuthorizationObservation fails { std.Malformed } {
+    let no_disclosure: Option<bool> = if row.scenario == "allow" { .None } else { .Some(assurance_safe_denial(reply)?) }
+    AuthorizationObservation {
+        method: row.method.clone(), path: row.path.clone(), scenario: row.scenario.clone(),
+        status: reply.status(), no_disclosure,
+    }
+}
+
+priv fn assurance_block(row: AuthorizationCase, reason: str) -> AuthorizationBlock needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blocked ${row.method} ${row.path} ${row.scenario}: $reason")
+    AuthorizationBlock {
+        method: row.method.clone(), path: row.path.clone(), scenario: row.scenario.clone(), reason: reason.clone(),
+    }
+}
+
+priv fn assurance_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: api.authorization.main AUTHORIZATION_PLAN_JSON")
+        return 2
+    }
+    let source = std.sys.Fs.read_text(args[0])?
+    let plan = std.json.decode<AuthorizationPlan>(source)?
+    if plan.schema_version != 1 || plan.cases.is_empty() {
+        std.sys.Stdio.eprintln("expected authorization plan schema version 1 with at least one case")
+        return 2
+    }
+
+    let started_at = std.sys.Clock.wall().ns / 1_000_000_000
+    let observations: Vec<AuthorizationObservation> = []
+    let blocked: Vec<AuthorizationBlock> = []
+    for row in plan.cases {
+        if row.method != "POST" || row.path != PREVIEW_PATH {
+            blocked.push(assurance_block(row, "no fixture for this operation"))
+            continue
+        }
+        match row.scenario {
+            "allow" => {
+                let reply = assurance_preview(7, assurance_fixture(assurance_owner))
+                if !assurance_expected_preview(reply)? {
+                    std.sys.Stdio.eprintln("owner fixture expected HTTP 200 and the preview draft, got HTTP ${reply.status()}")
+                    return 1
+                }
+                observations.push(assurance_observe(row, reply)?)
+            }
+            "anonymous" => observations.push(assurance_observe(row, assurance_preview(7, api.application()))?),
+            "wrong_resource" => {
+                // The second owner's success confirms that the target and request are valid.
+                if !assurance_expected_preview(assurance_preview(8, assurance_fixture(assurance_other_owner)))? {
+                    std.sys.Stdio.eprintln("second owner fixture did not produce the expected preview")
+                    return 1
+                }
+                observations.push(assurance_observe(row, assurance_preview(8, assurance_fixture(assurance_owner)))?)
+            }
+            "wrong_permission" => blocked.push(assurance_block(row, "starter has no separate operation permission")),
+            "permission_unavailable" => blocked.push(assurance_block(row, "starter has no permission dependency")),
+            _ => blocked.push(assurance_block(row, "unknown authorization scenario")),
+        }
+    }
+    let finished_at = std.sys.Clock.wall().ns / 1_000_000_000
+    let output = AuthorizationResults {
+        schema_version: 1, started_at, finished_at, cases: move observations, blocked: move blocked,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(output)}\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } { assurance_run(std.os.args())? }
+}

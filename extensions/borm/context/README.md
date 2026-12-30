@@ -2,8 +2,9 @@
 
 For a generated self-contained `Projects` service, see the
 [local Borm project starter](project.md). Use `bloodline-cli new DEST
---with-borm` for the default-deny project lookup, adding `--tenant` to include
-the tenant integration and isolation checks.
+--with-borm` for the default-deny project lookup or `bloodline-cli new DEST
+--with multi-tenant` for the [tenant extension](../../multi-tenant/README.md)
+and isolation checks.
 
 This opt-in adapter requires the Borm checkout that provides `borm.TenantDb`,
 `borm.Pinned` and `borm.install_request`. The generated starter pinned to

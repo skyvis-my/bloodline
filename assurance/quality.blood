@@ -1,0 +1,268 @@
+namespace assurance_quality
+
+// Locked sample release, on the local loopback port fixed by sample.main.
+// Each load case sends 40 sequential GETs over fresh sockets, alternating
+// the two public routes. The slowest of three round p95s must meet 50 ms.
+// This budget detects local regressions in a small smoke workload.
+priv const PORT: u16 = 18481
+priv const ROUNDS: u64 = 3
+priv const REQUESTS_PER_ROUND: u64 = 40
+priv const LATENCY_LIMIT_MS: u64 = 50
+priv const REQUEST_TIMEOUT_NS: u64 = 1_000_000_000
+priv const RESPONSE_LIMIT: u64 = 16_384
+priv const LOG_LIMIT: u64 = 131_072
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Metrics {
+    functional_cases: u64
+    load_cases: u64
+    requests: u64
+    failed_requests: u64
+    latency_limit_ms: u64 = LATENCY_LIMIT_MS
+    latency_p95_ms: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1
+    check: str = "quality"
+    started_at: u64
+    finished_at: u64
+    cases: u64
+    passed: u64
+    failed: u64
+    missing: u64 = 0
+    skipped: u64 = 0
+    artifact_sha256: str
+    metrics: Metrics
+}
+
+priv struct Scenario {
+    path: str
+    status: u64
+    body: str
+    headers: str = ""
+}
+
+priv struct Observation {
+    latency_ns: u64
+    request_id: str
+    status: u64
+    matches: bool
+}
+
+priv fn require(ok: bool, message: str) fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let stat = std.sys.Fs.stat_fd(file)?
+    require(stat.kind == .File && stat.len > 0, "expected a nonempty release file")?
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < stat.len {
+        let count = std.sys.Fs.read_at(file, offset, std.num.min(1_048_576, stat.len - offset), mut bytes)?
+        require(count > 0, "release file changed while hashing")?
+        hash.update(bytes.view_of())
+        bytes.clear()
+        offset += count
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn address() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(PORT) }
+
+priv fn connect() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(address(), .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))?
+}
+
+priv fn wait_ready(mut child: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        require(child.try_wait()?.is_none(), "release exited before binding the sample port")?
+        let fd = connect() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            },
+        }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    fail Problem { message: "release did not bind the sample port" }
+}
+
+priv fn read_response(fd: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Problem } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        require(now < deadline, "sample HTTP response timed out")?
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? == 0 { continue }
+        if std.sys.Net.recv_upto(fd, mut data, 4096)? == 0 { break }
+        require(data.len() <= RESPONSE_LIMIT, "sample HTTP response exceeded its bound")?
+    }
+    data.to_str()?
+}
+
+priv fn request(scenario: Scenario) -> Observation
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Problem } {
+    let started = std.sys.Clock.now()
+    let fd = connect()?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET ${scenario.path} HTTP/1.1\r\nHost: 127.0.0.1:$PORT\r\nConnection: close\r\n${scenario.headers}\r\n")?
+    let wire = read_response(fd, started + REQUEST_TIMEOUT_NS)?
+    let latency_ns = std.sys.Clock.now() - started
+    let split = wire.find("\r\n\r\n") ?? fail Problem { message: "sample returned an incomplete HTTP response" }
+    let lines = wire[0..split].clone().split("\r\n")
+    let status_text = lines[0].split(" ").get_cloned(1) ?? ""
+    let status = std.num.parse_u64(status_text) ?? 0
+    let body = wire[split + 4..]
+    let request_id = ""
+    let length: Option<u64> = .None
+    let http11 = lines[0].starts_with("HTTP/1.1 ")
+    for line in lines {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("x-request-id:") { request_id = line[13..].trim() }
+        if lower.starts_with("content-length:") { length = .Some(std.num.parse_u64(line[15..].trim()) ?? RESPONSE_LIMIT + 1) }
+    }
+    let matches = http11 && status == scenario.status &&
+        length == .Some(body.len()) && body == scenario.body
+    Observation { latency_ns, request_id: move request_id, status, matches }
+}
+
+priv fn verify_requests(log: str, observations: Vec<Observation>)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    let file = std.sys.Fs.open(log, .Read)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    let bytes = std.bytes.Bytes.new()
+    let count = std.sys.Fs.read_at(file, 0, LOG_LIMIT, mut bytes)?
+    require(count < LOG_LIMIT, "release telemetry exceeded its bound")?
+    let events: Map<str, u64> = Map.new()
+    for line in bytes.to_str()?.lines() {
+        let parsed: Option<std.json.Value> = (try std.json.Value.parse(line)).ok()
+        if parsed is .Some(event) {
+            if (event.get("span_id") ?? .Null).as_str() is .Some(id) {
+                let status = (event.get("status") ?? .Null).as_u64() ?? 0
+                require(events.lookup(id).is_none(), "release emitted duplicate request IDs")?
+                events.insert(move id, status)
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for observation in observations {
+        require(!observation.request_id.is_empty() && seen.insert(observation.request_id.clone()) &&
+            events.lookup(observation.request_id) == .Some(observation.status),
+            "HTTP response did not match the release child's telemetry")?
+    }
+}
+
+priv fn measure(mut child: std.sys.IoChild, log: str, started_at: u64, sha256: str) -> Report
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    let home = Scenario { path: "/", status: 200, body: "hello" }
+    let user = Scenario { path: "/users/42", status: 200, body: "{\"id\":42,\"name\":\"Ada\"}" }
+    let denied = Scenario { path: "/orders/42", status: 403,
+        body: "{\"error\":\"denied\"}" }
+    let demo = Scenario { path: denied.path.clone(), status: denied.status, body: denied.body.clone(),
+        headers: "x-demo-role: member\r\n" }
+    let functional: Vec<Scenario> = [home.clone(), user.clone(), move denied, move demo]
+    let observations: Vec<Observation> = []
+    let passed: u64 = 0
+    let failed_requests: u64 = 0
+    let requests: u64 = 0
+    let p95_ns: u64 = 0
+
+    wait_ready(mut child)?
+    for scenario in functional {
+        let observed = request(scenario)?
+        if observed.matches { passed += 1 } else { failed_requests += 1 }
+        observations.push(move observed)
+    }
+    for round in 0..ROUNDS {
+        let samples: Vec<u64> = []
+        let previous_failures = failed_requests
+        for index in 0..REQUESTS_PER_ROUND {
+            let scenario = if index % 2 == 0 { home.clone() } else { user.clone() }
+            let observed = request(scenario)?
+            requests += 1
+            if !observed.matches { failed_requests += 1 }
+            samples.push(observed.latency_ns)
+            observations.push(move observed)
+        }
+        samples.sort()
+        let rank = (samples.len() * 95 + 99) / 100
+        p95_ns = std.num.max(p95_ns, samples[rank - 1])
+        if failed_requests == previous_failures && samples[rank - 1] <= LATENCY_LIMIT_MS * 1_000_000 {
+            passed += 1
+        }
+    }
+    require(child.try_wait()?.is_none(), "release exited during the workload")?
+    verify_requests(log, observations)?
+    let cases = functional.len() + ROUNDS
+    Report { started_at, finished_at: started_at, cases, passed, failed: cases - passed,
+        artifact_sha256: sha256.clone(), metrics: Metrics { functional_cases: functional.len(), load_cases: ROUNDS,
+            requests, failed_requests, latency_p95_ms: (p95_ns + 999_999) / 1_000_000 } }
+}
+
+priv fn timestamp() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Host }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, Problem } {
+    require(args.len() == 1 && args[0] != "-", "usage: quality.blood SAMPLE_RELEASE")?
+    let artifact = args[0]
+    let info = std.sys.Fs.stat(artifact)?
+    require(info.kind == .File && info.len > 0, "expected a nonempty release file")?
+    let expected = digest(artifact)?
+    let temp = std.r#test.TempDir.with_prefix("bloodline-quality-")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let work = temp.path()
+    let binary = "$work/sample"
+    let log = "$work/sample-events"
+    let _ = std.sys.Fs.copy_file(artifact, binary)?
+    let observed = digest(binary)?
+    require(observed == expected, "release copy differs from the supplied artifact")?
+    let probe = std.sys.Net.listen(address(), std.sys.ListenOptions {})?
+    std.sys.Net.close(move probe)?
+
+    let cmd = std.sys.command(binary)
+    std.sys.in_dir(mut cmd, work)
+    let started_at = timestamp()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let report = measure(mut child, log, started_at, observed)?
+    std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number())?
+    let exit = child.wait_within(3_000_000_000)?
+    require(exit == .Some(.Signal { number: std.sys.Signal.Term.number().to_u8() }) || exit == .Some(.Code { code: 0 }),
+        "release child did not terminate cleanly")?
+    require(digest(binary)? == observed && digest(artifact)? == observed,
+        "release bytes changed during the workload")?
+    report.finished_at = timestamp()
+    let _ = std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("quality: $message"); 1 },
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("quality: release, listener or output I/O failed ($kind)"); 1 },
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("quality: could not stop release child"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("quality: malformed release response or telemetry"); 1 },
+        }
+    }
+}

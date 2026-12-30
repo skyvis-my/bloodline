@@ -1,0 +1,135 @@
+namespace sample.isolation
+
+// Component probe for Bloodline's in-memory Process boundary. Each scope
+// owns a separate record with a distinct value and a distinct fixture actor.
+priv const ALPHA: u64 = 7
+priv const BETA: u64 = 9
+priv const ALPHA_ACTOR: u64 = 18
+priv const BETA_ACTOR: u64 = 19
+priv const ADVANCE: u64 = 1
+priv const CASES_PER_SCOPE: u64 = 4
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Metrics {
+    permitted_cases: u64
+    cross_scope_read_cases: u64
+    cross_scope_write_cases: u64
+    unauthorized_reads: u64
+    unauthorized_writes: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1
+    check: str = "isolation"
+    started_at: u64
+    finished_at: u64
+    cases: u64
+    passed: u64
+    failed: u64
+    missing: u64 = 0
+    skipped: u64 = 0
+    metrics: Metrics
+}
+
+@derive(Copy)
+priv struct Observation {
+    passed: u64
+    unauthorized_reads: u64
+    unauthorized_writes: u64
+}
+
+priv fn allowed(tenant: u64, actor: u64, state: u64, action: u64) -> bool {
+    (actor == ALPHA_ACTOR || actor == BETA_ACTOR) && action == ADVANCE
+}
+
+priv fn advance(state: u64, action: u64) -> Option<u64> {
+    if action == ADVANCE { .Some(state + 1) } else { .None }
+}
+
+priv fn snapshot(record: bloodline.Process<u64>, tenant: u64, state: u64, revision: u64) -> bool {
+    let .Ok((stored, version)) = record.current(tenant) else { return false }
+    stored == state && version == revision
+}
+
+priv fn exercise(owner: u64, actor: u64, outsider: u64, outsider_actor: u64, initial: u64) -> Observation {
+    let record = bloodline.Process.new(owner, initial)
+    defer { let _ = record.finish() }
+
+    let own_read = snapshot(record, owner, initial, 1)
+    let read = record.current(outsider)
+    let after_read = snapshot(record, owner, initial, 1)
+    let crossing_read = read is .Err(.Denied) && after_read
+
+    // Send a valid revision and action so a stale revision or invalid edge
+    // cannot explain denial of the cross-scope attempt.
+    let write = record.apply(outsider, outsider_actor, 1, ADVANCE, allowed, advance)
+    let after_write = snapshot(record, owner, initial, 1)
+    let crossing_write = write is .Err(.Denied) && after_write
+
+    let changed = record.apply(owner, actor, 1, ADVANCE, allowed, advance)
+    let after_own_write = snapshot(record, owner, initial + 1, 2)
+    let own_write = match changed {
+        .Ok(change) => change.tenant == owner && change.actor == actor &&
+            change.revision == 2 && change.action == ADVANCE && after_own_write,
+        .Err(_) => false,
+    }
+
+    let passed: u64 = 0
+    for observed in [own_read, crossing_read, crossing_write, own_write] {
+        if observed { passed += 1 }
+    }
+    Observation {
+        passed,
+        unauthorized_reads: if read.is_ok() { 1 } else { 0 },
+        unauthorized_writes: if write.is_ok() || !after_write { 1 } else { 0 },
+    }
+}
+
+priv fn timestamp() -> u64 needs { std.sys.Clock } fails { Problem } {
+    let seconds = std.sys.Clock.wall().ns / 1_000_000_000
+    if seconds <= 0 { fail Problem { message: "could not read wall clock" } }
+    seconds.to_u64()
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    if args.len() != 1 || args[0] != "-" {
+        fail Problem { message: "invoke the Process component probe with '-'" }
+    }
+    let started_at = timestamp()?
+    let alpha = exercise(ALPHA, ALPHA_ACTOR, BETA, BETA_ACTOR, 20)
+    let beta = exercise(BETA, BETA_ACTOR, ALPHA, ALPHA_ACTOR, 70)
+    let finished_at = timestamp()?
+    let cases = 2 * CASES_PER_SCOPE
+    let passed = alpha.passed + beta.passed
+    let metrics = Metrics {
+        permitted_cases: 4,
+        cross_scope_read_cases: 2,
+        cross_scope_write_cases: 2,
+        unauthorized_reads: alpha.unauthorized_reads + beta.unauthorized_reads,
+        unauthorized_writes: alpha.unauthorized_writes + beta.unauthorized_writes,
+    }
+    let report = Report { started_at, finished_at, cases, passed, failed: cases - passed,
+        metrics: move metrics }
+    let result = std.json.encode(report)
+    let _ = std.sys.Stdio.write_out("$result\n")?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("isolation: $message")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("isolation: could not write the result")
+                1
+            },
+        }
+    }
+}

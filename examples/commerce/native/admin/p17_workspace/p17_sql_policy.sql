@@ -1,0 +1,17 @@
+-- p17 SQL Policy -- Saved views, columns, layouts, feature flags, module registry
+--
+-- This lane's authorization and policy behaviors are fully implemented in existing
+-- shared SQL files. No new shop.p17_* functions are required.
+--
+-- Existing implementations:
+--   native/admin/shipping/12_views.sql  -- view configuration CRUD, column discovery
+--   native/admin/shipping/11_layouts.sql -- layout configuration CRUD
+--   native/admin/ops/20_features.sql     -- feature flags, modules, plugins
+--
+-- The RBAC-specific behaviors tested in columns-rbac.spec.ts,
+-- view-configurations-rbac.spec.ts, layout-configuration-rbac.spec.ts, and
+-- modules-rbac.spec.ts require Medusa's RBAC module which is not installed in
+-- the Bloodline native example. These behaviors cannot be implemented via SQL
+-- policy functions alone.
+--
+-- See guides/parity/p17_workspace/PARITY.md for the full parity ledger.

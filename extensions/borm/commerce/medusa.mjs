@@ -11,14 +11,14 @@ const guest = {
 
 async function shop(medusa) {
   const base = medusa ? 'http://127.0.0.1:18529/store' : process.argv[2] + '/store'
-  const market = !medusa && process.env.BLOOD_STORE_PROFILE === 'market'
-  const auth = medusa ? { 'x-publishable-api-key': key } : { Authorization: market ? 'Bearer alice' : 'Bearer demo' }
+  const native = !medusa && process.env.BLOOD_STORE_PROFILE === 'native'
+  const auth = medusa ? { 'x-publishable-api-key': key } : { Authorization: native ? 'Bearer alice' : 'Bearer demo' }
   const ms = {}
   async function request(step, path, payload, headers = {}) {
     const method = payload === undefined ? 'GET' : 'POST'
     const start = performance.now()
     const response = await fetch(base + path, {
-      method, headers: { ...auth, ...(market && method === 'POST' ? { 'Idempotency-Key': randomUUID() } : {}), ...headers, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+      method, headers: { ...auth, ...(native && method === 'POST' ? { 'Idempotency-Key': randomUUID() } : {}), ...headers, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
       body: payload ? JSON.stringify(payload) : undefined, signal: AbortSignal.timeout(15000)
     })
     const json = await response.json()
@@ -34,12 +34,11 @@ async function shop(medusa) {
   const path = '/carts/' + cart.id
   await request('add', path + '/line-items', medusa
     ? { variant_id: tea.variants[0].id, quantity: 1 } : { product_id: tea.id, quantity: 1 })
-  if (market) {
-    await request('guest', path, { email: guest.email, shipping_address: {
-      ...guest.shipping_address, country: 'us', address: '1 Main St, Boston MA 02108'
-    } })
-    const { shipping_options } = await request('options', '/shipping-options')
+  if (native) {
+    await request('guest', path, guest)
+    const { shipping_options } = await request('options', '/shipping-options?cart_id=' + cart.id)
     assert.equal(shipping_options.length, 1)
+    assert.equal(shipping_options[0].amount, 0)
     const { cart: priced } = await request('shipping', path + '/shipping-methods', { option_id: shipping_options[0].id })
     const { payment_collection } = await request('collection', '/payment-collections', { cart_id: cart.id })
     assert.equal(payment_collection.amount, 1200)
@@ -54,7 +53,10 @@ async function shop(medusa) {
     ms.flow = performance.now() - start
     assert.equal(order.id, cart.id)
     assert.equal(order.currency, 'usd')
+    assert.equal(order.email, guest.email)
     assert.equal(order.quote.total, 1200)
+    assert.equal(order.quote.tax, 0)
+    assert.equal(order.quote.shipping, 0)
     assert.equal(order.payment, 'pending')
     assert.equal(order.items.length, 1)
     assert.equal(order.items[0].quantity, 1)

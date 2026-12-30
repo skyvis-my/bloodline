@@ -1,5 +1,5 @@
 -- Map the admin list names to the Medusa models whose fields the API can advertise.
-CREATE FUNCTION shop.native_view_models()
+CREATE OR REPLACE FUNCTION shop.native_view_models()
 RETURNS TABLE(entity text, model text)
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     VALUES ('api_keys','api_key'), ('carts','cart'), ('campaigns','promotion_campaign'),
@@ -28,7 +28,7 @@ BEGIN
     RETURN named;
 END $$;
 
-CREATE FUNCTION shop.native_view_columns(t text, named text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION shop.native_view_columns(t text, named text) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     WITH relations(entity, key, field, model) AS (
         VALUES ('products','collection_id','collection','product_collection'),

@@ -1,0 +1,227 @@
+// Local rehearsal for the locked sample on its fixed loopback listener.
+namespace assurance_deployment
+
+priv const PORT: u16 = 18481
+// Initial baseline, candidate identity, four candidate probes, and restored baseline.
+priv const CASES: u64 = 7
+priv const RESPONSE_LIMIT: u64 = 16_384
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Metrics {
+    target_checks: u64 = 1
+    smoke_checks: u64 = 4
+    rollback_checks: u64 = 1
+    version_mismatches: u64 = 0
+    rollback_failures: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1
+    check: str = "deployment"
+    started_at: u64
+    finished_at: u64
+    cases: u64 = CASES
+    passed: u64 = CASES
+    failed: u64 = 0
+    missing: u64 = 0
+    skipped: u64 = 0
+    metrics: Metrics = Metrics {}
+    artifact_sha256: str
+    baseline_sha256: str
+    restored_sha256: str
+}
+
+priv fn require(ok: bool, message: str) fails { Problem } {
+    if !ok { fail Problem { message: message.clone() } }
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    require(std.sys.Fs.stat(path)?.kind == .File, "expected a regular artifact file")?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    require(std.sys.Fs.stat_fd(file)?.kind == .File, "expected a regular artifact file")?
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let count = std.sys.Fs.read_at(file, offset, 1_048_576, mut bytes)?
+        if count == 0 { break }
+        hash.update(bytes.view_of())
+        bytes.clear()
+        offset += count
+    }
+    require(offset > 0, "expected a nonempty artifact file")?
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn open_target() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(PORT), .Some(std.os.Timespec { sec: 0, nsec: 100_000_000 }))?
+}
+
+priv fn require_free() needs { std.sys.Net } fails { std.sys.IoError, Problem } {
+    let socket = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => fail Problem { message: "local sample port is unavailable" },
+    }
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn probe(path: str, code: str, body: str, header: str = "")
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Problem, std.sys.IoError, std.Malformed } {
+    let socket = open_target()?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${header}\r\n")?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, socket.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        require(now < deadline && bytes.len() < RESPONSE_LIMIT, "local response exceeded its time or size limit")?
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? == 0 { continue }
+        if std.sys.Net.recv_upto(socket, mut bytes, RESPONSE_LIMIT - bytes.len())? == 0 { break }
+    }
+    let raw = bytes.to_str()?
+    let split = raw.find("\r\n\r\n") ?? raw.len()
+    require(split < raw.len() && raw.starts_with("HTTP/1.1 $code ") &&
+        raw[split + 4..] == body, "unexpected status or body for GET $path")?
+}
+
+priv fn wait_listener(mut child: std.sys.IoChild)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        require(child.try_wait()?.is_none(), "sample exited before readiness")?
+        let socket = open_target() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(25))
+                continue
+            },
+        }
+        std.sys.Net.close_quiet(move socket)
+        return
+    }
+    fail Problem { message: "local sample readiness timed out" }
+}
+
+priv fn verify_listener(pid: u32) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let command = std.sys.command("lsof")
+    command.args = ["-nP", "-a", "-p", "$pid", "-iTCP", "-sTCP:LISTEN", "-Fn"]
+    command.stdout = .Capture
+    command.stderr = .Null
+    command.timeout_ns = 3_000_000_000
+    let output = std.sys.run_bytes(command, 4096)?
+    require(output.spawn.is_none() && output.status == (.Code { code: 0 }),
+        "could not verify listener ownership with lsof")?
+    let listeners = (output.stdout.to_str() ?? "").lines().filter { line => line.starts_with("n") }
+    require(listeners.len() == 1 && listeners[0] == "n127.0.0.1:$PORT",
+        "sample process did not own the expected loopback listener")?
+}
+
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if (child.try_wait() ?? .None).is_none() {
+        std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) ?? ()
+        if (child.wait_within(2_000_000_000) ?? .None).is_none() {
+            child.abort()
+            return
+        }
+    }
+    let _ = child.close_exit() ?? .Unknown
+}
+
+priv fn exercise(dir: str, expected: str) -> str needs { std.sys.Host }
+    fails { Problem, std.sys.IoError, std.Malformed } {
+    require_free()?
+    let active = "$dir/active"
+    require(digest(active)? == expected, "active artifact digest mismatch before launch")?
+    let command = std.sys.command(active)
+    command.cwd = dir.clone()
+    command.env = .Some([])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    defer stop(move child)
+    wait_listener(mut child)?
+    verify_listener(child.pid())?
+    probe("/", "200", "hello")?
+    probe("/users/42", "200", "{\"id\":42,\"name\":\"Ada\"}")?
+    probe("/orders/42", "403", "{\"error\":\"denied\"}")?
+    probe("/orders/42", "403", "{\"error\":\"denied\"}", "X-Demo-Role: member\r\n")?
+    require(child.try_wait()?.is_none(), "sample exited during smoke checks")?
+    let observed = digest(active)?
+    require(observed == expected, "running artifact digest mismatch")?
+    observed
+}
+
+priv fn candidate_result(dir: str, expected: str) -> Result<str, Problem> needs { std.sys.Host } {
+    let observed = exercise(dir, expected) catch {
+        Problem { message } => return .Err(Problem { message }),
+        _ => return .Err(Problem { message: "candidate launch or HTTP probe failed" }),
+    }
+    .Ok(move observed)
+}
+
+priv fn activate(dir: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = "$dir/staged"
+    let _ = std.sys.Fs.copy_file(version, staged)?
+    std.sys.Fs.rename(staged, "$dir/active")?
+}
+
+priv fn build_baseline(output: str) needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let compiler = std.sys.Env.var("BLOODLINE_BLOOD") ?? "blood"
+    let command = std.sys.command(compiler)
+    command.args = ["build", "sample.main", "--dev", "-o", output.clone()]
+    command.stdout = .Null
+    command.stderr = .Null
+    command.timeout_ns = 300_000_000_000
+    let result = std.sys.run_bytes(command, 4096)?
+    require(result.spawn.is_none() && result.status == (.Code { code: 0 }),
+        "could not build the independent sample rollback baseline")?
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Host } fails { Problem, std.sys.IoError, std.Malformed } {
+    require(args.len() == 1 && args[0] != "-", "expected a locked sample release artifact")?
+    let started = now()
+    let candidate = args[0].clone()
+    let expected = digest(candidate)?
+    let temp = std.r#test.TempDir.with_prefix("bloodline-deployment-")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let baseline = "$dir/baseline"
+    build_baseline(baseline)?
+    let previous = digest(baseline)?
+    require(previous != expected, "candidate must differ from the rollback baseline")?
+
+    activate(dir, baseline)?
+    let _ = exercise(dir, previous)?
+    activate(dir, candidate)?
+    let tested = candidate_result(dir, expected)
+
+    // Restore the qualified version even when the candidate fails its smoke checks.
+    activate(dir, baseline)?
+    let restored = exercise(dir, previous)?
+    require_free()?
+    let observed = tested?
+    require(digest(candidate)? == observed, "candidate input changed during rehearsal")?
+    let result = Report { started_at: started, finished_at: now(), artifact_sha256: move observed,
+        baseline_sha256: move previous, restored_sha256: move restored }
+    let _ = std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run(std.os.args()) catch {
+            Problem { message } => { std.sys.Stdio.eprintln("deployment: $message"); return 1 },
+            _ => { std.sys.Stdio.eprintln("deployment: local staging, probe or rollback failed"); return 1 },
+        }
+        0
+    }
+}

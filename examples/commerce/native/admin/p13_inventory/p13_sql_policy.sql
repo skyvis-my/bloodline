@@ -1,0 +1,57 @@
+-- p13 Inventory Items, Levels, Exports and Reservations -- SQL Policy
+-- Lane: p13_inventory
+-- Role: IMPLEMENTER - sql_policy
+--
+-- Audit result: All authorization and policy behavior for this lane is already
+-- implemented by existing infrastructure. No new shop.p13_* SQL functions are required.
+--
+-- Authorization model:
+--   1. Route-level policies in admin/operations.blood enforce admin access:
+--      - .Managed(.Inventory) for inventory item CRUD and reservation endpoints
+--      - .Extended(.Levelbatch) for batch location level operations
+--      - .Extended(.Dataexports) for inventory export
+--      - .Managed(.GetInventoryItemsIdLocationLevels) for location level listing
+--   2. Tenant scoping in SQL functions ensures data isolation:
+--      - All shop.api_* functions accept 't text' (tenant ID) parameter
+--      - Functions filter by metadata->>'tenant' = t on all relations
+--      - External IDs are resolved via shop.pid(t, rid) to physical IDs scoped to tenant
+--   3. Resource-specific authorization matches Medusa middleware patterns:
+--      - inventory_item: read, create, update, delete operations
+--      - inventory_level: read, create, update, delete operations
+--      - reservation_item: read, create, update, delete operations
+--
+-- Existing implementations covering authorization:
+--   - shop.api_get_inventory_items (inventory.sql:131): filters by tenant, validates admin access via route policy
+--   - shop.api_get_inventory_items_one (inventory.sql:103): tenant-scoped lookup with 404 on missing
+--   - shop.api_post_inventory_items (inventory.sql:281): creates with tenant metadata
+--   - shop.api_post_inventory_items_id (inventory.sql:343): updates with tenant lock
+--   - shop.api_catalog_inventory_delete (inventory.sql:425): soft-deletes with reservation checks, tenant-scoped
+--   - shop.api_get_inventory_items_id_location_levels (levels.sql:279): lists levels for tenant-scoped item
+--   - shop.api_post_inventory_items_id_location_levels (levels.sql:334): creates level with tenant validation
+--   - shop.api_post_inventory_items_id_location_levels_location (levels.sql:342): updates level with tenant lock
+--   - shop.api_delete_inventory_items_id_location_levels_location (levels.sql:356): deletes level with reservation checks
+--   - shop.catalog_level_batch (levels.sql:389): batch operations with tenant-scoped item resolution
+--   - shop.api_levelbatch_post_inventory_items_id_location_levels_batch (levels.sql:466): per-item batch with tenant
+--   - shop.api_levelbatch_post_inventory_items_location_levels_batch (levels.sql:471): cross-item batch with tenant
+--   - shop.api_get_reservations (inventory.sql:460): lists reservations filtered by tenant metadata
+--   - shop.api_get_reservations_one (inventory.sql:546): retrieves tenant-scoped reservation
+--   - shop.api_post_reservations (inventory.sql:580): creates reservation with tenant-scoped item/location
+--   - shop.api_levelbatch_post_reservations_id (inventory.sql:681): updates reservation with tenant lock
+--   - shop.api_delete_reservations_one (inventory.sql:710): deletes reservation with stock restoration, tenant-scoped
+--   - shop.api_dataexports_inventory (imports.sql:305): exports with tenant-scoped catalog_export call
+--
+-- Policy enforcement details:
+--   - Reservation blocking: shop.catalog_retire_inventory checks for active reservations before item deletion
+--   - Stock protection: shop.api_delete_inventory_items_id_location_levels_location rejects level deletion
+--     when reserved_quantity > 0 with message matching Medusa: "Cannot remove Inventory Level ... at Location ...
+--     because there are reservations at location"
+--   - Insufficient stock: shop.catalog_reservation_shortage returns 400/409 with Medusa-matching message
+--   - Order stock protection: Multiple functions check for active order stock before destructive operations
+--   - Batch size limits: catalog_level_batch enforces max 8 total operations (create+update+delete)
+--   - Force flag: Batch delete requires force=true when stocked_quantity > 0, matching Medusa behavior
+--
+-- Conclusion: This lane's authorization and policy requirements are fully satisfied by existing code.
+-- The 5 MISSING behaviors identified in 02-native-audit.md relate to export format enhancements
+-- (per-location columns, variant barcodes, fan-out, location filter, notification), which are
+-- functional gaps in the export pipeline rather than authorization or policy gaps.
+-- No new p13_ prefixed SQL functions are needed for policy enforcement.

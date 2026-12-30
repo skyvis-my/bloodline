@@ -14,6 +14,8 @@ From the Bloodline checkout, create an application with one or more packages of 
 ./bloodline-cli new assets --starter minimal --pack uploads --pack response-optimization
 ```
 
+Use `./bloodline-cli new projects --with multi-tenant` for [tenant isolation](multi-tenant/README.md) from guarded HTTP requests through Borm to PostgreSQL. This extension requires a matching local Borm checkout. It changes the schema, so select it at creation time.
+
 In an existing workspace, inspect installed extensions and packs, then enable the capability you need. Webhooks bring in their HTTP receipts dependency automatically.
 
 ```sh

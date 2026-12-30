@@ -10,6 +10,7 @@
 | image-validation | None |
 | instrumentation | None |
 | jobs | None |
+| multi-tenant | borm |
 | receipts | None |
 | redis-cache | None |
 | response-cache | None |

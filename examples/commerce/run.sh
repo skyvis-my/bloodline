@@ -121,6 +121,7 @@ if [ "${1:-}" = trial ]; then
         cp native/http/*.blood "$build/storefront/trials/"
         for suite in native/admin/*; do
             for source in "$suite"/*.blood; do
+                [ -f "$source" ] || continue
                 cp "$source" "$build/storefront/trials/${suite##*/}_${source##*/}"
             done
         done
