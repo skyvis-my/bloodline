@@ -1,0 +1,101 @@
+namespace bloodline
+
+test "decision exposition reports only fixed stage and outcome labels" {
+    let meter = DecisionMetrics.new()
+    defer meter.release()
+    meter.record(.AuthorizationAllowed)
+    meter.record(.ConditionalMiss)
+    meter.record(.ConditionalMiss)
+    let response = meter.response()
+    let output = meter.expose()
+    assert response.status == 200
+    assert response.body.as_bytes() == std.bytes.of_str(output)
+    assert output.contains("# TYPE bloodline_decisions_total counter\n")
+    assert output.contains("{stage=\"authorization\",outcome=\"allowed\"} 1\n")
+    assert output.contains("{stage=\"authorization\",outcome=\"denied\"} 0\n")
+    assert output.contains("{stage=\"conditional\",outcome=\"miss\"} 2\n")
+    assert output.split("\n").len() == 20
+}
+
+test "measured pressure counts admission once and only terminal queue actions" {
+    let meter = DecisionMetrics.new()
+    defer meter.release()
+    let pool = Pressure.with_decisions(meter, 1, [], 3)
+    defer pool.release()
+    let worker = pool.share()
+    defer worker.release()
+
+    assert pool.enter(0) == .Running
+    assert pool.enter(0) == .Full
+    assert pool.enter_at(0, 10, true, .Some(Deadline.after(10, 0))) == .Expired
+    let .Queued(first) = pool.enter(0, true) else { assert false; return }
+    let .Queued(second) = pool.enter_at(0, 10, true, .Some(Deadline.after(10, 1))) else { assert false; return }
+    let .Queued(third) = pool.enter(0, true) else { assert false; return }
+    assert worker.resume(first) == .Queued(first)
+    assert worker.cancel(third)
+    assert !worker.cancel(third)
+    assert worker.queued_at(0, 11) == 1
+    assert worker.resume_at(second, 11) == .Full
+    worker.leave(0)
+    assert worker.resume_at(first, 11) == .Running
+    worker.leave(0)
+
+    assert meter.count(.AdmissionRunning) == 1
+    assert meter.count(.AdmissionRefused) == 1
+    assert meter.count(.AdmissionExpired) == 1
+    assert meter.count(.AdmissionQueued) == 3
+    assert meter.count(.QueueExpired) == 1
+    assert meter.count(.QueueStarted) == 1
+    assert meter.count(.QueueCancelled) == 1
+}
+
+test "measured replay translates every claim outcome without exposing claim data" {
+    let meter = DecisionMetrics.new()
+    defer meter.release()
+    let store = ReplayStore.with_decisions(meter, 1, 100)
+    defer store.release()
+    let worker = store.share()
+    defer worker.release()
+
+    let .Fresh(ticket) = store.claim("private-scope", "private-key", "private-content", 0)
+        else { assert false; return }
+    assert worker.claim("private-scope", "private-key", "private-content", 0) is .Busy
+    assert worker.claim("private-scope", "private-key", "other-content", 0) is .Conflict
+    assert worker.claim("private-scope", "other-key", "private-content", 0) is .Full
+    assert worker.claim("private-scope", "", "private-content", 0) is .Invalid
+    assert store.complete(ticket, SavedReply { status: 200, body: "private-reply", revision: 1 }, 1)
+    assert worker.claim("private-scope", "private-key", "private-content", 2) is .Replay(_)
+
+    assert meter.count(.ReplayFresh) == 1
+    assert meter.count(.ReplayHit) == 1
+    assert meter.count(.ReplayBusy) == 1
+    assert meter.count(.ReplayConflict) == 1
+    assert meter.count(.ReplayFull) == 1
+    assert meter.count(.ReplayInvalid) == 1
+    assert !meter.expose().contains("private-")
+}
+
+priv fn handler_unavailable(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.text(503, "handler unavailable"))
+}
+
+test "route-derived HTTP admission is independent of the handler status" {
+    let meter = DecisionMetrics.new()
+    defer meter.release()
+    let routes = public_group("test", "").get("/refused").concurrency(1).handle(handler_unavailable)
+        .get("/admitted").handle(handler_unavailable)
+    let site = single(move routes)
+    let existing = site.pressure(2)?
+    assert existing.enter(0) == .Running
+    let pool = Pressure.measured(move existing, meter)
+    defer pool.release()
+    provide { std.sys.Host, Unconfigured, Serve(move site), Shed(pool) } {
+        assert http.call_req(http.TestReq.get("/refused")).status == 503
+        assert meter.count(.AdmissionRefused) == 1
+        assert meter.count(.AdmissionRunning) == 0
+        assert http.call_req(http.TestReq.get("/admitted")).status == 503
+        assert meter.count(.AdmissionRunning) == 1
+        assert meter.count(.AdmissionRefused) == 1
+    }
+    pool.leave(0)
+}

@@ -1,0 +1,113 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct EarlyReader {}
+
+priv fn identify_early_reader(req: http.Request) -> Result<EarlyReader, Fault> {
+    if req.header("X-Actor") != .Some("reader") { return .Err(.Denied) }
+    .Ok(EarlyReader {})
+}
+
+priv fn early_access(req: http.Request, reader: EarlyReader) -> Result<(), Fault> {
+    if req.header("X-Read") != .Some("allow") { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn early_current(req: http.Request, reader: EarlyReader) -> Result<Option<EarlyETag>, Fault> {
+    assert req.header("X-Expect-Version") == .Some("yes")
+    let id = number(req, "id")?
+    if id == 9 { return .Err(.Denied) }
+    .Ok(.Some(early_etag(id, 42)))
+}
+
+priv fn render_early_fixture(req: http.Request, reader: EarlyReader) -> Result<http.Response, Fault> {
+    assert req.header("X-Expect-Render") == .Some("yes")
+    let id = number(req, "id")?
+    .Ok(http.Response.ok("{\"id\":$id}").with_content_type("application/json"))
+}
+
+priv layer EarlySite(move site: Locked<EarlyReader>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn early_request(path: str) -> http.TestReq {
+    http.TestReq.get(path).header("X-Actor", "reader").header("X-Read", "allow")
+}
+
+test "conditional reads skip rendering only after access and input checks" {
+    let routes = guard("/reports", identify_early_reader)
+        .get("/{id}").require(early_access)
+        .contract(Contract { arguments: [argument("id", .Path).integer(1, 10)],
+            output: .Some(Shape.new().uint("id", 1, 10)) })
+        .conditional(early_current).handle(render_early_fixture)
+    provide { Unconfigured, EarlySite(locked(move routes)) } {
+        let hit = http.call_req(early_request("/reports/7").header("X-Expect-Version", "yes").header("If-None-Match", "W/\"7-42\""))
+        assert hit.status == 304 && hit.body_text()?.is_empty()
+        assert hit.header("ETag") == .Some("\"7-42\"")
+        assert hit.header("Cache-Control") == .Some("no-store")
+        let stale = http.call_req(early_request("/reports/7").header("X-Expect-Version", "yes")
+            .header("X-Expect-Render", "yes").header("If-None-Match", "\"7-41\""))
+        assert stale.status == 200 && stale.body_text()? == r#"{"id":7}"#
+        assert stale.header("ETag") == hit.header("ETag")
+        let cross_scope = http.call_req(early_request("/reports/8").header("X-Expect-Version", "yes")
+            .header("X-Expect-Render", "yes").header("If-None-Match", "\"7-42\""))
+        assert cross_scope.status == 200 && cross_scope.header("ETag") == .Some("\"8-42\"")
+        let unsigned = http.call_req(http.TestReq.get("/reports/7").header("If-None-Match", "\"7-42\""))
+        assert unsigned.status == 403 && unsigned.header("ETag").is_none()
+        let denied = http.call_req(http.TestReq.get("/reports/7").header("X-Actor", "reader").header("If-None-Match", "\"7-42\""))
+        assert denied.status == 403 && denied.header("ETag").is_none()
+        let forbidden = http.call_req(early_request("/reports/9").header("X-Expect-Version", "yes").header("If-None-Match", "*"))
+        assert forbidden.status == 403 && forbidden.header("ETag").is_none()
+        let invalid = http.call_req(early_request("/reports/11").header("If-None-Match", "*"))
+        assert invalid.status == 422 && invalid.header("ETag").is_none()
+    }
+}
+
+priv fn early_fixture_tag(req: http.Request, public: Public) -> Result<Option<EarlyETag>, Fault> {
+    .Ok(.Some(early_etag(1, 7)))
+}
+
+priv fn early_fixture_render(req: http.Request, public: Public) -> Result<http.Response, Fault> {
+    assert req.method() == .Get
+    let res = http.Response.ok("newer snapshot")
+    early_etag(1, 8).apply(mut res)
+    .Ok(move res)
+}
+
+test "early tags preserve newer rendered versions and defer ambiguous preconditions" {
+    let site = single(public_group("early", "").get("/report")
+        .conditional(early_fixture_tag).handle(early_fixture_render)
+        .route(.Head, "/report").conditional(early_fixture_tag).handle(early_fixture_render))
+    provide { Unconfigured, Serve(move site) } {
+        let head = http.call_req(http.TestReq.head("/report").header("If-None-Match", "\"1-7\""))
+        assert head.status == 304 && head.header("ETag") == .Some("\"1-7\"")
+        let baseline = http.TestReq.get("/report").header("If-None-Match", "\"1-7\"")
+        for field in ["If-Match", "If-Unmodified-Since"] {
+            let deferred = http.call_req(baseline.clone().header(field, "older"))
+            assert deferred.status == 200 && deferred.header("ETag") == .Some("\"1-8\"")
+        }
+        for value in ["*", "malformed"] {
+            let ambiguous = http.call_req(baseline.clone().header("If-None-Match", value))
+            assert ambiguous.status == 200 && ambiguous.header("ETag") == .Some("\"1-8\"")
+        }
+        let batched = baseline.clone()
+        for _ in 0..CACHE_MAX_FIELDS { batched = batched.header("If-None-Match", "\"older\"") }
+        let over_limit = http.call_req(batched)
+        assert over_limit.status == 200 && over_limit.header("ETag") == .Some("\"1-8\"")
+    }
+}
+
+test "registration refuses early tags on writes" {
+    let site = single(public_group("early", "").post("/report")
+        .conditional(early_fixture_tag).handle(early_fixture_render))
+    provide { Unconfigured, Serve(move site) } {
+        let rejected = try {
+            let _ = http.compile_app()?
+            false
+        } catch { http.RouteConflict.InvalidPattern { path, reason, .. } => {
+            path == "/report" && reason == "early validators require a GET or HEAD handler"
+        }, _ => ? }
+        assert rejected
+    }
+}

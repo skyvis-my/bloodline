@@ -1,0 +1,92 @@
+namespace bloodline
+
+priv fn concurrency_guard(req: http.Request) -> Result<Public, Fault> {
+    permit(req.header("x-member") == .Some("active"))
+}
+
+priv fn concurrency_reply(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("member report"))
+}
+
+priv fn concurrency_site(first: bool) -> Pair<Public> {
+    let reports = guarded<Public>("reports", "", concurrency_guard)
+    let open = health("/ready")
+    let capped = public_group("surface", "").mount("/reports",
+        reports.get("/{id}").concurrency(1).concurrency(2).handle(concurrency_reply))
+    if first { return pair(move capped, move open) }
+    pair(move open, move capped)
+}
+
+test "a mounted concurrency ceiling follows its route after feature reordering" {
+    for capped_id in 0..2 {
+        let site = concurrency_site(capped_id == 0)
+        let pool = site.pressure(2)?
+        defer pool.release()
+        assert pool.enter(capped_id) == .Running
+        provide { Unconfigured, ServePair(move site), Shed(pool) } {
+            let busy = http.call_req(http.TestReq.get("/reports/42").header("x-member", "active"))
+            assert busy.status == 503
+            assert busy.header("Retry-After") == .Some("1")
+            assert busy.header("Cache-Control") == .Some("no-store")
+            assert http.call_req(http.TestReq.get("/ready")).status == 200
+            assert http.call_req(http.TestReq.get("/missing")).status == 404
+            assert pool.active() == 1
+
+            pool.leave(capped_id)
+            assert http.call_req(http.TestReq.get("/reports/42")).status == 403
+            let allowed = http.call_req(http.TestReq.get("/reports/42").header("x-member", "active"))
+            assert allowed.status == 200
+            assert allowed.body_text()? == "member report"
+            assert allowed.header("Cache-Control") == .Some("no-store")
+            assert pool.active() == 0
+        }
+    }
+}
+
+test "the route pressure builder reports invalid app and route ceilings" {
+    let site = concurrency_site(true)
+    let denied_app = try {
+        let pool = site.pressure(0)?
+        pool.release()
+        false
+    } catch { http.RouteConflict.InvalidPattern { reason, .. } => reason == "app concurrency must be positive", _ => ? }
+    assert denied_app
+
+    let root = public_group("surface", "")
+    let live = root.get("/ready").handle(concurrency_reply)
+    let invalid = single(live.get("/closed").concurrency(0).handle(concurrency_reply))
+    let denied_route = try {
+        let pool = invalid.pressure(2)?
+        pool.release()
+        false
+    } catch { http.RouteConflict.InvalidPattern { index, path, .. } => index == 1 && path == "/closed", _ => ? }
+    assert denied_route
+
+    provide { Unconfigured, Serve(move invalid) } {
+        let denied_registration = try {
+            let _ = http.compile_app()?
+            false
+        } catch { http.RouteConflict.InvalidPattern { index, path, .. } => index == 1 && path == "/closed", _ => ? }
+        assert denied_registration
+    }
+}
+
+test "secured routes use the final mounted ID after the public health route" {
+    let private_routes = public_group("reports", "").get("/report").concurrency(1).handle(concurrency_reply)
+    let site = secure<Public>("/members", concurrency_guard).mount_public("", health()).allow(.Get, "/health")
+        .mount("", move private_routes).seal()
+    let pool = site.pressure(2)?
+    defer pool.release()
+    assert pool.enter(1) == .Running
+    provide { Unconfigured, Secured(move site), Shed(pool) } {
+        assert http.call_req(http.TestReq.get("/health")).status == 200
+        assert http.call_req(http.TestReq.get("/members/report").header("x-member", "active")).status == 503
+        assert pool.enter(0) == .Running
+        assert http.call_req(http.TestReq.get("/health")).status == 503
+        pool.leave(0)
+        pool.leave(1)
+        assert http.call_req(http.TestReq.get("/members/report")).status == 403
+        assert http.call_req(http.TestReq.get("/members/report").header("x-member", "active")).status == 200
+        assert pool.active() == 0
+    }
+}

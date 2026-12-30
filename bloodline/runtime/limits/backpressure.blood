@@ -35,6 +35,7 @@ priv struct Capacity {
 
 pub struct Pressure {
     priv state: std.sync.Shared<std.sync.Mutex<Capacity>>,
+    priv decisions: Option<DecisionMetrics> = .None,
 }
 
 pub fn Pressure.new(limit: u64, move per_route: Vec<u64>, queue: u64 = 0, per_queue: u64 = 0) -> Pressure {
@@ -46,8 +47,24 @@ pub fn Pressure.new(limit: u64, move per_route: Vec<u64>, queue: u64 = 0, per_qu
         limit, per_route: move per_route, per_queue: share, loads: move loads, pending: move pending }) }
 }
 
-pub fn Pressure.share(pool: Pressure) -> Pressure { Pressure { state: pool.state.share() } }
-pub fn Pressure.release(move pool: Pressure) { std.sync.Shared.release_mutex(move pool.state) }
+pub fn Pressure.with_decisions(meter: DecisionMetrics, limit: u64, move per_route: Vec<u64>,
+    queue: u64 = 0, per_queue: u64 = 0) -> Pressure {
+    Pressure.measured(Pressure.new(limit, move per_route, queue, per_queue), meter)
+}
+
+pub fn Pressure.measured(move pool: Pressure, meter: DecisionMetrics) -> Pressure {
+    let Pressure { state, decisions } = move pool
+    if move decisions is .Some(previous) { previous.release() }
+    Pressure { state: move state, decisions: .Some(meter.share()) }
+}
+
+pub fn Pressure.share(pool: Pressure) -> Pressure {
+    Pressure { state: pool.state.share(), decisions: share_decisions(pool.decisions) }
+}
+pub fn Pressure.release(move pool: Pressure) {
+    std.sync.Shared.release_mutex(move pool.state)
+    if move pool.decisions is .Some(meter) { meter.release() }
+}
 pub fn Pressure.active(pool: Pressure) -> u64 { std.sync.Shared.with_mutex(pool.state, { mut s => s.total }) }
 
 priv fn available(s: Capacity, route: u64) -> bool {
@@ -102,7 +119,7 @@ priv fn remove_waiter(mut s: Capacity, offset: u64) {
     s.waiting -= 1
 }
 
-priv fn retire(mut s: Capacity, now: u64) {
+priv fn retire(mut s: Capacity, now: u64, decisions: Option<DecisionMetrics>) {
     if s.waiting == 0 || now < s.next_expiry { return }
     s.next_expiry = std.u64.MAX
     let kept = 0u64
@@ -120,6 +137,9 @@ priv fn retire(mut s: Capacity, now: u64) {
             kept += 1
         }
     }
+    if s.waiting > kept && decisions is .Some(meter) {
+        add_decisions(meter, .QueueExpired, s.waiting - kept)
+    }
     s.waiting = kept
 }
 
@@ -136,8 +156,9 @@ priv fn parked(s: Capacity, route: u64) -> u64 {
     s.loads[bucket(s, route)].queued
 }
 
-priv fn take_capacity(mut s: Capacity, route: u64, enqueue: bool, deadline: u64, now: u64) -> AdmissionResult {
-    retire(mut s, now)
+priv fn take_capacity(mut s: Capacity, route: u64, enqueue: bool, deadline: u64, now: u64,
+    decisions: Option<DecisionMetrics>) -> AdmissionResult {
+    retire(mut s, now, decisions)
     if available(s, route) && (s.waiting == 0 || parked(s, route) == 0) {
         reserve(mut s, route)
         return .Running
@@ -165,7 +186,18 @@ pub fn Pressure.enter(pool: Pressure, route: u64, enqueue: bool = false) -> Admi
 pub fn Pressure.enter_at(pool: Pressure, route: u64, now_ms: u64, enqueue: bool = false,
     by: Option<Deadline> = .None) -> AdmissionResult {
     let limit = (by ?? Deadline { at_ms: std.u64.MAX }).at_ms
-    std.sync.Shared.with_mutex(pool.state, { mut s => take_capacity(mut s, route, enqueue, limit, now_ms) })
+    let outcome = std.sync.Shared.with_mutex(pool.state, { mut s =>
+        take_capacity(mut s, route, enqueue, limit, now_ms, pool.decisions)
+    })
+    if pool.decisions is .Some(meter) {
+        meter.record(match outcome {
+            .Running => .AdmissionRunning,
+            .Queued(_) => .AdmissionQueued,
+            .Full => .AdmissionRefused,
+            .Expired => .AdmissionExpired,
+        })
+    }
+    outcome
 }
 
 pub fn Pressure.enter_within(pool: Pressure, route: u64, wait_ms: u64) -> AdmissionResult
@@ -174,11 +206,11 @@ pub fn Pressure.enter_within(pool: Pressure, route: u64, wait_ms: u64) -> Admiss
     enter_at(pool, route, now, true, .Some(Deadline.after(now, wait_ms)))
 }
 
-priv fn resume_ticket(mut s: Capacity, ticket: u64, now: u64) -> AdmissionResult {
+priv fn resume_ticket(mut s: Capacity, ticket: u64, now: u64, decisions: Option<DecisionMetrics>) -> AdmissionResult {
     let .Some(offset) = ticket_offset(s, ticket) else { return .Full }
     let w = s.pending[queue_slot(s, offset)]
     let before = s.waiting
-    retire(mut s, now)
+    retire(mut s, now, decisions)
     if w.deadline <= now { return .Expired }
     if !available(s, w.route) { return .Queued(ticket) }
     let at = if before == s.waiting { offset } else { ticket_offset(s, ticket) ?? return .Full }
@@ -193,15 +225,22 @@ pub fn Pressure.resume(pool: Pressure, ticket: u64) -> AdmissionResult {
 }
 
 pub fn Pressure.resume_at(pool: Pressure, ticket: u64, now_ms: u64) -> AdmissionResult {
-    std.sync.Shared.with_mutex(pool.state, { mut s => resume_ticket(mut s, ticket, now_ms) })
+    let outcome = std.sync.Shared.with_mutex(pool.state, { mut s => resume_ticket(mut s, ticket, now_ms, pool.decisions) })
+    if outcome == .Running && pool.decisions is .Some(meter) { meter.record(.QueueStarted) }
+    outcome
 }
 
 pub fn Pressure.cancel(pool: Pressure, ticket: u64) -> bool {
-    std.sync.Shared.with_mutex(pool.state, { mut s => drop_ticket(mut s, ticket) })
+    cancel_at(pool, ticket, UNTIMED)
 }
 
 pub fn Pressure.cancel_at(pool: Pressure, ticket: u64, now_ms: u64) -> bool {
-    std.sync.Shared.with_mutex(pool.state, { mut s => { retire(mut s, now_ms); drop_ticket(mut s, ticket) } })
+    let cancelled = std.sync.Shared.with_mutex(pool.state, { mut s =>
+        if now_ms != UNTIMED { retire(mut s, now_ms, pool.decisions) }
+        drop_ticket(mut s, ticket)
+    })
+    if cancelled && pool.decisions is .Some(meter) { meter.record(.QueueCancelled) }
+    cancelled
 }
 
 priv fn drop_ticket(mut s: Capacity, ticket: u64) -> bool {
@@ -211,7 +250,7 @@ priv fn drop_ticket(mut s: Capacity, ticket: u64) -> bool {
 }
 
 pub fn Pressure.queued_at(pool: Pressure, route: u64, now_ms: u64) -> u64 {
-    std.sync.Shared.with_mutex(pool.state, { mut s => { retire(mut s, now_ms); parked(s, route) } })
+    std.sync.Shared.with_mutex(pool.state, { mut s => { retire(mut s, now_ms, pool.decisions); parked(s, route) } })
 }
 
 priv fn release_capacity(mut s: Capacity, route: u64) {

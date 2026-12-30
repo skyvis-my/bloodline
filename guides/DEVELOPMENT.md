@@ -171,6 +171,25 @@ Supply a fixture guard or backend through the application's normal layer wiring.
 
 Wrap an application in `Measure(meter)` to count requests and latency. Register route templates with `MetricsBuilder.declare` before calling `.finish()`. Use `meter.response()` behind an operator-only route, and release owned handles on shutdown. No scrape endpoint is opened automatically. See the [layer test](../bloodline/observability/meter_tests.blood). Use [Timing](../bloodline/observability/timing_tests.blood) around specific layers to measure inclusive times. Nested durations overlap.
 
+Create `DecisionMetrics.new()` to count framework decisions with the fixed
+`stage` and `outcome` labels of `bloodline_decisions_total`. Pass the meter
+to `Pressure.with_decisions` with `Shed`, `RequestControl.with_decisions` with
+`Controlled`, or `ReplayStore.with_decisions` alongside the usual constructor
+arguments. For route-derived capacity, pass the result of `site.pressure(limit)?`
+to `Pressure.measured(move pool, meter)` before sharing the pool with workers.
+The admission stage counts initial attempts. The queue stage counts tickets
+that start, expire or are cancelled. The replay stage counts claim outcomes
+before command execution. Measured pools and stores retain their own handles.
+
+Use `ServeMeasured(move site, meter)` for a single site, or call
+`Locked.handle_measured(req, meter)` or `Mounted.run_measured(app, req, meter)`
+in a custom application layer. These count route permit outcomes and conditional
+read decisions during dispatch. Keep the meter alive while the app serves.
+Serve `meter.response()` through an operator-authorized endpoint and call
+`meter.release()` on your owned handle during shutdown. Request data, queue
+tickets and replay keys never become labels. See the
+[decision metrics tests](../bloodline/observability/decisions_tests.blood).
+
 For access events and sampled OTLP/JSON, see the [buffered sample](../examples/sample/transport/queued.blood) and [local Collector bridge](../tools/OTEL.md). `serve_async_counted` accepts a shared atomic counter for records dropped from the 1,024-entry queue. Read it with `.load(.Relaxed)`. It measures queue saturation only. Collector delivery can fail separately.
 
 Custom instrumentation can use `begin_span` and `RequestSpan.finish`. For downstream calls, pass the active span's `.trace` to code that creates a request with `trace.request(method, url, scope)`. Start with `Trust.none()` and add only approved origins. Disable redirects or check and stamp each final target separately. Stamping removes existing traceparent and tracestate values. It does not remove unrelated credentials or baggage. Prefer a fresh request.
@@ -203,6 +222,22 @@ provide { bloodline.Unconfigured, bloodline.StrictTimedServe(site.timed(1000), b
 - **Probes.** The opt-in layer serves GET and HEAD on unclaimed paths. Use `/health/startup` for initialization, `/health/live` for process liveness and `/health/ready` or `/health` for readiness. Existing registered routes take precedence. Probe handlers sit outside the route inventory. Do not expose them publicly by accident. Readiness tells a balancer when to send traffic. Begin a drain to refuse new work and count remaining handlers.
 - **Shutdown.** The HTTP reactor stops accepting connections on SIGINT or SIGTERM and enforces the configured drain period on connections. An application stop request is observed on the polling interval. The readiness gate can also be drained explicitly before stopping the listener to give a load balancer time to react. The reactor cannot preempt blocking application code.
 - **Dispatch.** Mounting resolves path slots against the final prefixed or aliased path and records which checks and response validators are present. Empty middleware lists can skip the scope walk. The route verifier still runs and response hooks keep their original order.
+
+### Set a concurrency limit on a route
+
+Use `.concurrency(16)` on the route chain and build the pool from the site after all routes are mounted. The site assigns the route IDs when you mount features, so moving a feature also moves its limits. `pressure` is available on `Single`, `Pair`, `Compose`, `Locked`, `Modules` and `App`.
+
+```blood
+let routes = bloodline.public_group("greeting", "").get("/").concurrency(16).handle(sample.hello)
+let site = bloodline.single(move routes)
+let pool = site.pressure(64)?
+defer pool.release()
+provide { std.sys.Host, bloodline.Unconfigured, bloodline.Serve(move site), bloodline.Shed(pool) } {
+    bloodline.serve_auto(18643)?
+}
+```
+
+Every admitted request counts toward the global limit of 64. The greeting route admits up to 16 at once. An alternate path registered with `Feature.alias` receives its own limit. Both limits must be positive. `Shed` returns HTTP 503 with `Retry-After: 1` when either limit is reached and releases each claim after dispatch, including when a route guard denies the request.
 
 ## Reviewing a change
 

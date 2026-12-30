@@ -1,0 +1,159 @@
+namespace collaboration
+
+priv struct Settings {
+    port: u16,
+    member: str,
+    moderator: str,
+}
+
+priv fn hex_token(raw: str) -> bool {
+    if raw.len() != 64 { return false }
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if !((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)) { return false }
+    }
+    true
+}
+
+priv fn settings() -> Settings needs { std.sys.Env } fails { std.sys.IoError } {
+    let env = bloodline.EnvConfig.new()
+    let port = env.port("COLLAB_PORT", .Some("18496"))
+    let member = env.checked("COLLAB_MEMBER_TOKEN", .None, hex_token)
+    let moderator = env.checked("COLLAB_MODERATOR_TOKEN", .None, hex_token)
+    let result = bloodline.EnvConfig.finish<Settings>(move env, Settings { port, member: move member, moderator: move moderator })?
+    if std.crypto.ct_eq(result.member, result.moderator) { fail std.sys.io(.Invalid, "collaboration tokens must differ") }
+    move result
+}
+
+priv fn authorization(req: http.Request) -> Result<str, bloodline.Fault> {
+    let raw = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Authorization") ?? return .Err(.Denied)
+    let token = std.text.strip_prefix(raw, "Bearer ") ?? return .Err(.Denied)
+    if !hex_token(token) { return .Err(.Denied) }
+    .Ok(move token)
+}
+
+priv fn actor(req: http.Request, cfg: Settings) -> Result<Actor, bloodline.Fault> {
+    let token = authorization(req)?
+    if std.crypto.ct_eq(token, cfg.member) { return .Ok(.Member) }
+    if std.crypto.ct_eq(token, cfg.moderator) { return .Ok(.Moderator) }
+    .Err(.Denied)
+}
+
+priv fn bearer_shape(req: http.Request) -> Result<bloodline.Public, bloodline.Fault> {
+    let _ = authorization(req)?
+    .Ok(bloodline.Public {})
+}
+
+priv fn list_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("list") }
+priv fn create_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("create") }
+priv fn edit_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("edit") }
+priv fn remove_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("remove") }
+priv fn search_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("search") }
+priv fn events_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("events") }
+priv fn upload_op(req: http.Request, ctx: bloodline.Public) -> Result<str, bloodline.Fault> { .Ok("upload") }
+
+priv fn routes() -> bloodline.Single {
+    let routes = bloodline.guarded<bloodline.Public>("collaboration", "/channels/{channel}", bearer_shape)
+        .get("/posts").named("posts.list").limit_body(0).service(list_op)
+        .post("/posts").named("posts.create").audit("posts.create").limit_body(2048).service(create_op)
+        .route(.Patch, "/posts/{id}").named("posts.edit").audit("posts.edit").limit_body(2048).service(edit_op)
+        .delete("/posts/{id}").named("posts.moderate").audit("posts.moderate").limit_body(0).service(remove_op)
+        .get("/search").named("posts.search").limit_body(0).concurrency(2).service(search_op)
+        .get("/events").named("events.open").limit_body(0).service(events_op)
+        .post("/uploads").named("uploads.receive").limit_body(65536).concurrency(2).service(upload_op)
+    bloodline.single(move routes)
+}
+
+priv fn channel_id(req: http.Request, who: Actor) -> Result<u64, bloodline.Fault> {
+    let raw = bloodline.param(req, "channel")?
+    if raw == "team" { return .Ok(1) }
+    if raw == "staff" && who == .Moderator { return .Ok(2) }
+    .Err(.Denied)
+}
+
+priv fn last_event(req: http.Request) -> Result<u64, bloodline.Fault> {
+    let fields = bloodline.query_fields(req)?
+    if fields.len() == 0 { return .Ok(0) }
+    if fields.len() != 1 { return .Err(.Invalid) }
+    fields.uint("after", 0, MAX_EVENTS)
+}
+
+@derive(std.Json)
+priv struct Upload { bytes: u64 }
+
+priv fn upload(req: http.Request) -> Result<http.Response, bloodline.Fault> {
+    if bloodline.unique_wire_header(req.head, req.rx.view_of(), "Content-Type") != .Some("application/octet-stream") ||
+        req.body_bytes().is_empty() { return .Err(.Invalid) }
+    .Ok(http.Response.json(200, Upload { bytes: req.body_bytes().len }))
+}
+
+priv fn on_channel(mut channel: Channel, id: u64, epoch: u64, operation: str, req: http.Request, who: Actor)
+    -> Result<http.Response, bloodline.Fault> {
+    match operation {
+        "list" => {
+            if req.query().len != 0 { return .Err(.Invalid) }
+            let tag = bloodline.early_etag(epoch | (id - 1), channel.revision)
+            if tag.not_modified(req) is .Some(reply) { return .Ok(move reply) }
+            let reply = http.Response.json(200, posts(channel, "", MAX_POSTS))
+            tag.apply(mut reply)
+            .Ok(move reply)
+        },
+        "create" => .Ok(create(mut channel, who, create_key(req)?, draft(req)?)),
+        "edit" => revise(mut channel, req, who, false),
+        "remove" => revise(mut channel, req, who, true),
+        "search" => {
+            let fields = bloodline.query_fields(req)?
+            if fields.len() != 2 { return .Err(.Invalid) }
+            let query = fields.text("q")?
+            if query.is_empty() || query.len() > 64 { return .Err(.Invalid) }
+            let limit = fields.uint("limit", 1, 20)?
+            .Ok(http.Response.json(200, posts(channel, query, limit)))
+        },
+        "events" => {
+            if last_event(req)? > channel.revision { return .Err(.Invalid) }
+            .Ok(http.Response.empty(204))
+        },
+        _ => .Err(.Internal),
+    }
+}
+
+priv layer Board(state: std.sync.Shared<std.sync.Mutex<State>>, cfg: Settings, epoch: u64): bloodline.Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
+        let who = actor(req, cfg)?
+        let id = channel_id(req, who)?
+        if key == "remove" && who != .Moderator { return .Err(.Denied) }
+        if key == "upload" { return upload(req) }
+        std.sync.Shared.with_mutex(state, { mut board =>
+            if id == 1 { on_channel(mut board.team, id, epoch, key, req, who) }
+            else { on_channel(mut board.staff, id, epoch, key, req, who) }
+        })
+    }
+}
+
+priv layer AuditLog: bloodline.OperationAuditSink needs { std.sys.Stdio } {
+    fn record(event: bloodline.OperationAuditEvent) {
+        std.sys.Stdio.eprintln("${event.operation} ${event.status}")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let cfg = settings()?
+        let state = std.sync.Shared.new_mutex<State>(State {})
+        defer std.sync.Shared.release_mutex(move state)
+        let streams = std.sync.Shared.new_mutex<Vec<Stream>>([])
+        defer std.sync.Shared.release_mutex(move streams)
+        let site = routes()
+        let audit = site.route_inventory()
+        let pool = site.pressure(8)?
+        defer pool.release()
+        let seed = std.sys.Random.bytes(8) ?? fail std.sys.io_of(std.os.EIO, "collaboration validator entropy")
+        let epoch = std.bytes.load_u64_be(seed, 0) & (std.u64.MAX - 1)
+        let options = http.ServeOptions { max_conns: 32, tick_ms: .Some(50) }
+        provide { Board(state, cfg, epoch), AuditLog, bloodline.Serve(move site),
+                  bloodline.Shed(pool), bloodline.AuditOperations(move audit), Events(state, streams),
+                  http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_exchange(cfg.port, options)?
+        }
+    }
+}

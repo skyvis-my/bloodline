@@ -46,6 +46,7 @@ negative() {
     mkdir "$tmp/negative/examples"
     cp -R examples/sample examples/plain "$tmp/negative/examples/"
     cp -R bloodline workspace.blood package.lock "$tmp/negative/"
+    if [ -d bloodline_core ]; then cp -R bloodline_core "$tmp/negative/"; fi
     for fixture in access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display; do
         cp "tests/invalid/$fixture.blood.invalid" "$tmp/negative/examples/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then

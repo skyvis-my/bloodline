@@ -136,3 +136,16 @@ execute and four failed. A separate `blood run` probe with a linear struct and
 consuming finish rejected drop, double use, early return and unguarded failure
 propagation. An errdefer consuming on failure and finish on success passed both
 paths. No real lease, transaction or HTTP flow was exercised by that probe.
+
+### Route admission
+
+2026-12-30, working tree at b7e3090d, Blood 0.0.27, Darwin arm64.
+A two-route probe with fixed limits [0, 1] moved the 503 from search to
+reads when registration order changed. In the
+[regression test](../../../bloodline/runtime/limits/route_concurrency_tests.blood),
+hold the capped route's single slot with a global ceiling of two.
+Both orders returned 503 on the capped operation and 200 on the other.
+After release, denied and authorized requests returned 403 and 200.
+Run `blood test bloodline/runtime/limits/route_concurrency_tests.blood`
+(3/3) and `sh examples/collaboration/verify.sh` for live stream admission.
+This measures correctness under saturation, without a throughput claim.

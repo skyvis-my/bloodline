@@ -27,6 +27,8 @@ priv struct Arguments {
     full: bool,
     explain: bool,
     detailed: bool = false,
+    policies: bool = false,
+    route_diff: str = "",
     contracts: bool,
     build: bool,
     summary: bool,
@@ -70,6 +72,8 @@ Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
   doctor [--full]               Check the compiler, workspace, entry points, and ports
   routes [SLICE] [--explain]    Print registered routes
   routes --detailed             Include operation IDs and effective body limits
+  routes --policies             Print the mounted route policy snapshot
+  routes --diff SNAPSHOT        Compare mounted policies and exit 1 on drift
   inspect [NAME | SLICE | METHOD PATH] Inspect a slice or resolve an HTTP route
   explain Projects.find         Explain the generated Borm repository query
   openapi [diff BASELINE]       Print OpenAPI or compare a baseline
@@ -154,13 +158,14 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
             continue
         }
         if (verb == "doctor" && part == "--full") ||
-            (verb == "routes" && (part == "--explain" || part == "--detailed")) ||
+            (verb == "routes" && includes(["--explain", "--detailed", "--policies"], part)) ||
             (verb == "test" && part == "--contracts") ||
             (verb == "bench" && includes(["--build", "--summary", "--smoke"], part)) {
             match part {
                 "--full" => { config.full = true },
                 "--explain" => { config.explain = true },
                 "--detailed" => { config.detailed = true },
+                "--policies" => { config.policies = true },
                 "--contracts" => { config.contracts = true },
                 "--build" => { config.build = true },
                 "--summary" => { config.summary = true },
@@ -170,8 +175,9 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
         }
         let option = (part.split("="))[0]
         if (verb == "bench" && option == "--out") ||
-            (verb == "policy" && option == "--allowlist") {
-            let value = if part.len() > option.len() {
+            (verb == "policy" && option == "--allowlist") ||
+            (verb == "routes" && option == "--diff") {
+            let value = if part != option {
                 part[option.len() + 1..part.len()].clone()
             } else {
                 if index >= args.len() || args[index].starts_with("-") {
@@ -180,8 +186,17 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
                 index += 1
                 args[index - 1].clone()
             }
-            if option == "--out" { config.out = value }
-            else { config.allowlist = value }
+            match option {
+                "--out" => { config.out = value },
+                "--allowlist" => { config.allowlist = value },
+                _ => {
+                    if value.is_empty() || value == "-" || !config.route_diff.is_empty() {
+                        fail .Usage { message: "Use routes --diff SNAPSHOT with one snapshot file." }
+                    }
+                    config.route_diff = value
+                    config.policies = true
+                },
+            }
             continue
         }
         let capacity: u64 = match verb {
@@ -212,6 +227,9 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
         fail .Usage { message: "A command is required. Run bloodline-cli --help." }
     }
     if !config.help {
+        if config.policies && (config.detailed || config.explain || !config.words.is_empty()) {
+            fail .Usage { message: "Use routes --policies or routes --diff SNAPSHOT without other inventory modes or a slice name." }
+        }
         if config.detailed && (config.explain || !config.words.is_empty()) {
             fail .Usage { message: "Use routes --detailed without --explain or a slice name." }
         }
@@ -1223,6 +1241,64 @@ priv fn captured(argv: Vec<str>, cwd: str, dry: bool) -> str
     result.stdout
 }
 
+priv fn is_policy_snapshot(text: str) -> bool {
+    text.starts_with("# bloodline route policies v1\n") && text.ends_with("\n")
+}
+
+priv fn compare_policies(before: str, after: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if before == after { return 0 }
+    let old_rows = before[0..before.len() - 1].clone().split("\n")
+    let new_rows = after[0..after.len() - 1].clone().split("\n")
+    // Omit common context at either end while retaining the order of rows
+    // inside the changed range, including duplicate registrations.
+    let first: u64 = 1
+    let old_end = old_rows.len()
+    let new_end = new_rows.len()
+    while first < old_end && first < new_end && old_rows[first] == new_rows[first] {
+        first += 1
+    }
+    while first < old_end && first < new_end && old_rows[old_end - 1] == new_rows[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    output("Route policy drift\n--- snapshot\n+++ mounted\n")?
+    for index in first..old_end { output("-${old_rows[index]}\n")? }
+    for index in first..new_end { output("+${new_rows[index]}\n")? }
+    1
+}
+
+priv fn route_policies(args: Arguments, ctx: Context, ws: Workspace, mut argv: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    argv.push("--")
+    argv.push("--policies")
+    if args.dry {
+        trace(argv, ws.root, true)?
+        if !args.route_diff.is_empty() { output("Compare route policies with ${quote(args.route_diff)} in ${ctx.here}\n")? }
+        return 0
+    }
+    let snapshot = args.route_diff
+    let previous = ""
+    if !snapshot.is_empty() {
+        let path = if snapshot.starts_with("/") { snapshot.clone() } else { std.path.join(ctx.here, snapshot) }
+        previous = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .Blocked { message: "Cannot read route policy snapshot $snapshot.", remedy: "" },
+            std.Malformed { .. } => fail .Blocked { message: "Route policy snapshot $snapshot is not UTF-8.", remedy: "" },
+        }
+        if !is_policy_snapshot(previous) {
+            fail .Blocked { message: "Expected a v1 route policy snapshot in $snapshot.",
+                remedy: "Save a reviewed baseline with bloodline-cli routes --policies." }
+        }
+    }
+    let current = captured(argv, ws.root, false)?
+    if !is_policy_snapshot(current) {
+        fail .Blocked { message: "Expected route policies from ${ws.app}.inventory.main.",
+            remedy: "Update Bloodline and return policy_inventory() when ${ws.app_dir}/inventory.blood receives --policies." }
+    }
+    if !snapshot.is_empty() { return compare_policies(previous, current)? }
+    output(current)?
+    0
+}
+
 priv fn sdk(args: Arguments, ctx: Context, schema: str) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
     let parts = args.forward
@@ -1431,6 +1507,9 @@ priv fn run(args: Arguments, ctx: Context) -> u8
             argv = [ctx.compiler.clone(), "run"]
             append(mut argv, args.forward)
             argv.push(entry(ws, args.verb, ctx.here)?)
+            if args.policies {
+                return route_policies(args, ctx, ws, mut argv)?
+            }
             if args.detailed {
                 argv.push("--")
                 argv.push("--detailed")

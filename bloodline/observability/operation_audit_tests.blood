@@ -1,0 +1,89 @@
+namespace bloodline
+
+priv layer CaptureOperationAudit(events: std.sync.Shared<std.sync.Mutex<Vec<str>>>): OperationAuditSink {
+    fn record(event: OperationAuditEvent) {
+        std.sync.Shared.with_mutex(events, { mut stored => stored.push(std.json.encode(event)) })
+    }
+}
+
+priv fn audit_guard(req: http.Request, ctx: Public) -> Result<(), Fault> {
+    if unique_header(req, "Authorization") != .Some("Bearer private-token") { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn audit_handler(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    if unique_header(req, "X-Fail") == .Some("yes") { return .Err(.Internal) }
+    .Ok(http.Response.text(201, "private-response"))
+}
+
+test "operation audit emits one safe event for each completed marked request" {
+    let nested = public_group("orders", "")
+        .post("/{id}").audit("orders.create").require(audit_guard).handle(audit_handler)
+        .get("/{id}").handle(audit_handler)
+    let site = single(public_group("api", "").mount("/orders", move nested))
+    let routes = site.route_inventory()
+    let events = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move events)
+    provide { Unconfigured, CaptureOperationAudit(events), Serve(move site), AuditOperations(move routes) } {
+        let path = "/orders/private-id?q=private-query"
+        assert http.call_req(http.TestReq.post(path).body_text("private-body")).status == 403
+        assert http.call_req(http.TestReq.post(path).bearer("private-token").body_text("private-body")).status == 201
+        assert http.call_req(http.TestReq.post(path).bearer("private-token").header("X-Fail", "yes")).status == 500
+        assert http.call_req(http.TestReq.get(path)).status == 201
+        assert http.call_req(http.TestReq.delete(path)).status == 405
+        assert http.call_req(http.TestReq.post("/missing")).status == 404
+    }
+    std.sync.Shared.with_mutex(events, { captured =>
+        assert captured.len() == 3
+        let statuses: Vec<u16> = [403, 201, 500]
+        let outcomes: Vec<OperationAuditOutcome> = [.Denied, .Success, .Error]
+        for i in 0..captured.len() {
+            assert !captured[i].contains("private-")
+            let expected = OperationAuditEvent { operation: "orders.create", method: "POST",
+                route: "/orders/{id}", status: statuses[i], outcome: outcomes[i] }
+            assert captured[i] == std.json.encode(expected)
+        }
+    })
+}
+
+test "a declared operation serves normally without the audit layer" {
+    let feature = public_group("orders", "").post("/orders").audit("orders.create").handle(audit_handler)
+    let events = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move events)
+    provide { Unconfigured, CaptureOperationAudit(events), Serve(single(move feature)) } {
+        assert http.call_req(http.TestReq.post("/orders")).status == 201
+    }
+    assert std.sync.Shared.with_mutex(events, { captured => captured.is_empty() })
+}
+
+test "implicit HEAD emits the GET operation with the actual method" {
+    let feature = public_group("health", "").get("/health").audit("health.read").handle(hello_fixture)
+    let site = single(move feature)
+    let routes = site.route_inventory()
+    let events = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move events)
+    provide { Unconfigured, CaptureOperationAudit(events), Serve(move site), AuditOperations(move routes) } {
+        assert http.call_req(http.TestReq.head("/health")).status == 200
+    }
+    std.sync.Shared.with_mutex(events, { captured =>
+        let expected = OperationAuditEvent { operation: "health.read", method: "HEAD", route: "/health",
+            status: 200, outcome: .Success }
+        assert captured.len() == 1
+        assert captured[0] == std.json.encode(expected)
+    })
+}
+
+test "registration refuses a malformed operation audit name" {
+    let route = public_group("orders", "").post("/orders").audit("orders\ncreate").handle(audit_handler)
+    provide { Unconfigured, Serve(single(move route)) } {
+        let invalid = try {
+            let _ = http.compile_app()?
+            false
+        } catch { http.RouteConflict.InvalidPattern { path, reason, .. } => {
+            assert path == "/orders"
+            assert reason.contains("audit operation name")
+            true
+        }, _ => ? }
+        assert invalid
+    }
+}

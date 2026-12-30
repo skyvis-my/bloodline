@@ -37,6 +37,7 @@ priv enum Action<C> {
     WriteCapture(u64, fn(C, u64, mut http.Response) -> Result<(), Fault>),
     Typed(std.Box<TypedInput>, fn(http.Request, C, TypedInput, Fields, CheckedBindings, [Option<u64>]) -> Result<http.Response, Fault>),
     LoadInput(bool, fn(http.Request, C, Policy<C>, RoutePlan, bool) -> Result<http.Response, Fault>),
+    Conditional(fn(http.Request, C) -> Result<Option<EarlyETag>, Fault>, fn(http.Request, C) -> Result<http.Response, Fault>),
     Return(fn(http.Request, C) -> Result<http.Response, Fault>),
     // Internal renderers must run even when a static table claims the route.
     Page(fn(C, PageWindow, mut http.Response) -> Result<(), Fault>),
@@ -98,6 +99,10 @@ pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
 }
 
 priv struct Entry {
+    concurrency: Option<u64> = .None,
+    audit: Option<str> = .None,
+    conditional: bool = false,
+    invalid_conditional: bool = false,
     operation: Option<u32> = .None,
     stages: Vec<str> = [],
     timeout_ms: Option<u64> = .None,
@@ -162,7 +167,10 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
         let max_body = if feature.max_body < r.policy.cap { feature.max_body } else { r.policy.cap }
         let operation: Option<u32> = .None
         if r.action is .ServiceId(id, _) { operation = .Some(id) }
-        app.entries.push(Entry { operation, is_alias: r.policy.is_alias, stages: endpoint_stages(feature, r), timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
+        app.entries.push(Entry { operation,
+            concurrency: r.policy.concurrency, audit: r.policy.audit.clone(), conditional: r.action is .Conditional,
+            invalid_conditional: (r.action is .Conditional) && !conditional_method(r.method),
+            is_alias: r.policy.is_alias, stages: endpoint_stages(feature, r), timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
             invalid_access: !access_ready(feature, r.policy), actions: operation_specs(r.policy), commands: r.action is .Commands,
             versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len() + feature.access.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
@@ -172,6 +180,9 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
 }
 
 pub struct RouteInfo {
+    pub concurrency: Option<u64> = .None,
+    pub audit: Option<str> = .None,
+    pub conditional: bool = false,
     pub method: http.Method, pub path: str, pub owner: str,
     pub operation: Option<u32>, pub max_body: u64, pub guarded: bool,
     pub contract: Contract,
@@ -184,7 +195,8 @@ pub fn App.route_inventory(app: App) -> Vec<RouteInfo> {
     let app_hooks = app.hooks.len()
     let rows: Vec<RouteInfo> = []
     for r in app.entries {
-        rows.push(RouteInfo { method: r.method, path: r.path.clone(), owner: r.owner.clone(),
+        rows.push(RouteInfo { concurrency: r.concurrency, audit: r.audit.clone(), conditional: r.conditional,
+            method: r.method, path: r.path.clone(), owner: r.owner.clone(),
             operation: r.operation, max_body: r.max_body, guarded: r.verified, contract: r.contract.clone(),
             app_checks, feature_checks: r.feature_checks, route_checks: r.route_checks,
             app_hooks, feature_hooks: r.hooks, route_hooks: r.route_hooks })
@@ -257,6 +269,20 @@ pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConfl
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "timed routes require a timed site and a positive timeout" }
         }
+        if r.concurrency == .Some(0) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                reason: "route concurrency must be positive" }
+        }
+        if r.audit is .Some(event) {
+            if !valid_audit_name(event) {
+                fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                    reason: "invalid audit operation name" }
+            }
+        }
+        if r.invalid_conditional {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                reason: "early validators require a GET or HEAD handler" }
+        }
         if r.invalid_access {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "permissions require a verifier" }
@@ -327,8 +353,15 @@ priv fn invoke<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request, mut exe
     call_handler(m, req, ctx, mut execution)
 }
 
+// Report one aggregate permit outcome per request, even with nested rules.
+priv fn permitted<C>(rule: AccessRule<C>, ctx: C, mut execution: Execution) -> bool {
+    let allowed = access_allowed(rule, ctx)
+    execution.permit = .Some(allowed)
+    allowed
+}
+
 priv fn call_handler<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
-    for rule in m.feature.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
+    for rule in m.feature.access { if !permitted(rule, ctx, mut execution) { return .Err(.Denied) } }
     for check in m.feature.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
@@ -349,7 +382,7 @@ priv fn walk<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, at: u64, mu
 }
 
 priv fn entered<C: std.Clone>(m: Mounted<C>, req: http.Request, ctx: C, scope: Scope<C>, at: u64, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
-    for rule in scope.access { if !access_allowed(rule, ctx) { return .Err(.Denied) } }
+    for rule in scope.access { if !permitted(rule, ctx, mut execution) { return .Err(.Denied) } }
     for check in scope.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
     }
@@ -385,7 +418,7 @@ priv fn validate_request<C>(policy: Policy<C>, plan: RoutePlan, req: http.Reques
 
 priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
     for rule in route.policy.access {
-        if !access_allowed(rule, ctx) { return .Err(.Denied) }
+        if !permitted(rule, ctx, mut execution) { return .Err(.Denied) }
     }
     for check in route.policy.checks {
         if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
@@ -444,6 +477,18 @@ priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: 
         },
         .LoadInput(covered, handler) => handler(req, ctx, route.policy, route.plan, covered).clone(),
         .Return(handler) => handler(req, ctx).clone(),
+        .Conditional(resolve, handler) => {
+            let tag = resolve(req, ctx).clone()?
+            if move tag is .Some(current) {
+                let hit = early_not_modified(req, current)
+                execution.conditional = .Some(hit.is_some())
+                if move hit is .Some(reply) { return .Ok(move reply) }
+                let reply = handler(req, ctx).clone()?
+                apply_early_etag(mut reply, current)
+                return .Ok(move reply)
+            }
+            handler(req, ctx).clone()
+        },
         .Page(handler) => {
             let window = match page {
                 .Some(value) => value,
@@ -486,6 +531,12 @@ priv fn run_until<C: std.Clone>(m: Mounted<C>, app: App, req: http.Request, dead
 
 priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req: http.Request, deadline: Deadline)
     -> http.Response needs { Backend } {
+    let execution = Execution { deadline }
+    run_execution<C, H>(m, app, req, mut execution)
+}
+
+priv fn run_execution<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req: http.Request, mut execution: Execution)
+    -> http.Response needs { Backend } {
     if !m.matches(req) { return app.fallback(req) }
     let id = req.route_id.to_u64()
     let route = m.feature.routes[id - m.start]
@@ -494,7 +545,6 @@ priv fn run_table<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App, req
         app.entries[id].owner != m.feature.owner || app.entries[id].method != route.method {
         return app.fallback(req)
     }
-    let execution = Execution { deadline }
     let response = if req.body_bytes().len > app.entries[id].max_body {
         answer(app, .TooLarge)
     } else if route.plan.simple && m.feature.access.is_empty() && m.feature.checks.is_empty() && app.checks.is_empty() {
@@ -522,6 +572,8 @@ pub struct Single {
     priv app: App,
     priv routes: Mounted<Public>,
 }
+
+pub fn Single.route_inventory(site: Single) -> Vec<RouteInfo> { site.app.route_inventory() }
 
 pub fn single(move feature: Feature<Public>) -> Single {
     let app = App.new()

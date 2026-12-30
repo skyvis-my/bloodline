@@ -1,0 +1,123 @@
+namespace collaboration
+
+priv const MAX_POSTS: u64 = 128
+priv const MAX_EVENTS: u64 = 512
+priv const MAX_TEXT: u64 = 280
+
+@derive(Copy, Eq)
+priv enum Actor { Member, Moderator }
+
+@derive(std.Json)
+priv struct Post {
+    id: u64,
+    text: str,
+    version: u64,
+}
+
+@derive(std.Json)
+priv struct Draft { text: str }
+
+@derive(std.Json)
+priv struct Event { sequence: u64, action: str, post: u64, version: u64 }
+
+priv struct Channel {
+    revision: u64 = 0,
+    records: Vec<Record> = [],
+    outbox: Vec<Event> = [],
+}
+
+priv struct Record {
+    actor: Actor,
+    key: str,
+    original: Post,
+    current: Post,
+    removed: bool = false,
+}
+
+priv struct State {
+    team: Channel = Channel {},
+    staff: Channel = Channel {},
+}
+
+priv fn draft(req: http.Request) -> Result<Draft, bloodline.Fault> {
+    let value = bloodline.json_body<Draft>(req, bloodline.Shape.new().text("text", 1, MAX_TEXT))?
+    if value.text.trim_view().len() == 0 { return .Err(.Invalid) }
+    .Ok(move value)
+}
+
+priv fn create_key(req: http.Request) -> Result<str, bloodline.Fault> {
+    let key = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") ?? return .Err(.Invalid)
+    if key.is_empty() || key.len() > 64 { return .Err(.Invalid) }
+    for i in 0..key.len() {
+        let byte = key.byte(i)
+        if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+             (byte >= 97 && byte <= 122) || byte == 45 || byte == 95) {
+            return .Err(.Invalid)
+        }
+    }
+    .Ok(move key)
+}
+
+priv fn stamped(status: u16, post: Post) -> http.Response {
+    let reply = http.Response.json(status, post)
+    bloodline.etag(mut reply, post.version)
+    move reply
+}
+
+priv fn busy() -> http.Response {
+    http.Response.text(503, "busy").with_header("Retry-After", "1").with_header("Cache-Control", "no-store")
+}
+
+priv fn state_full() -> http.Response { http.Response.text(503, "example storage full") }
+
+priv fn append_event(mut channel: Channel, action: str, post: u64, version: u64) {
+    channel.revision += 1
+    channel.outbox.push(Event { sequence: channel.revision, action: action.clone(), post, version })
+}
+
+priv fn create(mut channel: Channel, actor: Actor, key: str, item: Draft) -> http.Response {
+    for record in channel.records {
+        if record.actor == actor && record.key == key {
+            if record.original.text != item.text { return http.Response.text(409, "idempotency key reused") }
+            if record.removed { return http.Response.empty(410) }
+            return stamped(201, record.original).with_header("Idempotency-Replayed", "true")
+        }
+    }
+    if channel.records.len() >= MAX_POSTS || channel.outbox.len() >= MAX_EVENTS { return state_full() }
+    let id = channel.records.len() + 1
+    let post = Post { id, text: item.text.clone(), version: 1 }
+    channel.records.push(Record { actor, key: key.clone(), original: post.clone(), current: post.clone() })
+    append_event(mut channel, "created", id, 1)
+    stamped(201, post)
+}
+
+priv fn revise(mut channel: Channel, req: http.Request, actor: Actor, remove: bool) -> Result<http.Response, bloodline.Fault> {
+    let id = bloodline.number(req, "id")?
+    if id == 0 || id > channel.records.len() || channel.records[id - 1].removed { return .Err(.Missing) }
+    let index = id - 1
+    if !remove && actor != .Moderator && channel.records[index].actor != actor { return .Err(.Denied) }
+    let version = channel.records[index].current.version
+    if bloodline.require_revision(req, version) is .Err(reason) { return .Ok(bloodline.precondition_error(reason)) }
+    if channel.outbox.len() >= MAX_EVENTS { return .Ok(state_full()) }
+    let next = version + 1
+    if remove {
+        channel.records[index].removed = true
+        append_event(mut channel, "deleted", id, next)
+        return .Ok(http.Response.empty(204))
+    }
+    let value = draft(req)?
+    channel.records[index].current = Post { id, text: value.text.clone(), version: next }
+    append_event(mut channel, "edited", id, next)
+    .Ok(stamped(200, channel.records[index].current))
+}
+
+priv fn posts(channel: Channel, term: str, limit: u64) -> Vec<Post> {
+    let items: Vec<Post> = []
+    for row in channel.records {
+        if !row.removed && (term.is_empty() || row.current.text.contains(term)) {
+            items.push(row.current.clone())
+            if items.len() >= limit { break }
+        }
+    }
+    move items
+}

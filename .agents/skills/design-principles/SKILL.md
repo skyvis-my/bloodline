@@ -89,3 +89,10 @@ exhaustive policy selection before binding. Preserve stable numeric IDs for
 persistence. A linear owner can enforce consumption on normal and failing
 paths. It cannot establish what PostgreSQL committed. Keep ambiguous outcomes
 and replay authorization explicit. See the [compiler trial](../project-goals/SKILL.md#commerce-orchestration-trial).
+
+2026-12-30 — [Route admission](../../../bloodline/runtime/limits/route_concurrency.blood).
+For a limit meant to follow a route, derive the capacity vector from the
+mounted app. A positional vector can move the limit when registration order
+changes. Keep the low-level constructor for callers that own the ordering.
+A declaration still requires the matching admission layer. See the
+[reordering check](../project-goals/SKILL.md#route-admission).

@@ -24,6 +24,7 @@
 | --- | --- |
 | Run or deploy the sample | [Operations](OPERATIONS.md) and [Kubernetes](../examples/kubernetes/README.md) |
 | Inspect routes, contracts or service lifecycle | [CLI and contracts](DEVELOPMENT.md) |
+| Compare mounted policies in CI | [Route policy snapshots](ROUTE_POLICIES.md) |
 | Collect release evidence and review standards | [Assurance](ASSURANCE.md) |
 | Review defaults, logs and traces | [Security](../SECURITY.md) |
 | Investigate a failure | [Troubleshooting](site/guides/diagnose.md) |

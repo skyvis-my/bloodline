@@ -50,6 +50,31 @@ Implement `StaticRoutes.select_validated` to receive the numeric capture when th
 
 [Process](../bloodline/runtime/process.blood) owns one state, tenant and revision. Pass authenticated tenant and actor IDs, a permission function and an allowed transition function. Denial precedes the revision check. Only a successful application emits a Change containing numeric audit fields. Send this to an application-chosen sink. Finish consumes the machine. Use a single writer. Neither queues nor transitions provide durable delivery or synchronization across replicas.
 
+## Operation audit events
+
+Use `.audit("orders.create")` on a route chain before binding its handler. Choose a fixed operation name using 1–64 ASCII letters, digits, underscores, hyphens or periods. To emit events, capture the route inventory from the same site you serve and provide `AuditOperations` outside its `http.App` layer.
+
+```blood
+layer AuditToStderr: bloodline.OperationAuditSink needs { std.sys.Stdio } {
+    fn record(event: bloodline.OperationAuditEvent) {
+        std.sys.Stdio.eprintln(std.json.encode(event))
+    }
+}
+
+// Inside main, using application-supplied verify and create_order functions.
+let orders = bloodline.guarded<bloodline.Public>("orders", "", verify)
+    .post("/orders").audit("orders.create").handle(create_order)
+let site = bloodline.single(move orders)
+let audit = site.route_inventory()
+provide { bloodline.Serve(move site), AuditToStderr, bloodline.AuditOperations(move audit) } {
+    bloodline.serve_auto(18670)?
+}
+```
+
+The sink gets one event per marked request that reaches the layer and produces a response. Each event contains the declared operation and route pattern, the HTTP method and the final status. Statuses 401 and 403 produce `Denied`. Other statuses at or above 400 produce `Error`. Lower statuses produce `Success`. The event carries no request headers, concrete paths, query values, request or response bodies, or actor identifiers. Without the layer, the declaration adds no sink calls. For a custom mounted app, pass `app.route_inventory()` in its original registration order.
+
+The sink runs synchronously. Keep its work bounded. These events describe HTTP outcomes. Use Critical's transaction journal for durable business records and commit confirmation.
+
 ## Request admission
 
 Run `blood run sample.managed.main` and inspect `http://127.0.0.1:18643/metrics`.

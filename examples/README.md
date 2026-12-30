@@ -14,6 +14,7 @@ For extension and pack examples, [install their dependencies](extensions/README.
 | [Extensions and packs](extensions/README.md) | Serve a book catalog with gzip and conditional reads. | `cd examples/extensions/packs/response-optimization && blood run` |
 | [PostgreSQL APIs](extensions/POSTGRES.md) | Run Borm, Critical receipt lookup and a versioned command service. | Follow the disposable database walkthrough. |
 | [Critical](critical/README.md) | Exercise versioned writes, receipt recovery and transactional delivery. | `sh examples/critical/setup.sh ../commands` |
+| [Collaboration](collaboration/README.md) | Exercise guarded posts, conditional reads, retries and live event streams on loopback. | `sh examples/collaboration/verify.sh` |
 | [Commerce](commerce/README.md) | Exercise Market and Shop against a disposable PostgreSQL database with external Borm. | `sh examples/commerce/run.sh verify` |
 | [Banking](banking/README.md) | Post approved transfers, reserve funds and reconcile a disposable ledger. | `sh examples/banking/run.sh verify` |
 

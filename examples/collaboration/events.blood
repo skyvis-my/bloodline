@@ -1,0 +1,78 @@
+namespace collaboration
+
+priv const EVENT_ROUTE: str = "/channels/{channel}/events"
+priv const STREAM_LIMIT: u64 = 2
+priv const STREAM_NS: u64 = 5_000_000_000
+
+priv struct Stream {
+    request: u64,
+    channel: u64,
+    cursor: u64,
+    expires: u64,
+    started: bool = false,
+}
+
+priv fn event_pull(channel: Channel, mut stream: Stream, mut out: std.bytes.Bytes) -> http.PullStep {
+    if !stream.started {
+        stream.started = true
+        http.sse_keepalive(mut out)
+        return .More
+    }
+    if stream.cursor >= channel.outbox.len() { return .Wait }
+    let event = channel.outbox[stream.cursor]
+    http.sse_event(mut out, event.action, "${event.sequence}", std.json.encode(event))
+    stream.cursor += 1
+    .More
+}
+
+priv layer Events(state: std.sync.Shared<std.sync.Mutex<State>>, streams: std.sync.Shared<std.sync.Mutex<Vec<Stream>>>):
+    http.Exchange needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let is_stream = req.match_status == 200 && req.pattern == EVENT_ROUTE && req.method() == .Get
+        let channel = if is_stream && req.param(0) == .Some("staff") { 2u64 } else { 1u64 }
+        let cursor: Result<u64, bloodline.Fault> = if is_stream { last_event(req) } else { .Ok(0u64) }
+        let reply = http.App.handle(mut req)
+        if !is_stream || reply.status != 204 { return .Reply(move reply) }
+        let .Ok(after) = cursor else { return .Reply(bloodline.error(.Invalid)) }
+        let end = std.sys.Clock.now() + STREAM_NS
+        let opened = std.sync.Shared.with_mutex(streams, { mut active =>
+            if active.len() >= STREAM_LIMIT { return false }
+            active.push(Stream { request: meta.request_id, channel, cursor: after, expires: end })
+            true
+        })
+        if !opened { return .Reply(busy()) }
+        let head = http.ResponseHead.new(200)
+        head.headers.set("Content-Type", "text/event-stream") ?? ()
+        head.headers.set("Cache-Control", "no-store") ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        .Pull { head: move head, flight: http.FlightId.new(meta.request_id) }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(streams, { mut active =>
+            for i in 0..active.len() {
+                if active[i].request != flight.raw() { continue }
+                if now >= active[i].expires { return .Done }
+                return std.sync.Shared.with_mutex(state, { mut board =>
+                    if active[i].channel == 1 { event_pull(board.team, mut active[i], mut out) }
+                    else { event_pull(board.staff, mut active[i], mut out) }
+                })
+            }
+            .Abort
+        })
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex(streams, { mut active =>
+            for i in 0..active.len() {
+                if active[i].request == meta.request_id {
+                    let _ = try active.swap_remove(i)
+                    return
+                }
+            }
+        })
+    }
+}
