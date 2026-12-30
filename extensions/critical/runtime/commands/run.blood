@@ -16,6 +16,10 @@ pub fn run_options(mode: Mode, started: u64, total_ms: u64, replay: Replay) -> R
     RunOptions { mode, started, total_ms, replay }
 }
 
+priv fn RunOptions.expired(options: RunOptions, now: u64) -> bool {
+    remaining_budget(options.started, now, options.total_ms).is_none()
+}
+
 priv fn Replay.permits(replay: Replay, mode: Mode, key: str) -> bool {
     match replay {
         .DecisionOnly => true,
@@ -37,12 +41,12 @@ test "representation replay requires a keyed write and a bounded window" {
 // Each callback can return only the responses legal for its decision.
 pub enum Applied<E> {
     Reject(E),
-    Database(pg.Error),
+    Database(borm_db.Error),
     Complete { status: u16, body: str },
 }
 
-pub enum Replayed<E> { Reject(E), Database(pg.Error), Refreshed(str), Continue }
-pub enum Confirmed<E> { Reject(E), Database(pg.Error), Continue }
+pub enum Replayed<E> { Reject(E), Database(borm_db.Error), Refreshed(str), Continue }
+pub enum Confirmed<E> { Reject(E), Database(borm_db.Error), Continue }
 
 pub enum Outcome<E> {
     Rejected(E),
@@ -71,9 +75,9 @@ test "only a confirmed commit releases the application response" {
     }
 }
 
-priv fn resolve_applied<E>(move tx: Transaction, mut db: pg.Conn, cmd: Intent, options: RunOptions,
+priv fn resolve_applied<E>(move tx: Transaction, mut db: borm_db.Session, cmd: Intent, options: RunOptions,
     move action: Applied<E>) -> Outcome<E>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
     match move action {
         .Reject(reply) => {
             abort_transaction(move tx, mut db)
@@ -101,22 +105,28 @@ priv fn resolve_applied<E>(move tx: Transaction, mut db: pg.Conn, cmd: Intent, o
 }
 
 @inline
-priv fn run_once<E>(mut db: pg.Conn, cmd: Intent, options: RunOptions,
-    apply: (mut pg.Conn) -> Applied<E>,
-    replay: (mut pg.Conn) -> Replayed<E>,
-    confirm: (mut pg.Conn) -> Confirmed<E>) -> Outcome<E>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, InputError } {
+priv fn run_once<E>(mut db: borm_db.Session, cmd: Intent, options: RunOptions,
+    apply: (mut borm_db.Session) -> Applied<E>,
+    replay: (mut borm_db.Session) -> Replayed<E>,
+    confirm: (mut borm_db.Session) -> Confirmed<E>) -> Outcome<E>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error, InputError } {
     let tx = open_transaction(mut db, cmd, options.mode, options.started, options.total_ms)?
     let result = tx.decision()
     if result == .Applied {
         let action = apply(mut db)
+        if options.expired(std.sys.Clock.now()) {
+            abort_transaction(move tx, mut db)
+            return .Failed(.Unavailable)
+        }
         return resolve_applied<E>(move tx, mut db, cmd, options, move action)?
     }
     defer abort_transaction(move tx, mut db)
     if result == .Unavailable { return .Failed(.Unavailable) }
     if (result == .Replayed || result == .Confirmed) && cmd.key.is_empty() { return .Failed(.Internal) }
     if result == .Replayed {
-        match replay(mut db) {
+        let action = replay(mut db)
+        if options.expired(std.sys.Clock.now()) { return .Failed(.Unavailable) }
+        match move action {
             .Database(error) => fail move error,
             .Reject(reply) => return .Rejected(move reply),
             .Refreshed(body) => return .Refreshed(move body),
@@ -124,10 +134,13 @@ priv fn run_once<E>(mut db: pg.Conn, cmd: Intent, options: RunOptions,
         }
         if options.replay is .Representation(_) {
             let found = stored(mut db, cmd)?
+            if options.expired(std.sys.Clock.now()) { return .Failed(.Unavailable) }
             if disclose(cmd, found) is .Serve(reply) { return .Stored(reply) }
         }
     } else if result == .Confirmed {
-        match confirm(mut db) {
+        let action = confirm(mut db)
+        if options.expired(std.sys.Clock.now()) { return .Failed(.Unavailable) }
+        match move action {
             .Database(error) => fail move error,
             .Reject(reply) => return .Rejected(move reply),
             .Continue => {},
@@ -136,42 +149,84 @@ priv fn run_once<E>(mut db: pg.Conn, cmd: Intent, options: RunOptions,
     .Receipt(result)
 }
 
+priv enum LeasedAttempt<E> { Finished(Outcome<E>), Retry(bf_pg_tx.RetryFault) }
+
+priv fn RunOptions.attempt_fault(options: RunOptions, attempt: Attempt, now: u64) -> Option<Fault> {
+    if options.expired(now) { return .Some(.Unavailable) }
+    if attempt.taken > 0 && now - attempt.opened >= attempt.budget.window_ns { return .Some(.Limited) }
+    .None
+}
+
+test "pool acquisition consumes both the command deadline and the retry window" {
+    let attempt = Attempt.start(Budget.standard(), 0)
+    let options = run_options(.Write, 0, 3000, .DecisionOnly)
+    assert options.attempt_fault(attempt, 2_000_000_000).is_none()
+    attempt.taken = 1
+    assert options.attempt_fault(attempt, 1_999_999_999).is_none()
+    assert options.attempt_fault(attempt, 2_000_000_000) is .Some(.Limited)
+    let short = run_options(.Write, 0, 20, .DecisionOnly)
+    assert short.attempt_fault(attempt, 19_999_999).is_none()
+    assert short.attempt_fault(attempt, 20_000_000) is .Some(.Unavailable)
+}
+
+@inline
+priv fn run_leased<E>(pool: borm_db.Pool, cmd: Intent, options: RunOptions, attempt: Attempt,
+    apply: (mut borm_db.Session) -> Applied<E>,
+    replay: (mut borm_db.Session) -> Replayed<E>,
+    confirm: (mut borm_db.Session) -> Confirmed<E>) -> LeasedAttempt<E>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    if options.attempt_fault(attempt, std.sys.Clock.now()) is .Some(fault) { return .Finished(.Failed(fault)) }
+    let workload = workload_for(options.mode,cmd)
+    if !pool.reserve(workload,cmd.tenant) { return .Finished(.Failed(.Unavailable)) }
+    defer pool.unreserve(workload,cmd.tenant)
+    let lease = pool.acquire() ?? return .Finished(.Failed(.Unavailable))
+    defer pool.release(move lease)
+    if options.attempt_fault(attempt, std.sys.Clock.now()) is .Some(fault) { return .Finished(.Failed(fault)) }
+
+    let outcome = run_once<E>(mut lease, cmd, options, apply, replay, confirm) catch {
+        InputError.InvalidIntent => return .Finished(.Failed(.Invalid)),
+        borm_db.Error.Server(server) => {
+            let cause = borm_db.fault(borm_db.Error.Server(server))
+            // Server errors here precede COMMIT. Confirm rollback while we own the session.
+            if cause.retryable() && borm_db.rewind(mut lease) == .RolledBack { return .Retry(cause) }
+            return .Finished(.Failed(.Unavailable))
+        },
+        borm_db.Error.Configuration | borm_db.Error.Transport | borm_db.Error.DecodeFailure => return .Finished(.Failed(.Unavailable)),
+    }
+    .Finished(move outcome)
+}
+
 // For writes guarded by a single-use domain grant, such as a file upload.
 // Reject keyed commands instead of silently discarding their replay policy.
 @inline
-pub fn run_unkeyed_write<E>(pool: sql.pg.Pool, cmd: Intent, started: u64, total_ms: u64,
-    apply: (mut pg.Conn) -> Applied<E>) -> Outcome<E>
+pub fn run_unkeyed_write<E>(pool: borm_db.Pool, cmd: Intent, started: u64, total_ms: u64,
+    apply: (mut borm_db.Session) -> Applied<E>) -> Outcome<E>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if !cmd.key.is_empty() { return .Failed(.Invalid) }
     run<E>(pool,cmd,run_options(.Write,started,total_ms,.DecisionOnly),apply,
-        |mut db| { .Continue }, |mut db| { .Continue })
+        |mut _db| { .Continue }, |mut _db| { .Continue })
 }
 
 // Each callback must enter application scope on every attempt, including
 // before authorizing stored receipt lookup with Continue.
 @inline
-pub fn run<E>(pool: sql.pg.Pool, cmd: Intent, options: RunOptions,
-    apply: (mut pg.Conn) -> Applied<E>,
-    replay: (mut pg.Conn) -> Replayed<E>,
-    confirm: (mut pg.Conn) -> Confirmed<E>) -> Outcome<E>
+pub fn run<E>(pool: borm_db.Pool, cmd: Intent, options: RunOptions,
+    apply: (mut borm_db.Session) -> Applied<E>,
+    replay: (mut borm_db.Session) -> Replayed<E>,
+    confirm: (mut borm_db.Session) -> Confirmed<E>) -> Outcome<E>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     if !options.replay.permits(options.mode, cmd.key) { return .Failed(.Invalid) }
-    if remaining_budget(options.started, std.sys.Clock.now(), options.total_ms).is_none() {
-        return .Failed(.Unavailable)
-    }
-    let lease = pool.acquire() ?? return .Failed(.Unavailable)
-    defer pool.release(move lease)
     let attempt = Attempt.start(Budget.standard(), options.started)
     loop {
-        return run_once<E>(mut lease.conn, cmd, options, apply, replay, confirm) catch {
-            InputError.InvalidIntent => return .Failed(.Invalid),
-            pg.Error.Server(server) => {
-                let next = attempt.after_abort(mut lease.conn, pg.Error.Server(server), options.total_ms * NS_PER_MS)
+        match move run_leased<E>(pool, cmd, options, attempt, apply, replay, confirm) {
+            .Finished(outcome) => return move outcome,
+            .Retry(cause) => {
+                // The attempt has returned both the session and its local permits.
+                let next = wait_for_retry(mut attempt, cause, .RolledBack, options.total_ms * NS_PER_MS)
                 if next is .Again(_) { continue }
                 if next is .Stop(.Limited) { return .Failed(.Limited) }
                 return .Failed(.Unavailable)
             },
-            _ => return .Failed(.Unavailable),
         }
     }
 }

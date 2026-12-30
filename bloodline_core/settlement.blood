@@ -1,0 +1,154 @@
+namespace bloodline_core
+
+@derive(Copy, Eq)
+pub enum Settlement { Idle, Pending, Confirmed, Declined, Review, Stale, Invalid, Full }
+
+pub struct Ticket {
+    priv target: Scope, priv binding: [u8;32], priv business: u64, priv generation: u64,
+}
+
+pub fn Ticket.business_id(t: Ticket) -> u64 { t.business }
+pub fn Ticket.generation(t: Ticket) -> u64 { t.generation }
+
+// Distinct types keep the send method out of inquiry workers. Sending
+// consumes the job. Keep the small, opaque ticket for completion.
+pub struct SendJob<F> { priv ticket: Ticket, priv payload: F }
+pub struct InquiryJob<F> { priv ticket: Ticket, priv payload: F }
+
+pub fn SendJob.ticket<F>(job: SendJob<F>) -> Ticket { job.ticket.clone() }
+pub fn InquiryJob.ticket<F>(job: InquiryJob<F>) -> Ticket { job.ticket.clone() }
+
+pub enum Work<F> { Send(SendJob<F>), Inquire(InquiryJob<F>), Idle, Invalid, Full }
+
+// Commit this work first. A crash after claim permits only inquiry.
+// now is trusted durable time in seconds. Scanning past delayed work prevents
+// one missing provider reply from blocking unrelated ready work.
+pub fn claim<S, F: std.Json + std.Storable>(mut j: Unit<S>, p: Plan, worker: Principal, now: u64) -> Work<F> {
+    if !scoped(p.scope, worker, p.scope) || now > std.u64.MAX - 3600 { return .Invalid }
+    if !matches(p, j) { return .Invalid }
+    if j.audit.len() >= 4096 { return .Full }
+    for i in 0..j.receipts.len() {
+        let r = j.receipts[i].clone()
+        let inquiry = r.stage == "pending"
+        if (!inquiry && r.stage != "ready") || r.due > now { continue }
+        let .Some(raw) = r.payload else { return .Invalid }
+        let intent = Intent { key: r.key, business_id: r.business, expected: r.expected }
+        let decoded: Option<F> = try std.json.decode<F>(raw)
+        let .Some(payload) = decoded else {
+            j.receipts[i].stage = "review"
+            evidence(mut j, p, worker.actor, intent, "invalid-payload")
+            return .Invalid
+        }
+        if r.generation >= 8 {
+            j.receipts[i].stage = "review"
+            evidence(mut j, p, worker.actor, intent, "review")
+            if j.audit.len() >= 4096 { return .Full }
+            continue
+        }
+        let delay: u64 = 15
+        for _ in 0..r.generation { delay *= 2 }
+        j.receipts[i].generation += 1
+        j.receipts[i].due = now + delay
+        j.receipts[i].stage = "pending"
+        j.receipts[i].owner = worker.actor
+        evidence(mut j, p, worker.actor, intent, if inquiry { "inquire" } else { "claim" })
+        let ticket = Ticket { target: p.scope, binding: p.binding, business: r.business, generation: r.generation + 1 }
+        if inquiry { return .Inquire(InquiryJob { ticket, payload: move payload }) }
+        return .Send(SendJob { ticket, payload: move payload })
+    }
+    .Idle
+}
+
+// Both completion and operator resolution use the same atomic transition.
+// A terminal contradiction never silently undoes a prior settlement.
+@inline
+priv fn settle<S: std.Clone + std.Storable, F: std.Json + std.Storable>(
+    mut j: Unit<S>, p: Plan, worker: Principal, business: u64, generation: u64, manual: bool, fact: Outcome,
+    compensate: (mut Vec<S>, F) -> bool from {}, invariant: (Vec<S>, Vec<S>) -> bool from {},
+) -> Settlement {
+    if !scoped(p.scope, worker, p.scope) { return .Invalid }
+    if !matches(p, j) { return .Invalid }
+    if j.audit.len() >= 4096 { return .Full }
+    for i in 0..j.receipts.len() {
+        let r = j.receipts[i].clone()
+        if r.business != business { continue }
+        let .Some(raw) = r.payload else { return .Invalid }
+        let payload = std.json.decode<F>(raw) ?? return .Invalid
+        let intent = Intent { key: r.key, business_id: r.business, expected: r.expected }
+        if manual {
+            if r.stage != "review" || worker.actor == r.actor || worker.actor == r.owner ||
+                fact == .Unknown || (r.confirmed && fact == .Declined) ||
+                (r.compensated && fact == .Confirmed) { return .Review }
+        } else {
+            if generation != r.generation || worker.actor != r.owner { return .Stale }
+            if r.stage == "review" { return .Review }
+            if r.stage == "confirmed" || r.stage == "declined" {
+                if (r.stage == "confirmed" && fact == .Declined) || (r.stage == "declined" && fact == .Confirmed) {
+                    j.receipts[i].stage = "review"
+                    evidence(mut j, p, worker.actor, intent, "contradiction")
+                    return .Review
+                }
+                return if r.stage == "confirmed" { .Confirmed } else { .Declined }
+            }
+            if r.stage != "pending" { return .Invalid }
+        }
+        if fact == .Unknown { return .Pending }
+        if fact == .Declined && !r.compensated {
+            if j.records.len() != p.ids.len() { return .Invalid }
+            let before = j.records.clone()
+            let after = before.clone()
+            if j.version == std.u64.MAX || !compensate(mut after, payload) ||
+                after.len() != before.len() || !invariant(before, after) {
+                j.receipts[i].stage = "review"
+                evidence(mut j, p, worker.actor, intent, "compensation-refused")
+                return .Review
+            }
+            j.records = move after
+            j.version += 1
+            j.receipts[i].compensated = true
+        }
+        let stage = if fact == .Confirmed { "confirmed" } else { "declined" }
+        j.receipts[i].confirmed = fact == .Confirmed
+        j.receipts[i].stage = stage.clone()
+        evidence(mut j, p, worker.actor, intent, if manual { "resolved-$stage" } else { stage.clone() })
+        return if fact == .Confirmed { .Confirmed } else { .Declined }
+    }
+    .Idle
+}
+
+@inline
+pub fn complete<S: std.Clone + std.Storable, F: std.Json + std.Storable>(
+    mut j: Unit<S>, p: Plan, worker: Principal, job: Ticket, fact: Outcome,
+    compensate: (mut Vec<S>, F) -> bool from {}, invariant: (Vec<S>, Vec<S>) -> bool from {},
+) -> Settlement {
+    if job.target != p.scope || job.binding != p.binding { return .Invalid }
+    settle(mut j, p, worker, job.business, job.generation, false, fact, compensate, invariant)
+}
+
+@derive(Copy)
+pub struct Reviewer { priv grant: Permission }
+
+pub fn reviewer(a: Authority, p: Plan, now: u64, permitted: (Principal, Scope) -> bool from {}) -> Option<Reviewer> {
+    if a.delegated || !permitted(a.principal, p.scope) { return .None }
+    let .Some(grant) = authorize(a, p.scope, now) else { return .None }
+    .Some(Reviewer { grant })
+}
+
+@inline
+pub fn resolve<S: std.Clone + std.Storable, F: std.Json + std.Storable>(
+    mut j: Unit<S>, p: Plan, reviewer: Reviewer, business: u64, fact: Outcome,
+    compensate: (mut Vec<S>, F) -> bool from {}, invariant: (Vec<S>, Vec<S>) -> bool from {},
+) -> Settlement {
+    if reviewer.grant.scope != p.scope { return .Invalid }
+    settle(mut j, p, reviewer.grant.principal, business, 0, true, fact, compensate, invariant)
+}
+
+@inline
+pub fn SendJob.send<F>(move job: SendJob<F>, provider: (Scope, u64, F) -> Outcome) -> Outcome {
+    provider(job.ticket.target, job.ticket.business, job.payload)
+}
+
+@inline
+pub fn InquiryJob.inquire<F>(job: InquiryJob<F>, lookup: (Scope, u64, F) -> Outcome) -> Outcome {
+    lookup(job.ticket.target, job.ticket.business, job.payload)
+}

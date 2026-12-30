@@ -1,5 +1,7 @@
 # p09 Loyalty Lane - Parity Position
 
+The [SQL prototype](prototype/) is retained for parity research. Historical paths under `native/admin/p09_loyalty/` refer to these files. The application and migration rehearsal use the shared Medusa store and leave this prototype uninstalled.
+
 64 upstream declarations across 7 Medusa loyalty spec files. **0 COVERED, 8 PARTIAL, 56 MISSING.**
 
 ## What is genuinely covered now

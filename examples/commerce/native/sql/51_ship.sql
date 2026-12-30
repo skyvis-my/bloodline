@@ -15,6 +15,13 @@ BEGIN
     stock_location := 'loc_' || (placed.metadata->>'tenant');
 
     IF next_status = 'shipped' THEN
+        IF placed.metadata @> '{"stock_reserved":true}' THEN
+            -- A whole-order dispatch has one warehouse. Use split fulfillment for multiple sites.
+            SELECT coalesce(min(x.location_id), stock_location) INTO stock_location
+            FROM jsonb_to_recordset(placed.metadata->'checkout_inventory') AS x(location_id text)
+            HAVING count(DISTINCT x.location_id) <= 1;
+            IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+        END IF;
         INSERT INTO public.fulfillment (id, location_id, provider_id, shipped_at, metadata)
         SELECT dispatch_id, stock_location, 'manual_manual', now(),
                jsonb_build_object('version', 1, 'shipments', '[]'::jsonb, 'items',
@@ -40,6 +47,7 @@ BEGIN
         IF NOT FOUND THEN
             RAISE EXCEPTION 'Missing order lines for fulfillment';
         END IF;
+        PERFORM shop.settle_holds(placed, dispatch_id);
     ELSE
         UPDATE public.fulfillment
         SET delivered_at = now(), updated_at = now()

@@ -110,10 +110,65 @@ BEGIN
 END;
 $$;
 
+-- The caller holds the order lock. A NULL dispatch releases the entire
+-- allocation for cancellation or replacement. A dispatch consumes only its items.
+CREATE FUNCTION shop.settle_holds(placed public."order", dispatch_key text DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    t text := placed.metadata->>'tenant';
+    part record;
+    held public.reservation_item;
+BEGIN
+    IF (placed.metadata @> '{"stock_reserved":true}') IS NOT TRUE THEN RETURN; END IF;
+    FOR part IN
+        WITH requested AS (
+            SELECT i.line_item_id, i.inventory_item_id, f.location_id, sum(i.quantity) AS units
+            FROM public.fulfillment_item i JOIN public.fulfillment f ON f.id = i.fulfillment_id
+            WHERE f.id = dispatch_key AND i.deleted_at IS NULL AND i.inventory_item_id IS NOT NULL
+            GROUP BY i.line_item_id, i.inventory_item_id, f.location_id
+        ), allocated AS (
+            SELECT x.* FROM jsonb_to_recordset(placed.metadata->'checkout_inventory')
+                AS x(line_id text, item_id text, location_id text, level_id text, consumed numeric)
+            WHERE x.consumed > 0
+        )
+        SELECT a.*, coalesce(q.units, a.consumed) AS units
+        FROM allocated a FULL JOIN requested q ON q.line_item_id = a.line_id
+            AND q.inventory_item_id = a.item_id AND q.location_id = a.location_id
+        WHERE dispatch_key IS NULL OR q.units IS NOT NULL
+        ORDER BY a.level_id COLLATE "C", a.line_id COLLATE "C"
+    LOOP
+        SELECT r.* INTO held FROM public.reservation_item r
+        WHERE r.metadata->>'tenant' = t AND r.metadata->>'order' = placed.id
+          AND r.line_item_id = part.line_id AND r.inventory_item_id = part.item_id
+          AND r.location_id = part.location_id AND r.deleted_at IS NULL FOR UPDATE;
+        IF NOT FOUND OR part.units <= 0 OR part.units > held.quantity
+           OR (dispatch_key IS NULL AND held.quantity <> part.units) THEN
+            PERFORM shop.reject(409);
+        END IF;
+        UPDATE public.inventory_level l SET
+            reserved_quantity = l.reserved_quantity - part.units,
+            raw_reserved_quantity = shop.raw(l.reserved_quantity - part.units),
+            stocked_quantity = l.stocked_quantity - CASE WHEN dispatch_key IS NULL THEN 0 ELSE part.units END,
+            raw_stocked_quantity = shop.raw(l.stocked_quantity - CASE WHEN dispatch_key IS NULL THEN 0 ELSE part.units END),
+            updated_at = now()
+        WHERE l.id = part.level_id AND l.location_id = held.location_id AND l.deleted_at IS NULL
+          AND l.inventory_item_id = held.inventory_item_id AND l.reserved_quantity >= part.units
+          AND l.stocked_quantity >= l.reserved_quantity
+          AND EXISTS (SELECT FROM shop.stock_locations(t) site WHERE site.location_id = l.location_id);
+        IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+        UPDATE public.reservation_item SET
+            quantity = held.quantity - part.units, raw_quantity = shop.raw(held.quantity - part.units),
+            deleted_at = CASE WHEN held.quantity = part.units THEN now() END, updated_at = now()
+        WHERE id = held.id;
+    END LOOP;
+END;
+$$;
+
 CREATE FUNCTION shop.allocate_stock(t text, channel text, demand_rows shop.stock_demand[],
-    previous public."order" DEFAULT NULL, only_location text DEFAULT NULL)
+    previous public."order" DEFAULT NULL, reserve_for text DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
+    hold_order text := coalesce(reserve_for, CASE WHEN previous.metadata @> '{"stock_reserved":true}' THEN previous.id END);
     channels text[] := CASE WHEN channel IS NOT NULL THEN ARRAY[channel] END;
     locked_locations text[];
     eligible_locations text[];
@@ -144,8 +199,7 @@ BEGIN
         WHERE shop.catalog_location_owned(l, t) AND EXISTS (
             SELECT FROM public.inventory_level lev WHERE lev.location_id = l.id AND lev.deleted_at IS NULL
               AND (EXISTS (SELECT FROM unnest(previous_rows) s WHERE s.level_id = lev.id)
-                  OR ((only_location IS NULL OR l.id = only_location)
-                      AND EXISTS (SELECT FROM shop.stock_locations(t, channels) site WHERE site.location_id = l.id)
+                  OR (EXISTS (SELECT FROM shop.stock_locations(t, channels) site WHERE site.location_id = l.id)
                       AND EXISTS (SELECT FROM unnest(demand_rows) d WHERE d.item_id = lev.inventory_item_id)))
         )
         ORDER BY l.id COLLATE "C" FOR SHARE OF l
@@ -161,7 +215,6 @@ BEGIN
     eligible_locations := ARRAY(
         SELECT site.location_id FROM shop.stock_locations(t, channels) site
         WHERE site.location_id = ANY(locked_locations)
-          AND (only_location IS NULL OR site.location_id = only_location)
     );
 
     PERFORM l.id FROM public.inventory_level l
@@ -179,6 +232,10 @@ BEGIN
 
     -- The original location can receive its allocation back even if the
     -- channel no longer uses it. Only current channel locations can supply stock.
+    IF previous.metadata @> '{"stock_reserved":true}' THEN
+        PERFORM shop.settle_holds(previous);
+        previous_rows := '{}';
+    END IF;
     FOREACH credit IN ARRAY previous_rows LOOP
         UPDATE public.inventory_level l
         SET stocked_quantity = l.stocked_quantity + credit.quantity,
@@ -224,6 +281,30 @@ BEGIN
     INTO inventory, shortage FROM snapshot s;
 
     IF shortage THEN PERFORM shop.reject(409); END IF;
+    IF hold_order IS NOT NULL THEN
+        WITH holds AS (
+            SELECT x.*, shop.uid('res_') AS handle
+            FROM jsonb_to_recordset(inventory) AS x(line_id text, item_id text, location_id text, consumed numeric)
+            WHERE x.consumed > 0
+        )
+        INSERT INTO public.reservation_item (id, external_id, line_item_id, inventory_item_id,
+            location_id, quantity, raw_quantity, metadata)
+        SELECT 'rsv_' || shop.pid(t, h.handle), h.handle, h.line_id, h.item_id,
+            h.location_id, h.consumed, shop.raw(h.consumed),
+            jsonb_build_object('tenant', t, 'order', hold_order, 'item', i.external_id,
+                'location', coalesce(l.metadata->>'external_id', 'main'), 'kind', 'order')
+        FROM holds h JOIN public.stock_location l ON l.id = h.location_id
+        LEFT JOIN shop.catalog_inventory_items(t, NULL) i ON i.physical_id = h.item_id;
+
+        UPDATE public.inventory_level l SET reserved_quantity = l.reserved_quantity + used.quantity,
+            raw_reserved_quantity = shop.raw(l.reserved_quantity + used.quantity), updated_at = now()
+        FROM (
+            SELECT x.level_id, sum(x.consumed) AS quantity
+            FROM jsonb_to_recordset(inventory) AS x(level_id text, consumed numeric)
+            WHERE x.consumed > 0 GROUP BY x.level_id
+        ) used WHERE l.id = used.level_id;
+        RETURN inventory;
+    END IF;
     UPDATE public.inventory_level l
     SET stocked_quantity = l.stocked_quantity - used.quantity,
         raw_stocked_quantity = shop.raw(l.stocked_quantity - used.quantity), updated_at = now()

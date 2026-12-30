@@ -10,37 +10,38 @@ pub struct Intent {
     pub semantic: str
 }
 
-priv fn reserve(mut db: pg.Conn, cmd: Intent, probe: bool) -> Decision
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, InputError } {
-    let args = [pg.Param.text(cmd.tenant), pg.Param.text(cmd.subject), pg.Param.text(cmd.operation),
-                pg.Param.text(cmd.key), pg.Param.text(cmd.resource), pg.Param.text("${cmd.expected}"),
-                pg.Param.text(cmd.semantic)]
+priv fn reserve(mut db: borm_db.Session, cmd: Intent, probe: bool) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, InputError } {
+    let args: Vec<borm_db.Value> = [borm_db.Value.text(cmd.tenant), borm_db.Value.text(cmd.subject), borm_db.Value.text(cmd.operation),
+                borm_db.Value.text(cmd.key), borm_db.Value.text(cmd.resource), borm_db.Value.text("${cmd.expected}"),
+                borm_db.Value.text(cmd.semantic)]
     if !probe {
-        let claim = db.query("""
-            WITH payload AS MATERIALIZED (SELECT critical.fingerprint($7,1) AS digest),
-            claimed AS (
-                INSERT INTO critical.commands(tenant,subject,operation,request_key,resource,expected,semantic,semantic_version)
-                SELECT $1,$2,$3,$4,$5,$6::bigint,digest,1 FROM payload WHERE digest IS NOT NULL
-                ON CONFLICT (tenant,subject,operation,request_key) DO NOTHING RETURNING 1
-            )
-            SELECT CASE WHEN digest IS NULL THEN 'invalid'
-                        WHEN EXISTS (SELECT FROM claimed) THEN 'applied' ELSE 'existing' END FROM payload
-            """,args,0,.None)?
+        let claim = db.query(borm_db.statement(bf_pg_tx.Plan {
+            stages: [
+                bf_pg_tx.Stage { name:"payload", materialized:true, body:bf_pg_tx.Body {
+                    operation:.Select("critical.fingerprint($7,1) AS digest") } },
+                bf_pg_tx.Stage { name:"claimed", body:bf_pg_tx.Body {
+                    operation:.Insert("critical.commands(tenant,subject,operation,request_key,resource,expected,semantic,semantic_version)"),
+                    clauses:[.Source("$1,$2,$3,$4,$5,$6::bigint,digest,1 FROM payload WHERE digest IS NOT NULL"),
+                        .Conflict("(tenant,subject,operation,request_key) DO NOTHING"),.Returning("1")] } }
+            ],
+            body:bf_pg_tx.Body {
+                operation:.Select("CASE WHEN digest IS NULL THEN 'invalid' WHEN EXISTS (SELECT FROM claimed) THEN 'applied' ELSE 'existing' END"),
+                clauses:[.From("payload")] }
+        },args)?)?
         let state = column(claim,0) ?? return .Unavailable
         if state == "invalid" { fail .InvalidIntent }
         if state == "applied" { return .Applied }
     }
     if probe && !cmd.semantic.is_empty() {
-        let valid = db.query("SELECT 1 WHERE critical.fingerprint($1,1) IS NOT NULL",
-            [pg.Param.text(cmd.semantic)],0,.None)?
-        if valid.rows.is_empty() { fail .InvalidIntent }
+        let valid = db.query(borm_db.select("1",[.Filter("critical.fingerprint($1,1) IS NOT NULL")],
+            [borm_db.Value.text(cmd.semantic)])?)?
+        if valid.is_empty() { fail .InvalidIntent }
     }
-    let result = db.query("""
-        SELECT resource,expected::text,(semantic=critical.fingerprint($5,semantic_version))::text
-        FROM critical.command_history WHERE tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4
-        """,[pg.Param.text(cmd.tenant),pg.Param.text(cmd.subject),pg.Param.text(cmd.operation),
-              pg.Param.text(cmd.key),pg.Param.text(cmd.semantic)],0,.None)?
-    if result.rows.is_empty() { return .Unknown }
+    let result = db.query(borm_db.select("resource,expected::text,(semantic=critical.fingerprint($5,semantic_version))::text",
+        [.From("critical.command_history"),.Filter("tenant=$1 AND subject=$2 AND operation=$3 AND request_key=$4")],[borm_db.Value.text(cmd.tenant),borm_db.Value.text(cmd.subject),borm_db.Value.text(cmd.operation),
+              borm_db.Value.text(cmd.key),borm_db.Value.text(cmd.semantic)])?)?
+    if result.is_empty() { return .Unknown }
     let resource = column(result,0) ?? return .Unknown
     let revision = column(result,1) ?? return .Unknown
     if probe && cmd.semantic.is_empty() { return reconcile(cmd,resource,revision,.Omitted,true) }
@@ -58,25 +59,24 @@ priv struct JournalEntry {
     resource: str,
 }
 
-priv fn record(mut db: pg.Conn, args: JournalEntry) -> bool
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn record(mut db: borm_db.Session, args: JournalEntry) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error } {
     let JournalEntry { tenant, subject, operation, resource } = args
     let stmt = bf_pg_tx.insert(bf_mutations.Insert {
         table: bf_mutations.Table { schema: .Some("critical"), name: "journal" },
         cols: ["tenant","subject","operation","resource"],
         rows: [[.Text(tenant.clone()),.Text(subject.clone()),.Text(operation.clone()),.Text(resource.clone())]]
     }) ?? return false
-    let written = db.exec(stmt.sql,stmt.params,0,.None)?
+    let written = db.exec(stmt)?
     written == 1
 }
 
 @derive(Copy)
 priv enum Decode { Missing }
 
-priv fn column(result: pg.QueryResult, index: u64) -> str fails { Decode } {
-    if result.rows.len() != 1 || index >= result.rows[0].len() { fail .Missing }
-    let bytes = result.rows[0][index] ?? fail .Missing
-    std.text.from_utf8(bytes) ?? fail .Missing
+priv fn column(result: borm_db.Rows, index: u64) -> str fails { Decode } {
+    if result.len() != 1 || index >= result.width() { fail .Missing }
+    borm_db.cell(result,0,index) ?? fail .Missing
 }
 
 @derive(Copy, Eq)
@@ -85,33 +85,43 @@ pub enum Mode { Read, Write, Probe, Refresh }
 @derive(Copy)
 pub enum InputError { InvalidIntent }
 
-pub fn begin(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, InputError } {
+pub fn begin(mut db: borm_db.Session, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, InputError } {
     begin_with_budget(mut db,cmd,mode,5000)?
 }
 
-pub fn begin_with_budget(mut db: pg.Conn, cmd: Intent, mode: Mode, remaining_ms: u64) -> Decision
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error, InputError } {
+pub fn workload_for(mode: Mode, cmd: Intent) -> borm_db.Workload {
+    match mode {
+        .Read => borm_db.Workload.Lookup,
+        .Probe => borm_db.Workload.Critical,
+        .Write if !cmd.key.is_empty() => borm_db.Workload.Critical,
+        .Write | .Refresh => borm_db.Workload.Command,
+    }
+}
+
+pub fn begin_with_budget(mut db: borm_db.Session, cmd: Intent, mode: Mode, remaining_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, InputError } {
     if db.tx_status() != .Idle { return .Internal }
     if remaining_ms == 0 { return .Unavailable }
     if !identity_shape_ok(cmd.tenant,96) || !identity_shape_ok(cmd.subject,150) { return .Denied }
     if cmd.operation.is_empty() || cmd.resource.is_empty() || cmd.expected < 0 { fail .InvalidIntent }
     let budget = if remaining_ms > 5000 { 5000u64 } else { remaining_ms }
     let lock_ms = if budget > 2000 { 2000u64 } else { budget }
-    if !bf_pg_tx.begin(mut db,mode == .Read || mode == .Probe,lock_ms,budget)? { return .Internal }
-    errdefer { bf_pg_tx.rollback(mut db) }
+    let workload = workload_for(mode,cmd)
+    if !db.start(workload,cmd.tenant,mode == .Read || mode == .Probe,lock_ms,budget)? { return .Unavailable }
+    errdefer { borm_db.rollback(mut db) }
     if mode == .Write && cmd.key.is_empty() && !cmd.semantic.is_empty() {
-        let checked = db.query("SELECT 1 WHERE critical.fingerprint($1,1) IS NOT NULL",
-            [pg.Param.text(cmd.semantic)],0,.None)?
-        if checked.rows.is_empty() { fail .InvalidIntent }
+        let checked = db.query(borm_db.select("1",[.Filter("critical.fingerprint($1,1) IS NOT NULL")],
+            [borm_db.Value.text(cmd.semantic)])?)?
+        if checked.is_empty() { fail .InvalidIntent }
     }
     if mode == .Read || mode == .Refresh || (mode == .Write && cmd.key.is_empty()) { return .Applied }
     if !key_valid(cmd.key) { fail .InvalidIntent }
     reserve(mut db,cmd,mode == .Probe)?
 }
 
-priv fn prepare_finish(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn prepare_finish(mut db: borm_db.Session, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error } {
     if db.tx_status() != .InTx { return .Internal }
     if mode == .Write && cmd.key.is_empty() {
         if !record(mut db, tenant: cmd.tenant.clone(), subject: cmd.subject.clone(),
@@ -120,15 +130,15 @@ priv fn prepare_finish(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
     .Applied
 }
 
-pub fn finish(mut db: pg.Conn, cmd: Intent, mode: Mode) -> Decision
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+pub fn finish(mut db: borm_db.Session, cmd: Intent, mode: Mode) -> Decision
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error } {
     let prepared = prepare_finish(mut db, cmd, mode)?
     if prepared != .Applied { return prepared }
     commit_transaction(mut db)
 }
 
-priv fn commit_transaction(mut db: pg.Conn) -> Decision needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    match bf_pg_tx.commit(mut db) {
+priv fn commit_transaction(mut db: borm_db.Session) -> Decision needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match borm_db.commit(mut db) {
         .Committed => .Applied, .Unknown => .Unknown, .NotActive => .Internal
     }
 }
@@ -221,19 +231,19 @@ pub fn status_change(change: StatusChange) -> bf_mutations.Update {
 @derive(Copy, Eq, Show)
 pub enum Transition { Applied, Missing, Conflict, Stale, Internal }
 
-pub fn transition(mut db: pg.Conn, change: StatusChange, expected: i64) -> Transition
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+pub fn transition(mut db: borm_db.Session, change: StatusChange, expected: i64) -> Transition
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error } {
     let action = status_change(change)
-    let result = bf_pg_tx.versioned(mut db,move action,expected)?
+    let result = borm_db.versioned(mut db,move action,expected)?
     if result == .Applied { return .Applied }
     if result != .Stale { return .Internal }
     let check = bf_pg_tx.read(bf_select.Select.new(bf_select.row1(bf_select.column<i64>("version")))
         .from_table("${change.schema}.${change.name}")
         .r#where(bf_select.compare(bf_select.column<str>("tenant"),.Eq,.Text(change.tenant.clone())))
         .r#where(bf_select.compare(bf_select.column<str>("id"),.Eq,.Text(change.id.clone())))) ?? return .Internal
-    let found = db.query(check.sql,check.params,0,.None)?
-    if found.rows.is_empty() { return .Missing }
-    if found.rows.len() != 1 { return .Internal }
+    let found = db.query(check)?
+    if found.is_empty() { return .Missing }
+    if found.len() != 1 { return .Internal }
     let version = column(found,0) ?? return .Internal
     if version == "$expected" { .Conflict } else { .Stale }
 }

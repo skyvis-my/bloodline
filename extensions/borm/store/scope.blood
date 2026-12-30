@@ -1,0 +1,136 @@
+namespace bloodline_store
+
+// Repositories are bound by generated model code. No caller-selected table,
+// unscoped query, mutable connection or transaction escapes the adapter.
+priv struct Bound {
+    ctx: bloodline_borm.RequestContext, plan: bloodline_core.Plan, who: bloodline_core.Principal,
+    workspace: str, tenant: str, model: str, action: i64, root: i64,
+}
+
+pub struct Repository<S> {
+    priv bound: Bound,
+    priv select_rows: fn(Bound) -> Option<bf_transactions.Sql>,
+    priv identity: fn(S) -> (i64, i64),
+    priv change: fn(Bound, S) -> Option<bf_transactions.Sql>,
+}
+
+priv fn bind(ctx: bloodline_borm.RequestContext, p: bloodline_core.Plan, model: str) -> Option<Bound> {
+    let id = ctx.identity()
+    let actor = std.num.parse_u64(id.actor_id()) ?? return .None
+    let scope = p.target()
+    if actor == 0 || actor > std.i64.MAX.to_u64() || id.actor_id() != "$actor" ||
+       id.tenant_id() != p.tenant() || id.workspace_id().len() > 128 ||
+       scope.action > std.i64.MAX.to_u64() || p.policy_version() > std.i64.MAX.to_u64() { return .None }
+    for key in p.resources() { if key > std.i64.MAX.to_u64() { return .None } }
+    .Some(Bound { ctx: ctx.clone(), plan: p.bound(id.workspace_id(),model), tenant: p.tenant(), workspace: id.workspace_id(),
+        model: model.clone(), action: scope.action.to_i64(), root: scope.resource.to_i64(),
+        who: bloodline_core.Principal { tenant: scope.tenant, actor } })
+}
+
+priv fn time(b: Bound) -> u64 needs { std.sys.Clock } fails { sql.Error } {
+    if b.ctx.expired_at(std.sys.Clock.now()) { fail sql.Error.Timeout }
+    let now = std.sys.Clock.wall().ns
+    if now <= 0 { fail sql.Error.Usage }
+    now.to_u64() / 1000000000
+}
+
+priv fn text_eq(name: str, value: str) -> bf_select.Fragment {
+    bf_select.compare(bf_select.column<str>(name), .Eq, .Text(value.clone()))
+}
+
+priv fn number_eq(name: str, value: i64) -> bf_select.Fragment {
+    bf_select.compare(bf_select.column<i64>(name), .Eq, .I64(value))
+}
+
+priv fn restricted(b: Bound) -> bf_select.Fragment {
+    bf_select.all_of([text_eq("tenant", b.tenant), text_eq("workspace", b.workspace),
+        number_eq("action", b.action), number_eq("root", b.root)])
+}
+
+priv fn entity_rows(b: Bound) -> bf_select.Fragment {
+    let ids: Vec<bf_select.Bind> = []
+    for id in b.plan.resources() { ids.push(.I64(id.to_i64())) }
+    bf_select.all_of([text_eq("tenant", b.tenant), text_eq("workspace", b.workspace),
+        bf_select.in_values(bf_select.column<i64>("id"), ids)])
+}
+
+priv fn filters(b: Bound) -> Vec<bf_mutations.Predicate> {
+    [bf_mutations.Predicate.cmp(.Eq,"tenant",.Text(b.tenant.clone())),
+     bf_mutations.Predicate.cmp(.Eq,"workspace",.Text(b.workspace.clone()))]
+}
+
+priv fn scoped_filters(b: Bound) -> Vec<bf_mutations.Predicate> {
+    let out = filters(b)
+    out.push(bf_mutations.Predicate.cmp(.Eq,"action",.Int(b.action)))
+    out.push(bf_mutations.Predicate.cmp(.Eq,"root",.Int(b.root)))
+    out
+}
+
+priv fn table(name: str, ints: Vec<str>, texts: Vec<str>, flags: Vec<str>) -> bf_mutations.Table {
+    let cols: Vec<bf_mutations.Column> = [
+        bf_mutations.Column { name: "tenant", kind: .Text }, bf_mutations.Column { name: "workspace", kind: .Text }]
+    for k in ints { cols.push(bf_mutations.Column { name: k.clone(), kind: .Int }) }
+    for k in texts { cols.push(bf_mutations.Column { name: k.clone(), kind: .Text }) }
+    for k in flags { cols.push(bf_mutations.Column { name: k.clone(), kind: .Bool }) }
+    bf_mutations.Table { name: name.clone(), schema: .Some("hp"), columns: move cols }
+}
+
+priv fn insert_row(b: Bound, move t: bf_mutations.Table, fields: Vec<str>, values: Vec<bf_mutations.Value>)
+    -> bf_transactions.Sql fails { sql.Error, bf_transactions.Error } {
+    let names: Vec<str> = ["tenant","workspace","action","root"]
+    let row: Vec<bf_mutations.Value> = [.Text(b.tenant.clone()),.Text(b.workspace.clone()),.Int(b.action),.Int(b.root)]
+    for name in fields { names.push(name.clone()) }
+    for value in values { row.push(value.clone()) }
+    bloodline_borm.insert(bf_mutations.Insert { table: move t, cols: move names, rows: [move row] })?
+}
+
+priv fn once(s: bf_transactions.Scope, move q: bf_transactions.Sql)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    if !s.in_transaction() || s.exec(move q)? != 1 { fail sql.Error.Transaction }
+}
+
+@derive(sql.Row)
+priv struct Head { pub model: str, pub resources: str, pub version: i64, pub policy: i64 }
+
+@derive(sql.Row)
+priv struct Access { pub ceiling: i64, pub expires: i64, pub delegated: bool }
+
+priv struct Session { auth: bloodline_core.Authority, version: u64, now: u64, prior: Option<bloodline_core.Saved> }
+
+// Lock current authority on every attempt. A delivery sweep can share a
+// header with other workers. Only the selected outbox item is claimed.
+priv fn enter(s: bf_transactions.Scope, b: Bound, lane: str, write: bool, request: Option<bloodline_core.Intent> = .None) -> Option<Session>
+    needs { std.sys.Clock, bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let _ = time(b)?
+    if !s.in_transaction() { fail sql.Error.Usage }
+    let acl = bf_select.Select.new(bf_select.row3(bf_select.column<i64>("ceiling"),
+        bf_select.column<i64>("expires"), bf_select.column<bool>("delegated")))
+        .from_table("hp.bl_grants").r#where(restricted(b))
+        .r#where(number_eq("actor", b.who.actor.to_i64())).r#where(text_eq("lane", lane))
+        .r#where(number_eq("policy", b.plan.policy_version().to_i64()))
+        .r#where(bf_select.compare(bf_select.column<bool>("enabled"), .Eq, .Bool(true)))
+    let access = s.locked(bloodline_borm.read(acl)?, bf_transactions.Lock.share())?
+    let .Some(row) = s.query_opt<Access>(move access)? else { return .None }
+    if row.expires <= 0 || row.expires.to_u64() <= time(b)? { return .None }
+    // Receipts are immutable. Only misses need the exclusive root lock.
+    let seen: Option<bloodline_core.Saved> = if request is .Some(intent) { prior(s,b,intent,false)? } else { .None }
+    let query = bf_select.Select.new(bf_select.row4(bf_select.column<str>("model"),
+        bf_select.column<str>("resources"),bf_select.column<i64>("version"),bf_select.column<i64>("policy")))
+        .from_table("hp.bl_operations").r#where(restricted(b))
+    let mode = if write && seen.is_none() { bf_transactions.Lock.update() } else { bf_transactions.Lock.share() }
+    let locked = s.locked(bloodline_borm.read(query)?, mode)?
+    let .Some(head) = s.query_opt<Head>(move locked)? else { return .None }
+    let now = time(b)?
+    if row.expires <= 0 || row.ceiling < 0 || row.expires.to_u64() <= now || head.model != b.model ||
+       head.resources != std.json.encode(b.plan.resources()) || head.policy != b.plan.policy_version().to_i64() ||
+       head.version < 1 { return .None }
+    // An earlier writer may have committed while we waited for the root.
+    if seen.is_none() && request is .Some(intent) { seen = prior(s,b,intent,false)? }
+    .Some(Session { now, prior: move seen, version: head.version.to_u64(), auth: bloodline_core.Authority {
+        principal: b.who, target: b.plan.target(), authenticated: true, expires: row.expires.to_u64(),
+        delegated: row.delegated, ceiling: row.ceiling.to_u64() } })
+}
+
+priv fn fresh(b: Bound, session: Session) needs { std.sys.Clock } fails { sql.Error } {
+    if time(b)? >= session.auth.expires { fail sql.Error.Timeout }
+}

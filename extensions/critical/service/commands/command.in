@@ -32,7 +32,13 @@ pub fn authorize(req: http.Request, identify: fn(http.Request) -> Identity,
     let .Some(action) = matched(req) else { return .Err(.Denied) }
     let resource = capture(req, action)?
     if !key_valid(resource) { return .Err(.Invalid) }
-    if !policy(principal, action, resource) { return .Err(.Denied) }
+    grant_actor(principal, action, resource, policy)
+}
+
+priv fn grant_actor(principal: Principal, action: Action, resource: str,
+    policy: fn(Principal, Action, str) -> bool) -> Result<Actor, bloodline.Fault> {
+    if !identity_shape_ok(principal.tenant, 96) || !identity_shape_ok(principal.subject, 150) ||
+        !key_valid(resource) || !policy(principal, action, resource) { return .Err(.Denied) }
     .Ok(Actor { tenant: principal.tenant.clone(), subject: principal.subject.clone(), resource: resource.clone(),
                 grant: .Some(action) })
 }
@@ -43,12 +49,64 @@ priv struct Prepared { pub command: Option<Command> }
 @derive(std.Json)
 priv struct Command {
     pub tenant: str, pub subject: str, pub operation: str,
-    pub resource: str, pub key: str, pub expected: i64, pub semantic: str = "",
+    pub resource: str, pub key: str, pub expected: i64, pub semantic: str = "", pub business_id: str = "",
 }
 
 priv service CommandStore {
     fn apply(c: Command) -> Decision
     fn status(c: Command) -> Decision
+}
+
+// A typed input for keyed writes and receipt inquiries. Identity always comes
+// from the trusted caller. The database coordinator owns retries and settlement.
+pub struct OperationInput { pub business_id: str = "", pub key: str, pub expected: i64, pub state_value: Option<bool> = .None }
+
+@derive(Copy, Eq)
+pub enum OperationError { Denied, Invalid }
+
+priv fn keyed(actor: Actor, action: Action, id: str, move input: OperationInput) -> Result<Command, OperationError> {
+    bloodline.operations.run(actor, id, move input,
+        { verified, target =>
+            if verified.unavailable || verified.grant != .Some(action) || verified.resource != target {
+                return .Err(.Denied)
+            }
+            .Ok(())
+        },
+        { draft =>
+            if (!draft.business_id.is_empty() && !key_valid(draft.business_id)) || !key_valid(id) || !key_valid(draft.key) || draft.expected < 1 || draft.expected == std.i64.MAX {
+                return .Err(.Invalid)
+            }
+            if draft.state_value.is_some() != (action.state_v1() && action.writes()) { return .Err(.Invalid) }
+//%crud
+            if action == .Lookup || (action.operation() == Action.Create.operation() && draft.expected != 1) { return .Err(.Invalid) }
+//%end
+            .Ok(())
+        },
+        { move valid =>
+            let semantic = if valid.state_value is .Some(value) { state_descriptor(value) } else { "" }
+            .Ok(Command { tenant: actor.tenant.clone(), subject: actor.subject.clone(),
+                operation: action.operation(), resource: id.clone(), key: valid.key.clone(), business_id: valid.business_id.clone(), expected: valid.expected, semantic })
+        })
+}
+
+priv fn execute_keyed(action: Action, cmd: Command) -> Decision needs { CommandStore } {
+    if action.writes() { CommandStore.apply(cmd) } else { CommandStore.status(cmd) }
+}
+
+// Use an independently authenticated principal and the application's policy.
+pub fn execute_operation(state: Limits, principal: Principal, action: Action, id: str,
+    move input: OperationInput, policy: fn(Principal, Action, str) -> bool) -> Result<Decision, OperationError>
+    needs { std.sys.Clock, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
+    let budget = bloodline.Budget.start(state.timeout_ms)
+    defer budget.release()
+    let lane = action.lane()
+    if !enter_lane(state, lane) { return .Ok(.Unavailable) }
+    defer leave_lane(state, lane)
+    let .Ok(actor) = grant_actor(principal, action, id, policy) else { return .Err(.Denied) }
+    let cmd = keyed(actor, action, id, move input)?
+    provide { Live(state, budget), GovernedStore(state, budget) } {
+        .Ok(gate(action, execute_keyed(action, cmd)))
+    }
 }
 
 priv fn prepare_command(req: http.Request, actor: Actor) -> Result<str, bloodline.Fault> {
@@ -67,21 +125,28 @@ priv fn prepare_command(req: http.Request, actor: Actor) -> Result<str, bloodlin
     let .Some(key) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") else { return .Err(.Invalid) }
     let .Some(tag) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "If-Match") else { return .Err(.Invalid) }
     if !key_valid(key) || !key_valid(id) { return .Err(.Invalid) }
-    let semantic = if action.state_v1() && action.writes() {
+    let state_value: Option<bool> = if action.state_v1() && action.writes() {
         let .Some(ct) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Content-Type") else { return .Err(.Invalid) }
         if !ct.trim().eq_ignore_ascii_case("application/json") { return .Err(.Invalid) }
         let raw = std.text.from_utf8_slice(req.body_bytes()) ?? return .Err(.Invalid)
         let .Some(value) = parse_archived(raw) else { return .Err(.Invalid) }
-        state_descriptor(value)
+        .Some(value)
     } else {
         if !req.body_bytes().is_empty() { return .Err(.Invalid) }
-        ""
+        .None
     }
     let .Some(expected) = parse_version(tag) else { return .Err(.Invalid) }
-//%crud
-    if action.operation() == Action.Create.operation() && expected != 1 { return .Err(.Invalid) }
-//%end
-    .Ok(std.json.encode(Prepared { command: .Some(Command { tenant: actor.tenant.clone(), subject: actor.subject.clone(), operation: action.operation(), resource: id.clone(), key: key.clone(), expected, semantic }) }))
+    let business_id = if req.header("Business-Id").is_some() {
+        let .Some(value) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Business-Id") else { return .Err(.Invalid) }
+        if !key_valid(value) { return .Err(.Invalid) }
+        value.clone()
+    } else { "" }
+    let prepared = keyed(actor, action, id, OperationInput { business_id, key: key.clone(), expected, state_value })
+    match move prepared {
+        .Err(.Denied) => .Err(.Denied),
+        .Err(.Invalid) => .Err(.Invalid),
+        .Ok(cmd) => .Ok(std.json.encode(Prepared { command: .Some(cmd.clone()) })),
+    }
 }
 
 @derive(std.Json, Copy)
@@ -109,7 +174,7 @@ priv layer CommandBackend: bloodline.Backend needs { CommandStore } {
         let prepared = std.json.decode<Prepared>(key) ?? return .Err(.Internal)
         let .Some(cmd) = prepared.command else { return respond(.Unavailable) }
         if cmd.operation != action.operation() { return .Err(.Denied) }
-        let decision = if action.writes() { CommandStore.apply(cmd) } else { CommandStore.status(cmd) }
+        let decision = execute_keyed(action, cmd)
 //%crud
         if action == .Lookup && decision is .Snapshot(view) {
             let body = std.json.encode(view).replace("archived", MODEL_FLAG)

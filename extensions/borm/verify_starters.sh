@@ -111,7 +111,7 @@ for kind in borm-cache critical borm; do
     echo "Verified migrations for $kind"
     if [ "$kind" = critical ]; then
         path=/projects/i/state/status
-        grants='GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api;'
+        grants='GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.capabilities, hp.enforcement, hp.grants TO hp_api; GRANT UPDATE (lock_token) ON hp.grants TO hp_api; GRANT SELECT, UPDATE ON hp.projects TO hp_api; GRANT SELECT, INSERT ON hp.receipts TO hp_api; GRANT INSERT ON hp.audit, hp.outbox TO hp_api; GRANT SELECT, INSERT ON hp.business_claims TO hp_api;'
         if [ -f sql/05_quota.sql ]; then
             grants="$grants GRANT SELECT, INSERT, UPDATE ON hp.quota TO hp_api;"
         fi
@@ -121,6 +121,25 @@ for kind in borm-cache critical borm; do
         psql -Xq -v ON_ERROR_STOP=1 -d "$database" -c 'GRANT USAGE ON SCHEMA hp TO hp_api; GRANT SELECT ON hp.projects TO hp_api;'
     fi
     export HP_DATABASE_URL="postgresql://hp_app:$PGPASSWORD@127.0.0.1:$PGPORT/$database?sslmode=disable"
+    if [ "$kind" = critical ]; then
+        psql -Xq -v ON_ERROR_STOP=1 -d "$database" <<'SQL'
+INSERT INTO hp.projects (tenant,id) VALUES ('test','item');
+INSERT INTO hp.grants (tenant,subject,resource,permission,enabled)
+VALUES ('test','worker','item','project.state.write',true), ('test','other-worker','item','project.state.write',true);
+SQL
+        cp "$root/tests/runtime/critical_operation.blood" hp/operation_check.blood
+        blood run hp.operation_check.main
+        state=$(psql -XqAt -v ON_ERROR_STOP=1 -d "$database" -c "
+            SELECT version, archived,
+              (SELECT count(*) FROM hp.receipts WHERE tenant='test'),
+              (SELECT count(*) FROM hp.audit WHERE tenant='test'),
+              (SELECT count(*) FROM hp.outbox WHERE tenant='test'),
+              (SELECT count(*) FROM hp.business_claims WHERE tenant='test')
+            FROM hp.projects WHERE tenant='test' AND id='item'")
+        [ "$state" = '2|t|1|1|1|1' ] || { echo "Unexpected Critical operation state $state"; exit 1; }
+        echo "Verified one mutation, receipt, audit and event across retries"
+        sh "$root/tests/runtime/borm_units.sh" "$root" "$work"
+    fi
     HP_PORT=$(blood run "$root/tests/runtime/free_port.blood")
     export HP_PORT
     ./server >server.log 2>&1 &
@@ -175,7 +194,7 @@ if [ "$mode" = --borm ]; then
             if "$cli" extensions disable "$dependency" > "$work/refusal" 2>&1; then exit 1; fi
             grep -q "critical-service requires $dependency" "$work/refusal"
         done
-        test ! -e sql
+        cmp sql/10_business_operations.sql "$root/extensions/borm/work.sql"
         blood pkg fetch
         blood check
         "$cli" packs disable critical-service
@@ -184,13 +203,13 @@ if [ "$mode" = --borm ]; then
         "$cli" extensions list > "$work/list"
         grep -Fxq 'borm: enabled (explicit)' "$work/list"
         test ! -e critical
-        test ! -e sql
+        cmp sql/10_business_operations.sql "$root/extensions/borm/work.sql"
         "$cli" extensions disable borm
         cmp api/main.blood "$work/original-main"
         cmp workspace.blood "$root/tools/skills/bloodline/assets/starter/workspace.blood"
         cmp api/package.blood "$root/tools/skills/bloodline/assets/starter/api/package.blood"
-        cmp package.lock "$root/package.lock"
-        test ! -e sql
+        cmp package.lock "$root/tools/skills/bloodline/assets/starter/package.lock"
+        cmp sql/10_business_operations.sql "$root/extensions/borm/work.sql"
     )
     "$cli" new "$work/shared-sql" --starter rest --with auth --pack critical-service
     (

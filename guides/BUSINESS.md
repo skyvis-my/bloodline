@@ -1,6 +1,8 @@
 # Building a business API
 
-A protected command takes a verified identity, an operation and a resource. Bloodline checks the caller before it reads a command, then applies the permission and contract for the selected action. The [runnable example](../examples/sample/features/business.blood) handles one synthetic deal and advances one in-memory revision. It has no external effects, database or durable state.
+For new actions, [generate a slice](#generate-a-vertical-slice). Define each decision once in a typed Blood function. HTTP and worker callers share that function.
+
+The following example covers an existing API with a shared command URL. A protected command takes a verified identity, an operation and a resource. Bloodline checks the caller before it reads a command, then applies the permission and contract for the selected action. The [runnable example](../examples/sample/features/business.blood) handles one synthetic deal and advances one in-memory revision. It has no external effects, database or durable state.
 
 ## Try a retry
 
@@ -113,7 +115,7 @@ Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON 
 
 Use `bloodline-cli extensions` to manage modules. Installed files use the `extension_` prefix. The `bloodline-size/2` JSON report lists them under `extensions`.
 
-The default REST starter uses core APIs. For database applications, use `new DEST --starter borm` or `new DEST --pack critical-service`. See the [database starter guide](../extensions/borm/README.md). Add individual APIs with `--with NAME` and bundles with `--pack NAME`. Both flags can be repeated. See the [generated catalog](../extensions/CATALOG.md) for choices and dependencies.
+The default REST starter uses core APIs. For durable decisions use `new DEST --with borm`, generate a model with `add entity stock units:i64` and [bind it to the verified context](../extensions/operations/README.md#make-a-decision-stateful). The repository owns the transaction and the application supplies the policy and decision. See the [database starter guide](../extensions/borm/README.md). Add individual APIs with `--with NAME` and bundles with `--pack NAME`. Both flags can be repeated. See the [generated catalog](../extensions/CATALOG.md) for choices and dependencies.
 
 ```sh
 cli="$PWD/bloodline-cli"
@@ -186,13 +188,19 @@ cd ../invoices-api
 blood pkg fetch
 "$cli" add slice finance/invoices
 "$cli" add command finance/invoices approve
+"$cli" explain finance/invoices
 "$cli" inspect finance/invoices
 "$cli" routes finance/invoices
 "$cli" test finance/invoices
+"$cli" verify finance/invoices
 "$cli" openapi
 ```
 
-The generator extends the starter with a protected scope and separate POST routes. These are ordinary endpoints. Use the command set above when multiple actions share one URL. The rules, handler, contract, routes and tests share one namespace and filename prefix. The registry in `.bloodline/slices` supports offline discovery. Verify it against the running application's inventory when editing generated routes manually.
+The generator extends the starter with a protected scope and separate POST routes. Edit `approve` in `api/finance_invoices_rules.blood`. Its `bloodline_core.run` call checks the verified member against the target, validates the draft and runs the decision. The generated decision only echoes the draft. Keep `post_approve` limited to decoding and response mapping. Workers call `approve` directly after verifying identity. The rules, handler, contract, routes and tests share one namespace and filename prefix. The registry in `.bloodline/slices` supports offline discovery. Verify it against the running application's inventory when editing generated routes manually.
+
+## Verify an operation
+
+The rules file uses a domain error type. Map it to HTTP in the handler. The generated model tests call the domain function directly, switch project membership and check valid, foreign, blank and oversized inputs. The verifier requires a model for each declared action and a shared execution model covering seven transaction and recovery phases. Run `bloodline-cli verify finance/invoices --json > models.json` to retain finite test evidence for the assurance mapper. Check the exit status before using the report. It reports a failing trace and rejects incomplete exploration. Replace the preview assertions with your own business invariants when the decision changes. See the [operation guide](../extensions/operations/README.md) for model limits, transactional rejection and recovery.
 
 ## Verification and telemetry
 

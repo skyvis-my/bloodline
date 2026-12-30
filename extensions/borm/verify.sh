@@ -1,14 +1,25 @@
 #!/bin/sh
 set -eu
-case "$*" in ""|--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--pool|--recovery) ;; *) echo "usage: sh verify.sh [--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--pool|--recovery]" >&2; exit 2;; esac
+case "$*" in ""|--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--workloads|--pool|--recovery) ;; *) echo "usage: sh verify.sh [--finance|--borm|--multi-tenant|--sql|--migrations|--starters|--bench|--workloads|--pool|--recovery]" >&2; exit 2;; esac
 if [ "${1:-}" = --bench ]; then
     exec 3>&1
     exec >&2
 fi
 cd "$(dirname "$0")"
 base=$PWD
+# Both standalone packages ship the same policy with their own namespace.
+sed '1s/namespace borm_db/namespace bloodline_borm/' session/workload.blood | cmp - runtime/workload.blood
+sed '1s/namespace borm_db/namespace bloodline_borm/' session/local.blood | cmp - runtime/local.blood
 if [ "$#" = 0 ] || [ "$1" = --borm ]; then
-    set -- hp/*.blood starter/*.in starter/projects/*.in ../../examples/critical/*.in ../../examples/critical/enforcement.blood ../critical/service/*.in ../critical/service/*/*.in \
+    # The Borm adapters alone own driver dependencies. Check application
+    # packages as well as helpers, including generated and worker sources.
+    if find ../../examples ../critical/runtime ../auth/postgres commerce/app ../../tests \
+        -type f -name '*.blood' ! -path '*/vendor/*' ! -path '*/node_modules/*' \
+        -exec grep -nHE '(^|[^a-zA-Z0-9_])(pg\.(Conn|Config|Param|QueryResult|Error|connect|ServerError)|sql\.pg\.|name: "(pg|sql.pg)")' {} + | grep .; then
+        echo "Use Borm sessions and bound statements for application persistence" >&2
+        exit 1
+    fi
+    set -- store/*.blood runtime/queries.blood runtime/request_context.blood hp/*.blood starter/*.in starter/projects/*.in ../../examples/critical/*.in ../../examples/critical/enforcement.blood ../critical/service/*.in ../critical/service/*/*.in \
         ../critical/runtime/core.blood ../critical/runtime/key.blood ../critical/runtime/decision.blood
     if grep -nE '(^|[^"a-zA-Z_])(pg\.|sql\.(pg|tx|query|exec|Db\.)|sql")|name: "(pg|sql.pg)"' "$@"; then
         echo "use the Borm runtime for application persistence" >&2
@@ -36,7 +47,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-if [ "${1:-}" != --sql ] && [ "${1:-}" != --borm ] && [ "${1:-}" != --multi-tenant ]; then
+if [ "${1:-}" != --workloads ] && [ "${1:-}" != --sql ] && [ "${1:-}" != --borm ] && [ "${1:-}" != --multi-tenant ]; then
     sh fetch-cli.sh "$work/borm-src"
     borm="$work/borm-src/bin/borm"
     export HP_BORM_CLI="$borm"
@@ -70,12 +81,66 @@ archive_mode = on
 archive_command = 'cp "%p" "$work/archive/%f.tmp" && mv "$work/archive/%f.tmp" "$work/archive/%f"'
 CONF
 fi
+if [ "${1:-}" = --workloads ]; then
+    echo "shared_preload_libraries = 'pg_stat_statements'" >> "$work/db/postgresql.conf"
+fi
 pg_ctl -D "$work/db" -l "$work/log" -o "-h 127.0.0.1 -p $port -k $work" -w start >/dev/null
 export PGHOST=127.0.0.1 PGPORT=$port PGUSER=hp_test PGPASSWORD=$password PGDATABASE=postgres
 export HP_TEST_URL="postgresql://hp_test:$password@127.0.0.1:$port/postgres?sslmode=disable"
 db() { psql -XqAt -v ON_ERROR_STOP=1 "$@"; }
 cd "$base"
 unset HP_POOL_SIZE HP_POOL_WAIT_MS HP_HTTP_WORKERS HP_PORT
+if [ "${1:-}" = --workloads ]; then
+    db -c 'CREATE EXTENSION pg_stat_statements; CREATE TABLE stock(id bigint PRIMARY KEY)'
+    cli=$base/../../bloodline-cli
+    "$cli" new "$work/linear" --with critical
+    "$cli" new "$work/generated" --starter borm
+    cp finance/bench/workloads.in "$work/linear/api/workloads.blood"
+    cp finance/bench/governed.in "$work/generated/hp/governed.blood"
+    cd "$work/linear"
+    blood pkg fetch --frozen
+    blood check
+    blood test borm_db
+    blood build api.workloads.main -o "$work/linear-test"
+    "$work/linear-test" > "$work/table.sql"
+    db -f "$work/table.sql"
+    test "$(db -c "SELECT 'fillfactor=75'=ANY(reloptions) FROM pg_class WHERE oid='stock'::regclass")" = t
+    cd "$work/generated"
+    blood pkg fetch --frozen
+    blood check
+    blood test bloodline_borm
+    SORT_ID=$(db -c "SELECT queryid FROM pg_stat_statements WHERE query LIKE 'SELECT sum(sorted.borm_sort)%'")
+    export SORT_ID
+    blood build hp.governed.main -o "$work/governed"
+    db <<'SQL'
+CREATE TABLE events(tenant text NOT NULL,created_at bigint NOT NULL,id bigint PRIMARY KEY);
+INSERT INTO events SELECT CASE WHEN n%2=0 THEN 'north' ELSE 'south' END, n/10, n FROM generate_series(1,100000) n;
+ANALYZE events;
+SQL
+    createdb secondary
+    db -d secondary -c "CREATE TABLE events(tenant text,created_at bigint,id bigint); INSERT INTO events VALUES ('north',1,42),('south',1,41)"
+    export SECONDARY_URL="postgresql://hp_test:$password@127.0.0.1:$port/secondary?sslmode=disable"
+    "$work/governed" > "$work/index.sql"
+    db -f "$work/index.sql"
+    db -c "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT id FROM events WHERE tenant='north' ORDER BY created_at,id LIMIT 20 OFFSET 45000" > "$work/offset.json"
+    db -c "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT id FROM events WHERE tenant='north' AND (created_at,id)>(9000,90000) ORDER BY created_at,id LIMIT 20" > "$work/seek.json"
+    "$cli" db analyze "$work/seek.json"
+    "$cli" db explain "$work/seek.json" > "$work/explain.txt"
+    cat "$work/explain.txt"
+    grep -q 'index_condition=true' "$work/explain.txt"
+    if grep -q north "$work/explain.txt"; then exit 1; fi
+    status=0
+    "$cli" db verify "$work/explain.txt" || status=$?
+    test "$status" = 2
+    "$cli" db recommend "$work/offset.json"
+    status=0
+    "$cli" db verify "$work/offset.json" 10000 || status=$?
+    test "$status" = 1
+    "$cli" db verify "$work/seek.json" 10000
+    test "$(db -c "SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM events WHERE tenant='north' ORDER BY created_at,id LIMIT 20 OFFSET 45000) a")" = "$(db -c "SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM events WHERE tenant='north' AND (created_at,id)>(9000,90000) ORDER BY created_at,id LIMIT 20) b")"
+    echo "Verified admission, workload settings, tenant isolation and table migration"
+    exit 0
+fi
 if [ "${1:-}" = --multi-tenant ]; then
     cli=$base/../../bloodline-cli
     # Exercise isolation without relying on the cluster owner's superuser rights.

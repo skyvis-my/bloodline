@@ -32,14 +32,14 @@ priv fn retry_code(status: u16) -> u16 fails { critical.InputError } {
     status
 }
 
-priv fn authorization(result: AuthorizationOutcome) -> (u16, pg.Param) fails { critical.InputError } {
+priv fn authorization(result: AuthorizationOutcome) -> (u16, borm_db.Value) fails { critical.InputError } {
     match result {
         .Confirmed { reference } => {
             if !stripe_id(reference,"pi_") { fail .InvalidIntent }
-            (200u16, pg.Param.text(reference))
+            (200u16, borm_db.Value.text(reference))
         },
-        .Declined => (422u16, pg.Param.null()),
-        .Retry { status } => (retry_code(status)?, pg.Param.null()),
+        .Declined => (422u16, borm_db.Value.null()),
+        .Retry { status } => (retry_code(status)?, borm_db.Value.null()),
     }
 }
 
@@ -64,40 +64,51 @@ priv struct PaymentJob {
     operation: PaymentOperation,
 }
 
-pub fn dispatch_next(mut db: pg.Conn, config: storefront.provider.Config) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, http.Client, tls.Tls } fails { pg.Error, critical.InputError } {
-    if config.url.is_empty() { return false }
-    let take = bf_pg_tx.Bound {
-        sql: "SELECT * FROM provider_payment.take($1)",
-        params: [pg.Param.text(config.kind)]
-    }
+priv fn claim_payment(pool: borm_db.Pool, kind: str) -> Option<PaymentJob>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, critical.InputError } {
+    let take = borm_db.select("*",[.From("provider_payment.take($1)")],[borm_db.Value.text(kind)])?
+    let db = pool.acquire()?
+    defer pool.release(move db)
     let claimed = admin.db.query(mut db, take)?
-    let job = decode_job(claimed.rows)? ?? return false
+    decode_job(claimed.into_cells())?
+}
+
+pub fn dispatch_next(pool: borm_db.Pool, config: storefront.provider.Config) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, critical.InputError } {
+    if config.url.is_empty() { return false }
+    let job = claim_payment(pool,config.kind)? ?? return false
     let (status, reference) = match job.operation {
         .Authorize => authorization(stripe_authorize(config, job.id, job.payload, job.collection, job.may_write))?,
         .VoidHold => {
             if config.kind != "stripe" { fail .InvalidIntent }
-            (settlement(stripe(config, job))?, pg.Param.null())
+            (settlement(stripe(config, job))?, borm_db.Value.null())
         },
         .Capture | .Refund => {
             let outcome = if config.kind == "stripe" { stripe(config, job) }
             else { generic_outcome(storefront.provider.post(url: config.url.clone(), token: config.token.clone(),
                 key: job.id.clone(), body: job.document.clone())) }
-            (settlement(outcome)?, pg.Param.null())
+            (settlement(outcome)?, borm_db.Value.null())
         },
     }
-    let finish = bf_pg_tx.Bound {
-        sql: "SELECT provider_payment.finish($1,$2::uuid,$3::integer,$4)",
-        params: [pg.Param.text(job.id), pg.Param.text(job.lease), pg.Param.text("${status}"), move reference]
-    }
+    let finish = borm_db.select("provider_payment.finish($1,$2::uuid,$3::integer,$4)",[],[borm_db.Value.text(job.id), borm_db.Value.text(job.lease), borm_db.Value.text("${status}"), move reference])?
     // A failed commit leaves the lease reclaimable with the same provider key.
-    let _ = admin.db.query(mut db, finish) catch {
+    settle_payment(pool,finish) catch {
         _ => {
             std.sys.Stdio.eprintln("Payment settlement could not be confirmed. The worker will reconcile after lease expiry.")
             return true
         },
     }
     true
+}
+
+priv fn settle_payment(pool: borm_db.Pool, finish: bf_pg_tx.Bound)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error } {
+    let db = pool.acquire()?
+    defer pool.release(move db)
+    let _ = admin.db.query(mut db,finish)?
 }
 
 priv fn decode_job(rows: Vec<Vec<Option<Vec<u8>>>>) -> Option<PaymentJob> fails { critical.InputError } {
@@ -192,14 +203,14 @@ test "payment claim refuses a missing or conflicting payload operation before de
 test "authorization requires a valid Stripe intent and preserves non-success statuses" {
     let (confirmed, reference) = authorization(.Confirmed { reference:"pi_Intent" })?
     assert confirmed == 200
-    assert reference.bytes == .Some(std.bytes.of_str("pi_Intent"))
+    assert reference is .Text(value) && value == "pi_Intent"
     for id in ["", "ch_Intent", "pi_Intent_secret_value"] {
         assert (try authorization(.Confirmed { reference:id.clone() })).is_err()
     }
     let (declined, declined_reference) = authorization(.Declined)?
-    assert declined == 422 && declined_reference.bytes.is_none()
+    assert declined == 422 && declined_reference is .Null
     let (pending, pending_reference) = authorization(.Retry { status:202 })?
-    assert pending == 202 && pending_reference.bytes.is_none()
+    assert pending == 202 && pending_reference is .Null
 }
 
 test "generic settlement preserves provider statuses and rejects contradictory outcomes" {

@@ -2,6 +2,8 @@
 
 [Run the example](../README.md#run-the-storefront) with `sh examples/commerce/run.sh serve`. The runner starts a fresh PostgreSQL database, a Blood HTTP server and a separate notification worker. It removes the database on shutdown.
 
+See [workload budgets](../../../extensions/borm/WORKLOADS.md) to opt into per-transaction tuning and admission with `BORM_WORKSPACE_MIB`.
+
 ## How requests reach PostgreSQL
 
 [Bloodline](../admin/server.blood) resolves the registered route, actor and policy. Critical opens the transaction, handles command receipts and replay, and commits the business effects with the evidence. The runner stages [storage.blood](storage.blood) and [admin_bridge.blood](admin_bridge.blood) in the Admin package. Both pass bound parameters through Borm on the transaction connection.
@@ -26,6 +28,8 @@ The [pricing scenario](admin/pricing/storefront.blood) creates an admin price, c
 Managed variants draw from active stock levels owned by the tenant. A cart with a sales channel can draw only from locations linked to that channel. Link a location through `POST /admin/stock-locations/{id}/sales-channels` before accepting orders through the channel. Checkout satisfies stock-required lines first and uses the tenant's default location before other eligible locations in ID order. Backorders take the available balance after existing reservations.
 
 The [variant checkout test](http/variant_checkout.blood) exercises split allocations, competing checkouts, reservation protection, and channel changes. Cancellation restores the quantities consumed from the original levels. Returns use those levels by default and can specify a receiving location. Dispatch location remains an explicit fulfillment choice.
+
+[Draft conversion](checks/draft_stock.sql) reserves available units on the supplying inventory levels. Order edits replace these holds atomically, and cancellation releases them. The first shipment of each fulfillment consumes its units. Additional labels leave stock unchanged. Whole-order shipping uses the supplying warehouse. For reservations across locations, create a fulfillment at each supplying location. A shipment that exceeds its warehouse's hold returns HTTP 409.
 
 The [member pricing tests](admin/pricing/checkout.blood) cover price-list eligibility, mixed product taxes and redemption limits. Linking the customer determines which group prices apply. Coupon usage and campaign budgets update inside the checkout transaction, so a stock failure rolls back the redemption.
 

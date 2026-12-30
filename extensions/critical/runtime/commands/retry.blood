@@ -87,38 +87,39 @@ priv fn retry_plan_at(a: Attempt, now: u64, cause: bf_pg_tx.RetryFault, ended: b
     next
 }
 
-priv fn retry_after_wait(mut a: Attempt, before: u64, now: u64, wait: u64) -> Step {
+priv fn retry_after_wait(mut a: Attempt, before: u64, now: u64, wait: u64, command_ns: u64 = MAX_WINDOW_NS) -> Step {
     if now < before || now < a.opened || now - a.opened >= a.budget.window_ns {
         return .Stop(.Limited)
     }
+    if now - a.opened >= command_ns { return .Stop(.Unavailable) }
     a.taken += 1
     .Again(wait)
 }
 
-pub fn Attempt.backoff(mut a: Attempt, mut db: pg.Conn, cause: bf_pg_tx.RetryFault) -> Step
+pub fn Attempt.backoff(mut a: Attempt, mut db: borm_db.Session, cause: bf_pg_tx.RetryFault) -> Step
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
-    a.wait_for_retry(cause, bf_pg_tx.rewind(mut db))
+    wait_for_retry(mut a, cause, borm_db.rewind(mut db))
 }
 
 // open_transaction, abort_transaction and finish_transaction unwind before
 // propagating server errors. Only retry on the same, now idle connection.
 // A commit with an unknown outcome returns a Decision, never a server error.
-pub fn Attempt.after_abort(mut a: Attempt, mut db: pg.Conn, err: pg.Error, command_ns: u64 = MAX_WINDOW_NS) -> Step
+pub fn Attempt.after_abort(mut a: Attempt, mut db: borm_db.Session, err: borm_db.Error, command_ns: u64 = MAX_WINDOW_NS) -> Step
     needs { std.sys.Clock, std.sys.Random } {
-    let cause = bf_pg_tx.fault(err)
+    let cause = borm_db.fault(err)
     if !cause.retryable() { return .Foreign }
     if db.tx_status() != .Idle { return .Stop(.Unavailable) }
-    a.wait_for_retry(cause, .RolledBack, command_ns)
+    wait_for_retry(mut a, cause, .RolledBack, command_ns)
 }
 
-priv fn Attempt.wait_for_retry(mut a: Attempt, cause: bf_pg_tx.RetryFault, ended: bf_pg_tx.Ended, command_ns: u64 = MAX_WINDOW_NS) -> Step
+priv fn wait_for_retry(mut a: Attempt, cause: bf_pg_tx.RetryFault, ended: bf_pg_tx.Ended, command_ns: u64 = MAX_WINDOW_NS) -> Step
     needs { std.sys.Clock, std.sys.Random } {
     let draw = entropy()
     let before = std.sys.Clock.now()
     let next = retry_plan_at(a,before,cause,ended,draw,command_ns)
     if next is .Again(wait) {
         std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
-        return retry_after_wait(mut a,before,std.sys.Clock.now(),wait)
+        return retry_after_wait(mut a,before,std.sys.Clock.now(),wait,command_ns)
     }
     next
 }
@@ -185,6 +186,14 @@ test "waking at or beyond the retry deadline refuses the next attempt" {
 test "a backwards clock during sleep refuses a retry even inside the window" {
     let a = Attempt.start(Budget.standard(),1_000)
     assert retry_after_wait(mut a,2_000,1_999,4_000_000) is .Stop(.Limited)
+    assert a.taken == 0
+}
+
+test "a backoff that oversleeps the command deadline cannot spend another attempt" {
+    let a = Attempt.start(Budget.standard(), 1_000_000)
+    let limit = 10 * NS_PER_MS
+    assert retry_plan_at(a, 2_000_000, .Deadlock, .RolledBack, 0, limit) == .Again(4_000_000)
+    assert retry_after_wait(mut a, 2_000_000, 11_000_000, 4_000_000, limit) is .Stop(.Unavailable)
     assert a.taken == 0
 }
 

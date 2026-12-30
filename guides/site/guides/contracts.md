@@ -7,12 +7,30 @@ cli="$PWD/bloodline-cli"
 "$cli" doctor
 "$cli" new ../hello --starter minimal
 "$cli" new ../workshop --starter rest
+"$cli" new ../office --with borm
 "$cli" new ../managed --template managed
 "$cli" new ../inventory --starter borm --with-cache --db postgres
 "$cli" new ../ledger --pack critical-service
 ```
 
 REST is the default. Use `--with critical` for the runtime or `--pack critical-service` for the command package. Both leave SQL files to the application. Run `sh examples/critical/setup.sh ../commands` for the [reference application](../../../examples/critical/README.md) with migrations. Use `--with NAME` for other individual extensions and repeat `--pack NAME` for combinations such as `uploads` and `response-optimization`. See the [catalog](../../../extensions/CATALOG.md).
+
+## Add a durable command
+
+From the generated office directory, create a model and a command with the same resource name.
+
+```sh
+blood pkg fetch --frozen
+"$cli" add entity stock units:i64 frozen:bool label:str
+"$cli" add slice warehouse/stock
+"$cli" add command warehouse/stock reserve
+"$cli" explain warehouse/stock
+"$cli" verify warehouse/stock
+```
+
+Use `Stock.bind(ctx, plan)` with verified identity. Put policy, validation, the invariant and the decision in Blood. The command remains a preview until you call `repo.execute` from the rules. Use `repo.project` for authorized reads.
+
+Configure the migration owner through `BORM_DB_URL` and the pinned CLI through `HP_BORM_CLI`. Review `migrate plan` before `migrate apply`. Use `migrate status --json` to inspect the ledger. Follow the [operation guide](../../../extensions/operations/README.md#make-a-decision-stateful) for grants, retry identity and recovery.
 
 ## Which service is running?
 

@@ -1,0 +1,85 @@
+namespace bloodline_core
+
+priv fn target() -> Scope { Scope { tenant: 1, resource: 2, action: 3 } }
+priv fn user(id: u64) -> Principal { Principal { tenant: 1, actor: id } }
+priv fn intent(key: u64, id: u64) -> Intent { Intent { key, business_id: id, expected: 1 } }
+
+priv fn change(mut store: Repository<u64, u64, u64>, p: Principal, request: Intent, input: u64) -> Decision {
+    store.execute(p, target(), request, input,
+        { actor, _value => actor.actor != 9 },
+        { amount => amount > 0 },
+        { before, after => after > before && after <= 10 }) { grant, mut value, move amount =>
+            assert grant.target() == target() && grant.actor() == p.actor && grant.version() == 1
+            value += amount
+            .Ok(.Some(value))
+        }
+}
+
+priv layer Lost: Sender {
+    fn send(scope: Scope, business_id: u64, payload: str) -> Outcome {
+        assert scope == target() && business_id == 11 && payload == "5"
+        .Unknown
+    }
+}
+
+priv layer Statement(answer: Outcome): Inquiry {
+    fn lookup(scope: Scope, business_id: u64) -> Outcome {
+        assert scope == target() && business_id == 11
+        answer
+    }
+}
+
+test "operation scopes and business identity survive actor and retry changes" {
+    let repo = repository<u64, u64, u64>(target(), 1, 16)
+    let request = intent(10, 11)
+    assert change(mut repo, Principal { tenant: 2, actor: 1 }, request, 4) == .Denied
+    assert change(mut repo, user(1), request, 11) == .Rejected
+    assert repo.effects().is_empty()
+    assert change(mut repo, user(1), request, 4) == .Applied
+    assert change(mut repo, user(1), request, 4) == .Replay
+    assert change(mut repo, user(1), request, 5) == .Conflict
+    assert change(mut repo, user(9), request, 4) == .Denied
+    assert change(mut repo, user(2), intent(12, 11), 4) == .Duplicate
+    assert change(mut repo, user(2), intent(13, 14), 4) == .Stale
+    assert repo.effects().len() == 1 && repo.audit().len() == 7
+    assert repo.read(user(1), target(), { _actor, _state => true }, { value => value }) == .Some(5)
+    provide { Lost } {
+        assert repo.dispatch(target(), 11) == .Some(.Pending)
+    }
+    provide { Statement(.Confirmed) } {
+        assert repo.recover(target(), 11) == .Some(.Confirmed)
+    }
+    provide { Statement(.Declined) } {
+        assert repo.recover(target(), 11) == .Some(.Review)
+    }
+}
+
+priv layer NoResend: Sender {
+    fn send(_scope: Scope, _business_id: u64, _payload: str) -> Outcome {
+        assert false
+        .Unknown
+    }
+}
+
+test "unknown delivery cannot issue a second send" {
+    let repo = repository<u64, u64, u64>(target(), 1, 1)
+    assert change(mut repo, user(1), intent(10, 11), 4) == .Applied
+    provide { Lost } { assert repo.dispatch(target(), 11) == .Some(.Pending) }
+    provide { NoResend } { assert repo.dispatch(target(), 11) == .Some(.Pending) }
+}
+
+test "read binding, rollback and capacity are enforced before publication" {
+    let repo = repository<u64, u64, u64>(target(), 1, 2)
+    let foreign = Scope { tenant: 1, resource: 3, action: 3 }
+    assert repo.read(user(1), foreign, { _p, _v => true }, { value => value }) is .None
+    let decision = repo.execute(user(1), target(), intent(10, 11), 4,
+        { _p, _v => true }, { _v => true }, { _old, _new => true }) { _grant, mut value, move n =>
+        value += n
+        .Err(())
+    }
+    assert decision == .Rejected
+    assert repo.read(user(1), target(), { _p, _v => true }, { value => value }) == .Some(1)
+    assert change(mut repo, user(1), intent(10, 11), 4) == .Applied
+    assert change(mut repo, user(1), Intent { key: 12, business_id: 13, expected: 2 }, 1) == .Full
+    assert repo.effects().len() == 1 && repo.audit().len() == 2
+}

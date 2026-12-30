@@ -31,9 +31,9 @@ BEGIN
     SELECT jsonb_build_object(
         'announcement_preferences',
         jsonb_build_object(
-            'security', coalesce(max(CASE WHEN category = 'security' THEN enabled END), true),
-            'feature', coalesce(max(CASE WHEN category = 'feature' THEN enabled END), true),
-            'cloud', coalesce(max(CASE WHEN category = 'cloud' THEN enabled END), true)
+            'security', coalesce(bool_or(CASE WHEN category = 'security' THEN enabled END), true),
+            'feature', coalesce(bool_or(CASE WHEN category = 'feature' THEN enabled END), true),
+            'cloud', coalesce(bool_or(CASE WHEN category = 'cloud' THEN enabled END), true)
         )
     ) INTO result
     FROM public.p19_cloud_preferences
@@ -64,7 +64,7 @@ BEGIN
 
     -- Validate each key in the body is a known category.
     FOR cat IN SELECT key FROM jsonb_each_text(body) LOOP
-        IF NOT shop.p19_valid_preference_category(cat) THEN
+        IF NOT shop.p19_valid_preference_category(cat) OR jsonb_typeof(body->cat) IS DISTINCT FROM 'boolean' THEN
             PERFORM shop.reject(400);
         END IF;
         val := (body->>cat)::boolean;

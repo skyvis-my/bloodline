@@ -1,10 +1,9 @@
 # Multi-tenant PostgreSQL projects
 
-Create a new service with Blood 0.0.26 and a matching Borm checkout that
-includes `bin/repository`. Run these commands from the Bloodline checkout.
+Create a new service with Blood 0.0.27. Run these commands from the Bloodline checkout.
 
 ```sh
-export BORM_ROOT=/path/to/borm
+git submodule update --init borm
 ./bloodline-cli new projects --with multi-tenant
 cd projects
 blood pkg fetch --frozen

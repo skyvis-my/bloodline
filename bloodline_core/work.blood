@@ -1,0 +1,173 @@
+namespace bloodline_core
+
+// All keys are derived from verified scope, never from a free-form table name.
+@derive(Copy)
+pub struct Authority {
+    pub principal: Principal, pub target: Scope, pub ceiling: u64, pub expires: u64,
+    pub authenticated: bool, pub delegated: bool = false,
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub now: u64, pub amount: u64, pub maker: u64,
+    pub allow_delegate: bool = false,
+}
+
+// Only supply authority resolved by the trusted host for this target.
+@derive(Copy)
+pub struct Permission { priv principal: Principal, priv scope: Scope, priv ceiling: u64 }
+
+pub fn Permission.within(permission: Permission, authority: Authority) -> bool {
+    permission.principal == authority.principal && permission.scope == authority.target &&
+        permission.ceiling <= authority.ceiling
+}
+
+pub fn authorize(a: Authority, target: Scope, now: u64) -> Option<Permission> {
+    if !scoped(a.target, a.principal, target) || !a.authenticated || now >= a.expires { return .None }
+    .Some(Permission { principal: a.principal, scope: target, ceiling: a.ceiling })
+}
+
+pub fn approve(a: Authority, target: Scope, limits: Limits) -> Option<Permission> {
+    if limits.maker == 0 || a.principal.actor == limits.maker ||
+       limits.amount > a.ceiling || (a.delegated && !limits.allow_delegate) { return .None }
+    authorize(a, target, limits.now)
+}
+
+pub struct Plan {
+    priv scope: Scope, priv ids: Vec<u64>, priv policy: u64, priv binding: [u8;32],
+}
+
+// An operation is scoped to an action and its root resource. Related records
+// are shared across actions. Obtain all locks in the same canonical order.
+pub fn plan(scope: Scope, ids: Vec<u64>, policy: u64) -> Option<Plan> {
+    if scope.tenant == 0 || scope.resource == 0 || scope.action == 0 || policy == 0 ||
+       ids.is_empty() || ids.len() > 32 || !ids.contains(scope.resource) { return .None }
+    let sorted = ids.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for i in 0..sorted.len() {
+        if sorted[i] == 0 || (i > 0 && sorted[i-1] == sorted[i]) { return .None }
+    }
+    .Some(Plan { scope, ids: move sorted, policy, binding: std.hash.blake3(std.bytes.of_str("")) })
+}
+
+// A worker ticket is specific to the adapter's workspace, entity, policy
+// and ordered set of resources, even when local numeric IDs coincide.
+pub fn Plan.bound(p: Plan, workspace: str, model: str) -> Plan {
+    let parts: Vec<str> = [workspace.clone(),model.clone(),"${p.policy}",std.json.encode(p.ids)]
+    let bytes = std.json.encode(parts)
+    Plan { scope: p.scope, ids: p.ids.clone(), policy: p.policy, binding: std.hash.blake3(std.bytes.of_str(bytes)) }
+}
+
+pub fn Plan.policy_version(p: Plan) -> u64 { p.policy }
+pub fn Plan.tenant(p: Plan) -> str { "${p.scope.tenant}" }
+pub fn Plan.target(p: Plan) -> Scope { p.scope }
+pub fn Plan.resources(p: Plan) -> Vec<u64> { p.ids.clone() }
+
+@derive(std.Json)
+pub struct Entry {
+    pub actor: u64, pub policy: u64, pub version: u64, pub business: u64, pub key: u64,
+    pub decision: str,
+}
+
+@derive(std.Json)
+pub struct Saved {
+    pub actor: u64, pub business: u64, pub key: u64, pub expected: u64, pub input: str,
+    pub payload: Option<str>, pub stage: str, pub generation: u64 = 0, pub due: u64 = 0,
+    pub owner: u64 = 0, pub compensated: bool = false, pub confirmed: bool = false,
+}
+
+// A memory fixture can retain the whole trace. A durable adapter supplies
+// only the matching receipt or effect, and persists the emitted delta.
+pub struct Unit<S> {
+    priv scope: Scope, priv ids: Vec<u64>, priv binding: [u8;32], pub version: u64, pub records: Vec<S>,
+    pub audit: Vec<Entry>, pub receipts: Vec<Saved>,
+}
+
+pub fn Plan.seed<S>(p: Plan, move records: Vec<S>) -> Unit<S> {
+    Unit { scope: p.scope, binding: p.binding, ids: p.ids.clone(), version: 1, records: move records, audit: [], receipts: [] }
+}
+
+priv fn matches<S>(p: Plan, rows: Unit<S>) -> bool {
+    rows.scope == p.scope && rows.binding == p.binding && rows.ids == p.ids && rows.version > 0
+}
+
+pub fn Plan.history<S>(p: Plan, rows: Unit<S>) -> Option<Vec<Entry>> {
+    if !matches(p, rows) { return .None }
+    .Some(rows.audit.clone())
+}
+
+@derive(Copy)
+pub enum Verdict<D> { Applied, Replayed, Conflict, Stale, Denied, Rejected(D), Invariant, Invalid, Full }
+
+priv fn evidence<S>(mut j: Unit<S>, p: Plan, actor: u64, intent: Intent, decision: str) {
+    j.audit.push(Entry { actor, policy: p.policy, version: j.version, business: intent.business_id,
+        key: intent.key, decision: decision.clone() })
+}
+
+// Application callbacks are pure. A typed domain rejection retains only its
+// decision record. The storage layer owns atomic publication of all rows.
+@inline
+pub fn transact<S: std.Clone + std.Storable, I: std.Json + std.Storable, F: std.Json + std.Storable, D: std.Storable>(
+    mut j: Unit<S>, p: Plan, actor: Principal, intent: Intent, move input: I,
+    policy: (Principal, Vec<S>, I) -> Option<Permission> from {},
+    validate: I -> Result<(), D> from {},
+    invariant: (Vec<S>, Vec<S>) -> bool from {},
+    decide: (Grant, mut Vec<S>, move I) -> Result<Option<F>, D> from {},
+) -> Verdict<D> {
+    if !scoped(p.scope, actor, p.scope) { return .Denied }
+    if !matches(p, j) || j.records.len() != p.ids.len() { return .Invalid }
+    if j.audit.len() >= 4096 || j.version == std.u64.MAX { return .Full }
+    let accepted = policy(actor, j.records, input)
+    if !(accepted is .Some(g) && g.principal == actor && g.scope == p.scope) {
+        evidence(mut j, p, actor.actor, intent, "denied")
+        return .Denied
+    }
+    let .Some(permission) = accepted else { return .Denied }
+    let grant = Grant { actor_id: actor.actor, scope: p.scope, revision: j.version, ceiling: permission.ceiling,
+        business: intent.business_id, policy: p.policy }
+    if intent.key == 0 || intent.business_id == 0 || intent.expected == 0 {
+        evidence(mut j, p, actor.actor, intent, "invalid")
+        return .Invalid
+    }
+    if validate(input) is .Err(reason) {
+        evidence(mut j, p, actor.actor, intent, "invalid")
+        return .Rejected(reason)
+    }
+    let encoded = std.json.encode(input)
+    let canonical = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(encoded)))
+    for prior in j.receipts {
+        let retry = prior.actor == actor.actor && prior.key == intent.key
+        if retry || prior.business == intent.business_id {
+            let same = retry && prior.business == intent.business_id &&
+                prior.expected == intent.expected && prior.input == canonical
+            evidence(mut j, p, actor.actor, intent, if same { "replay" } else { "conflict" })
+            return if same { .Replayed } else { .Conflict }
+        }
+    }
+    if intent.expected != j.version {
+        evidence(mut j, p, actor.actor, intent, "stale")
+        return .Stale
+    }
+    let after = j.records.clone()
+    let result = decide(grant, mut after, move input)
+    match move result {
+        .Err(reason) => {
+            evidence(mut j, p, actor.actor, intent, "rejected")
+            .Rejected(move reason)
+        },
+        .Ok(event) => {
+            if j.records.len() != after.len() || !invariant(j.records, after) {
+                evidence(mut j, p, actor.actor, intent, "invariant")
+                return .Invariant
+            }
+            let payload: Option<str> = if event is .Some(value) { .Some(std.json.encode(value)) } else { .None }
+            j.receipts.push(Saved { actor: actor.actor, business: intent.business_id, key: intent.key,
+                expected: intent.expected, input: move canonical, stage: if payload.is_some() { "ready" } else { "local" },
+                payload: move payload })
+            j.version += 1
+            j.records = move after
+            evidence(mut j, p, actor.actor, intent, "applied")
+            .Applied
+        },
+    }
+}

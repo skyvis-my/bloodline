@@ -58,10 +58,19 @@ Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
   evidence init|collect|check|verify|export  Collect and review assurance evidence
   feedback OUTPUT [--rounds N]  Benchmark focused check and test edits
   dev --fast | --reload [--full | --hot | --resident | --logic | --live MODULE] [--checks] | --playground
+  db analyze|explain|recommend|verify PLAN.json [max_ms]
+  db benchmark                 Run isolated PostgreSQL workload checks
+  perf benchmark http EVIDENCE.json | perf benchmark db
+  perf verify EVIDENCE.json | perf explain [EVIDENCE.json]
+  perf compare BASELINE.json CANDIDATE.json [--tolerance PERCENT]
+  migrate plan|apply|status [--json]   Review or apply non-destructive Borm migrations
+  add entity NAME FIELD:TYPE... Generate a scoped Borm repository and migration
   add resource NAME --field SPEC --guard member
   inspect METHOD PATH --trace --fixture owner|anonymous [--body JSON]
   test --contracts --execute [--boundaries] [--base URL] [--fixture FILE]
   dev [ARGS]                    Run the development loop
+  add slice PATH                Start a business feature with one typed operation
+  add command PATH VERB         Add a typed decision, guarded POST and tests
   make input|policy NAME        Generate a representation or permission in the application
   make feature NAME             Mount a guarded feature under api/features/NAME
   make controller|policy NAME   Extract a generated feature component
@@ -75,11 +84,13 @@ Usage: bloodline-cli [--dry-run] COMMAND [ARGS]
   routes --policies             Print the mounted route policy snapshot
   routes --diff SNAPSHOT        Compare mounted policies and exit 1 on drift
   inspect [NAME | SLICE | METHOD PATH] Inspect a slice or resolve an HTTP route
+  explain SLICE                 Describe generated policies, decisions and checks
   explain Projects.find         Explain the generated Borm repository query
   openapi [diff BASELINE]       Print OpenAPI or compare a baseline
   policy check [--allowlist FILE]
                                 Check route exposure
   policy check                  Check the repository in generated Borm profiles
+  verify SLICE [--json]         Check access, transactions and recovery
   test [FILTER | SLICE]         Run workspace tests
   test isolation                Run the generated Borm tenant isolation suite
   bench [--build] [--summary] [--out DIR] [--smoke]
@@ -134,8 +145,8 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
                 config.help = true
                 break
             }
-            if !includes(["new", "extensions", "packs", "auth", "dev", "make", "add", "doctor", "routes", "openapi", "inspect",
-                 "explain", "policy", "size", "model", "test", "bench", "client", "check", "feedback", "evidence"], part) {
+            if !includes(["new", "extensions", "packs", "migrate", "auth", "dev", "make", "add", "doctor", "routes", "openapi", "inspect",
+                 "explain", "policy", "size", "model", "test", "verify", "bench", "client", "check", "feedback", "evidence", "perf"], part) {
                 fail .Usage { message: "Unknown command $part. Run bloodline-cli --help." }
             }
             config.make = part == "make"
@@ -143,7 +154,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
             continue
         }
         let verb = config.verb
-        if includes(["auth", "size", "model", "client", "check", "feedback", "evidence"], verb) ||
+        if includes(["auth", "size", "model", "client", "check", "feedback", "evidence", "perf"], verb) ||
             (verb == "add" && config.words.get_cloned(0) == .Some("resource")) ||
             (verb == "test" && config.contracts && (part == "--execute" || config.forward.contains("--execute"))) {
             config.forward.push(part.clone())
@@ -200,7 +211,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
             continue
         }
         let capacity: u64 = match verb {
-            "explain" | "policy" | "routes" => 1,
+            "explain" | "policy" | "routes" | "verify" | "migrate" => 1,
             "openapi" | "inspect" => 2,
             "add" | "extensions" | "packs" | "test" => std.u64.MAX,
             _ => 0,
@@ -208,7 +219,7 @@ priv fn parse(args: Vec<str>) -> Arguments fails { CliError } {
         if !part.starts_with("-") && config.words.len() < capacity {
             config.words.push(part.clone())
             if verb == "add" && config.words.len() == 1 &&
-                !includes(["feature", "route", "slice", "command", "resource", "input", "policy", "controller", "validator"], part) {
+                !includes(["feature", "route", "slice", "command", "resource", "entity", "input", "policy", "controller", "validator"], part) {
                 fail .Usage { message: "add expects feature, route, resource, slice, command, input, or policy." }
             }
             if verb == "openapi" && config.words.len() == 1 && part != "diff" {
@@ -568,10 +579,60 @@ priv fn last_line(text: str, fallback: str) -> str {
     if lines.is_empty() { fallback.clone() } else { lines[lines.len() - 1].clone() }
 }
 
-priv fn slice_filter(ctx: Context, ws: Workspace, path: str, dry: bool) -> str
+@derive(std.Json)
+priv struct ModelCheck { id: str, status: str, detail: str }
+
+@derive(std.Json)
+priv struct ModelReport { schema: str, checks: Vec<ModelCheck> }
+
+// Only publish model metadata. Provider replies, console output and traces
+// can contain application data and never belong in an assurance artifact.
+priv fn model_report(path: str, raw: str, success: bool) -> ModelReport fails { std.json.Bad } {
+    let run = std.json.Cursor.new(raw)
+    let head = run.field("head")?.as_str()?
+    let compiler = run.field("compiler_hash")?.as_str()?
+    let passed = run.field("passed")?.as_u64()?
+    let picked = run.field("picked")?.as_u64()?
+    let complete = success && run.field("ok")?.as_bool()? && picked >= 2 && passed == picked &&
+        run.field("skipped")?.as_u64()? == 0 && run.field("refused")?.as_u64()? == 0
+    let outcome = if complete { "passed" } else { "failed" }
+    let checks: Vec<ModelCheck> = []
+    checks.push(ModelCheck { id: "tests", status: outcome.clone(),
+        detail: "$path finite models $passed/$picked, head=$head, compiler=$compiler" })
+    let choices = run.field("choices")?
+    while choices.next_elem()? is .Some(choice) {
+        let name = choice.field("name")?.as_str()?
+        let cone = choice.field("cone")?.as_str()?
+        let coverage = if name.ends_with("/ [execution]") { "Shared execution and recovery model" } else { "Action access model and domain postconditions" }
+        checks.push(ModelCheck { id: "model/$name", status: if complete { "passed" } else { "incomplete" },
+            detail: "$coverage, cone=$cone" })
+    }
+    checks.push(ModelCheck { id: "authorization", status: "incomplete",
+        detail: "$path models exercise domain access. Verify the deployed guard and role matrix separately." })
+    checks.push(ModelCheck { id: "isolation", status: "incomplete",
+        detail: "Verify tenant-scoped reads and writes in the deployed store." })
+    ModelReport { schema: "bloodline-evidence/1", checks: move checks }
+}
+
+priv fn verify_report(argv: Vec<str>, cwd: str, path: str) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    if argv.is_empty() { return 1 }
+    trace(argv, cwd, false)?
+    let result = std.sys.Process.run_status(command(argv, cwd))?
+    let code = status(result.status)
+    let report = model_report(path, result.stdout, code == 0) catch {
+        std.json.Bad { .. } => fail .Blocked { message: "Blood returned no usable model results.", remedy: "Run verify $path without --json for diagnostics." },
+    }
+    output("${std.json.encode(report)}\n")?
+    if code != 0 { return code }
+    if report.checks.is_empty() || report.checks[0].status != "passed" { return 1 }
+    0
+}
+
+priv fn slice_filter(ctx: Context, ws: Workspace, path: str, dry: bool, models: bool, json: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
     let argv = inspector(ctx, ws, "test", [], path)?
-    argv.push("--filter")
+    argv.push(if models { "--models" } else { "--filter" })
     trace(argv, ws.root, dry)?
     if argv.is_empty() { return "" }
     let result = std.sys.Process.run_status(command(argv, ws.root)) catch {
@@ -591,6 +652,27 @@ priv fn slice_filter(ctx: Context, ws: Workspace, path: str, dry: bool) -> str
         fail .Blocked {
             message: "inspect_slices.blood gave no test substring for $path.",
             remedy: "Give the slice a test, or use bloodline-cli test SUBSTRING.",
+        }
+    }
+    if models && !dry {
+        let list: Vec<str> = [ctx.compiler.clone(), "test", "api", "-k", "model $found /", "--list"]
+        let inventory = std.sys.Process.run_status(command(list, ws.root))?
+        if status(inventory.status) != 0 {
+            fail .Blocked { message: "Cannot collect operation models. ${inventory.stderr}", remedy: "Run blood test api --list." }
+        }
+        if !inventory.stdout.contains(".model $found / [execution] (depth ") {
+            fail .Blocked { message: "Missing execution model for $path.", remedy: "Restore the generated api.check_execution() test." }
+        }
+        let lines = result.stdout.trim().lines()
+        if lines.len() < 2 { fail .Blocked { message: "No operations found.", remedy: "Check the slice manifest." } }
+        for i in 1..lines.len() {
+            let title = "model $found / ${lines[i]}"
+            if !inventory.stdout.contains(".$title (depth ") {
+                fail .Blocked { message: "Missing $title.", remedy: "Restore the model test for this operation." }
+            }
+        }
+        if !json {
+            output("Verifying ${lines.len() - 1} operations in $path. Each generated access model checks 2 states and 14 transitions. The shared execution model checks 7 states and 63 transitions.\n")?
         }
     }
     found
@@ -882,7 +964,7 @@ priv fn test_command(args: Arguments, ctx: Context, ws: Workspace) -> Vec<str>
         }
         let path = args.words[0]
         need_slice(path, "test")?
-        let found = slice_filter(ctx, ws, path, args.dry)?
+        let found = slice_filter(ctx, ws, path, args.dry, false, false)?
         argv.push("-k")
         argv.push(move found)
     } else {
@@ -1436,7 +1518,31 @@ priv fn run(args: Arguments, ctx: Context) -> u8
     if args.verb == "new" {
         return new_workspace(args, ctx)?
     }
+    if args.verb == "perf" {
+        let argv = tool(ctx, "perf")?
+        if args.dry { argv.push("--dry-run") }
+        append(mut argv, args.forward)
+        return execute(argv, ctx.here, false)?
+    }
     let ws = discover(ctx.here)?
+    if args.verb == "migrate" {
+        if args.words.len() != 1 || !includes(["plan", "apply", "status"], args.words[0]) ||
+            !(args.forward.is_empty() || (args.forward.len() == 1 && args.forward[0] == "--json")) {
+            fail .Usage { message: "Use migrate plan|apply|status [--json]." }
+        }
+        if !is_file("${ws.root}/borm.json") || !is_file("${ws.root}/borm.rev") {
+            fail .Blocked { message: "This workspace has no Borm configuration.", remedy: "Create a REST project with --with borm." }
+        }
+        let cli = std.sys.Env.var("HP_BORM_CLI") ?? std.sys.which("borm", .AllowScripts) ?? ""
+        if cli.is_empty() {
+            fail .Blocked { message: "Borm CLI is unavailable.", remedy: "Build with extensions/borm/fetch-cli.sh and set HP_BORM_CLI to its bin/borm." }
+        }
+        let cmd: Vec<str> = [cli.clone(), if args.words[0] == "status" { "status" } else { "migrate" }, "--directory", "sql"]
+        if args.words[0] == "plan" { cmd.push("--dry-run") }
+        else if args.words[0] == "apply" { cmd.push("--fail-on-destructive") }
+        append(mut cmd,args.forward)
+        return execute(cmd, ws.root, args.dry)?
+    }
     if args.verb == "evidence" {
         let argv = tool(ctx, "evidence")?
         for part in args.forward { argv.push(part.clone()) }
@@ -1444,6 +1550,11 @@ priv fn run(args: Arguments, ctx: Context) -> u8
     }
     if args.verb == "doctor" {
         return doctor(args, ctx, ws)?
+    }
+    if args.verb == "explain" && args.words.len() == 1 && args.words[0].contains("/") {
+        if !args.forward.is_empty() { fail .Usage { message: "Use explain finance/invoices." } }
+        need_slice(args.words[0], "explain")?
+        return execute(inspector(ctx, ws, "explain", ["--describe"], args.words[0])?, ws.root, args.dry)?
     }
     if borm_command(args, ws)? is .Some(code) {
         return code
@@ -1483,6 +1594,13 @@ priv fn run(args: Arguments, ctx: Context) -> u8
     if args.verb == "add" && includes(["input", "policy"], args.words[0]) &&
         !(args.make && args.words[0] == "policy" && args.words.len() == 2 && std.text.lower(args.words[1]) == args.words[1]) {
         return make_type(args, ws)?
+    }
+    if args.verb == "add" && args.words[0] == "entity" {
+        if !args.forward.is_empty() { fail .Usage { message: "Use add entity stock units:i64" } }
+        let argv = skill(ctx, "entity", "add")?
+        for i in 1..args.words.len() { argv.push(args.words[i].clone()) }
+        if args.dry { argv.push("--dry-run") }
+        return execute(argv, ws.root, false)?
     }
     if args.verb == "add" && args.words[0] == "resource" {
         let argv = skill(ctx, "resource", "resource")?
@@ -1536,6 +1654,17 @@ priv fn run(args: Arguments, ctx: Context) -> u8
             }
             argv = inspector(ctx, ws, args.verb, args.forward, path)?
             if args.verb == "routes" { argv.push("--routes") }
+        },
+        "verify" => {
+            let json = args.forward.len() == 1 && args.forward[0] == "--json"
+            if args.words.len() != 1 || (!args.forward.is_empty() && !json) {
+                fail .Usage { message: "Use bloodline-cli verify finance/invoices [--json]" }
+            }
+            let path = args.words[0]
+            need_slice(path, "verify")?
+            let label = slice_filter(ctx, ws, path, args.dry, true, json)?
+            argv = [ctx.compiler.clone(), "test", "api", "-k", "model $label /", if json { "--json" } else { "--show-output" }]
+            if json && !args.dry { return verify_report(argv, ws.root, path)? }
         },
         "test" => { argv = test_command(args, ctx, ws)? },
         "add" => { argv = add_command(args, ctx, ws)? },

@@ -1,0 +1,91 @@
+priv struct Failure { message: str }
+
+priv const BASELINE: str = """
+{"profile":"catalog-loopback-2t32c-3x5s-v1","host":"fixture","blood":"blood 0.0.27","wrk":"wrk 4.2.0","echo":{"allocations":1,"bytes":1500},"intervals":[{"elapsed":5.1,"rate":30000,"p99_ms":10,"rss_kib":4096},{"elapsed":10.2,"rate":32000,"p99_ms":20,"rss_kib":4096},{"elapsed":15.3,"rate":40000,"p99_ms":10,"rss_kib":4096}]}
+"""
+
+priv fn require(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv fn call(root: str, cwd: str, args: Vec<str>, code: u8, expected: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+    let process = std.sys.command("$root/bloodline-cli")
+    process.cwd = cwd.clone()
+    process.args = args.clone()
+    process.stdout = .Capture
+    process.stderr = .Capture
+    let result = std.sys.Process.run_status(process)?
+    let output = "${result.stdout}${result.stderr}"
+    require(result.status == (.Code { code }) && output.contains(expected),
+        "${std.text.join(args, " ")} expected $code and $expected\n${std.text.show(result.status)}\n$output")?
+}
+
+priv fn check(root: str, cwd: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let evidence = "$cwd/base.json"
+    let candidate = "$cwd/candidate.json"
+    std.sys.write_text(evidence, BASELINE)?
+    call(root, cwd, ["perf", "--help"], 0, "perf benchmark http")?
+    call(root, cwd, ["perf", "verify", "base.json"], 0, "PASS median_rps 32000")?
+    call(root, cwd, ["perf", "explain"], 0, "Three 5-second wrk intervals")?
+    call(root, cwd, ["--dry-run", "perf", "benchmark", "db"], 0, "Run bloodline-cli db benchmark.")?
+    call(root, cwd, ["perf", "benchmark", "http", "base.json"], 2, "choose a new evidence file")?
+    require((std.sys.Fs.read_text(evidence) ?? "") == BASELINE, "benchmark overwrote the baseline")?
+    call(root, cwd, ["perf", "benchmark", "http", "new.json", "--dry-run"], 0, "loopback HTTP qualification")?
+    require(!std.sys.Fs.exists("$cwd/new.json")?, "dry run wrote an evidence file")?
+    call(root, cwd, ["perf", "benchmark", "db", "extra", "--dry-run"], 2, "Usage:")?
+    call(root, cwd, ["perf", "compare", "base.json", "base.json", "--tolerance", "100"], 2, "integer percentage")?
+
+    let slow = BASELINE.replace("\"rate\":32000", "\"rate\":23000").replace("\"rate\":30000", "\"rate\":23000")
+    std.sys.write_text(candidate, slow)?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 0, "PASS median_rps 23000")?
+    call(root, cwd, ["perf", "compare", "base.json", "candidate.json"], 1, "FAIL median_rps")?
+    call(root, cwd, ["perf", "compare", "base.json", "candidate.json", "--tolerance", "30"], 0, "PASS median_rps")?
+    std.sys.write_text(candidate, BASELINE.replace("\"p99_ms\":20", "\"p99_ms\":25"))?
+    call(root, cwd, ["perf", "compare", "base.json", "candidate.json"], 1, "FAIL worst_p99_ms")?
+
+    let under_budget = slow.replace("\"rate\":23000", "\"rate\":9999")
+    std.sys.write_text(candidate, under_budget)?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 1, "FAIL median_rps")?
+
+    let failed = BASELINE.replace("\"p99_ms\":20", "\"p99_ms\":51")
+        .replace("\"allocations\":1", "\"allocations\":3")
+        .replace("\"bytes\":1500", "\"bytes\":2201")
+        .replace("\"rss_kib\":4096", "\"rss_kib\":32769")
+    std.sys.write_text(candidate, failed)?
+    for metric in ["worst_p99_ms", "peak_sampled_rss_kib", "echo_allocations", "echo_allocated_bytes"] {
+        call(root, cwd, ["perf", "verify", "candidate.json"], 1, "FAIL $metric")?
+    }
+    call(root, cwd, ["perf", "explain", "candidate.json"], 0, "FAIL worst_p99_ms")?
+
+    std.sys.write_text(candidate, BASELINE.replace("\"rate\":", "\"unused\":"))?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 2, "malformed evidence")?
+    std.sys.write_text(candidate, BASELINE.replace("\"elapsed\":15.3", "\"elapsed\":10.2"))?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 2, "invalid load interval")?
+    std.sys.write_text(candidate, BASELINE.replace(",{\"elapsed\":15.3,\"rate\":40000,\"p99_ms\":10,\"rss_kib\":4096}", ""))?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 2, "expected three completed load intervals")?
+    std.sys.write_text(candidate, BASELINE.replace("\"host\":\"fixture\"", "\"host\":\"other\""))?
+    call(root, cwd, ["perf", "compare", "base.json", "candidate.json"], 2, "incomparable profile, host, or tool versions")?
+    std.sys.write_text(candidate, std.text.repeat("x", 65537))?
+    call(root, cwd, ["perf", "verify", "candidate.json"], 2, "at most 64 KiB")?
+    call(root, cwd, ["perf", "verify", "."], 2, "expected a regular evidence file")?
+}
+
+priv fn exercise() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let root = std.sys.Fs.resolve(".")?
+    let scratch = std.r#test.TempDir.with_prefix("bloodline-perf-cli-test-")?
+    defer { std.r#test.TempDir.close_quiet(move scratch) }
+    check(root, scratch.path())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        exercise() catch {
+            Failure { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); return 1 },
+        }
+        std.sys.Stdio.write_out("Performance CLI regression checks passed\n") ?? ()
+        0
+    }
+}

@@ -2,32 +2,31 @@ namespace critical
 
 // Surface server errors to the caller. A failed batch or connection cannot
 // establish a write result, so callers treat it as unavailable.
-priv fn run_batch(mut db: pg.Conn, actions: [bf_pg_tx.Action], started: u64, ceiling: u64)
-    -> Option<bf_pg_tx.WriteResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error } {
-    let result = bf_pg_tx.batch_with_budget(mut db,actions,started,ceiling) catch {
+priv fn run_batch(mut db: borm_db.Session, actions: [bf_pg_tx.Action], started: u64, ceiling: u64)
+    -> Option<bf_pg_tx.WriteResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
+    let result = borm_db.batch_with_budget(mut db,actions,started,ceiling) catch {
         bf_pg_tx.BatchError.Expired | bf_pg_tx.BatchError.Empty |
         bf_pg_tx.BatchError.Actions { .. } | bf_pg_tx.BatchError.Rows { .. } |
-        pg.Error.Config(_) | pg.Error.Auth(_) | pg.Error.Unsupported(_) | pg.Error.Io(_) |
-        pg.Error.Protocol(_) | pg.Error.Tls(_) | pg.Error.Closed | pg.Error.Codec(_) => return .None,
-        pg.Error.Server(server) => fail pg.Error.Server(server),
+        borm_db.Error.Configuration | borm_db.Error.Transport | borm_db.Error.DecodeFailure => return .None,
+        borm_db.Error.Server(server) => fail borm_db.Error.Server(server),
     }
     .Some(result)
 }
 
-pub fn execute_actions(mut db: pg.Conn, cmd: Intent, actions: [bf_pg_tx.Action], budget_ms: u64) -> Decision
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { pg.Error, InputError } {
+pub fn execute_actions(mut db: borm_db.Session, cmd: Intent, actions: [bf_pg_tx.Action], budget_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error, InputError } {
     if db.tx_status() != .Idle { return .Internal }
     let started = std.sys.Clock.now()
     let _ = bf_pg_tx.counted(actions) ?? fail .InvalidIntent
-    errdefer { bf_pg_tx.rollback(mut db) }
+    errdefer { borm_db.rollback(mut db) }
     let reserved = begin_with_budget(mut db,cmd,.Write,budget_ms)?
     if reserved != .Applied {
-        if db.tx_status() != .Idle { bf_pg_tx.rollback(mut db) }
+        if db.tx_status() != .Idle { borm_db.rollback(mut db) }
         return reserved
     }
     let ceiling = if budget_ms > 5000 { 5000u64 } else { budget_ms }
     let .Some(applied) = run_batch(mut db,actions,started,ceiling)? else {
-        bf_pg_tx.rollback(mut db)
+        borm_db.rollback(mut db)
         return .Unavailable
     }
     match applied {
@@ -37,11 +36,11 @@ pub fn execute_actions(mut db: pg.Conn, cmd: Intent, actions: [bf_pg_tx.Action],
         .Applied => {},
     }
     if (std.sys.Clock.now() - started) / 1_000_000 >= ceiling {
-        bf_pg_tx.rollback(mut db)
+        borm_db.rollback(mut db)
         return .Unavailable
     }
     let outcome = finish(mut db,cmd,.Write)?
-    if outcome != .Applied && db.tx_status() != .Idle { bf_pg_tx.rollback(mut db) }
+    if outcome != .Applied && db.tx_status() != .Idle { borm_db.rollback(mut db) }
     outcome
 }
 
@@ -340,9 +339,9 @@ test "child lookup joins both tenants while locking only the owned parent" {
 @derive(Copy)
 pub enum Assignment { Applied, Taken(u64), Invalid }
 
-pub fn exclusive_members(mut db: pg.Conn, links: bf_pg_tx.Membership, tenant: str, parent: str,
+pub fn exclusive_members(mut db: borm_db.Session, links: bf_pg_tx.Membership, tenant: str, parent: str,
                          members: Vec<str>) -> Assignment
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error } {
     if db.tx_status()!=.InTx || !links.valid() || !identity_shape_ok(tenant,96) ||
        !identity_shape_ok(parent,128) || members.len()>512 { return .Invalid }
     let seen: Vec<str> = []
@@ -353,36 +352,37 @@ pub fn exclusive_members(mut db: pg.Conn, links: bf_pg_tx.Membership, tenant: st
     let table = "\"${links.schema}\".\"${links.table}\""
     let owner = "\"${links.owner}\""
     let key = "\"${links.member}\""
-    let params = [pg.Param.text(tenant),pg.Param.text(parent),pg.Param.text(std.json.encode(members))]
-    let result = db.query("""
-        WITH asked AS (SELECT * FROM jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS x(token,n)),
-        held AS (
-            INSERT INTO ${table} AS target (tenant,${owner},${key})
-            SELECT $1,$2,token FROM asked ORDER BY token
-            ON CONFLICT(tenant,${key}) DO UPDATE SET ${owner}=excluded.${owner}
-              WHERE target.${owner}=excluded.${owner}
-            RETURNING ${key} AS token
-        )
-        SELECT coalesce(min(n),0)::text FROM asked WHERE NOT EXISTS
-            (SELECT FROM held WHERE held.token=asked.token)
-        """,params,0,.None)?
-    let missing = bf_pg_tx.whole(bf_pg_tx.cell(result,0,0) ?? return .Invalid) ?? return .Invalid
+    let params: Vec<borm_db.Value> = [borm_db.Value.text(tenant),borm_db.Value.text(parent),borm_db.Value.text(std.json.encode(members))]
+    let result = db.query(borm_db.statement(bf_pg_tx.Plan {
+        stages:[
+            bf_pg_tx.Stage { name:"asked", body:bf_pg_tx.Body { operation:.Select("*"),
+                clauses:[.From("jsonb_array_elements_text($3::jsonb) WITH ORDINALITY AS x(token,n)")] } },
+            bf_pg_tx.Stage { name:"held", body:bf_pg_tx.Body {
+                operation:.Insert("${table} AS target (tenant,${owner},${key})"),
+                clauses:[.Source("$1,$2,token FROM asked ORDER BY token"),
+                    .Conflict("(tenant,${key}) DO UPDATE SET ${owner}=excluded.${owner} WHERE target.${owner}=excluded.${owner}"),
+                    .Returning("${key} AS token")] } }
+        ],
+        body:bf_pg_tx.Body { operation:.Select("coalesce(min(n),0)::text"),
+            clauses:[.From("asked"),.Filter("NOT EXISTS (SELECT FROM held WHERE held.token=asked.token)")] }
+    },params)?)?
+    let missing = bf_pg_tx.whole(borm_db.cell(result,0,0) ?? return .Invalid) ?? return .Invalid
     if missing>0 { return .Taken(missing-1) }
-    let _ = db.exec("""
-        DELETE FROM ${table} WHERE tenant=$1 AND ${owner}=$2 AND NOT ($3::jsonb ? ${key})
-        """,params,0,.None)?
+    let _ = db.exec(borm_db.statement(bf_pg_tx.Plan { body:bf_pg_tx.Body {
+        operation:.Delete(table.clone()), clauses:[.Filter("tenant=$1 AND ${owner}=$2 AND NOT ($3::jsonb ? ${key})")] }
+    },params)?)?
     .Applied
 }
 
 pub fn reference_check(schema: str, table: str, key: str, values: Vec<str>) -> Option<bf_pg_tx.Bound> {
     if !bf_pg_tx.simple_ident(schema) || !bf_pg_tx.simple_ident(table) ||
        !bf_pg_tx.simple_ident(key) || values.len()>512 { return .None }
-    let sql = """
-        SELECT (a.n-1)::text FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS a(value,n)
-        WHERE NOT EXISTS (SELECT FROM "${schema}"."${table}" r WHERE r."${key}"=a.value)
-        ORDER BY a.n LIMIT 1
-        """
-    .Some(bf_pg_tx.Bound { sql,params:[pg.Param.text(std.json.encode(values))] })
+    borm_db.compose(bf_pg_tx.Plan { body:bf_pg_tx.Body {
+        operation:.Select("(a.n-1)::text"),
+        clauses:[.From("jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS a(value,n)"),
+            .Filter("NOT EXISTS (SELECT FROM \"$schema\".\"$table\" r WHERE r.\"$key\"=a.value)"),
+            .Order("a.n"),.Limit("1")]
+    } },[borm_db.Value.text(std.json.encode(values))])
 }
 
 test "reference lookup binds the whole collection and rejects qualified keys" {

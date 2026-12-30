@@ -47,6 +47,7 @@ for name do
         mkdir "$app"
         blood build sample.minimal.main -o "$app/server"
     else
+        if [ "$name" = operations ]; then (cd "$app" && blood test -k "direct booking"); fi
         (cd "$app" && blood build -o server)
     fi
     if [ "$name" = auth ]; then
@@ -76,6 +77,13 @@ for name do
             request 404 /books/42
             request 422 /books/invalid ;;
         auth) request 403 /payout/verify -X POST; member 200 /payout/verify -X POST ;;
+        operations)
+            request 403 /books/7/reserve -X POST
+            member 422 /books/7/reserve -d unexpected
+            member 200 /books/7/reserve -X POST
+            grep -qx reserved "$tmp/body"
+            member 200 /books/7/reserve -X POST
+            grep -qx unchanged "$tmp/body" ;;
         jobs)
             request 403 /digests -d abc
             member 200 /digests -d abc

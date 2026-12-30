@@ -642,7 +642,7 @@ BEGIN
         PERFORM shop.reject(400);
     END IF;
     inventory := shop.allocate_stock(t, NULL, shop.order_stock_demand(t, placed.id, placed.version, true),
-        only_location => 'loc_' || t);
+        reserve_for => placed.id);
 
     subtotal := shop.draft_amount(snapshot);
     shipping := coalesce((snapshot->'shipping_methods'->0->>'amount')::numeric, 0);
@@ -667,7 +667,7 @@ BEGIN
 
     UPDATE public."order" o SET status = 'pending', is_draft_order = false,
         display_id = nextval('public.order_display_id_seq'),
-        metadata = o.metadata || jsonb_build_object('status', 'placed', 'draft_converted', true,
+        metadata = o.metadata || jsonb_build_object('status', 'placed', 'draft_converted', true, 'stock_reserved', true,
             'draft_revision', shop.draft_revision(placed) + 1,
             'details', jsonb_build_object('coupon', coupon),
             'checkout_inventory', inventory,

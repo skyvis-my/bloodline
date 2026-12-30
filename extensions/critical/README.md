@@ -32,6 +32,19 @@ for separate HTTP operations such as [webhook delivery](../webhooks/). Wrapping 
 Critical command with an HTTP receipt claim creates two independent records of the
 same operation.
 
+## Call a keyed service operation without HTTP
+
+In a generated Critical service, a trusted worker calls `critical.execute_operation` inside the same Borm session and transaction provider as the server. Pass the application's shared limits, an independently verified principal and the same policy used by HTTP. The [PostgreSQL test worker](../../tests/runtime/critical_operation.blood) shows the complete binding.
+
+```blood
+let input = critical.OperationInput { key: request_key, expected: revision, state_value: .Some(true) }
+let outcome = critical.execute_operation(state, principal, .SetState, resource, move input, permit)
+```
+
+The actor, resource and typed input go through the same preparation and coordinator as HTTP. Supply the original key and revision for status inquiries and omit `state_value`. Only keyed actions are supported. The CRUD lookup uses its read route.
+
+A preflight error is `.Err(.Denied)` or `.Err(.Invalid)`. A returned `.Ok(decision)` reports the coordinator decision, including live denial, conflict or stale version. Only `.Applied` reports a fresh committed mutation. Reconcile `.Unknown` with the original identity. Applied writes commit the receipt, state, audit and outbox together. The service does not persist a refusal audit on rolled-back transactions. Keep refusal telemetry separate.
+
 ## Commerce runtime
 
 The [runtime package](runtime/package.blood) provides PostgreSQL command receipts, tenant scoping,
@@ -64,15 +77,20 @@ original command identity before taking further action.
 See the [Commerce adapter](../../examples/commerce/admin/server.blood) and
 [database requirements](../../examples/commerce/guides/CRITICAL.md).
 
-Stage the [runtime directory](runtime/) as the `critical` workspace member alongside the Borm
-transaction, select and mutation packages and the SQL PostgreSQL pool. The [commerce runner](../../examples/commerce/run.sh)
-shows the layout. Run `sh examples/commerce/run.sh blood test critical` from
-the repository root to test the package.
+The CLI installs [critical](runtime/) with the [Borm session adapter](../borm/session/driver.blood). For an application with its own workspace, stage both members as `critical` and `borm_db`. The [commerce runner](../../examples/commerce/run.sh) shows the layout.
+
+### Upgrade an existing caller
+
+Open a shared `borm_db.Pool` at startup and pass it to `critical.run`. Each callback borrows the same `mut db: borm_db.Session` for its attempt. Pass a Borm statement to `db.query(statement)?` or `db.exec(statement)?`. Use `borm_db.cell(rows, row, column)` to read a result. Handle `borm_db.Error` through `Fault.from_store`. The adapter retains SQLSTATE for retry classification and excludes driver messages from public errors.
+
+For workers outside `critical.run`, acquire one session and immediately register `defer pool.release(move db)`. Release rolls back unfinished transactions. The pool owns the connection. Keep external calls outside the database transaction and preserve unknown commit outcomes for reconciliation. See the [worker](../../examples/commerce/storefront/worker.blood) and [transaction tests](../../examples/commerce/storefront/qualification.blood).
+
+Run `sh examples/commerce/run.sh blood test critical` from the repository root to test the package.
 
 The [service renderer](render_critical.blood) copies the portable core and key validation
 into standalone projects. It renders [Decision](runtime/decision.blood) with the
 `//%crud ` lines enabled only for CRUD projects, where `ProjectView` exists.
-The service uses its own Borm coordinator and excludes the direct PostgreSQL adapter.
+The generated service uses the Borm transaction provider in its workspace.
 
 ## Local delivery
 
@@ -97,3 +115,9 @@ attempt that replays. Claims stay until the database owner runs
 `critical.retire_inbox(tenant, subscriber, cutoff, batch)`, which removes at most 1,000 rows per
 call and skips locked rows. Choose a cutoff past every producer retry and replay window for that
 subscriber; a retired claim lets a later delivery of that event apply again.
+
+## Prevent duplicate business actions
+
+Apply migration 08 with the migration owner. Grant the runtime `SELECT, INSERT` on `hp.business_claims`. Supply a stable `OperationInput.business_id` or the `Business-Id` header alongside the request key, including on status requests. The tenant, operation, resource and business ID identify one action across authorized actors. A second key for that action conflicts. The claim rolls back with a failed change. Keep claims for the lifetime of the business obligation.
+
+Omission preserves request-key-only behavior for existing callers. For operations that require this guarantee, derive or verify the identity in trusted Blood code and reject omissions. An arbitrary client identifier cannot enforce a business rule. PostgreSQL stores the unique claim in the same transaction as the receipt, change, audit and outbox.

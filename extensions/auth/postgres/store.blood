@@ -10,37 +10,43 @@ priv fn now() -> u64 needs { std.sys.Clock } {
     (ns / 1000000000).to_u64()
 }
 
-priv fn one(config: pg.Config, sql: str, args: Vec<pg.Param>) -> Result<str, bloodline.LoginFailure>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let db = pg.connect(config) ?? return .Err(.Unavailable)
-    defer db.close()
-    let reply = db.query(sql, args, 0, .None) ?? return .Err(.Unavailable)
-    if reply.rows.len() != 1 || reply.rows[0].len() != 1 { return .Err(.Unavailable) }
-    let value = reply.rows[0][0].clone() ?? return .Err(.Rejected)
-    .Ok(std.text.from_utf8(value) ?? return .Err(.Unavailable))
+priv fn one(pool: borm_db.Pool, projection: str, args: Vec<borm_db.Value>) -> Result<str, bloodline.LoginFailure>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let statement = borm_db.select(projection, [], args) ?? return .Err(.Unavailable)
+    let db = pool.acquire() ?? return .Err(.Unavailable)
+    defer pool.release(move db)
+    let reply = db.query(statement) ?? return .Err(.Unavailable)
+    if reply.len() != 1 || reply.width() != 1 { return .Err(.Unavailable) }
+    .Ok(borm_db.cell(reply,0,0) ?? return .Err(.Rejected))
 }
 
-pub layer Store(move config: pg.Config, move auth: bloodline.Auth): bloodline.LoginStore
-    needs { DeliveryEnvelope, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn take_limit(pool: borm_db.Pool, scope: str, bucket: str, capacity: u64, window: u64)
+    -> Result<(), bloodline.LoginFailure>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    let allowed = one(pool, "allowed::text FROM auth.take_limit($1,$2,$3::bigint,$4::bigint,$5::bigint)",
+        [borm_db.Value.text(scope), borm_db.Value.text(bucket), borm_db.Value.text("${now()}"),
+         borm_db.Value.text("$capacity"), borm_db.Value.text("$window")])?
+    if allowed != "true" { return .Err(.Limited) }
+    .Ok(())
+}
+
+pub layer Store(pool: borm_db.Pool, move auth: bloodline.Auth): bloodline.LoginStore
+    needs { DeliveryEnvelope, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     fn request(email: str) -> Result<(), bloodline.LoginFailure> {
         let policy = auth.code_policy()
         let limits = auth.throttle()
         let key = auth.code_secret()
         if policy.digits != 6 || policy.max_active != 1 || now() == 0 { return .Err(.Unavailable) }
         let bucket = bloodline.code_digest(key, email, "request")
-        let allowed = one(config, "SELECT allowed::text FROM auth.take_limit('request',$1,$2::bigint,${limits.request_capacity},${limits.request_window_secs})",
-            [pg.Param.text(bucket), pg.Param.text("${now()}")])?
-        if allowed != "true" { return .Err(.Limited) }
-        let resend = one(config, "SELECT allowed::text FROM auth.take_limit('resend',$1,$2::bigint,1,${policy.resend_secs})",
-            [pg.Param.text(bucket), pg.Param.text("${now()}")])?
-        if resend != "true" { return .Err(.Limited) }
+        take_limit(pool, "request", bucket, limits.request_capacity, limits.request_window_secs)?
+        take_limit(pool, "resend", bucket, 1, policy.resend_secs)?
         let code = bloodline.email_code() ?? return .Err(.Unavailable)
         let payload = DeliveryEnvelope.seal(email, code) ?? return .Err(.Unavailable)
         let event = std.sys.Random.bytes(16) ?? return .Err(.Unavailable)
         let mac = bloodline.code_digest(key, email, code)
-        let _ = one(config, "SELECT coalesce(auth.issue_code($1,decode($2,'hex'),$3,decode($4,'hex'),$5::bigint,${policy.ttl_secs}),0)::text",
-            [pg.Param.text(email), pg.Param.text(mac), pg.Param.text(std.enc.hex_str(event)),
-             pg.Param.text(std.enc.hex_str(payload)), pg.Param.text("${now()}")])?
+        let _ = one(pool, "coalesce(auth.issue_code($1,decode($2,'hex'),$3,decode($4,'hex'),$5::bigint,$6::bigint),0)::text",
+            [borm_db.Value.text(email), borm_db.Value.text(mac), borm_db.Value.text(std.enc.hex_str(event)),
+             borm_db.Value.text(std.enc.hex_str(payload)), borm_db.Value.text("${now()}"), borm_db.Value.text("${policy.ttl_secs}")])?
         .Ok(())
     }
 
@@ -50,25 +56,23 @@ pub layer Store(move config: pg.Config, move auth: bloodline.Auth): bloodline.Lo
         let key = auth.code_secret()
         if policy.digits != 6 || policy.max_active != 1 || now() == 0 { return .Err(.Unavailable) }
         let bucket = bloodline.code_digest(key, email, "verify")
-        let allowed = one(config, "SELECT allowed::text FROM auth.take_limit('verify',$1,$2::bigint,${limits.verify_capacity},${limits.verify_window_secs})",
-            [pg.Param.text(bucket), pg.Param.text("${now()}")])?
-        if allowed != "true" { return .Err(.Limited) }
+        take_limit(pool, "verify", bucket, limits.verify_capacity, limits.verify_window_secs)?
         let mac = bloodline.code_digest(key, email, code)
-        one(config, "SELECT auth.consume_code($1,decode($2,'hex'),decode($3,'hex'),$4,$5::bigint,$6::bigint,${policy.max_attempts})",
-            [pg.Param.text(email), pg.Param.text(mac), pg.Param.text(digest), pg.Param.text(csrf),
-             pg.Param.text("${now()}"), pg.Param.text("$expiry")])
+        one(pool, "auth.consume_code($1,decode($2,'hex'),decode($3,'hex'),$4,$5::bigint,$6::bigint,$7::bigint)",
+            [borm_db.Value.text(email), borm_db.Value.text(mac), borm_db.Value.text(digest), borm_db.Value.text(csrf),
+             borm_db.Value.text("${now()}"), borm_db.Value.text("$expiry"), borm_db.Value.text("${policy.max_attempts}")])
     }
 
     fn resolve(digest: str) -> Result<str, bloodline.LoginFailure> {
         if now() == 0 { return .Err(.Unavailable) }
-        one(config, "SELECT CASE WHEN status='ok' THEN account_id END FROM auth.resolve_session(decode($1,'hex'),$2::bigint)",
-            [pg.Param.text(digest), pg.Param.text("${now()}")])
+        one(pool, "CASE WHEN status='ok' THEN account_id END FROM auth.resolve_session(decode($1,'hex'),$2::bigint)",
+            [borm_db.Value.text(digest), borm_db.Value.text("${now()}")])
     }
 
     fn revoke(digest: str) -> Result<(), bloodline.LoginFailure> {
         if now() == 0 { return .Err(.Unavailable) }
-        let result = one(config, "SELECT auth.revoke_session(decode($1,'hex'),$2::bigint)",
-            [pg.Param.text(digest), pg.Param.text("${now()}")])?
+        let result = one(pool, "auth.revoke_session(decode($1,'hex'),$2::bigint)",
+            [borm_db.Value.text(digest), borm_db.Value.text("${now()}")])?
         if result != "revoked" && result != "already" { return .Err(.Rejected) }
         .Ok(())
     }

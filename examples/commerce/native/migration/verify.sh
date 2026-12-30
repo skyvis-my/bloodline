@@ -18,7 +18,11 @@ sql() { psql -Xq -v ON_ERROR_STOP=1 "$@"; }
 sql -c 'CREATE ROLE shop; CREATE ROLE shop_worker;'
 createdb legacy
 createdb target
-for ddl in admin/migrations/*/*.sql; do sql -d legacy -f "$ddl"; done
+for ddl in admin/migrations/*/*.sql; do
+    # Match the standalone market profile in run.sh.
+    [ "$ddl" != admin/migrations/99/99_parity_lanes.sql ] || continue
+    sql -d legacy -f "$ddl"
+done
 sql -d legacy -1 -f native/migration/fixture.sql
 if sql -d legacy -f native/migration/source-check.sql >"$work/source.log" 2>&1; then
     echo 'Expected source check to reject an unfinished legacy task' >&2

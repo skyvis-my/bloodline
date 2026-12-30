@@ -74,6 +74,7 @@ check_port SHOP_PORT "$shop_port"
 check_port PGPORT "$db_port"
 if [ "$prototype" = true ] && [ "$1" != blood ]; then
     blood run checks/coverage.blood -- --preflight
+    blood run checks/medusa_parity.blood
 fi
 case ${1:-verify} in
     verify|boundary|trial)
@@ -180,7 +181,11 @@ SQL
         psql -Xq -v ON_ERROR_STOP=1 -f native/ledger/install.sql
     fi
 else
-    for migration in admin/migrations/*/*.sql storefront/sql/seed.sql; do psql -Xq -v ON_ERROR_STOP=1 -f "$migration"; done
+    for migration in admin/migrations/*/*.sql storefront/sql/seed.sql; do
+        # The Medusa profile alone has public.sales_channel and public.cart.
+        [ "$migration" != admin/migrations/99/99_parity_lanes.sql ] || continue
+        psql -Xq -v ON_ERROR_STOP=1 -f "$migration"
+    done
     psql -Xq -v ON_ERROR_STOP=1 -f storefront/sql/runtime_grants.sql
 fi
 # Start the worker only after configuration validation. Keep the database

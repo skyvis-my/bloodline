@@ -1,0 +1,119 @@
+namespace bloodline_store
+
+@derive(sql.Row)
+priv struct EffectRow {
+    pub business: i64, pub payload: str, pub stage: str, pub generation: i64,
+    pub due: i64, pub worker: i64, pub confirmed: bool, pub compensated: bool,
+}
+
+// A due sweep never reads historical payloads. A worker that loses its
+// connection after commit must let the pending item reach inquiry.
+priv fn effect(s: bf_transactions.Scope, b: Bound, now: u64, business: Option<u64>)
+    -> Option<bloodline_core.Saved> needs { bf_transactions.TxState, sql.Db }
+    fails { sql.Error, bf_transactions.Error } {
+    let base = bf_select.Select.new(bf_select.row8(bf_select.column<i64>("business"),
+        bf_select.column<str>("payload"),bf_select.column<str>("stage"),bf_select.column<i64>("generation"),
+        bf_select.column<i64>("due"),bf_select.column<i64>("worker"),bf_select.column<bool>("confirmed"),
+        bf_select.column<bool>("compensated"))).from_table("hp.bl_outbox").r#where(restricted(b))
+    let q = if business is .Some(id) {
+        base.r#where(number_eq("business", id.to_i64()))
+    } else {
+        base.r#where(bf_select.in_values(bf_select.column<str>("stage"),[.Text("ready"),.Text("pending")]))
+            .r#where(bf_select.compare(bf_select.column<i64>("due"),.Le,.I64(now.to_i64())))
+            .order(bf_select.Order.asc(bf_select.column<i64>("due")))
+            .order(bf_select.Order.asc(bf_select.column<i64>("business"))).limit(1)
+    }
+    let lock = if business.is_some() { bf_transactions.Lock.update() } else { bf_transactions.Lock.update().skip_locked()? }
+    let query = s.locked(bloodline_borm.read(q)?, lock)?
+    let .Some(row) = s.query_opt<EffectRow>(move query)? else { return .None }
+    if row.business <= 0 || row.generation < 0 || row.worker < 0 || row.due < 0 { fail sql.Error.Decode }
+    let intent = bloodline_core.Intent { business_id: row.business.to_u64(), key: 0, expected: 0 }
+    let .Some(r) = prior(s,b,intent,true)? else { fail sql.Error.Decode }
+    r.stage = row.stage.clone()
+    r.owner = row.worker.to_u64()
+    r.due = row.due.to_u64()
+    r.generation = row.generation.to_u64()
+    r.payload = .Some(row.payload.clone())
+    r.compensated = row.compensated
+    r.confirmed = row.confirmed
+    .Some(move r)
+}
+
+priv fn checkpoint<S>(s: bf_transactions.Scope, b: Bound, old: bloodline_core.Saved, unit: bloodline_core.Unit<S>)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    if unit.audit.is_empty() { return }
+    if unit.receipts.len() != 1 { fail sql.Error.Usage }
+    let r = unit.receipts[0]
+    let t = table("bl_outbox",["action","root","business","generation","worker","due"],
+        ["stage"],["confirmed","compensated"])
+    let guards = scoped_filters(b)
+    guards.push(bf_mutations.Predicate.cmp(.Eq,"business",.Int(old.business.to_i64())))
+    guards.push(bf_mutations.Predicate.cmp(.Eq,"generation",.Int(old.generation.to_i64())))
+    guards.push(bf_mutations.Predicate.cmp(.Eq,"stage",.Text(old.stage.clone())))
+    let q = bf_mutations.Update { table: move t, filters: move guards, sets: [
+        bf_mutations.Assignment.set("stage",.Text(r.stage.clone())),
+        bf_mutations.Assignment.set("worker",.Int(r.owner.to_i64())),
+        bf_mutations.Assignment.set("generation",.Int(r.generation.to_i64())),
+        bf_mutations.Assignment.set("due",.Int(r.due.to_i64())),
+        bf_mutations.Assignment.set("confirmed",.Bool(r.confirmed)),
+        bf_mutations.Assignment.set("compensated",.Bool(r.compensated)),
+    ] }
+    once(s,bloodline_borm.update(q)?)?
+    audit(s,b,unit.audit)?
+}
+
+pub fn Repository.claim<S, F: std.Json + std.Storable>(repo: Repository<S>) -> bloodline_core.Work<F>
+    needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let b = repo.bound
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        let .Some(session) = enter(s,b,"deliver",false)? else { fail sql.Error.Usage }
+        let unit = b.plan.seed<u64>([])
+        unit.version = session.version
+        if effect(s,b,session.now,.None)? is .Some(old) {
+            unit.receipts.push(old.clone())
+            let work = bloodline_core.claim<u64,F>(mut unit,b.plan,b.who,session.now)
+            checkpoint(s,b,old,unit)?
+            fresh(b,session)?
+            move work
+        } else { bloodline_core.Work<F>.Idle }
+    })?
+}
+
+pub enum Completion { Worker(bloodline_core.Ticket), Review(u64) }
+
+pub fn Repository.finish<S: sql.Row + std.Storable + std.Clone + std.Eq, F: std.Json + std.Storable>(
+    repo: Repository<S>, source: Completion, fact: bloodline_core.Outcome,
+    compensate: (mut Vec<S>, F) -> bool from {}, invariant: (Vec<S>, Vec<S>) -> bool from {},
+) -> bloodline_core.Settlement needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let b = repo.bound
+    let business = match source { .Worker(t) => t.business_id(), .Review(id) => id }
+    if business == 0 || business > std.i64.MAX.to_u64() { return .Invalid }
+    let lane = if source is .Review(_) { "review" } else { "deliver" }
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        let .Some(session) = enter(s,b,lane,true)? else { fail sql.Error.Usage }
+        if effect(s,b,session.now,.Some(business))? is .Some(old) {
+            let records: Vec<S> = if fact == .Declined { load(s,repo,true)? } else { [] }
+            let unit = b.plan.seed(records.clone())
+            unit.version = session.version
+            unit.receipts.push(old.clone())
+            let result = match source {
+                .Worker(t) => bloodline_core.complete<S,F>(mut unit,b.plan,b.who,t,fact,
+                    { mut state, payload => compensate(mut state,payload) }, { a,c => invariant(a,c) }),
+                .Review(_) => {
+                    let .Some(reviewer) = bloodline_core.reviewer(session.auth,b.plan,session.now,
+                        { principal, target => principal == b.who && target == b.plan.target() }) else { fail sql.Error.Usage }
+                    bloodline_core.resolve<S,F>(mut unit,b.plan,reviewer,business,fact,
+                        { mut state, payload => compensate(mut state,payload) }, { a,c => invariant(a,c) })
+                },
+            }
+            if unit.version != session.version { save(s,repo,records,unit.records,session.version)? }
+            checkpoint(s,b,old,unit)?
+            fresh(b,session)?
+            result
+        } else { bloodline_core.Settlement.Idle }
+    })?
+}

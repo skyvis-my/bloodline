@@ -141,7 +141,9 @@ BEGIN
           AND f.canceled_at IS NULL AND f.deleted_at IS NULL
     ) THEN PERFORM shop.reject(409); END IF;
 
-    IF previous_status = 'placed' THEN
+    IF previous_status = 'placed' AND placed.metadata @> '{"stock_reserved":true}' THEN
+        IF next_status = 'cancelled' THEN PERFORM shop.settle_holds(placed); END IF;
+    ELSIF previous_status = 'placed' THEN
         -- Restore only the stock checkout consumed, even if a bundle changed since purchase.
         FOR demand IN
             SELECT used.level_id, used.item_id, sum(used.consumed) AS quantity

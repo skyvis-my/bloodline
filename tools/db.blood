@@ -1,0 +1,95 @@
+// Read PostgreSQL EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) captured in a test database.
+// Never execute supplied SQL or echo predicates, keys or bound literals.
+priv struct Report {
+    nodes:u64 = 0, discarded:f64 = 0.0, scanned:f64 = 0.0, skew:bool = false,
+    residual:bool = false, tree:str = "", sort:bool = false
+}
+
+priv fn num(node: std.json.Value, key:str) -> f64 {
+    let v = node.get(key) ?? return 0.0
+    v.as_f64() ?? 0.0
+}
+
+priv fn inspect(node:std.json.Value, depth:u64, limited:bool, mut report:Report) -> bool {
+    if depth > 64 || report.nodes >= 4096 { return false }
+    let name = node.get("Node Type") ?? return false
+    let kind = name.as_str() ?? return false
+    if kind.is_empty() || kind.len() > 64 { return false }
+    for c in kind.chars() {
+        if !(c == ' ' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return false }
+    }
+    for key in ["Actual Rows","Actual Loops","Plan Rows","Rows Removed by Filter","Rows Removed by Join Filter","Rows Removed by Index Recheck","Shared Hit Blocks","Shared Read Blocks","Temp Written Blocks"] {
+        if node.get_view(key) is .Some(v) {
+            if !v.is_number() || num(node,key) < 0.0 { return false }
+        }
+    }
+    let rows = num(node,"Actual Rows")
+    let loops = num(node,"Actual Loops")
+    let plan = num(node,"Plan Rows")
+    let removed = (num(node,"Rows Removed by Filter") + num(node,"Rows Removed by Join Filter") + num(node,"Rows Removed by Index Recheck")) * loops
+    report.nodes += 1
+    report.discarded += removed
+    if kind.contains("Scan") { report.scanned += rows * loops }
+    if removed > 1000.0 && kind.contains("Index") { report.residual = true }
+    if !limited && loops > 0.0 && (plan > 10.0 * (rows + 1.0) || rows > 10.0 * (plan + 1.0)) { report.skew = true }
+    if kind.contains("Sort") { report.sort = true }
+    let pad = ""
+    for _ in 0..depth { pad.push("  ") }
+    let indexed = node.get_view("Index Cond").is_some()
+    report.tree.push("$pad$kind rows=$rows loops=$loops discarded=$removed index_condition=$indexed\n")
+    if node.get_view("Plans") is .Some(children) {
+        if !children.is_array() { return false }
+        for i in 0..children.len() {
+            if !inspect(children.at(i) ?? return false,depth+1,limited || kind == "Limit",mut report) { return false }
+        }
+    }
+    true
+}
+
+priv fn error(message:str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let verbs: Vec<str> = ["analyze","explain","recommend","verify"]
+        if args.len() < 2 || args.len() > 3 || !verbs.contains(args[0]) {
+            return error("Usage: bloodline-cli db analyze|explain|recommend|verify PLAN.json [max_ms]")
+        }
+        let max_ms = if args.len() == 3 { std.num.parse_u64(args[2]) ?? return error("Invalid latency budget") } else { 100u64 }
+        let input = std.sys.Fs.read_text(args[1]) ?? return error("Cannot read plan")
+        if input.len() > 4194304 { return error("Plan exceeds 4 MiB") }
+        let doc = std.json.Value.parse(input) ?? return error("Invalid JSON")
+        if !doc.is_array() || doc.len() != 1 { return error("Expected one JSON plan") }
+        let record = doc.at(0) ?? return error("Missing statement")
+        let root = record.get("Plan") ?? return error("Missing Plan")
+        let report = Report {}
+        if !inspect(root,0,false,mut report) { return error("Invalid plan tree") }
+        let elapsed = num(record,"Execution Time")
+        let temp = num(root,"Temp Written Blocks")
+        let hits = num(root,"Shared Hit Blocks")
+        let reads = num(root,"Shared Read Blocks")
+        let rows = num(root,"Actual Rows")
+        let scanned = report.scanned
+        let discarded = report.discarded
+        let verify = args[0] == "verify"
+        if verify && (!(record.get("Execution Time") ?? .Null).is_number() || elapsed < 0.0 || root.get_view("Actual Loops").is_none() || root.get_view("Actual Rows").is_none() || root.get_view("Shared Hit Blocks").is_none()) {
+            return error("Verification requires ANALYZE and BUFFERS")
+        }
+        let output = "execution_ms=$elapsed returned=$rows scan_rows=$scanned discarded=$discarded hits=$hits reads=$reads temp_written=$temp\n"
+        if args[0] == "explain" { output.push(report.tree) }
+        let deep = discarded > 1000.0 || scanned > 1000.0 + rows * 100.0
+        if report.residual { output.push("Review residual index filters. Match equality keys and cursor order in a composite index.\n") }
+        if deep { output.push("High scan cost. Check deep offsets, join fan-out and exact counts.\n") }
+        if report.skew { output.push("Cardinality mismatch. Review statistics and ANALYZE on representative data.\n") }
+        if temp > 0.0 { output.push("Spill detected. Benchmark a narrower projection and a bounded workload profile.\n") }
+        if report.sort && args[0] == "recommend" { output.push("Check whether an ordered index can satisfy the sort after tenant filters.\n") }
+        let slow = elapsed > max_ms.to_f64()
+        if slow { output.push("Latency budget exceeded.\n") }
+        std.sys.Stdio.write_out(std.bytes.of_str(output)) ?? return 2
+        if verify && (slow || deep || temp > 0.0) { return 1 }
+        0
+    }
+}

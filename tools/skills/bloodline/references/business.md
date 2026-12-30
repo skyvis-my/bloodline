@@ -1,4 +1,4 @@
-# Database-free business slices
+# Business slices
 
 Use the [working example](../../../../examples/sample/features/business.blood) and [API guide](../../../../guides/BUSINESS.md).
 The loopback example uses a synthetic header for testing. Supply a verified identity source in an application.
@@ -10,10 +10,14 @@ Run from the workspace root; `bloodline-cli` walks up to `workspace.blood`.
 ```sh
 bloodline-cli add slice finance/invoices
 bloodline-cli add command finance/invoices approve
+bloodline-cli explain finance/invoices
 bloodline-cli inspect finance/invoices
 bloodline-cli routes finance/invoices
 bloodline-cli test finance/invoices
+bloodline-cli verify finance/invoices
 ```
+
+Write the decision in `api/finance_invoices_rules.blood` inside `approve(ctx, id, move draft)`. Use `bloodline_core.run` to check the target, validate the draft and run the decision. Keep `post_approve` limited to HTTP decoding and response mapping. Workers call `approve` with independently verified context. The private policy grant reaches the decision. Update the generated postcondition and its negative cases with the domain logic. For mutations use `new office --with borm` and `add entity invoices amount:i64`. Bind the generated model to verified context and a scoped plan. Call `repo.execute` with current policy, validation, invariant and decision. Use `repo.project` for reads. Commit the claim before sending and use inquiry after uncertainty. Keep the generated execution test and each action probe. Use `verify finance/invoices --json` for an assurance report. Distinguish modeled behavior from live tenant and role checks.
 
 The slice inherits the projects guard through `.scope()`. The second command adds a protected POST action. `inspect` prints the slice manifest as JSON and lists all slices when called without a path. `routes` prints its methods and paths, and `test` runs its tests.
 

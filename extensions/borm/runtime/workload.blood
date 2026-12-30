@@ -1,0 +1,145 @@
+namespace bloodline_borm
+
+// One policy for the linear session and the generated sql.Db adapter.
+@derive(Copy, Eq)
+pub enum Workload { Lookup, Command, Critical, Search, Reporting, Batch }
+
+@derive(Copy)
+pub struct Budget { priv mib: u64, priv pressure: bool }
+
+/// Shared query workspace allowance per database, after other memory is reserved.
+pub fn Budget.new(mib: u64) -> Option<Budget> {
+    if mib < 128 || mib > 1048576 { return .None }
+    .Some(Budget { mib, pressure:false })
+}
+
+pub fn Budget.under_pressure(b: Budget) -> Budget { Budget { mib:b.mib, pressure:true } }
+
+@derive(Copy)
+pub struct Profile {
+    pub work_mib: u64, pub workers: u64, pub slots: u64, pub tenant_slots: u64,
+    pub lane: u64
+}
+
+pub fn Budget.profile(b: Budget, job: Workload) -> Profile {
+    // Six disjoint pools share eight parts. Reserve two parts each for
+    // critical work and batch. Model two concurrent hash nodes at 2x.
+    let (lane, memory, workers, parts) = match job {
+        .Lookup => (1u64,1u64,0u64,1u64),
+        .Command => (2u64,2u64,0u64,1u64),
+        .Critical => (3u64,4u64,0u64,2u64),
+        .Search => (4u64,8u64,1u64,1u64),
+        .Reporting => (5u64,32u64,2u64,1u64),
+        .Batch => (6u64,64u64,2u64,2u64),
+    }
+    let capacity = b.mib * parts / (8 * memory * 4 * (workers + 1))
+    let slots = if capacity > 128 { 128u64 } else { capacity }
+    if b.pressure && job != .Critical { slots /= 2 }
+    Profile { lane, work_mib:memory, workers, slots, tenant_slots:(slots + 1) / 2 }
+}
+
+// The first available permit wins. Transaction locks release even on disconnect.
+// Tenant hashes are bound data. A collision can only cause extra refusals.
+pub fn Profile.admission(p: Profile) -> str {
+    let base = 1486200000 + p.lane * 256
+    "WITH tenant_gate AS MATERIALIZED (SELECT 1 FROM pg_catalog.generate_series(1,${p.tenant_slots}) n WHERE pg_catalog.pg_try_advisory_xact_lock(($base+n), pg_catalog.hashtext($1::text)) LIMIT 1), capacity AS MATERIALIZED (SELECT 1 FROM pg_catalog.generate_series(1,${p.slots}) n WHERE EXISTS (SELECT FROM tenant_gate) AND pg_catalog.pg_try_advisory_xact_lock($base,n) LIMIT 1) SELECT pg_catalog.set_config('work_mem','${p.work_mib}MB',true), pg_catalog.set_config('hash_mem_multiplier','2',true), pg_catalog.set_config('max_parallel_workers_per_gather','${p.workers}',true) FROM capacity"
+}
+
+@derive(Copy, Eq)
+pub enum Storage { Ledger, Inventory, Sessions, Receipts, Outbox, Catalog, Audit }
+
+/// Generate a reviewed migration. Only simple lower-case identifiers are accepted.
+pub fn Storage.migration(kind: Storage, schema: str, table: str) -> Option<str> {
+    for name in [schema.clone(),table.clone()] {
+        if name.is_empty() || name.len() > 63 { return .None }
+        let first = true
+        for c in name.chars() {
+            if !(c >= 'a' && c <= 'z' || c == '_' || (!first && c >= '0' && c <= '9')) { return .None }
+            first = false
+        }
+    }
+    let settings = match kind {
+        .Ledger => "fillfactor=100,autovacuum_vacuum_insert_scale_factor=0.05",
+        .Inventory => "fillfactor=75,autovacuum_vacuum_scale_factor=0.02,autovacuum_analyze_scale_factor=0.01",
+        .Sessions => "fillfactor=85,autovacuum_vacuum_scale_factor=0.05",
+        .Receipts => "fillfactor=90,autovacuum_vacuum_scale_factor=0.04",
+        .Outbox => "fillfactor=80,autovacuum_vacuum_scale_factor=0.01,autovacuum_analyze_scale_factor=0.01",
+        .Catalog => "fillfactor=95,autovacuum_analyze_scale_factor=0.02",
+        .Audit => "fillfactor=100,autovacuum_vacuum_insert_scale_factor=0.1",
+    }
+    .Some("ALTER TABLE \"$schema\".\"$table\" SET ($settings);")
+}
+
+test "aggregate admission estimate fits the shared budget even at rounding boundaries" {
+    for size in [128u64,3071,3072,8192,1048576] {
+        let budget = Budget.new(size).get()?
+        let used = 0u64
+        for job in [Workload.Lookup,.Command,.Critical,.Search,.Reporting,.Batch] {
+            let p = budget.profile(job)
+            used += p.slots * p.work_mib * 4 * (1 + p.workers)
+            assert p.tenant_slots <= p.slots
+            assert budget.under_pressure().profile(job).slots == if job == .Critical { p.slots } else { p.slots / 2 }
+        }
+        assert used <= size
+    }
+    assert Budget.new(std.u64.MAX).is_none()
+    assert Storage.Inventory.migration("public","bad.table").is_none()
+    assert Storage.Inventory.migration("public","1invalid").is_none()
+    assert Storage.Outbox.migration("hp","outbox_1").is_some()
+}
+
+// Sample outside the request path. Restrict metrics to the caller's own
+// top-level statements and return counters, never SQL text or parameters.
+pub const SAMPLE_SQL: str = "SELECT stats_since::text,calls::text,trunc(total_exec_time*1000)::text,temp_blks_written::text,shared_blks_hit::text,shared_blks_read::text,wal_bytes::text FROM public.pg_stat_statements WHERE dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND userid=current_user::regrole AND toplevel AND queryid=$1::bigint"
+
+pub struct Sample {
+    pub query_id: i64, pub since: str, pub calls: u64, pub micros: u64,
+    pub spill_blocks: u64, pub hits: u64, pub reads: u64, pub wal_bytes: u64
+}
+
+pub fn Sample.window(now: Sample, prior: Sample) -> Option<Sample> {
+    if now.query_id != prior.query_id || now.since != prior.since || now.calls <= prior.calls ||
+        now.micros < prior.micros || now.spill_blocks < prior.spill_blocks || now.hits < prior.hits ||
+        now.reads < prior.reads || now.wal_bytes < prior.wal_bytes { return .None }
+    .Some(Sample { query_id:now.query_id,since:now.since.clone(),calls:now.calls-prior.calls,
+        micros:now.micros-prior.micros,spill_blocks:now.spill_blocks-prior.spill_blocks,
+        hits:now.hits-prior.hits,reads:now.reads-prior.reads,wal_bytes:now.wal_bytes-prior.wal_bytes })
+}
+
+@derive(Copy, Eq)
+pub enum Advice { Observe, Hold, LimitConcurrency, BenchmarkSpill }
+
+/// One slow query is insufficient evidence. Never raise memory automatically.
+pub fn Sample.advice(window: Sample, target_us: u64) -> Advice {
+    if window.calls < 20 || target_us == 0 { return .Observe }
+    if window.micros / window.calls > target_us { return .LimitConcurrency }
+    if window.spill_blocks > 0 { return .BenchmarkSpill }
+    .Hold
+}
+
+pub fn Budget.adjusted(b: Budget, window: Sample, target_us: u64) -> Budget {
+    match window.advice(target_us) {
+        .LimitConcurrency => b.under_pressure(),
+        .Hold if window.micros / window.calls < target_us / 2 => Budget { mib:b.mib, pressure:false },
+        _ => b,
+    }
+}
+
+test "reset and empty windows cannot authorize restoring concurrency" {
+    let a = Sample { query_id:1,since:"a",calls:20,micros:1000,spill_blocks:0,hits:0,reads:0,wal_bytes:0 }
+    assert a.window(a).is_none()
+    let b = a.clone()
+    b.calls = 40
+    b.since = "b"
+    assert b.window(a).is_none()
+    b.since = "a"
+    b.micros = 999
+    assert b.window(a).is_none()
+    b.micros = 4000
+    let delta = b.window(a).get()?
+    let base = Budget.new(4096).get()?
+    let reduced = base.adjusted(delta,100)
+    assert reduced.profile(.Command).slots < base.profile(.Command).slots
+    assert reduced.adjusted(delta,200).profile(.Command).slots == reduced.profile(.Command).slots
+    assert reduced.adjusted(delta,500).profile(.Command).slots == base.profile(.Command).slots
+}

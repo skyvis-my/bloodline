@@ -1,5 +1,7 @@
 # P11 After-Sales: Parity Position
 
+The [SQL prototype](prototype/) is retained for parity research. Historical paths under `native/admin/p11_aftersales/` refer to these files. The application and migration rehearsal use the shared Medusa store and leave this prototype uninstalled.
+
 **37/94 COVERED, 6 PARTIAL, 51 MISSING** (returns, claims, exchanges, refunds, order edits, order changes).
 
 Genuinely covered: full returns lifecycle (draft/request/receive/confirm/cancel), return and claim action CRUD, exchange lifecycle with inbound/outbound items, order edit create/confirm/cancel with shipping, order changes apply/cancel with internal_note, return and refund reason CRUD, store-initiated returns, denial matrix (401/403/404). All backed by existing native SQL handlers and verified by p11 write/read/deny check suites.

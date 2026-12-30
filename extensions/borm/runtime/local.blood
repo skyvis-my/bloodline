@@ -1,0 +1,271 @@
+namespace bloodline_borm
+
+// The local gate counts in-flight acquisitions as well as active transactions.
+// PostgreSQL still arbitrates across independent pools.
+priv struct Seats {
+    size: u64,
+    used: u64 = 0,
+    available: u64,
+    samples: u64 = 0,
+    slow: u64 = 0,
+    healthy: u64 = 0,
+    flights: std.Map<str,bool> = std.Map.new<str,bool>()
+    counts: std.Map<str,u64> = std.Map.new<str,u64>()
+}
+
+priv struct Meters { active:std.Map<u64,Usage> = std.Map.new<u64,Usage>() }
+pub struct Local {
+    priv state:std.sync.Shared<std.sync.Mutex<Seats>>
+    priv meters:Vec<std.sync.Shared<std.sync.Mutex<Meters>>>
+}
+
+pub fn Local.new(size: u64) -> Local {
+    let meters = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Meters>>>()
+    for _ in 0..std.num.min<u64>(8,std.num.max<u64>(1,size)) {
+        meters.push_linear(std.sync.Shared.new_mutex<Meters>(Meters {}))
+    }
+    Local { state:std.sync.Shared.new_mutex<Seats>(Seats { size, available:size }),meters:move meters }
+}
+
+pub fn Local.close(move local: Local) {
+    std.sync.Shared.release_mutex(move local.state)
+    local.meters.drain_with { move m => std.sync.Shared.release_mutex(move m) }
+}
+
+priv fn count(s: Seats, key: str) -> u64 { s.counts.get_view_str(key) ?? 0 }
+
+priv fn claim(mut s: Seats, lane: str, key: str, p: Profile, urgent: bool) -> bool {
+    let capacity = if urgent || s.size < 4 { s.size } else { std.num.min<u64>(s.available,s.size - 1) }
+    let active = count(s,lane)
+    let tenant = count(s,key)
+    let share = if s.size < 4 { s.size } else { (s.size + 1) / 2 }
+    if s.used >= capacity || active >= p.slots || tenant >= p.tenant_slots || tenant >= share { return false }
+    s.counts.insert(lane.clone(),active + 1)
+    s.counts.insert(key.clone(),tenant + 1)
+    s.used += 1
+    true
+}
+
+pub fn Local.take(local: Local, p: Profile, tenant: str) -> bool {
+    if tenant.is_empty() || tenant.len() > 256 { return false }
+    let lane = "${p.lane}"
+    let key = "$lane:$tenant"
+    std.sync.Shared.with_mutex(local.state,{ mut s => claim(mut s,lane,key,p,p.lane == 3) })
+}
+
+priv fn drop_one(mut s: Seats, key: str) {
+    let old = s.counts.remove(key) ?? 0
+    if old > 1 { s.counts.insert(key.clone(),old - 1) }
+}
+
+pub fn Local.give(local: Local, p: Profile, tenant: str) {
+    let lane = "${p.lane}"
+    let key = "$lane:$tenant"
+    std.sync.Shared.with_mutex(local.state,{ mut s =>
+        if count(s,key) > 0 {
+            drop_one(mut s,key)
+            drop_one(mut s,lane)
+            s.used -= 1
+        }
+    })
+}
+
+test "local permits reserve a connection and cap a hot tenant" {
+    let local = Local.new(4)
+    defer local.close()
+    let b = Budget.new(4096).get()?
+    let p = b.profile(.Lookup)
+    assert local.take(p,"a") && local.take(p,"a")
+    assert !local.take(p,"a")
+    assert local.take(p,"b") && !local.take(p,"c")
+    assert local.take(b.profile(.Critical),"c")
+    local.give(p,"b")
+    local.give(p,"a")
+    assert local.take(p,"c")
+}
+
+pub struct Meter {
+    priv remaining:u64, priv last:str = "", priv streak:u64 = 0, priv repeats:u64 = 0,
+    priv detect_loop:bool
+}
+
+pub fn Meter.new(job: Workload) -> Meter {
+    let remaining = match job {
+        .Lookup => 32u64, .Command | .Critical => 128u64,
+        .Search | .Reporting => 64u64, .Batch => 512u64,
+    }
+    Meter { remaining,detect_loop:job == .Lookup || job == .Search }
+}
+
+// Compare statement templates only. Never retain bound parameter values.
+pub fn Meter.charge(mut m: Meter, template: str, cost: u64) -> bool {
+    if cost > m.remaining { return false }
+    m.remaining -= cost
+    if !template.is_empty() && template.len() <= 4096 && template == m.last {
+        m.streak += 1
+        if m.streak == 8 { m.repeats += 1 }
+    } else {
+        m.last = if template.len() <= 4096 { template.clone() } else { "" }
+        m.streak = 1
+    }
+    !m.detect_loop || m.streak <= 16
+}
+
+pub fn Meter.suspected_n_plus_one(m: Meter) -> u64 { m.repeats }
+
+pub fn Local.enter(local: Local, key: str) -> bool {
+    if key.is_empty() || key.len() > 1024 { return false }
+    std.sync.Shared.with_mutex(local.state,{ mut s =>
+        if s.flights.len() >= s.size || s.flights.get_view_str(key).is_some() { return false }
+        s.flights.insert(key.clone(),true)
+        true
+    })
+}
+
+pub fn Local.leave(local: Local, key: str) {
+    std.sync.Shared.with_mutex(local.state,{ mut s => let _ = s.flights.remove(key) })
+}
+
+test "bound refreshes and repetitive templates without charging batch rows as queries" {
+    let local = Local.new(2)
+    defer local.close()
+    assert local.enter("north:1") && !local.enter("north:1")
+    assert local.enter("south:1") && !local.enter("north:2")
+    local.leave("north:1")
+    assert local.enter("north:2")
+    let meter = Meter.new(.Lookup)
+    for _ in 0..16 { assert meter.charge("SELECT id",1) }
+    assert meter.suspected_n_plus_one() == 1 && !meter.charge("SELECT id",1)
+    assert !meter.charge("",16)
+}
+
+priv struct Usage { tenant:str, lane:u64, meter:Meter, refused:bool = false }
+
+pub fn Local.track(local: Local, id:u64, tenant:str, job:Workload, p:Profile) {
+    std.sync.Shared.with_mutex(local.meters[id % local.meters.len_linear()],{ mut s =>
+        s.active.insert(id,Usage { tenant:tenant.clone(),lane:p.lane,meter:Meter.new(job) })
+    })
+}
+
+pub fn Local.allow(local: Local, id:u64, tenant:str, p:Profile, template:str, cost:u64) -> bool {
+    std.sync.Shared.with_mutex(local.meters[id % local.meters.len_linear()],{ mut s =>
+        let .Some(u) = s.active.remove(id) else { return false }
+        let owns = u.tenant == tenant && u.lane == p.lane
+        if owns && !u.meter.charge(template,cost) { u.refused = true }
+        let ok = owns && !u.refused
+        s.active.insert(id,move u)
+        ok
+    })
+}
+
+pub fn Local.finish(local: Local, id:u64, tenant:str, p:Profile) -> Option<bool> {
+    std.sync.Shared.with_mutex(local.meters[id % local.meters.len_linear()],{ mut s =>
+        let .Some(u) = s.active.remove(id) else { return Option<bool>.None }
+        if u.tenant != tenant || u.lane != p.lane {
+            s.active.insert(id,move u)
+            return Option<bool>.None
+        }
+        .Some(!u.refused)
+    })
+}
+
+pub fn Local.share(local:Local) -> Local {
+    let meters = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Meters>>>()
+    for i in 0..local.meters.len_linear() { meters.push_linear(local.meters[i].share()) }
+    Local { state:local.state.share(),meters:move meters }
+}
+
+/// Size the next independently committable chunk. Never split an atomic command.
+@derive(Copy)
+pub struct BatchWindow { priv rows:u64, priv ceiling:u64, priv target_us:u64 }
+
+pub fn BatchWindow.new(ceiling:u64,target_us:u64) -> Option<BatchWindow> {
+    if ceiling == 0 || ceiling > 10000 || target_us == 0 { return .None }
+    .Some(BatchWindow { rows:if ceiling < 32 { ceiling } else { 32u64 },ceiling,target_us })
+}
+
+pub fn BatchWindow.limit(w:BatchWindow) -> u64 { w.rows }
+
+pub fn BatchWindow.observe(mut w:BatchWindow, elapsed_us:u64, contended:bool) {
+    if contended || elapsed_us > w.target_us {
+        w.rows = (w.rows + 1) / 2
+    } else if elapsed_us < w.target_us / 2 && w.rows < w.ceiling {
+        let next = w.rows + 1 + w.rows / 4
+        w.rows = if next > w.ceiling { w.ceiling } else { next }
+    }
+}
+
+test "bounded batch windows shrink under contention and recover without overshooting" {
+    let w = BatchWindow.new(33,100).get()?
+    for _ in 0..10 { w.observe(1,true) }
+    assert w.limit() == 1
+    for _ in 0..20 { w.observe(1,false) }
+    assert w.limit() == 33
+    w.observe(101,false)
+    assert w.limit() == 17
+}
+
+/// Include deployment overlap, background workers and every service sharing
+/// this database in the simultaneous pool count.
+pub fn pool_size(max_connections:u64,reserved:u64,pools:u64) -> Option<u64> {
+    if pools == 0 || reserved >= max_connections { return .None }
+    let size = (max_connections - reserved) / pools
+    if size == 0 { return .None }
+    .Some(if size > 1024 { 1024u64 } else { size })
+}
+
+test "connection shares leave room for maintenance even during a rolling deployment" {
+    assert pool_size(100,15,8) == .Some(10)
+    assert pool_size(100,99,2).is_none()
+    assert pool_size(100,101,1).is_none()
+    assert pool_size(100,0,0).is_none()
+}
+
+// Only the pool's local, noncritical window changes. Never raise the database
+// allowance. Use windows so a cold connection cannot throttle the next request.
+pub fn Local.observe(local:Local, elapsed_ns:u64, failed:bool) {
+    std.sync.Shared.with_mutex(local.state,{ mut s =>
+        if s.size < 4 { return }
+        s.samples += 1
+        if failed || elapsed_ns >= 25000000 { s.slow += 1 }
+        if s.samples == 32 {
+            if s.slow >= 8 {
+                s.available = std.num.max<u64>(2,s.available * 3 / 4)
+                s.healthy = 0
+            } else if s.slow == 0 {
+                s.healthy += 1
+                if s.healthy >= 2 {
+                    s.available = std.num.min<u64>(s.size,s.available+1)
+                    s.healthy = 0
+                }
+            } else { s.healthy = 0 }
+            s.samples = 0
+            s.slow = 0
+        }
+    })
+}
+
+pub fn Local.window(local:Local) -> u64 {
+    std.sync.Shared.with_mutex(local.state,{ mut s => s.available })
+}
+
+test "pool feedback uses sustained waits and recovers one permit at a time" {
+    let local = Local.new(8)
+    defer local.close()
+    for _ in 0..31 { local.observe(30000000,false) }
+    assert local.window() == 8
+    local.observe(0,true)
+    assert local.window() == 6
+    for _ in 0..63 { local.observe(0,false) }
+    assert local.window() == 6
+    local.observe(0,false)
+    assert local.window() == 7
+    for _ in 0..320 { local.observe(0,true) }
+    assert local.window() == 2
+}
+
+pub fn statement_key(template:str, params:u64) -> u64 {
+    if params == 0 || template.len() > 4096 || !template.contains("$1") { return 0 }
+    let key = std.hash.wyhash(template,738291u64)
+    if key == 0 { 1u64 } else { key }
+}

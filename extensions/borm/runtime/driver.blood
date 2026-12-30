@@ -1,20 +1,36 @@
 namespace bloodline_borm
 
-pub struct Pool { priv inner: sql.pg.Pool }
+pub struct Admission { priv job:Workload, priv policy: Profile, priv tenant: str }
+pub struct Pool { priv inner: sql.pg.Pool, priv prepare:bool, priv local:Local }
 
-pub fn Pool.open(url: str, size: str, wait_ms: str) -> Pool fails { sql.Error } {
-    Pool { inner: sql.pg.Pool.open(pool_config(url, size, wait_ms)?)? }
+pub fn Budget.for_work(budget: Budget, job: Workload, identity: VerifiedIdentity) -> Admission {
+    Admission { job, policy:budget.profile(job), tenant:identity.tenant_id() }
+}
+
+priv fn admit(id: u64, gate: Admission) needs { sql.Db } fails { sql.Error } {
+    let result = sql.Db.run(.In(id),.Query,gate.policy.admission(),[.Text(gate.tenant.clone())],0)?
+    let .Rows { rows } = result else { fail .Internal }
+    if rows.len() != 1 { fail .Busy }
+}
+
+pub fn Pool.open(url: str, size: str, wait_ms: str, prepared:u64 = 0) -> Pool fails { sql.Error } {
+    let config = pool_config(url,size,wait_ms)?
+    if prepared > 128 { fail .Usage }
+    config.stmt_cache = if prepared == 0 { .Off } else { .Lru { cap:prepared } }
+    Pool { inner:sql.pg.Pool.open(config)?, prepare:prepared > 0, local:Local.new(config.max_size) }
 }
 
 pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     pool.inner.close()
+    pool.local.close()
 }
 
 pub layer Session(pool: Pool): sql.Db
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
     fn dialect() -> sql.Dialect { .Postgres }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
-        provide { sql.pg.Pooled(pool.inner) } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let key = if pool.prepare && stmt_id == 0 { statement_key(s,params.len()) } else { stmt_id }
+        provide { sql.pg.Pooled(pool.inner) } { sql.Db.run(tx, kind, s, params, key)? }
     }
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
         provide { sql.pg.Pooled(pool.inner) } { sql.Db.run_batch(tx, ops)? }
@@ -23,7 +39,9 @@ pub layer Session(pool: Pool): sql.Db
         provide { sql.pg.Pooled(pool.inner) } { sql.Db.exec_script(s)? }
     }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
-        provide { sql.pg.Pooled(pool.inner) } { sql.Db.begin(mode)? }
+        provide { sql.pg.Pooled(pool.inner) } {
+            sql.Db.begin(mode)?
+        }
     }
     fn commit(tx_id: u64) fails { sql.Error } {
         provide { sql.pg.Pooled(pool.inner) } { sql.Db.commit(tx_id)? }
@@ -33,6 +51,60 @@ pub layer Session(pool: Pool): sql.Db
     }
     fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
         provide { sql.pg.Pooled(pool.inner) } { sql.Db.run_savepoint(tx_id, op, seq)? }
+    }
+}
+
+pub layer Governed(pool: Pool, gate: Admission): sql.Db
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let .In(id) = tx else { fail .Usage }
+        if !pool.local.allow(id,gate.tenant,gate.policy,s,1) { fail .Busy }
+        provide { Session(pool) } { sql.Db.run(tx, kind, s, params, stmt_id)? }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let .In(id) = tx else { fail .Usage }
+        if !pool.local.allow(id,gate.tenant,gate.policy,"",ops.len()) { fail .Busy }
+        provide { Session(pool) } { sql.Db.run_batch(tx, ops)? }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        fail .Usage
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if !pool.local.take(gate.policy,gate.tenant) { fail .Busy }
+        errdefer { pool.local.give(gate.policy,gate.tenant) }
+        provide { Session(pool) } {
+            let started = std.sys.Clock.now()
+            let id = sql.Db.begin(mode) catch { err => {
+                pool.local.observe(0,true)
+                fail err
+            } }
+            pool.local.observe(std.sys.Clock.now()-started,false)
+            admit(id,gate) catch { err => {
+                sql.Db.rollback(id)?
+                fail err
+            } }
+            pool.local.track(id,gate.tenant,gate.job,gate.policy)
+            id
+        }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let ok = pool.local.finish(tx_id,gate.tenant,gate.policy) ?? fail sql.Error.Transaction
+        defer pool.local.give(gate.policy,gate.tenant)
+        if !ok {
+            provide { Session(pool) } { sql.Db.rollback(tx_id)? }
+            fail .Busy
+        }
+        provide { Session(pool) } { sql.Db.commit(tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let _ = pool.local.finish(tx_id,gate.tenant,gate.policy) ?? fail sql.Error.Transaction
+        defer pool.local.give(gate.policy,gate.tenant)
+        provide { Session(pool) } { sql.Db.rollback(tx_id)? }
+    }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        if !pool.local.allow(tx_id,gate.tenant,gate.policy,"",1) { fail .Busy }
+        provide { Session(pool) } { sql.Db.run_savepoint(tx_id, op, seq)? }
     }
 }
 
@@ -65,3 +137,24 @@ test "the runtime accepts immediate refusal and rejects invalid pool settings" {
 pub layer Interactive: bf_transactions.InteractiveTx {
     fn dialect() -> sql.Dialect { .Postgres }
 }
+
+priv fn metric(row: sql.Record, n: u64) -> u64 fails { sql.Error } {
+    std.num.parse_u64(row.vals[n].as_str() ?? fail sql.Error.Decode) ?? fail sql.Error.Decode
+}
+
+/// Collect from the monitoring pool outside business transactions.
+pub fn Pool.sample(pool: Pool, query_id: i64) -> Option<Sample>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } fails { sql.Error } {
+    let result = provide { Session(pool) } { sql.Db.run(.Auto,.Query,SAMPLE_SQL,[.Text("$query_id")],0)? }
+    let .Rows { rows } = result else { fail .Decode }
+    if rows.is_empty() { return .None }
+    let row = rows.items[0]
+    if row.len() != 7 { fail .Decode }
+    .Some(Sample { query_id,since:(row.vals[0].as_str() ?? fail sql.Error.Decode).to_owned(),
+        calls:metric(row,1)?,micros:metric(row,2)?,spill_blocks:metric(row,3)?,
+        hits:metric(row,4)?,reads:metric(row,5)?,wal_bytes:metric(row,6)? })
+}
+
+pub fn Pool.refresh_gate(pool:Pool) -> Local { pool.local.share() }
+
+pub fn Pool.invalidate_statements(pool:Pool) { pool.inner.clear_stmt_caches() }

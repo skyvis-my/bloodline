@@ -11,4 +11,15 @@ test "$(git -C "$target" rev-parse HEAD)" = "$(cat "$src/borm.rev")" || {
     echo "Borm v0.3.0 does not match borm.rev" >&2
     exit 1
 }
-(cd "$target" && make toolchain && blood pkg fetch && git diff --exit-code -- package.lock && make cli-build)
+# Borm prepares SQLite outside its workspace. Keep that child on Borm's
+# pinned compiler while the starter itself uses Bloodline's toolchain.
+(
+    cd "$target"
+    BLOOD_TOOLCHAIN=$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+    test -n "$BLOOD_TOOLCHAIN"
+    export BLOOD_TOOLCHAIN
+    make toolchain
+    blood pkg fetch
+    git diff --exit-code -- package.lock
+    make cli-build
+)

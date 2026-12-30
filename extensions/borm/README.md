@@ -6,11 +6,31 @@
 
 [Baseline implementation C1–C6](design/CRITICAL_IMPLEMENTATION.md)
 
-[Implementation plan and release gates](design/PLAN.md) · [Generated project guide](starter/README.md) · [Transaction coordinator](../critical/service/commands/atomic.in)
+[PostgreSQL workload budgets](WORKLOADS.md) · [Implementation plan and release gates](design/PLAN.md) · [Generated project guide](starter/README.md) · [Transaction coordinator](../critical/service/commands/atomic.in)
 
-Core starts with HTTP alone. The Borm-backed starters use the external Borm packages pinned in [borm.rev](borm.rev). This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. See the [Critical example](../../examples/critical/README.md) for guarded versioned commands with synthetic data.
+Core starts with HTTP alone. The [store manifest](store/package.blood) pins the Borm libraries. [borm.rev](borm.rev) pins the migration CLI separately. This directory contains Bloodline’s adapter, starter templates and verification tools. Add Borm for a PostgreSQL project lookup and use `--with-cache` to include Redis support and database preflight. See the [Critical example](../../examples/critical/README.md) for guarded versioned commands with synthetic data.
+
+## Build a stateful business API
+
+```sh
+bloodline-cli new office --with borm
+cd office
+blood pkg fetch --frozen
+bloodline-cli add entity stock units:i64 frozen:bool label:str
+bloodline-cli add slice warehouse/stock
+bloodline-cli add command warehouse/stock reserve
+bloodline-cli explain warehouse/stock
+bloodline-cli verify warehouse/stock
+```
+
+Follow the [operation guide](../operations/README.md#make-a-decision-stateful) to connect the decision and provision the database. Use `Stock.bind(ctx, plan)` as the entry point for the generated model. The store owns query construction and transactions. The [driver](runtime/driver.blood) owns PostgreSQL connections. Use `--starter borm` specifically for the project lookup example.
 
 [Multi-tenant extension](../multi-tenant/README.md) · [Request adapter](context/README.md)
+
+The optional [Borm source checkout](../../borm) is a Git submodule. Run
+`git submodule update --init borm` from the Bloodline root
+to initialize it for repository generation. The HTTP library, store dependencies
+and migration CLI do not require this checkout.
 
 For a self-contained local Borm project lookup starter, run
 `bloodline-cli new DEST --with-borm`. Use `bloodline-cli new DEST --with multi-tenant`
@@ -37,7 +57,9 @@ Follow the generated README to provision roles and review migrations. Keep BORM_
 
 ## Persistence boundary
 
-Application code uses Borm builders and transaction scopes. The local [bloodline_borm runtime](runtime/queries.blood) adapts the pinned Borm packages to Bloodline. Its [driver](runtime/driver.blood) owns URL parsing, pool configuration and the implementation of Borm’s underlying `sql.Db` interface. Only this adapter imports `pg` and `sql.pg`. Each HTTP worker receives a Borm session and fresh transaction state over the shared pool.
+Application code uses Borm builders and transaction scopes. The local [bloodline_borm runtime](runtime/queries.blood) adapts the pinned Borm packages to Bloodline. Its [driver](runtime/driver.blood) owns URL parsing, pool configuration and the implementation of Borm’s underlying `sql.Db` interface. Each HTTP worker receives a Borm session and fresh transaction state over the shared pool.
+
+The standalone Critical runtime, commerce, auth and banking use the [Borm transaction adapter](session/driver.blood) for Borm's PostgreSQL-specific operations. It keeps a linear lease for each attempt, takes bound statements and delegates transaction control, batches, versioned writes and retry classification to `bf_pg_tx`. The two driver modules own the driver imports. Application packages depend on Borm. See the [Critical migration notes](../critical/README.md#upgrade-an-existing-caller).
 
 The current adapter targets PostgreSQL. Database grants and migrations remain specific to that backend. Adding another backend would require equivalent transaction and concurrency guarantees.
 

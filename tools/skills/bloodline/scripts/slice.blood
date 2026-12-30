@@ -1,46 +1,90 @@
-priv const RULES: str = r##"namespace api.$stem
-
+priv const DRAFT: str = r##"
 @derive(std.Json)
-priv struct $record { note: str }
+pub struct $record { pub note: str }
 
-priv fn $validate(draft: $record) -> Result<(), bloodline.Fault> {
+priv fn $validate(draft: $record) -> Result<(), Rejection> {
     if draft.note.trim().is_empty() || draft.note.len() > $field_max {
-        return .Err(.Field { field: "note" })
+        return .Err(.InvalidNote)
     }
     .Ok(())
+}
+"##
+
+priv const POLICY: str = r##"
+@derive(Copy, Eq)
+pub enum Rejection { Denied, InvalidNote, Invariant }
+
+@derive(Copy)
+priv struct ProjectGrant { priv id: u64 }
+
+priv fn permit_project(ctx: api.projects.Member, id: u64) -> Result<ProjectGrant, Rejection> {
+    if id == 0 || id != ctx.project_id { return .Err(.Denied) }
+    .Ok(ProjectGrant { id })
+}
+
+"##
+
+priv const MAPPING: str = r##"
+priv fn to_fault(reason: Rejection) -> bloodline.Fault {
+    match reason {
+        .Denied => .Denied,
+        .InvalidNote => .Field { field: "note" },
+        .Invariant => .Internal,
+    }
 }
 
 priv fn $owns(req: http.Request, ctx: api.projects.Member) -> Result<(), bloodline.Fault> {
-    let id = bloodline.number(req, "id")?
-    if id != ctx.project_id { return .Err(.Denied) }
-    .Ok(())
-}
-"##
-
-priv const COMMAND_RULES: str = r##"
-@derive(std.Json)
-priv struct $record { note: str }
-
-priv fn $validate(draft: $record) -> Result<(), bloodline.Fault> {
-    if draft.note.trim().is_empty() || draft.note.len() > $field_max {
-        return .Err(.Field { field: "note" })
+    match permit_project(ctx, bloodline.number(req, "id")?) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(to_fault(reason)),
     }
-    .Ok(())
 }
 "##
 
-priv const HANDLER: str = r##"namespace api.$stem
+priv const OPERATION: str = r##"
+priv fn invariant_$action(grant: ProjectGrant, result: $record) -> bool {
+    grant.id != 0 && !result.note.trim().is_empty() && result.note.len() <= $field_max
+}
 
-priv fn $handler(req: http.Request, ctx: api.projects.Member) -> Result<http.Response, bloodline.Fault> {
-    let draft = bloodline.json<$record>(req, $validate)?
-    .Ok(http.Response.json(200, draft))
+pub fn $action(ctx: api.projects.Member, id: u64, move draft: $record) -> Result<$record, Rejection> {
+    bloodline_core.run(ctx, id, move draft, permit_project, $validate) { grant, move valid =>
+        // Preview only. Replace the decision and its postcondition together.
+        let result = move valid
+        if !invariant_$action(grant, result) { return .Err(.Invariant) }
+        .Ok(move result)
+    }
 }
 "##
 
-priv const COMMAND_HANDLER: str = r##"
-priv fn $handler(req: http.Request, ctx: api.projects.Member) -> Result<http.Response, bloodline.Fault> {
-    let draft = bloodline.json<$record>(req, $validate)?
-    .Ok(http.Response.json(200, draft))
+priv const ADAPTER: str = r##"
+priv fn post_$action(req: http.Request, ctx: api.projects.Member) -> Result<http.Response, bloodline.Fault> {
+    let id = bloodline.number(req, "id")?
+    match $action(ctx, id, bloodline.body<$record>(req)?) {
+        .Ok(result) => .Ok(http.Response.json(200, result)),
+        .Err(reason) => .Err(to_fault(reason)),
+    }
+}
+"##
+
+priv const DIRECT_TEST: str = r##"
+priv fn probe_$action(member: u64, id: u64, note: str) -> api.Observation {
+    let ctx = api.projects.Member { project_id: member }
+    match $action(ctx, id, $record { note: note.clone() }) {
+        .Err(.Denied) => .Denied,
+        .Err(.InvalidNote) => .Invalid,
+        .Err(.Invariant) => .Unexpected,
+        .Ok(value) => if value.note == note { .Accepted } else { .Unexpected },
+    }
+}
+
+test "model $filter / $action" {
+    api.check_operation($member, probe_$action)
+    let own = ProjectGrant { id: $member }
+    assert invariant_$action(own, $record { note: "ok" })
+    if invariant_$action(own, $record { note: " " }) {
+        std.test.fail_msg("invariant_$action accepted a blank result")
+    }
+    assert !invariant_$action(ProjectGrant { id: 0 }, $record { note: "ok" })
 }
 "##
 
@@ -72,11 +116,13 @@ pub fn routes(scope: bloodline.Feature<api.projects.Member>) -> bloodline.Featur
         .post("$step")
         .require($owns)
         .limit_body($body_max)$contract_step
-        .handle($handler)
+        .handle(post_$action)
 }
 "##
 
 priv const TESTS: str = r##"namespace api.$stem
+
+test "model $label / [execution]" { api.check_execution() }
 
 priv layer Slice(move app: bloodline.Locked<api.projects.Member>): http.App needs { bloodline.Backend } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { app.register(mut b)? }
@@ -615,25 +661,26 @@ priv fn test_title(line: str) -> Option<str> {
     quoted_after(title, "\"")
 }
 
-priv fn test_blocks(sources: Vec<Source>, label: str, path: str, member: u64) -> str fails { Refusal } {
+priv fn test_blocks(sources: Vec<Source>, label: str, path: str, member: u64, mut values: Map<str, str>) -> str fails { Refusal } {
     let taken: Set<str> = Set.new()
     for file in sources {
         for line in file.body.lines() {
             if test_title(line) is .Some(title) { taken.insert(move title) }
         }
     }
-    let values: Map<str, str> = Map.new()
     values.insert("label", label.clone())
     values.insert("path", path.replace("{id}", "$member"))
     values.insert("foreign", path.replace("{id}", "${member + 1}"))
     let blocks = ""
-    let endings = ["denies anonymous callers", "rejects a foreign tenant",
-                   "rejects invalid bodies", "accepts the owned record"]
-    let templates = [DENIAL_TEST, TENANT_TEST, INVALID_TEST, SUCCESS_TEST]
-    for i in 0..4 {
-        let title = "$label ${endings[i]}"
-        if taken.contains(title) { fail Refusal { message: "A workspace test is already named \"$title\"." } }
-        blocks.push(render(templates[i], values))
+    for template in [DENIAL_TEST, TENANT_TEST, INVALID_TEST, SUCCESS_TEST, DIRECT_TEST] {
+        let block = render(template, values)
+        for line in block.lines() {
+            if test_title(line) is .Some(title) {
+                if taken.contains(title) { fail Refusal { message: "A workspace test is already named \"$title\"." } }
+                taken.insert(move title)
+            }
+        }
+        blocks.push(block)
     }
     blocks
 }
@@ -755,11 +802,16 @@ priv fn declaration(line: str) -> str {
 priv fn common_values(plan: Plan, member: u64) -> Map<str, str> {
     let values: Map<str, str> = Map.new()
     values.insert("stem", plan.stem.clone())
+    values.insert("filter", plan.label.clone())
     values.insert("field", "note")
     values.insert("field_max", "100")
     values.insert("body_max", "4096")
     values.insert("member", "$member")
     values
+}
+
+priv fn draft_rules(values: Map<str, str>) -> str {
+    "${render(DRAFT, values)}${render(OPERATION, values)}"
 }
 
 priv fn new_slice(root: str, sources: Vec<Source>, plan: Plan, contracts: bool, mut targets: Map<str, str>)
@@ -790,13 +842,14 @@ priv fn new_slice(root: str, sources: Vec<Source>, plan: Plan, contracts: bool, 
     values.insert("record", "${camel(plan.stem)}Draft")
     values.insert("validate", "validate_${plan.stem}")
     values.insert("owns", "owns_${plan.stem}")
-    values.insert("handler", "create")
+    values.insert("action", "create")
     values.insert("builder", "text_contract")
     values.insert("step", "/{id}")
     values.insert("contract_step", if contracts { "\n        .contract(text_contract())" } else { "" })
-    let tests = test_blocks(sources, plan.label, full, member)?
-    targets.insert(plan.files[0].clone(), render(RULES, values))
-    targets.insert(plan.files[1].clone(), render(HANDLER, values))
+    let tests = test_blocks(sources, plan.label, full, member, mut values)?
+    let header = "namespace api.${plan.stem}\n"
+    targets.insert(plan.files[0].clone(), "$header${draft_rules(values)}${render(POLICY, values)}")
+    targets.insert(plan.files[1].clone(), "$header${render(MAPPING, values)}${render(ADAPTER, values)}")
     targets.insert(plan.files[2].clone(), if contracts { render(CONTRACT, values) } else { "namespace api.${plan.stem}\n" })
     targets.insert(plan.files[3].clone(), render(ROUTES, values))
     targets.insert(plan.files[4].clone(), "${render(TESTS, values)}$tests")
@@ -829,14 +882,18 @@ priv fn new_command(root: str, sources: Vec<Source>, plan: Plan, command: str, c
     let item = "${camel(command)}Draft"
     let validator = "validate_$command"
     let builder = "${command}_contract"
-    for name in [item.clone(), validator.clone(), command.clone(), builder.clone()] {
+    let rules = source(sources, plan.files[0])?
+    if !names.contains("permit_project") || !names.contains("Rejection") || !names.contains("to_fault") {
+        fail Refusal { message: "Define permit_project(ctx: api.projects.Member, id: u64) -> Result<ProjectGrant, Rejection> in ${plan.files[0]} and call it from $owns before adding commands." }
+    }
+    for name in [item.clone(), validator.clone(), command.clone(), builder.clone(), "post_$command", "probe_$command", "invariant_$command"] {
         if names.contains(name) {
             fail Refusal { message: "The ${plan.ns} item name '$name' is already declared in that namespace." }
         }
     }
     values.insert("record", move item)
     values.insert("validate", move validator)
-    values.insert("handler", command.clone())
+    values.insert("action", command.clone())
     values.insert("builder", builder.clone())
     let bases = prefixes(sources)?
     let .Some(base) = bases.get_view(plan.ns) else {
@@ -847,13 +904,13 @@ priv fn new_command(root: str, sources: Vec<Source>, plan: Plan, command: str, c
     if registered(sources, bases)?.get_view("POST $full") is .Some(owner) {
         fail Refusal { message: "POST $full is already registered by $owner." }
     }
-    let tests = test_blocks(sources, "${plan.label} $command", full, member)?
+    let tests = test_blocks(sources, "${plan.label} $command", full, member, mut values)?
     let steps: Vec<str> = [".post(\"$step\")", ".require($owns)", ".limit_body(4096)"]
     if contracts { steps.push(".contract($builder())") }
-    steps.push(".handle($command)")
+    steps.push(".handle(post_$command)")
     targets.insert(file.path.clone(), splice(file, steps)?)
-    targets.insert(plan.files[0].clone(), appended(source(sources, plan.files[0])?, render(COMMAND_RULES, values)))
-    targets.insert(plan.files[1].clone(), appended(source(sources, plan.files[1])?, render(COMMAND_HANDLER, values)))
+    targets.insert(plan.files[0].clone(), appended(rules, draft_rules(values)))
+    targets.insert(plan.files[1].clone(), appended(source(sources, plan.files[1])?, render(ADAPTER, values)))
     targets.insert(plan.files[4].clone(), appended(source(sources, plan.files[4])?, tests))
     if contracts {
         targets.insert(plan.files[2].clone(), appended(source(sources, plan.files[2])?, render(COMMAND_CONTRACT, values)))
@@ -923,6 +980,9 @@ priv fn run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     }
     let plan = plan(id, segments)
     let sources = load(root)?
+    if !std.sys.Fs.exists(std.path.join(root, "bloodline_core/operation.blood"))? || !std.sys.Fs.exists(std.path.join(root, "api/operation_tests.blood"))? {
+        fail Refusal { message: "Update the local Bloodline snapshot before generating operations. This workspace needs bloodline_core.run and the REST starter operation tests." }
+    }
     let contracts = contract_support(root, sources)?
     let targets: Map<str, str> = Map.new()
     let extended = args[0] == "command"
@@ -938,8 +998,10 @@ priv fn run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
     touched.sort()
     let lane = if contracts { "declared" } else { "validator only" }
     std.sys.Stdio.write_out("Registered POST $path behind the projects guard\n  contracts $lane\n")?
+    let action = if extended { args[2].clone() } else { "create" }
+    std.sys.Stdio.write_out("  Edit ${plan.ns}.$action in ${plan.files[0]} to replace the preview decision.\n")?
     for relative in touched { std.sys.Stdio.write_out("  wrote $relative\n")? }
-    std.sys.Stdio.write_out("Next: blood test -k '${plan.label}' && blood check && blood lint\n")?
+    std.sys.Stdio.write_out("Next: bloodline-cli test ${plan.id} && bloodline-cli verify ${plan.id} && blood check && blood lint\n")?
     0
 }
 

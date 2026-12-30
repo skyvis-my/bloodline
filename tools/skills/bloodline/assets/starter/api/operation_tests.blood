@@ -1,0 +1,196 @@
+namespace api
+
+@derive(Copy, Eq)
+pub enum Observation { Accepted, Denied, Invalid, Unexpected }
+
+@derive(Copy, Show)
+priv enum Attempt { SwitchProject, Valid, Blank, TooLong, Foreign, Limit, Zero }
+
+@derive(Copy, Eq, Hash)
+priv struct AccessState { owner: bool, broken: bool = false }
+
+@derive(Copy)
+priv struct OperationModel {
+    id: u64,
+    probe: fn(u64, u64, str) -> Observation,
+}
+
+impl verify.Model<AccessState, Attempt> for OperationModel {
+    fn init(_m: OperationModel, mut out: Vec<AccessState>) {
+        out.push(AccessState { owner: true })
+    }
+
+    fn actions(_m: OperationModel, _s: AccessState, mut out: Vec<Attempt>) {
+        out.push(.SwitchProject)
+        out.push(.Valid)
+        out.push(.Blank)
+        out.push(.TooLong)
+        out.push(.Foreign)
+        out.push(.Limit)
+        out.push(.Zero)
+    }
+
+    fn step(m: OperationModel, s: AccessState, a: Attempt) -> Option<AccessState> {
+        if a is .SwitchProject { return .Some(AccessState { owner: !s.owner }) }
+        let actor = if s.owner { m.id } else { m.id + 1 }
+        let target = if a is .Foreign { m.id + 2 } else if a is .Zero { 0 } else { m.id }
+        let note = match a {
+            .Blank => " ",
+            .Limit => "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            .TooLong => "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            _ => "ok",
+        }
+        let expected: Observation = if !s.owner || a is .Foreign || a is .Zero { .Denied }
+            else if a is .Valid || a is .Limit { .Accepted } else { .Invalid }
+        let probe = m.probe
+        .Some(AccessState { owner: s.owner, broken: probe(actor, target, note) != expected })
+    }
+
+    fn check(_m: OperationModel, s: AccessState, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("operation", .Custom("access or validation mismatch"))) }
+    }
+}
+
+pub fn check_operation(id: u64, probe: fn(u64, u64, str) -> Observation) needs { std.test.Asserts } {
+    let model = OperationModel { id, probe }
+    let spec = verify.spec<OperationModel, AccessState, Attempt>(move model)
+    let found = spec.try_explore(.{ max_states: .Some(8) })
+    if found.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+        std.test.fail_msg("Operation counterexample: ${std.text.show(steps)}")
+    }
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 2 && found.space.generated_edges() == 14
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ExecutionPhase { Empty, Ready, Pending, Confirmed, Restored, HeldReview, RestoredReview }
+
+@derive(Copy, Eq, Hash)
+priv struct Lifecycle { phase: ExecutionPhase, broken: bool = false }
+
+@derive(Copy, Show)
+priv enum ExecutionEvent { Submit, Peer, Deny, Reject, Stale, Timeout, Confirm, Decline, Restart }
+
+priv fn balanced(before: Vec<u64>, after: Vec<u64>) -> bool {
+    before.len() == 2 && after.len() == 2 && before[0] + before[1] == after[0] + after[1]
+}
+
+priv fn release_fixture(mut values: Vec<u64>, n: u64) -> bool {
+    if values.len() != 2 || values[1] < n { return false }
+    values[0] += n
+    values[1] -= n
+    true
+}
+
+priv fn submit_fixture(mut rows: bloodline_core.Unit<u64>, p: bloodline_core.Plan, event: ExecutionEvent) -> bool {
+    let actor: u64 = if event is .Peer { 2 } else { 1 }
+    let member = bloodline_core.Principal { tenant: 1, actor }
+    let stale = event is .Stale
+    let intent = bloodline_core.Intent { key: if stale { 9 } else { actor },
+        business_id: if stale { 9 } else { 1 }, expected: if stale { 99 } else { actor } }
+    let n: u64 = if event is .Reject { 2 } else { 1 }
+    let fresh = p.history(rows) is .Some(log) && log.is_empty()
+    let result = bloodline_core.transact<u64,u64,u64,()>(mut rows, p, member, intent, n,
+        { who, _state, _input =>
+            bloodline_core.authorize(bloodline_core.Authority { principal: who, target: p.target(),
+                authenticated: !(event is .Deny), ceiling: 2, expires: 10 }, p.target(), 1)
+        }, { _value => .Ok(()) }, balanced) { _grant, mut state, move amount =>
+        if state.len() != 2 || state[0] == 0 { return .Err(()) }
+        state[0] -= 1
+        state[1] += amount
+        .Ok(.Some(amount))
+    }
+    match event {
+        .Deny => result is .Denied,
+        .Stale => result is .Stale,
+        .Reject => if fresh { result is .Invariant } else { result is .Conflict },
+        .Peer => if fresh { result is .Stale } else { result is .Conflict },
+        _ => if fresh { result is .Applied } else { result is .Replayed },
+    }
+}
+
+@derive(Copy)
+priv struct ExecutionModel {}
+
+priv fn observed_phase(phase: ExecutionPhase, yes: bool) -> ExecutionPhase {
+    match phase {
+        .Pending => if yes { .Confirmed } else { .Restored },
+        .Confirmed => if yes { .Confirmed } else { .HeldReview },
+        .Restored => if yes { .RestoredReview } else { .Restored },
+        _ => phase,
+    }
+}
+
+impl verify.Model<Lifecycle, ExecutionEvent> for ExecutionModel {
+    fn init(_m: ExecutionModel, mut out: Vec<Lifecycle>) { out.push(Lifecycle { phase: .Empty }) }
+    fn actions(_m: ExecutionModel, _s: Lifecycle, mut out: Vec<ExecutionEvent>) {
+        for e in [ExecutionEvent.Submit, .Peer, .Deny, .Reject, .Stale, .Timeout, .Confirm, .Decline, .Restart] { out.push(e) }
+    }
+
+    fn step(_m: ExecutionModel, s: Lifecycle, e: ExecutionEvent) -> Option<Lifecycle> {
+        let scope = bloodline_core.Scope { tenant: 1, resource: 1, action: 1 }
+        let .Some(p) = bloodline_core.plan(scope, [1,2], 1) else { return .None }
+        let worker = bloodline_core.Principal { tenant: 1, actor: 3 }
+        let rows = p.seed<u64>([1,0])
+        let next = s.phase
+        let broken = false
+        if s.phase != .Empty { broken = !submit_fixture(mut rows, p, .Submit) }
+        if s.phase != .Empty && s.phase != .Ready {
+            let .Send(job) = bloodline_core.claim<u64,u64>(mut rows, p, worker, 1) else {
+                return .Some(Lifecycle { phase: next, broken: true })
+            }
+            if s.phase != .Pending {
+                let yes = s.phase == .Confirmed || s.phase == .HeldReview
+                let _ = bloodline_core.complete(mut rows, p, worker, job.ticket(),
+                    if yes { .Confirmed } else { .Declined }, release_fixture, balanced)
+                if s.phase == .HeldReview || s.phase == .RestoredReview {
+                    let _ = bloodline_core.complete(mut rows, p, worker, job.ticket(),
+                        if yes { .Declined } else { .Confirmed }, release_fixture, balanced)
+                }
+            }
+            if e is .Confirm || e is .Decline {
+                let yes = e is .Confirm
+                next = observed_phase(s.phase, yes)
+                let actual = bloodline_core.complete(mut rows, p, worker, job.ticket(),
+                    if yes { .Confirmed } else { .Declined }, release_fixture, balanced)
+                let expected: bloodline_core.Settlement = match next {
+                    .Confirmed => .Confirmed, .Restored => .Declined, _ => .Review,
+                }
+                broken = broken || actual != expected
+            }
+        }
+        match e {
+            .Submit | .Peer | .Deny | .Reject | .Stale => {
+                broken = broken || !submit_fixture(mut rows, p, e)
+                if s.phase == .Empty && e is .Submit { next = .Ready }
+            },
+            .Timeout | .Restart => {
+                let work = bloodline_core.claim<u64,u64>(mut rows, p, worker, if e is .Restart { 20 } else { 2 })
+                if s.phase == .Ready {
+                    next = .Pending
+                    broken = broken || !(work is .Send(_))
+                } else if s.phase == .Pending && e is .Restart {
+                    broken = broken || !(work is .Inquire(_))
+                } else { broken = broken || !(work is .Idle) }
+            },
+            _ => {},
+        }
+        let free = next == .Empty || next == .Restored || next == .RestoredReview
+        broken = broken || rows.records != (if free { [1u64,0] } else { [0u64,1] })
+        .Some(Lifecycle { phase: next, broken })
+    }
+
+    fn check(_m: ExecutionModel, s: Lifecycle, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("execution", .Custom("transaction or delivery mismatch"))) }
+    }
+}
+
+pub fn check_execution() needs { std.test.Asserts } {
+    let spec = verify.spec<ExecutionModel, Lifecycle, ExecutionEvent>(ExecutionModel {})
+    let found = spec.try_explore(.{ max_states: .Some(16) })
+    if found.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+        std.test.fail_msg("Execution counterexample: ${std.text.show(steps)}")
+    }
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 7 && found.space.generated_edges() == 63
+}

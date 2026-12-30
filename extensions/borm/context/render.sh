@@ -7,13 +7,14 @@ src=$root/extensions/borm/context
 borm=${BORM_ROOT:-}
 if [ -z "$borm" ]; then
     borm=$root/bin/borm-source
+    if [ ! -x "$borm/bin/repository" ]; then borm=$root/borm; fi
     if [ ! -x "$borm/bin/repository" ]; then borm=$root/../borm; fi
     if [ ! -x "$borm/bin/repository" ] && command -v borm >/dev/null 2>&1; then
         borm=$(dirname "$(command -v borm)")/..
     fi
 fi
 if [ ! -x "$borm/bin/repository" ]; then
-    echo "Set BORM_ROOT to a matching Borm checkout with bin/repository." >&2
+    echo "Run git submodule update --init borm from Bloodline or set BORM_ROOT to a checkout with bin/repository." >&2
     exit 2
 fi
 borm=$(CDPATH='' cd "$borm" && pwd -P)

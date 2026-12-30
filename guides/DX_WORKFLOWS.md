@@ -10,7 +10,7 @@ cd ../orders-api
 "$cli" dev --fast --once
 ```
 
-Choose `minimal` for a health endpoint, `rest` for the protected project example, or `borm` for a PostgreSQL lookup. Use `--pack critical-service` for transactional commands. REST is the default. Use `--template managed` for service lifecycle management. Add optional APIs with `--with NAME` or add a group with `--pack NAME`; both flags can be repeated. See the [extension catalog](../extensions/CATALOG.md).
+Choose `minimal` for a health endpoint, `rest` for the protected project example, or `borm` for a PostgreSQL lookup. Use `new DEST --with borm` for [stateful business commands](../extensions/operations/README.md#make-a-decision-stateful). Use `--pack critical-service` for the dedicated Critical example. REST is the default. Use `--template managed` for service lifecycle management. Add optional APIs with `--with NAME` or add a group with `--pack NAME`; both flags can be repeated. See the [extension catalog](../extensions/CATALOG.md).
 
 Set `HP_PORT` to change the listener port. See [startup configuration](site/guides/configuration.md) for typed fields, defaults and validation.
 
@@ -19,33 +19,22 @@ The following examples use the REST starter. Its running server rejects protecte
 ## Generate and inspect a feature
 
 ```sh
-"$cli" make feature invoices
-"$cli" make controller invoices
-"$cli" make validator invoices.create
-"$cli" make policy invoices
-"$cli" make route invoices deliver
-"$cli" test invoices
-"$cli" make input CreateInvoice
-"$cli" make policy EditInvoice
-"$cli" inspect projects.preview
+"$cli" add slice finance/invoices
+"$cli" add command finance/invoices approve
+"$cli" explain finance/invoices
+"$cli" inspect finance/invoices
+"$cli" routes finance/invoices
+"$cli" test finance/invoices
+"$cli" verify finance/invoices
 ```
 
-Start with `make feature invoices`. It mounts `POST /projects/invoices/{id}` under the existing projects guard, writes the route and its tests together, and reuses the application package. The three component commands are optional. Each moves an unchanged generated function out of `routes.blood` while keeping it private in `api.invoices`. If you have already customized that function, move it manually to preserve your changes.
+Use one typed function for each business action. The generator mounts `POST /projects/finance/invoices/{id}/approve` under the existing projects guard. Edit `approve` in `api/finance_invoices_rules.blood`. Its `bloodline_core.run` call enforces the project policy before validating input and running the decision. Replace the preview and its generated postcondition together. Use `bloodline_core.transact` for a mutation that spans related records. Keep `post_approve` in the handler file limited to request decoding and response mapping.
 
-```text
-api/
-  projects.blood                 parent mount and membership context
-  features/invoices/
-    routes.blood                 registration, draft and additional routes
-    controller.blood             create handler
-    validator.blood              create validation
-    policy.blood                 ownership check
-    invoices_tests.blood         allowed and denied requests
-```
+Run the slice tests after each change. They exercise the same decision through HTTP and a direct call. See [business slices](BUSINESS.md#generate-a-vertical-slice) for the complete workflow.
 
-Add `service.blood` in the same namespace when the feature acquires business logic. Tests use `namespace api` to share the starter fixtures. Run `"$cli" test invoices` from anywhere in the workspace. The development watcher discovers nested files automatically.
+### Existing feature layouts
 
-For a single-file feature, `add feature invoices` retains the original flat layout. Both layouts support `add route`. Use a lowercase feature name for `make policy invoices`. An uppercase name such as `make policy EditInvoice` creates a standalone permission type that denies access by default. Edit its grant lookup before wiring it into a route. `make input CreateInvoice` generates a standalone representation. The resource generator remains available as `make resource` or `add resource`.
+Keep existing folder and single-file features in place. `add route` extends them with a typed function and an HTTP adapter. For generated folder features, `make controller`, `make validator` and `make policy` extract unchanged components. A customized function must be moved manually.
 
 Named inspection resolves the canonical OpenAPI operation ID. The execution list describes the declared success path. Callback internals and the cause of a specific denial require a fixture trace. Use `inspect METHOD PATH` for unnamed routes and `inspect finance/invoices` for a slice.
 

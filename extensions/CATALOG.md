@@ -11,6 +11,7 @@
 | instrumentation | None |
 | jobs | None |
 | multi-tenant | borm |
+| operations | None |
 | receipts | None |
 | redis-cache | None |
 | response-cache | None |

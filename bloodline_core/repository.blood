@@ -1,0 +1,102 @@
+namespace bloodline_core
+
+@derive(Copy, Eq)
+pub struct Scope { pub tenant: u64, pub resource: u64, pub action: u64 }
+
+@derive(Copy, Eq)
+pub struct Principal { pub tenant: u64, pub actor: u64 }
+
+@derive(Copy)
+pub struct Grant { priv actor_id: u64, priv scope: Scope, priv revision: u64, priv ceiling: u64 = 0, priv business: u64 = 0, priv policy: u64 = 0 }
+
+pub fn Grant.business_id(g: Grant) -> u64 { g.business }
+pub fn Grant.policy_version(g: Grant) -> u64 { g.policy }
+pub fn Grant.ceiling(g: Grant) -> u64 { g.ceiling }
+pub fn Grant.actor(g: Grant) -> u64 { g.actor_id }
+pub fn Grant.target(g: Grant) -> Scope { g.scope }
+pub fn Grant.version(g: Grant) -> u64 { g.revision }
+
+@derive(Copy)
+pub struct Intent { pub key: u64, pub business_id: u64, pub expected: u64 }
+
+@derive(Copy, Eq)
+pub enum Decision { Applied, Replay, Duplicate, Conflict, Stale, Denied, Invalid, Rejected, Full }
+
+@derive(Copy)
+pub struct Audit { pub actor: u64, pub intent: Intent, pub decision: Decision }
+
+@derive(Copy)
+priv struct Receipt<I> { actor: u64, intent: Intent, input: I }
+
+@derive(Copy)
+pub struct Effect<F> { pub scope: Scope, pub business_id: u64, pub payload: F, pub progress: Progress = .Ready }
+
+// A bounded, single-aggregate adapter. Caller holds exclusive access. No
+// eviction: exhausting either journal or receipt capacity stops new work.
+pub struct Repository<S, I, F> {
+    priv scope: Scope, priv value: S, priv revision: u64, priv capacity: u64,
+    priv receipts: Vec<Receipt<I>>, priv journal: Vec<Audit>, priv pending: Vec<Effect<F>>,
+}
+
+pub fn repository<S, I, F>(scope: Scope, move value: S, capacity: u64) -> Repository<S, I, F> {
+    Repository { scope, value, revision: 1, capacity, receipts: [], journal: [], pending: [] }
+}
+
+priv fn scoped(scope: Scope, p: Principal, target: Scope) -> bool {
+    p.actor != 0 && p.tenant != 0 && p.tenant == target.tenant &&
+        scope == target && scope.resource != 0 && scope.action != 0
+}
+
+pub fn Repository.read<S, I, F, V: std.Storable>(repo: Repository<S, I, F>, p: Principal, target: Scope,
+    permit: (Principal, S) -> bool, project: S -> V) -> Option<V> {
+    if !scoped(repo.scope, p, target) || !permit(p, repo.value) { return .None }
+    .Some(project(repo.value))
+}
+
+priv fn record<S, I, F>(mut repo: Repository<S, I, F>, p: Principal, intent: Intent, decision: Decision) -> Decision {
+    repo.journal.push(Audit { actor: p.actor, intent, decision })
+    decision
+}
+
+// One owned snapshot, one receipt and at most one typed outbox event per
+// successful transition. An absent event is a valid local-only mutation.
+@inline
+pub fn Repository.execute<S: std.Clone + std.Storable, I: std.Eq + std.Clone + std.Storable, F: std.Clone + std.Storable>(
+    mut repo: Repository<S, I, F>, p: Principal, target: Scope, intent: Intent, move input: I,
+    permit: (Principal, S) -> bool,
+    validate: I -> bool,
+    invariant: (S, S) -> bool,
+    apply: (Grant, mut S, move I) -> Result<Option<F>, ()> fails E,
+) -> Decision fails E {
+    if !scoped(repo.scope, p, target) { return .Denied }
+    if repo.journal.len() >= repo.capacity { return .Full }
+    if !permit(p, repo.value) { return record(mut repo, p, intent, .Denied) }
+    if intent.business_id == 0 || intent.key == 0 || intent.expected == 0 || !validate(input) {
+        return record(mut repo, p, intent, .Invalid)
+    }
+    for prior in repo.receipts {
+        if prior.actor == p.actor && prior.intent.key == intent.key {
+            let same = prior.intent.business_id == intent.business_id && prior.intent.expected == intent.expected && prior.input == input
+            return record(mut repo, p, intent, if same { .Replay } else { .Conflict })
+        }
+    }
+    for prior in repo.receipts {
+        if prior.intent.business_id == intent.business_id { return record(mut repo, p, intent, .Duplicate) }
+    }
+    if intent.expected != repo.revision { return record(mut repo, p, intent, .Stale) }
+    if repo.revision == std.u64.MAX { return record(mut repo, p, intent, .Full) }
+    let grant = Grant { actor_id: p.actor, scope: target, revision: repo.revision }
+    let staged = repo.value.clone()
+    let result = apply(grant, mut staged, input.clone())?
+    if result.is_err() || !invariant(repo.value, staged) { return record(mut repo, p, intent, .Rejected) }
+    repo.value = staged
+    repo.revision += 1
+    repo.receipts.push(Receipt { actor: p.actor, intent, input })
+    if result is .Ok(.Some(payload)) {
+        repo.pending.push(Effect { scope: target, business_id: intent.business_id, payload: payload.clone() })
+    }
+    record(mut repo, p, intent, .Applied)
+}
+
+pub fn Repository.audit<S, I, F>(repo: Repository<S, I, F>) -> Vec<Audit> { repo.journal.clone() }
+pub fn Repository.effects<S, I, F: std.Clone>(repo: Repository<S, I, F>) -> Vec<Effect<F>> { repo.pending.clone() }

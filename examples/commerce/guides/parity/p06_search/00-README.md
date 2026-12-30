@@ -1,5 +1,7 @@
 # P06 Search Engine - Parity Position
 
+The [SQL prototype](prototype/) is retained for parity research. Historical paths under `native/admin/p06_search/` refer to these files. The application and migration rehearsal use the shared Medusa store and leave this prototype uninstalled.
+
 Medusa 2.25.6 search, index admin, ingestion, hydration, fallback and RBAC.
 68 declarations across 7 spec files.
 

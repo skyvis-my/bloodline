@@ -110,135 +110,24 @@ $$;
 -- Cluster 2: Cloud Announcements and Preferences
 -- ============================================================================
 
--- Cloud announcement preferences storage table (in shop schema)
--- Stores org-scoped preferences for announcement categories
-CREATE TABLE IF NOT EXISTS shop.p19_announcement_preferences (
-    id text PRIMARY KEY,
-    tenant text NOT NULL,
-    security boolean NOT NULL DEFAULT true,
-    feature boolean NOT NULL DEFAULT true,
-    cloud boolean NOT NULL DEFAULT true,
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
-);
-
--- Grant access to shop role
-GRANT SELECT, INSERT, UPDATE ON shop.p19_announcement_preferences TO shop;
-
--- p19_cloud_get_announcement_preferences: Get org-scoped announcement preferences
 CREATE FUNCTION shop.p19_cloud_get_announcement_preferences(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
-DECLARE
-    prefs shop.p19_announcement_preferences;
 BEGIN
-    IF body <> '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
-
-    -- Return default preferences if none exist for this tenant
-    SELECT * INTO prefs FROM shop.p19_announcement_preferences
-    WHERE tenant = t
-    ORDER BY updated_at DESC
-    LIMIT 1;
-
-    IF NOT FOUND THEN
-        RETURN jsonb_build_object('announcement_preferences', jsonb_build_object(
-            'security', true,
-            'feature', true,
-            'cloud', true
-        ));
-    END IF;
-
-    RETURN jsonb_build_object('announcement_preferences', jsonb_build_object(
-        'security', prefs.security,
-        'feature', prefs.feature,
-        'cloud', prefs.cloud
-    ));
+    IF body IS DISTINCT FROM '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
+    RETURN shop.p19_cloud_preferences_get(t);
 END $$;
 
--- p19_cloud_update_announcement_preferences: Update org-scoped announcement preferences
 CREATE FUNCTION shop.p19_cloud_update_announcement_preferences(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE
-    known_categories text[] := ARRAY['security', 'feature', 'cloud'];
-    category text;
-    value boolean;
-    existing shop.p19_announcement_preferences;
-    new_security boolean;
-    new_feature boolean;
-    new_cloud boolean;
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog AS $$
 BEGIN
-    -- Validate body contains only known categories
-    IF body = '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
-    IF body - known_categories <> '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
-
-    -- Validate each provided category is boolean
-    FOR category IN SELECT key FROM jsonb_each(body) LOOP
-        IF jsonb_typeof(body->category) IS DISTINCT FROM 'boolean' THEN
-            PERFORM shop.reject(400);
-        END IF;
-    END LOOP;
-
-    -- Get existing preferences or use defaults
-    SELECT * INTO existing FROM shop.p19_announcement_preferences
-    WHERE tenant = t
-    ORDER BY updated_at DESC
-    LIMIT 1;
-
-    new_security := COALESCE((body->>'security')::boolean, COALESCE(existing.security, true));
-    new_feature := COALESCE((body->>'feature')::boolean, COALESCE(existing.feature, true));
-    new_cloud := COALESCE((body->>'cloud')::boolean, COALESCE(existing.cloud, true));
-
-    -- Upsert preferences
-    INSERT INTO shop.p19_announcement_preferences (id, tenant, security, feature, cloud)
-    VALUES (shop.uid('pref_'), t, new_security, new_feature, new_cloud)
-    ON CONFLICT (tenant) DO UPDATE
-    SET security = EXCLUDED.security,
-        feature = EXCLUDED.feature,
-        cloud = EXCLUDED.cloud,
-        updated_at = now()
-    RETURNING * INTO existing;
-
-    RETURN jsonb_build_object('announcement_preferences', jsonb_build_object(
-        'security', existing.security,
-        'feature', existing.feature,
-        'cloud', existing.cloud
-    ));
+    RETURN shop.p19_cloud_preferences_update(t, who, body);
 END $$;
 
--- p19_cloud_get_announcements: Proxy announcements from Medusa Cloud API
--- In production this would call the external Cloud API; here we return empty for safety
 CREATE FUNCTION shop.p19_cloud_get_announcements(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
-DECLARE
-    prefs shop.p19_announcement_preferences;
-    enabled_types text[] := ARRAY[]::text[];
 BEGIN
-    IF body <> '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
-
-    -- Get preferences to determine which types to request
-    SELECT * INTO prefs FROM shop.p19_announcement_preferences
-    WHERE tenant = t
-    ORDER BY updated_at DESC
-    LIMIT 1;
-
-    -- Build enabled types array based on preferences
-    IF NOT FOUND OR prefs.security THEN
-        enabled_types := enabled_types || 'security';
-    END IF;
-    IF NOT FOUND OR prefs.feature THEN
-        enabled_types := enabled_types || 'feature';
-    END IF;
-    IF NOT FOUND OR prefs.cloud THEN
-        enabled_types := enabled_types || 'cloud';
-    END IF;
-
-    -- If all categories disabled, return empty without calling upstream
-    IF cardinality(enabled_types) = 0 THEN
-        RETURN jsonb_build_object('announcements', '[]'::jsonb);
-    END IF;
-
-    -- In production: call Medusa Cloud API with x-medusa-organization header and type[] params
-    -- For this example, return empty array gracefully (simulating Cloud API unavailability)
-    RETURN jsonb_build_object('announcements', '[]'::jsonb);
+    IF body IS DISTINCT FROM '{}'::jsonb THEN PERFORM shop.reject(400); END IF;
+    RETURN shop.p19_cloud_announcements_list(t, who, body);
 END $$;
 
 -- ============================================================================

@@ -1,0 +1,287 @@
+namespace borm_db
+
+// bf_pg_tx accepts a driver connection. Keep it behind a linear lease and
+// execute the SQL and values of a Borm statement as a single unit.
+pub struct Pool { priv inner: sql.pg.Pool, priv prepare:bool, priv local: Local, priv budget: Option<Budget> }
+pub linear struct Session { priv lease: sql.pg.Lease, priv prepare:bool, priv meter:Option<Meter> = .None, priv refused:bool = false, priv budget: Option<Budget> }
+pub struct Config { priv inner: pg.Config }
+pub struct Rows { priv inner: pg.QueryResult }
+@derive(Copy, Eq)
+pub enum Status { Idle, InTx, Failed }
+pub enum Error { Server(str), Configuration, Transport, DecodeFailure }
+
+priv fn translate(err: pg.Error) -> Error {
+    match err {
+        .Server(detail) => .Server(detail.code.clone()),
+        .Config(_) | .Auth(_) | .Unsupported(_) => .Configuration,
+        .Io(_) | .Protocol(_) | .Tls(_) | .Closed => .Transport,
+        .Codec(_) => .DecodeFailure,
+    }
+}
+
+pub fn fault(err: Error) -> bf_pg_tx.RetryFault {
+    if err is .Server(state) { return bf_pg_tx.fault(pg.Error.Server(pg.ServerError { code: state.clone() })) }
+    .Foreign
+}
+
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    Config { inner: pg.Config.from_url(url) ?? fail .Configuration }
+}
+
+pub fn Pool.open(config: Config, size: u64 = 1, wait_ms: u64 = 250, budget: Option<Budget> = .None, prepared:u64 = 0) -> Pool fails { Error } {
+    if size == 0 || size > 1024 || wait_ms > 60000 { fail .Configuration }
+    let settings = sql.pg.PoolConfig.from_pg(config.inner)
+    if prepared > 128 { fail .Configuration }
+    settings.stmt_cache = if prepared == 0 { .Off } else { .Lru { cap:prepared } }
+    settings.max_size = size
+    settings.acquire_timeout_ms = wait_ms
+    Pool { inner: sql.pg.Pool.open(settings) ?? fail .Configuration, prepare:prepared > 0, local:Local.new(size), budget }
+}
+
+pub fn Pool.acquire(pool: Pool) -> Session
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { Error } {
+    let started = std.sys.Clock.now()
+    let lease = pool.inner.acquire() catch { _ => {
+        if pool.budget.is_some() { pool.local.observe(0,true) }
+        fail .Transport
+    } }
+    if pool.budget.is_some() { pool.local.observe(std.sys.Clock.now() - started,false) }
+    Session { prepare:pool.prepare,budget:pool.budget, lease:move lease }
+}
+
+pub fn Pool.release(pool: Pool, move db: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Session { lease, prepare:_, meter:_, refused:_, budget:_ } = move db
+    bf_pg_tx.rollback(mut lease.conn)
+    pool.inner.release(move lease)
+}
+
+pub fn Pool.close(move pool: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    pool.inner.close()
+    pool.local.close()
+}
+pub fn Session.tx_status(db: Session) -> Status {
+    match db.lease.conn.tx_status() { .Idle => .Idle, .InTx => .InTx, .Failed => .Failed }
+}
+pub fn Session.backend_pid(db: Session) -> u32 { db.lease.conn.backend_pid() }
+
+pub fn Session.query(mut db: Session, statement: bf_pg_tx.Bound) -> Rows
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,statement.sql,1)?
+    let result = db.lease.conn.query(statement.sql,statement.params,if db.prepare { statement_key(statement.sql,statement.params.len()) } else { 0u64 },.Auto) catch { err => fail translate(err) }
+    Rows { inner: move result }
+}
+
+pub fn Session.exec(mut db: Session, statement: bf_pg_tx.Bound) -> i64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,statement.sql,1)?
+    db.lease.conn.exec(statement.sql,statement.params,if db.prepare { statement_key(statement.sql,statement.params.len()) } else { 0u64 },.Auto) catch { err => fail translate(err) }
+}
+
+pub fn Rows.len(rows: Rows) -> u64 { rows.inner.rows.len() }
+pub fn Rows.is_empty(rows: Rows) -> bool { rows.inner.rows.is_empty() }
+pub fn Rows.width(rows: Rows) -> u64 { rows.inner.fields.len() }
+pub fn cell(rows: Rows, row: u64, col: u64) -> Option<str> { bf_pg_tx.cell(rows.inner,row,col) }
+pub fn returned(rows: Rows) -> Option<bf_pg_tx.Returned> { bf_pg_tx.returned(rows.inner) }
+
+pub enum Value { Text(str), Null }
+pub fn Value.text(value: str) -> Value { .Text(value.clone()) }
+pub fn Value.null() -> Value { .Null }
+priv fn binds(values: Vec<Value>) -> Vec<pg.Param> {
+    let out: Vec<pg.Param> = []
+    for v in values {
+        match v { .Text(s) => out.push(pg.Param.text(s)), .Null => out.push(pg.Param.null()) }
+    }
+    move out
+}
+pub fn compose(plan: bf_pg_tx.Plan, values: Vec<Value>) -> Option<bf_pg_tx.Bound> {
+    bf_pg_tx.compose(plan,binds(values))
+}
+
+priv fn begin(mut db: Session, read_only: bool, lock_ms: u64, budget_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    bf_pg_tx.begin(mut db.lease.conn, read_only, lock_ms, budget_ms) catch { err => fail translate(err) }
+}
+
+pub fn rollback(mut db: Session)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    db.meter = .None
+    db.refused = false
+    bf_pg_tx.rollback(mut db.lease.conn)
+}
+
+pub fn commit(mut db: Session) -> bf_pg_tx.Commit
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if db.refused {
+        rollback(mut db)
+        return .NotActive
+    }
+    db.meter = .None
+    bf_pg_tx.commit(mut db.lease.conn)
+}
+
+pub fn rewind(mut db: Session) -> bf_pg_tx.Ended
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    db.meter = .None
+    db.refused = false
+    bf_pg_tx.rewind(mut db.lease.conn)
+}
+
+pub fn apply(mut db: Session, write: bf_pg_tx.Bound, wanted: i64, probe: bf_pg_tx.Bound) -> bf_pg_tx.Move
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.apply(mut db.lease.conn, write, wanted, probe) catch { err => fail translate(err) }
+}
+
+pub fn apply_edit(mut db: Session, edit: bf_pg_tx.Edit, expected: i64) -> bf_pg_tx.Outcome
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.apply_edit(mut db.lease.conn, edit, expected) catch { err => fail translate(err) }
+}
+
+pub fn versioned(mut db: Session, move change: bf_mutations.Update, expected: i64) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.versioned(mut db.lease.conn, move change, expected) catch { err => fail translate(err) }
+}
+
+pub fn link_set(mut db: Session, m: bf_pg_tx.Membership, tenant: str, parent: str, csv: str, mode: bf_pg_tx.LinkMode) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.link_set(mut db.lease.conn, m, tenant, parent, csv, mode) catch { err => fail translate(err) }
+}
+
+pub fn batch(mut db: Session, actions: [bf_pg_tx.Action]) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error, bf_pg_tx.BatchError } {
+    charge(mut db,"",actions.len())?
+    bf_pg_tx.batch(mut db.lease.conn, actions) catch { bf_pg_tx.BatchError.Empty => fail bf_pg_tx.BatchError.Empty, bf_pg_tx.BatchError.Expired => fail bf_pg_tx.BatchError.Expired,
+        bf_pg_tx.BatchError.Actions { found, limit } => fail bf_pg_tx.BatchError.Actions { found, limit },
+        bf_pg_tx.BatchError.Rows { found, limit } => fail bf_pg_tx.BatchError.Rows { found, limit },
+        err => fail translate(err) }
+}
+
+pub fn batch_with_budget(mut db: Session, actions: [bf_pg_tx.Action], started: u64, budget_ms: u64) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.sys.Clock } fails { Error, bf_pg_tx.BatchError } {
+    charge(mut db,"",actions.len())?
+    bf_pg_tx.batch_with_budget(mut db.lease.conn, actions, started, budget_ms) catch { bf_pg_tx.BatchError.Empty => fail bf_pg_tx.BatchError.Empty, bf_pg_tx.BatchError.Expired => fail bf_pg_tx.BatchError.Expired,
+        bf_pg_tx.BatchError.Actions { found, limit } => fail bf_pg_tx.BatchError.Actions { found, limit },
+        bf_pg_tx.BatchError.Rows { found, limit } => fail bf_pg_tx.BatchError.Rows { found, limit },
+        err => fail translate(err) }
+}
+
+pub fn merge_rows(mut db: Session, rows: bf_mutations.BulkUpsert) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.merge_rows(mut db.lease.conn, rows) catch { err => fail translate(err) }
+}
+
+pub fn stage_rows(mut db: Session, actions: [bf_pg_tx.Action], accepted: u64) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",actions.len())?
+    bf_pg_tx.stage_rows(mut db.lease.conn, actions, accepted) catch { err => fail translate(err) }
+}
+
+pub fn hold(mut db: Session, gates: bf_pg_tx.Locks) -> bf_pg_tx.WriteResult
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    charge(mut db,"",1)?
+    bf_pg_tx.hold(mut db.lease.conn, gates) catch { err => fail translate(err) }
+}
+
+pub fn statement(plan: bf_pg_tx.Plan, values: Vec<Value>) -> bf_pg_tx.Bound fails { Error } {
+    compose(plan,values) ?? fail .Configuration
+}
+
+pub fn select(fields: str, clauses: Vec<bf_pg_tx.Clause>, values: Vec<Value>) -> bf_pg_tx.Bound fails { Error } {
+    statement(bf_pg_tx.Plan { body: bf_pg_tx.Body { operation: .Select(fields.clone()), clauses: clauses.clone() } },values)?
+}
+
+pub fn append_text(mut stmt: bf_pg_tx.Bound, value: str) {
+    stmt.params.push(pg.Param.text(value))
+}
+
+pub fn matches_text(stmt: bf_pg_tx.Bound, index: u64, expected: str) -> bool {
+    index < stmt.params.len() && stmt.params[index] == pg.Param.text(expected)
+}
+
+pub fn Rows.into_cells(move rows: Rows) -> Vec<Vec<Option<Vec<u8>>>> {
+    move rows.inner.rows
+}
+
+// Used when a worker must abandon an in-flight connection without reusing it.
+pub fn Pool.discard(pool: Pool, move db: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Session { lease, prepare:_, meter:_, refused:_, budget:_ } = move db
+    pool.inner.discard(move lease)
+}
+
+pub fn Config.loopback(port: u16, user: str, password: str, database: str) -> Config {
+    Config { inner: pg.Config {
+        host: "127.0.0.1", port, user: user.clone(), password: password.clone(),
+        database: database.clone(), sslmode: .Disable, connect_timeout_ms: 2000,
+    } }
+}
+
+/// Refuse before domain work. A refused transaction never retains permits.
+pub fn Session.start(mut db: Session, job: Workload, tenant: str, read_only: bool, lock_ms: u64, budget_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if tenant.trim().is_empty() { fail .Configuration }
+    let .Some(budget) = db.budget else { return begin(mut db,read_only,lock_ms,budget_ms)? }
+    let policy = budget.profile(job)
+    if policy.slots == 0 || !begin(mut db,read_only,lock_ms,budget_ms)? { return false }
+    errdefer { rollback(mut db) }
+    let rows = db.query(bf_pg_tx.Bound { sql:policy.admission(), params:[pg.Param.text(tenant)] })?
+    if rows.len() == 1 {
+        db.meter = .Some(Meter.new(job))
+        return true
+    }
+    rollback(mut db)
+    false
+}
+
+priv fn metric(rows: Rows, n: u64) -> u64 fails { Error } {
+    std.num.parse_u64(cell(rows,0,n) ?? fail Error.DecodeFailure) ?? fail Error.DecodeFailure
+}
+
+pub fn Session.sample(mut db: Session, query_id: i64) -> Option<Sample>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if db.tx_status() != .Idle { fail .Configuration }
+    let rows = db.query(bf_pg_tx.Bound { sql:SAMPLE_SQL, params:[pg.Param.text("$query_id")] })?
+    if rows.is_empty() { return .None }
+    .Some(Sample { query_id,since:cell(rows,0,0) ?? fail Error.DecodeFailure,calls:metric(rows,1)?,
+        micros:metric(rows,2)?,spill_blocks:metric(rows,3)?,hits:metric(rows,4)?,reads:metric(rows,5)?,wal_bytes:metric(rows,6)? })
+}
+
+pub fn Pool.reserve(pool: Pool, workload: Workload, tenant: str) -> bool {
+    let .Some(budget) = pool.budget else { return true }
+    pool.local.take(budget.profile(workload),tenant)
+}
+
+pub fn Pool.unreserve(pool: Pool, workload: Workload, tenant: str) {
+    if pool.budget is .Some(budget) { pool.local.give(budget.profile(workload),tenant) }
+}
+
+priv fn charge(mut db:Session, sql_text:str, cost:u64)
+    needs { std.sys.Net,std.sys.Poll,tls.Tls } fails { Error } {
+    if db.refused { fail .Configuration }
+    if std.mem.replace(mut db.meter,.None) is .Some(old) {
+        let meter = move old
+        if !meter.charge(sql_text,cost) {
+            db.refused = true
+            fail .Configuration
+        }
+        db.meter = .Some(move meter)
+    }
+}
+
+/// Optional hot-row admission before acquiring a connection. The database
+/// remains responsible for the actual row lock and version check.
+pub fn Pool.try_hot(pool:Pool, tenant:str, resource:str) -> bool {
+    if tenant.is_empty() || resource.is_empty() || tenant.len() > 256 || resource.len() > 512 { return false }
+    pool.local.enter("${tenant.len()}:$tenant$resource")
+}
+
+pub fn Pool.end_hot(pool:Pool, tenant:str, resource:str) {
+    pool.local.leave("${tenant.len()}:$tenant$resource")
+}
+
+pub fn Pool.invalidate_statements(pool:Pool) { pool.inner.clear_stmt_caches() }
+pub fn Session.prepared_count(db:Session) -> u64 { db.lease.conn.cached_stmt_count() }

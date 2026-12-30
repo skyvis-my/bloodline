@@ -8,9 +8,10 @@ The verifier in `hp/main.blood` denies access until you implement authentication
 and authorize the requested action. Resolve membership from trusted claims.
 Never accept a tenant from client input alone.
 
-Generation uses a matching Borm checkout. Set `BORM_ROOT` or put the checkout
-beside Bloodline as `../borm`. A Borm installation on PATH with the repository
-tools beside its launcher also works. Generated projects include their own
+From Bloodline, run `git submodule update --init borm` before
+generation. An explicit `BORM_ROOT` or a checkout linked with `borm link-bloodline`
+takes precedence. If the submodule is absent, the generator checks `../borm`
+and then the Borm installation on PATH. Generated projects include their own
 Borm and Bloodline sources and lockfile. The generator requires Python 3 with
 the standard library.
 
@@ -34,6 +35,10 @@ a disposable TCP PostgreSQL admin URI. The runner creates and removes its own
 database and role. Keep that credential separate from the application.
 
 ## Connect the application
+
+The generated server uses `tls.Disabled` and `crypto.Unaudited` for local
+development. Before production use, supply vetted providers and require
+verified TLS for PostgreSQL.
 
 Apply `sql/01_projects.sql` as a migration role in a fresh database. Give the
 runtime role only schema usage and SELECT on `public.projects` for this lookup.

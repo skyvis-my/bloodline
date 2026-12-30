@@ -1,0 +1,165 @@
+namespace api
+
+// A single scoped retry key, one revision and an external activation.
+// The oracle predicts the next phase independently of the callbacks.
+@derive(Copy, Eq, Hash)
+priv enum Phase { Empty, Ready, Pending, Active }
+
+@derive(Copy, Eq, Show)
+priv enum Event { Submit, Conflict, Denied, StaleRevision, LostReply, Confirm, Unknown, StaleClaim }
+
+@derive(Copy, Eq)
+priv enum Refusal { Denied, Conflict, Stale }
+
+@derive(Copy, Eq, Hash)
+priv struct Aggregate {
+    receipt: Option<bloodline.operations.Receipt<u64, u64>> = .None,
+    phase: Phase = .Empty,
+    writes: u64 = 0,
+    sends: u64 = 0,
+    audited: bool = false,
+    broken: bool = false,
+}
+
+priv fn submit_operation(mut row: Aggregate, event: Event) -> Result<u64, Refusal> {
+    let input: u64 = if event == .Conflict { 2 } else { 1 }
+    bloodline.operations.change<Aggregate, u64, u64, Refusal>(mut row,
+        { _s => if event == .Denied { .Err(.Denied) } else { .Ok(7) } },
+        { mut staged, _grant =>
+            if event == .StaleRevision { return .Err(.Stale) }
+            let writes = staged.writes
+            let outcome = bloodline.operations.once<u64, u64, Refusal>(mut staged.receipt, input, .Conflict) {
+                writes += 1
+                .Ok(writes)
+            }
+            if writes != staged.writes { staged.phase = .Ready }
+            staged.writes = writes
+            outcome
+        },
+        { mut staged, _outcome => staged.audited = !staged.audited })
+}
+
+priv fn settle_operation(mut row: Aggregate, generation: u64, confirmed: bool) -> bool {
+    if row.phase != .Pending || generation != 1 || !confirmed { return false }
+    row.phase = .Active
+    true
+}
+
+@derive(Copy)
+priv struct DeliveryModel {}
+
+impl verify.Model<Aggregate, Event> for DeliveryModel {
+    fn init(_m: DeliveryModel, mut out: Vec<Aggregate>) { out.push(Aggregate {}) }
+    fn actions(_m: DeliveryModel, s: Aggregate, mut out: Vec<Event>) {
+        out.push(.Submit)
+        if s.phase != .Empty { out.push(.Conflict) }
+        out.push(.Denied)
+        out.push(.StaleRevision)
+        out.push(.LostReply)
+        out.push(.Confirm)
+        out.push(.Unknown)
+        out.push(.StaleClaim)
+    }
+
+    fn step(_m: DeliveryModel, s: Aggregate, event: Event) -> Option<Aggregate> {
+        let row = s
+        let expected = s.phase
+        match event {
+            .Submit | .Denied | .Conflict | .StaleRevision => {
+                let result = submit_operation(mut row, event)
+                if event == .Submit && s.phase == .Empty { expected = .Ready }
+                let ok = match event {
+                    .Denied => result is .Err(.Denied),
+                    .Conflict => result is .Err(.Conflict),
+                    .StaleRevision => result is .Err(.Stale),
+                    _ => result is .Ok(1),
+                }
+                row.broken = !ok || row.audited == s.audited
+            },
+            .LostReply => {
+                if s.phase == .Ready { expected = .Pending }
+                let status = bloodline.operations.dispatch<Aggregate, u64, bool>(mut row,
+                    { mut r =>
+                        if r.phase != .Ready { return .None }
+                        r.phase = .Pending
+                        r.sends += 1
+                        .Some(1)
+                    }, { _job => .None }, settle_operation)
+                row.broken = if s.phase == .Ready { !(status is .Pending(1)) } else { !(status is .Idle) }
+            },
+            .Confirm | .Unknown | .StaleClaim => {
+                if event == .Confirm && s.phase == .Pending { expected = .Active }
+                let status = bloodline.operations.recover<Aggregate, u64, bool>(mut row,
+                    { mut r =>
+                        if r.phase != .Pending { return .None }
+                        if event == .StaleClaim { .Some(0) } else { .Some(1) }
+                    },
+                    { _job => if event == .Unknown { .None } else { .Some(true) } }, settle_operation)
+                row.broken = if s.phase != .Pending { !(status is .Idle) }
+                    else if event == .Unknown { !(status is .Pending(1)) }
+                    else if event == .StaleClaim { !(status is .Stale(0)) }
+                    else { !(status is .Settled(1)) }
+            },
+        }
+        row.broken = row.broken || row.phase != expected
+        .Some(move row)
+    }
+
+    fn check(_m: DeliveryModel, s: Aggregate, mut broken: Vec<verify.FailureId>) {
+        let writes: u64 = if s.phase == .Empty { 0 } else { 1 }
+        let sends: u64 = if s.phase == .Active || s.phase == .Pending { 1 } else { 0 }
+        if s.broken || s.writes != writes || s.sends != sends || s.receipt.is_some() != (writes == 1) {
+            broken.push(verify.FailureId.invariant("delivery", .Custom("receipt, audit or transition mismatch")))
+        }
+    }
+}
+
+test "operations model rechecks authorization and reconciles without repeating a write" {
+    let spec = verify.spec<DeliveryModel, Aggregate, Event>(DeliveryModel {})
+    let found = spec.try_explore(.{ max_states: .Some(64) })
+    if found.verdict is .Violated { witness: .Trace { steps, .. }, .. } {
+        std.test.fail_msg("Delivery counterexample: ${std.text.show(steps)}")
+    }
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 8 && found.space.generated_edges() == 62
+}
+
+// Independent oracle over the set of authoritative outcomes, including
+// delayed contradictory evidence after an earlier terminal response.
+@derive(Copy, Eq, Hash)
+priv struct Facts {
+    positive: bool = false,
+    negative: bool = false,
+    observed: bloodline.operations.Evidence<bool> = .Unknown,
+}
+
+@derive(Copy)
+priv struct EvidenceModel {}
+
+impl verify.Model<Facts, Option<bool>> for EvidenceModel {
+    fn init(_m: EvidenceModel, mut out: Vec<Facts>) { out.push(Facts {}) }
+    fn actions(_m: EvidenceModel, _s: Facts, mut out: Vec<Option<bool>>) {
+        out.push(.None)
+        out.push(.Some(true))
+        out.push(.Some(false))
+    }
+    fn step(_m: EvidenceModel, s: Facts, a: Option<bool>) -> Option<Facts> {
+        .Some(Facts {
+            positive: s.positive || a == .Some(true),
+            negative: s.negative || a == .Some(false),
+            observed: bloodline.operations.observe(s.observed, a),
+        })
+    }
+    fn check(_m: EvidenceModel, s: Facts, mut broken: Vec<verify.FailureId>) {
+        let expected: bloodline.operations.Evidence<bool> = if s.positive && s.negative { .Review }
+            else if s.positive || s.negative { .Known(s.positive) } else { .Unknown }
+        if s.observed != expected {
+            broken.push(verify.FailureId.invariant("evidence", .Custom("terminal facts depend on order")))
+        }
+    }
+}
+
+test "operations model holds conflicting terminal facts for review in every order" {
+    let graph = verify.spec<EvidenceModel, Facts, Option<bool>>(EvidenceModel {}).explore(.{ max_states: .Some(16) })
+    assert graph.states_len() == 4 && graph.generated_edges() == 12
+}

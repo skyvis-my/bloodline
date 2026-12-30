@@ -1,0 +1,97 @@
+namespace bloodline_borm
+
+/// A stable ascending cursor over two non-null columns. The second key must
+/// be unique within the tenant. The caller selects only the response fields.
+pub struct Page {
+    priv scope: str, priv ordering: str, priv unique: str, priv size: u64
+}
+
+priv fn safe_column(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 { return false }
+    let first = true
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z' || c == '_' || (!first && c >= '0' && c <= '9')) { return false }
+        first = false
+    }
+    true
+}
+
+pub fn Page.new(scope: str, ordering: str, unique: str, size: u64) -> Option<Page> {
+    if size == 0 || size > 100 || scope == ordering || ordering == unique || scope == unique ||
+        !safe_column(scope) || !safe_column(ordering) || !safe_column(unique) { return .None }
+    .Some(Page { scope:scope.clone(),ordering:ordering.clone(),unique:unique.clone(),size })
+}
+
+pub fn Page.index(p: Page, schema: str, table: str) -> Option<str> {
+    if !safe_column(schema) || !safe_column(table) { return .None }
+    .Some("CREATE INDEX CONCURRENTLY ON \"$schema\".\"$table\" (\"${p.scope}\", \"${p.ordering}\", \"${p.unique}\");")
+}
+
+pub fn Page.seek<T>(p: Page, identity: VerifiedIdentity, move query: bf_select.Select<T>,
+    cursor: Vec<bf_select.Bind>) -> bf_select.Select<T> fails { bf_select.Error } {
+    seek_page(p, identity, move query, cursor, p.size)?
+}
+
+priv fn seek_page<T>(p: Page, identity: VerifiedIdentity, move query: bf_select.Select<T>,
+    cursor: Vec<bf_select.Bind>, limit: u64) -> bf_select.Select<T> fails { bf_select.Error } {
+    let scoped = query.r#where(bf_select.compare(bf_select.column<str>(p.scope),.Eq,.Text(identity.tenant_id())))
+    scoped.seek([bf_select.SeekKey.asc(bf_select.column<str>(p.ordering)),
+        bf_select.SeekKey.asc(bf_select.column<str>(p.unique))],cursor.clone(),limit)?
+}
+
+test "deep pages bind the tenant ahead of a tuple seek and use the matching index" {
+    let identity = VerifiedIdentity.from_verified("alice","store","north").get()?
+    let p = Page.new("tenant","created_at","id",20).get()?
+    let q = bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("events")
+    let s = p.seek(identity,move q,[.I64(9),.I64(16)])?.render(.Postgres)?
+    assert s.sql.contains(r#""tenant" = $1"#)
+    assert s.sql.contains(r#"("created_at", "id") > ($2, $3)"#)
+    assert s.binds[0] == .Text("north")
+    assert p.index("public","events").get()?.contains(r#"("tenant", "created_at", "id")"#)
+    assert p.index("public","events;").is_none()
+    assert Page.new("tenant","created_at","id",101).is_none()
+}
+
+/// Lag evidence is supplied by the deployment's trusted replica monitor.
+/// Treat missing, future, expired and out-of-budget evidence as primary-only.
+@derive(Copy)
+pub struct ReplicaHealth { pub observed_ns:u64, pub lag_ns:u64, pub maximum_ns:u64 }
+
+pub fn ReplicaHealth.usable(h:ReplicaHealth, now:u64) -> bool {
+    h.maximum_ns > 0 && h.observed_ns <= now && h.lag_ns <= h.maximum_ns &&
+        now - h.observed_ns <= h.maximum_ns - h.lag_ns
+}
+
+priv fn execute_page(stmt:bf_select.Statement) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let values = borm.sql_driver.select_params(stmt) ?? fail sql.Error.Usage
+    let id = sql.Db.begin(.ReadOnly)?
+    let result = sql.Db.run(.In(id),.Query,stmt.sql,values,0) catch { err => {
+        sql.Db.rollback(id)?
+        fail err
+    } }
+    sql.Db.commit(id)?
+    let .Rows { rows } = result else { fail .Decode }
+    move rows
+}
+
+/// Only bounded, explicitly lag-tolerant list reads may select a replica.
+/// Keep authorization, mutations, receipts and read-after-write on the primary.
+pub fn Page.fetch<T>(p:Page, primary:Pool, replica:Pool, budget:Budget, identity:VerifiedIdentity,
+    move query:bf_select.Select<T>, cursor:Vec<bf_select.Bind>, health:Option<ReplicaHealth> = .None) -> sql.Rows
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,tls.Tls,crypto.Crypto }
+    fails { sql.Error } {
+    let page = p.seek(identity,move query,cursor) ?? fail sql.Error.Usage
+    let stmt = page.render(.Postgres) ?? fail sql.Error.Usage
+    let gate = budget.for_work(.Lookup,identity)
+    if health is .Some(evidence) {
+        if evidence.usable(std.sys.Clock.now()) {
+            return provide { Governed(replica,gate) } { execute_page(stmt)? }
+        }
+    }
+    provide { Governed(primary,gate) } { execute_page(stmt)? }
+}
+
+test "lag plus sample age must fit the consistency bound" {
+    let h = ReplicaHealth { observed_ns:100,lag_ns:70,maximum_ns:100 }
+    assert h.usable(130) && !h.usable(131) && !h.usable(99)
+}

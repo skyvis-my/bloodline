@@ -5,7 +5,7 @@ priv struct Settings {
     phase: str,
 }
 
-pub fn main() fails { std.sys.IoError, pg.Error, NotFound, critical.InputError } {
+pub fn main() fails { std.sys.IoError, borm_db.Error, NotFound, critical.InputError } {
     provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup } {
         let env = bloodline.EnvConfig.new()
         let candidate = Settings {
@@ -19,58 +19,170 @@ pub fn main() fails { std.sys.IoError, pg.Error, NotFound, critical.InputError }
             let payment = storefront.provider.config("PAYMENT")?
             if settings.phase == "validate" { return }
 
-            let db = pg.connect(pg.Config.from_url(settings.url)?)?
-            defer db.close()
-            if settings.phase == "deliver" {
-                for cycle in 0..32 {
-                    if !poll(mut db,email,webhook,payment)? { break }
+            let continuous = settings.phase == "run"
+            let width = 1u64 + enabled(email,continuous) + enabled(webhook,continuous) + enabled(payment,continuous)
+            let pool = borm_db.Pool.open(borm_db.Config.from_url(settings.url)?,width,250,storefront.workspace_budget()?)?
+            defer pool.close()
+            if continuous {
+                serve(pool,email,webhook,payment)?
+            } else {
+                for _ in 0..32 {
+                    let handoff = dispatch_next(pool)?
+                    let emailed = deliver_once(pool,"email",email)?
+                    let webhook_delivered = deliver_once(pool,"webhook",webhook)?
+                    let paid = deliver_once(pool,"payment",payment)?
+                    if !(handoff || emailed || webhook_delivered || paid) { break }
                 }
-                return
             }
-            loop {
-                if !poll(mut db,email,webhook,payment)? {
-                    std.sys.Clock.sleep(std.time.Duration { ns: 250000000 })
-                }
-            }
-        }
-        let db = pg.connect(pg.Config.from_url(settings.url)?)?
-        defer db.close()
-        let stream = "event:order-email"
-        let task = critical.take_task(mut db,"worker-demo",stream,30)?.get()?
-        assert critical.renew_task(mut db,task,60)? == .Applied
-        let outcome = handoff(mut db,task,"order-email")?
-        if settings.phase == "publish" {
-            // Simulate exit after the effect commits but before acknowledging the task.
-            assert outcome == .Applied && task.attempt == 1
             return
         }
-        assert task.attempt == 2 && outcome == .Replayed
-        assert critical.settle_task(mut db,task,outcome.settlement().get()?,"{}")? == .Applied
-        let stale = handoff(mut db,task,"order-email")?
-        assert stale == .Stale && stale.settlement().is_none()
-        assert critical.renew_task(mut db,task,60)? == .Stale
-        assert critical.settle_task(mut db,task,.Done,"{}")? == .Stale
-        assert critical.take_task(mut db,"worker-demo",stream,30)?.is_none()
-        // Exercise the normal multi-tenant polling path with the HTTP suite's orders.
-        for index in 0..256 {
-            if !dispatch_next(mut db)? { return }
+        let pool = borm_db.Pool.open(borm_db.Config.from_url(settings.url)?,1,250,storefront.workspace_budget()?)?
+        defer pool.close()
+        prove_recovery(pool,settings.phase)?
+        if settings.phase == "recover" {
+            // Exercise the normal multi-tenant polling path with the HTTP suite's orders.
+            for _ in 0..256 {
+                if !dispatch_next(pool)? { return }
+            }
         }
     }
 }
 
-priv fn poll(mut db: pg.Conn, email: storefront.provider.Config, webhook: storefront.provider.Config,
-    payment: storefront.provider.Config) -> bool
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls, crypto.Crypto }
-    fails { pg.Error, critical.InputError } {
-    let handoff = dispatch_next(mut db)?
-    let emailed = deliver_notification(mut db,"email",email)?
-    let webhook_delivered = deliver_notification(mut db,"webhook",webhook)?
-    let paid = if payment.url.is_empty() { false } else {
-        provide { http.Client.Reactor(http.ClientReactorConfig {
-            allow_http: payment.local, allow_private_ips: payment.local, max_conns_per_host: 2
-        }) } {
-            storefront.payment_provider.dispatch_next(mut db,payment)?
+priv fn prove_recovery(pool: borm_db.Pool, phase: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, NotFound, critical.InputError } {
+    let db = pool.acquire()?
+    defer pool.release(move db)
+    let stream = "event:order-email"
+    let task = critical.take_task(mut db,"worker-demo",stream,30)?.get()?
+    assert critical.renew_task(mut db,task,60)? == .Applied
+    let outcome = handoff(mut db,task,"order-email")?
+    if phase == "publish" {
+        // Simulate exit after the effect commits but before acknowledging the task.
+        assert outcome == .Applied && task.attempt == 1
+        return
+    }
+    assert task.attempt == 2 && outcome == .Replayed
+    assert critical.settle_task(mut db,task,outcome.settlement().get()?,"{}")? == .Applied
+    let stale = handoff(mut db,task,"order-email")?
+    assert stale == .Stale && stale.settlement().is_none()
+    assert critical.renew_task(mut db,task,60)? == .Stale
+    assert critical.settle_task(mut db,task,.Done,"{}")? == .Stale
+    assert critical.take_task(mut db,"worker-demo",stream,30)?.is_none()
+}
+
+priv const MIN_IDLE_NS: u64 = 25_000_000
+priv const MAX_IDLE_NS: u64 = 1_000_000_000
+
+priv fn next_idle(wait: u64) -> u64 {
+    let doubled = wait * 2
+    if doubled > MAX_IDLE_NS { MAX_IDLE_NS } else { doubled }
+}
+
+priv fn enabled(config: storefront.provider.Config, continuous: bool) -> u64 {
+    if continuous && !config.url.is_empty() { 1 } else { 0 }
+}
+
+priv enum WorkerFailure { Database(borm_db.Error), InvalidIntent }
+
+priv fn check_worker(move result: Result<(), WorkerFailure>) fails { borm_db.Error, critical.InputError } {
+    match move result {
+        .Ok(_) => {},
+        .Err(.Database(err)) => fail move err,
+        .Err(.InvalidIntent) => fail critical.InputError.InvalidIntent,
+    }
+}
+
+priv fn serve(pool: borm_db.Pool, email: storefront.provider.Config, webhook: storefront.provider.Config,
+    payment: storefront.provider.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, critical.InputError } {
+    let stopped = std.sync.Atomic.new(false)
+    let email_wake = std.sync.Channel.new<bool>(1)
+    let webhook_wake = std.sync.Channel.new<bool>(1)
+    let payment_wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move email_wake)
+    defer std.sync.Channel.release(move webhook_wake)
+    defer std.sync.Channel.release(move payment_wake)
+    scope {
+        let email_worker = fork { provider_loop(pool,"email",email,stopped,email_wake)? }
+        let webhook_worker = fork { provider_loop(pool,"webhook",webhook,stopped,webhook_wake)? }
+        let payment_worker = fork { provider_loop(pool,"payment",payment,stopped,payment_wake)? }
+        let handoff_result = try handoff_loop(pool,stopped,email_wake,webhook_wake)
+        stopped.store(true,.Release)
+        email_wake.close()
+        webhook_wake.close()
+        payment_wake.close()
+        let email_result = std.tasks.Task.join(move email_worker)
+        let webhook_result = std.tasks.Task.join(move webhook_worker)
+        let payment_result = std.tasks.Task.join(move payment_worker)
+        check_worker(move handoff_result)?
+        check_worker(move email_result)?
+        check_worker(move webhook_result)?
+        check_worker(move payment_result)?
+    }
+}
+
+priv fn handoff_loop(pool: borm_db.Pool, stopped: std.sync.Atomic<bool>,
+    email_wake: std.sync.Channel<bool>, webhook_wake: std.sync.Channel<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { WorkerFailure } {
+    let wait = MIN_IDLE_NS
+    while !stopped.load(.Acquire) {
+        let worked = dispatch_next(pool) catch {
+            critical.InputError.InvalidIntent => fail WorkerFailure.InvalidIntent,
+            err => fail WorkerFailure.Database(move err),
+        }
+        if worked {
+            // Coalesce local wakeups. Other processes and expired leases are found by polling.
+            let _ = email_wake.try_send(true)
+            let _ = webhook_wake.try_send(true)
+            wait = MIN_IDLE_NS
+        } else {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+            wait = next_idle(wait)
         }
     }
-    handoff || emailed || webhook_delivered || paid
+}
+
+priv fn provider_loop(pool: borm_db.Pool, channel: str, config: storefront.provider.Config,
+    stopped: std.sync.Atomic<bool>, wake: std.sync.Channel<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls, crypto.Crypto }
+    fails { WorkerFailure } {
+    if config.url.is_empty() { return }
+    errdefer stopped.store(true,.Release)
+    provide { http.Client.Reactor(http.ClientReactorConfig {
+        allow_http: config.local, allow_private_ips: config.local, max_conns_per_host: 2
+    }) } {
+        let wait = MIN_IDLE_NS
+        while !stopped.load(.Acquire) {
+            let worked = deliver_next(pool,channel,config) catch {
+                critical.InputError.InvalidIntent => fail WorkerFailure.InvalidIntent,
+                err => fail WorkerFailure.Database(move err),
+            }
+            if worked || wake.recv_timeout(wait).is_ok() {
+                wait = MIN_IDLE_NS
+            } else {
+                wait = next_idle(wait)
+            }
+        }
+    }
+}
+
+priv fn deliver_once(pool: borm_db.Pool, channel: str, config: storefront.provider.Config) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, critical.InputError } {
+    if config.url.is_empty() { return false }
+    provide { http.Client.Reactor(http.ClientReactorConfig {
+        allow_http: config.local, allow_private_ips: config.local, max_conns_per_host: 2
+    }) } {
+        deliver_next(pool,channel,config)?
+    }
+}
+
+priv fn deliver_next(pool: borm_db.Pool, channel: str, config: storefront.provider.Config) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.Client, tls.Tls, crypto.Crypto }
+    fails { borm_db.Error, critical.InputError } {
+    if channel == "payment" { return storefront.payment_provider.dispatch_next(pool,config)? }
+    deliver_notification(pool,channel,config)?
 }

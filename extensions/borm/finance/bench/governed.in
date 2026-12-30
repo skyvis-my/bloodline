@@ -1,0 +1,63 @@
+namespace hp.governed
+
+@derive(Copy, sql.Row)
+priv struct EventItem { pub id: i64 }
+
+pub fn main() fails { sql.Error, NotFound } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let url = std.sys.Env.var("HP_TEST_URL") ?? fail sql.Error.Usage
+        let pool = bloodline_borm.Pool.open(url,"1","0")?
+        defer pool.close()
+        let page = bloodline_borm.Page.new("tenant","created_at","id",20).get()?
+        let ddl = page.index("public","events").get()?
+        std.sys.Stdio.write_out(std.bytes.of_str(ddl)) ?? fail sql.Error.Usage
+        let fingerprint = std.sys.Env.var("SORT_ID") ?? fail sql.Error.Usage
+        let query_id = std.num.parse_i64(fingerprint) ?? fail sql.Error.Usage
+        let sample = pool.sample(query_id)?.get()?
+        assert sample.calls >= 41 && sample.spill_blocks > 0
+        let budget = bloodline_borm.Budget.new(128).get()?
+        let who = bloodline_borm.VerifiedIdentity.from_verified("alice","test","north").get()?
+        let replica = bloodline_borm.Pool.open(std.sys.Env.var("SECONDARY_URL") ?? fail sql.Error.Usage,"1","0")?
+        defer replica.close()
+        let query = bf_select.Select.new(bf_select.row1(bf_select.column<i64>("id"))).from_table("events")
+        let secret: Vec<u8> = []
+        for _ in 0..32 { secret.push(7) }
+        let signing = bloodline_borm.CursorKey.new(secret).get()?
+        let small = bloodline_borm.Page.new("tenant","created_at","id",2).get()?
+        let events = query.clone().project(bf_select.column<i64>("created_at"))
+            .r#where(bf_select.compare(bf_select.column<i64>("id"),.Ge,.I64(99994)))
+        let first: bloodline_borm.PageResult<EventItem> = small.list(pool,budget,who,signing,events.clone())?
+        assert first.items.len() == 2 && first.items[0].id == 99994 && first.items[1].id == 99996
+        let second: bloodline_borm.PageResult<EventItem> = small.list(pool,budget,who,signing,events.clone(),first.next_cursor)?
+        assert second.items.len() == 2 && second.items[0].id == 99998 && second.items[1].id == 100000
+        assert second.next_cursor.is_none()
+        let south = bloodline_borm.VerifiedIdentity.from_verified("alice","test","south").get()?
+        let replay: Result<bloodline_borm.PageResult<EventItem>, sql.Error> =
+            try small.list(pool,budget,south,signing,move events,first.next_cursor)
+        assert replay is .Err(.Usage)
+        let picked = page.fetch(pool,replica,budget,who,query.clone(),[.I64(9000),.I64(90000)])?
+        assert picked.len() == 20 && picked.items[0].vals[0].as_i64() == .Some(90002)
+        let fresh = bloodline_borm.ReplicaHealth { observed_ns:std.sys.Clock.now(),lag_ns:0,maximum_ns:1000000000 }
+        let cached = page.fetch(pool,replica,budget,who,query.clone(),[],.Some(fresh))?
+        assert cached.len() == 1 && cached.items[0].vals[0].as_i64() == .Some(42)
+        let stale = bloodline_borm.ReplicaHealth { observed_ns:0,lag_ns:2,maximum_ns:1 }
+        assert page.fetch(pool,replica,budget,who,move query,[],.Some(stale))?.len() == 20
+        provide { bloodline_borm.Governed(pool,budget.for_work(.Batch,who)) } {
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Busy)
+        }
+        provide { bloodline_borm.Governed(pool,budget.for_work(.Lookup,who)) } {
+            assert (try sql.Db.run(.Auto,.Query,"SELECT 1",[],0)) is .Err(.Usage)
+            let id = sql.Db.begin(.ReadOnly)?
+            let result = sql.Db.run(.In(id),.Query,"SELECT 1 WHERE current_setting('work_mem')='1MB'",[],0)?
+            let .Rows { rows } = result else { fail .Internal }
+            assert rows.len() == 1
+            sql.Db.commit(id)?
+            let repeated = sql.Db.begin(.Deferred)?
+            for _ in 0..16 { let _ = sql.Db.run(.In(repeated),.Query,"SELECT 1",[],0)? }
+            assert (try sql.Db.run(.In(repeated),.Query,"SELECT 1",[],0)) is .Err(.Busy)
+            assert (try sql.Db.commit(repeated)) is .Err(.Busy)
+            let clean = sql.Db.begin(.Deferred)?
+            sql.Db.rollback(clean)?
+        }
+    }
+}

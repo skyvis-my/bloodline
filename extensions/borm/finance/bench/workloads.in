@@ -1,0 +1,105 @@
+namespace api.workloads
+
+priv fn exercise_cache(cached:borm_db.Pool) -> u32
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.TlsRoots,tls.Tls,crypto.Crypto }
+    fails { borm_db.Error } {
+        let first_lease = cached.acquire()?
+        defer cached.release(move first_lease)
+        for name in ["north","south","north"] {
+            let rows = first_lease.query(borm_db.select("$1::text",[],[borm_db.Value.text(name)])?)?
+            assert borm_db.cell(rows,0,0) == .Some(name.clone())
+            assert first_lease.prepared_count() == 1
+        }
+        for expr in ["upper($1::text)","lower($1::text)"] {
+            let _ = first_lease.query(borm_db.select(expr,[],[borm_db.Value.text("value")])?)?
+        }
+        assert first_lease.prepared_count() == 2
+        first_lease.backend_pid()
+}
+
+pub fn main() fails { borm_db.Error, NotFound, critical.InputError } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let url = std.sys.Env.var("HP_TEST_URL") ?? fail borm_db.Error.Configuration
+        let config = borm_db.Config.from_url(url)?
+        // Validate bound data, LRU eviction, clearing on next lease and pooler opt-out.
+        let cached = borm_db.Pool.open(config,1,0,.None,2)?
+        defer cached.close()
+        let pid = exercise_cache(cached)?
+        cached.invalidate_statements()
+        let next = cached.acquire()?
+        assert next.backend_pid() == pid && next.prepared_count() == 0
+        cached.release(move next)
+        let budget = borm_db.Budget.new(128).get()?
+        let first = borm_db.Pool.open(config,1,0,.Some(budget))?
+        defer first.close()
+        let second = borm_db.Pool.open(config,1,0,.Some(budget))?
+        defer second.close()
+        assert first.try_hot("north","stock") && !first.try_hot("north","stock")
+        first.end_hot("north","stock")
+        assert first.try_hot("south","stock")
+        first.end_hot("south","stock")
+        let a = first.acquire()?
+        defer first.release(move a)
+        let b = second.acquire()?
+        defer second.release(move b)
+        let before = a.query(borm_db.select("current_setting('work_mem')",[],[])?)?
+        let cmd = critical.Intent { tenant:"north",subject:"alice",operation:"write",resource:"one",key:"",semantic:"",expected:0 }
+        assert critical.begin(mut a,cmd,.Write)? == .Applied
+        let plan = borm_db.select("current_setting('work_mem'),current_setting('max_parallel_workers_per_gather')",[],[])?
+        let applied = a.query(plan)?
+        assert a.prepared_count() == 0
+        assert borm_db.cell(applied,0,0) == .Some("2MB")
+        assert borm_db.cell(applied,0,1) == .Some("0")
+        assert critical.begin(mut b,cmd,.Write)? == .Unavailable
+        assert b.tx_status() == .Idle
+        assert b.start(.Command,"south",false,250,2000)?
+        let third = borm_db.Pool.open(config,1,0,.Some(budget))?
+        defer third.close()
+        let peer = third.acquire()?
+        defer third.release(move peer)
+        assert !peer.start(.Command,"west",false,250,2000)?
+        assert peer.start(.Critical,"west",false,250,2000)?
+        borm_db.rollback(mut peer)
+        borm_db.rollback(mut b)
+        assert peer.start(.Command,"west",false,250,2000)?
+        borm_db.rollback(mut peer)
+        assert !b.start(.Reporting,"north",true,250,2000)?
+        assert borm_db.commit(mut a) is .Committed
+        assert borm_db.cell(a.query(plan)?,0,0) == borm_db.cell(before,0,0)
+        assert b.start(.Command,"north",true,250,2000)?
+        borm_db.rollback(mut b)
+        assert a.start(.Command,"north",true,250,2000)?
+        borm_db.rollback(mut a)
+        assert borm_db.cell(a.query(plan)?,0,0) == borm_db.cell(before,0,0)
+        // Measure a real disk sort, then replay the same normalized query with more workspace.
+        let wide = borm_db.Pool.open(config,1,0,.Some(borm_db.Budget.new(4096).get()?))?
+        defer wide.close()
+        let c = wide.acquire()?
+        defer wide.release(move c)
+        let sort = borm_db.select("sum(sorted.borm_sort)",[.From("(SELECT n AS borm_sort FROM generate_series(1,100000) n ORDER BY n DESC) sorted")],[])?
+        let _ = c.query(sort)?
+        let ids = c.query(borm_db.select("queryid::text",[.From("public.pg_stat_statements"),.Filter("query LIKE 'SELECT sum(sorted.borm_sort)%'")],[])?)?
+        let key = std.num.parse_i64(borm_db.cell(ids,0,0).get()?) ?? fail borm_db.Error.DecodeFailure
+        let low = c.sample(key)?.get()?
+        for job in [borm_db.Workload.Lookup,.Reporting] {
+            let prior = c.sample(key)?.get()?
+            for _ in 0..20 {
+                assert c.start(job,"north",true,500,3000)?
+                let _ = c.query(sort)?
+                borm_db.rollback(mut c)
+            }
+            let delta = c.sample(key)?.get()?.window(prior).get()?
+            assert delta.calls == 20
+            if job == .Lookup {
+                assert delta.advice(3000000) == .BenchmarkSpill
+                std.sys.Stdio.eprintln("Lookup 20 calls ${delta.micros} us, ${delta.spill_blocks} temp blocks")
+            } else {
+                assert delta.spill_blocks == 0
+                std.sys.Stdio.eprintln("Reporting 20 calls ${delta.micros} us, ${delta.spill_blocks} temp blocks")
+            }
+        }
+        assert c.sample(key)?.get()?.window(low).get()?.calls == 40
+        let ddl = borm_db.Storage.Inventory.migration("public","stock").get()?
+        std.sys.Stdio.write_out(std.bytes.of_str(ddl)) ?? fail borm_db.Error.Transport
+    }
+}

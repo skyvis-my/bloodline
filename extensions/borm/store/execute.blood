@@ -1,0 +1,164 @@
+namespace bloodline_store
+
+@derive(sql.Row)
+priv struct Prior { pub actor: i64, pub business: i64, pub request_key: i64, pub expected: i64, pub fingerprint: str }
+
+priv fn prior(s: bf_transactions.Scope, b: Bound, intent: bloodline_core.Intent, lookup: bool)
+    -> Option<bloodline_core.Saved> needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let predicate = number_eq("business", intent.business_id.to_i64())
+    if !lookup {
+        predicate = bf_select.any_of([move predicate, bf_select.all_of([
+            number_eq("actor", b.who.actor.to_i64()), number_eq("request_key",intent.key.to_i64())])])
+    }
+    let q = bf_select.Select.new(bf_select.row5(bf_select.column<i64>("actor"),bf_select.column<i64>("business"),
+        bf_select.column<i64>("request_key"),bf_select.column<i64>("expected"),bf_select.column<str>("fingerprint")))
+        .from_table("hp.bl_receipts").r#where(restricted(b)).r#where(predicate).limit(1)
+    let .Some(r) = s.query_opt<Prior>(bloodline_borm.read(q)?)? else { return .None }
+    if r.actor <= 0 || r.business <= 0 || r.request_key <= 0 || r.expected <= 0 { fail sql.Error.Decode }
+    .Some(bloodline_core.Saved { actor: r.actor.to_u64(), business: r.business.to_u64(), key: r.request_key.to_u64(),
+        expected: r.expected.to_u64(), input: r.fingerprint.clone(), stage: "local", payload: .None })
+}
+
+priv fn accept(s: bf_transactions.Scope, b: Bound, r: bloodline_core.Saved)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let receipt = table("bl_receipts",["action","root","actor","request_key","business","expected"],["fingerprint"],[])
+    once(s, insert_row(b, move receipt, ["actor","request_key","business","expected","fingerprint"],
+        [.Int(r.actor.to_i64()),.Int(r.key.to_i64()),.Int(r.business.to_i64()),.Int(r.expected.to_i64()),.Text(r.input.clone())])?)?
+    if r.payload is .Some(payload) {
+        let effect = table("bl_outbox",["action","root","business"],["payload","stage"],[])
+        once(s, insert_row(b, move effect, ["business","payload","stage"],
+            [.Int(r.business.to_i64()),.Text(payload.clone()),.Text("ready")])?)?
+    }
+}
+
+priv fn audit(s: bf_transactions.Scope, b: Bound, log: Vec<bloodline_core.Entry>)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    for e in log {
+        let t = table("bl_audit",["action","root","actor","business","request_key","version","policy"],["decision"],[])
+        once(s, insert_row(b, move t, ["actor","business","request_key","version","policy","decision"],
+            [.Int(e.actor.to_i64()),.Int(e.business.to_i64()),.Int(e.key.to_i64()),.Int(e.version.to_i64()),
+             .Int(e.policy.to_i64()),.Text(e.decision.clone())])?)?
+    }
+}
+
+priv fn load<S: sql.Row + std.Storable>(s: bf_transactions.Scope, repo: Repository<S>, write: bool)
+    -> Vec<S> needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let select_rows = repo.select_rows
+    let identity = repo.identity
+    let q = (select_rows(repo.bound) ?? fail sql.Error.Usage).clone()
+    let lock = if write { bf_transactions.Lock.update() } else { bf_transactions.Lock.share() }
+    let rows = s.query_as<S>(s.locked(move q, lock)?)?
+    let ids = repo.bound.plan.resources()
+    if rows.len() != ids.len() { fail sql.Error.NotFound }
+    for i in 0..rows.len() {
+        let (id, version) = identity(rows[i])
+        if id != ids[i].to_i64() || version < 1 { fail sql.Error.Decode }
+    }
+    move rows
+}
+
+priv fn save<S: std.Eq>(s: bf_transactions.Scope, repo: Repository<S>, before: Vec<S>, after: Vec<S>, version: u64)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let identity = repo.identity
+    let change = repo.change
+    // The plan caps the batch at 32 resources. The load has already locked
+    // them in ID order, which is also the order of the queued updates.
+    if !s.in_transaction() || before.len() != after.len() || version >= std.i64.MAX.to_u64() { fail sql.Error.Usage }
+    let changes: Vec<bf_transactions.Sql> = []
+    for i in 0..after.len() {
+        if before[i] == after[i] { continue }
+        if identity(before[i]) != identity(after[i]) { fail sql.Error.Usage }
+        changes.push((change(repo.bound, after[i]) ?? fail sql.Error.Usage).clone())
+    }
+    if !changes.is_empty() { save_changes(s, move changes)? }
+    let t = table("bl_operations",["action","root","version"],[],[])
+    let filters = scoped_filters(repo.bound)
+    filters.push(bf_mutations.Predicate.cmp(.Eq,"version",.Int(version.to_i64())))
+    let stmt = bf_mutations.Update { table: move t, filters: move filters,
+        sets: [bf_mutations.Assignment.set("version",.Int(version.to_i64() + 1))] }
+    once(s, bloodline_borm.update(stmt)?)?
+}
+
+priv fn save_changes(s: bf_transactions.Scope, move changes: Vec<bf_transactions.Sql>)
+    needs { bf_transactions.TxState, sql.Db } fails { sql.Error, bf_transactions.Error } {
+    let batch = s.batch()
+    let slots: Vec<bf_transactions.ExecSlot> = []
+    for stmt in move changes {
+        let slot = batch.exec(move stmt) catch {
+            e => { bf_transactions.Batch.discard(move batch); fail e },
+        }
+        slots.push(slot)
+    }
+    let results = bf_transactions.Batch.run(move batch)?
+    defer bf_transactions.BatchResults.discard(move results)
+    if results.len() != slots.len() { fail sql.Error.Transaction }
+    for slot in slots {
+        if results.exec(slot)? != 1 { fail sql.Error.Transaction }
+    }
+}
+
+priv fn valid(intent: bloodline_core.Intent) -> bool {
+    let max = std.i64.MAX.to_u64()
+    intent.business_id > 0 && intent.business_id <= max && intent.key > 0 && intent.key <= max &&
+        intent.expected > 0 && intent.expected < max
+}
+
+// Borm owns commit and rollback. Business code sees only values and the
+// current grant. Replays recheck authority on the current resource snapshot.
+@inline
+pub fn Repository.execute<S: sql.Row + std.Eq + std.Clone + std.Storable, I: std.Json + std.Clone + std.Storable,
+    F: std.Json + std.Storable, D: std.Storable>(
+    repo: Repository<S>, intent: bloodline_core.Intent, move input: I,
+    policy: (bloodline_core.Authority, u64, Vec<S>, I) -> Option<bloodline_core.Permission> from {},
+    validate: I -> Result<(), D> from {}, invariant: (Vec<S>, Vec<S>) -> bool from {},
+    decide: (bloodline_core.Grant, mut Vec<S>, move I) -> Result<Option<F>, D> from {},
+) -> bloodline_core.Verdict<D> needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    if !valid(intent) { return .Invalid }
+    let b = repo.bound
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        if enter(s, b, "write", true, .Some(intent))? is .Some(session) {
+            let old = session.prior
+            let records = load(s, repo, old.is_none())?
+            let unit = b.plan.seed(records.clone())
+            unit.version = session.version
+            if old is .Some(saved) { unit.receipts.push(saved.clone()) }
+            let now = time(b)?
+            let result = bloodline_core.transact<S,I,F,D>(mut unit, b.plan, b.who, intent, input.clone(),
+                { _who, values, draft =>
+                    let candidate = policy(session.auth, now, values, draft)
+                    if candidate is .Some(permission) && permission.within(session.auth) { candidate } else { .None }
+                },
+                { draft => validate(draft) }, { before, after => invariant(before, after) },
+                { grant, mut state, move draft => decide(grant, mut state, move draft) })
+            if result is .Applied {
+                if unit.receipts.len() != 1 { fail sql.Error.Usage }
+                save(s, repo, records, unit.records, session.version)?
+                accept(s, b, unit.receipts[0])?
+            }
+            audit(s, b, unit.audit)?
+            fresh(b, session)?
+            move result
+        } else { bloodline_core.Verdict<D>.Denied }
+    })?
+}
+
+// Read permission is independent of write and delivery rights. Only the
+// application-defined projection can leave this transaction.
+@inline
+pub fn Repository.project<S: sql.Row + std.Storable, R: std.Storable>(
+    repo: Repository<S>, project: (bloodline_core.Authority, Vec<S>) -> Option<R> from {},
+) -> Option<R> needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let b = repo.bound
+    bf_transactions.transaction(|mut tx| {
+        let s = tx.scope()
+        if enter(s,b,"read",false)? is .Some(session) {
+            let records = load(s,repo,false)?
+            let view = project(session.auth,records)
+            fresh(b,session)?
+            move view
+        } else { Option<R>.None }
+    })?
+}

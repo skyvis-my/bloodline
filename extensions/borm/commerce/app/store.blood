@@ -53,15 +53,14 @@ priv fn proxy(req: http.Request, upstream: str, id: str) -> http.Response
     http.Response.json(reply.status, DecisionBody { decision: std.text.from_utf8_lossy(reply.bytes()).trim() })
 }
 
-priv fn database(req: http.Request, config: pg.Config, id: str) -> str
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { commerce.cart.Error, pg.Error } {
+priv fn database(req: http.Request, pool: borm_db.Pool, id: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { commerce.cart.Error, borm_db.Error } {
     let line: Option<commerce.cart.Line> = if req.route_id == ADD { .Some(commerce.cart.parse_line(req.body_bytes())?) } else { .None }
-    let db = pg.connect(config)?
-    defer db.close()
-    let empty: Vec<pg.Param> = []
-    let _ = db.exec("BEGIN", empty, 0, .None)?
-    errdefer { let _ = db.exec("ROLLBACK", empty, 0, .None) ?? 0i64 }
+    let db = pool.acquire()?
+    defer pool.release(move db)
+    let read = req.route_id == PRODUCTS || req.route_id == ORDER
+    if !db.start(if read { .Lookup } else { .Command },"demo",read,1000,5000)? { fail commerce.cart.Error.Unavailable }
     let body = match req.route_id {
         PRODUCTS => commerce.cart.products(mut db)?,
         CREATE => commerce.cart.create(mut db)?,
@@ -73,13 +72,13 @@ priv fn database(req: http.Request, config: pg.Config, id: str) -> str
         ADD => commerce.cart.add(mut db, id, line ?? fail commerce.cart.Error.Invalid)?,
         _ => fail commerce.cart.Error.Missing,
     }
-    let _ = db.exec("COMMIT", empty, 0, .None)?
+    if borm_db.commit(mut db) != .Committed { fail commerce.cart.Error.Unavailable }
     body
 }
 
-priv fn dispatch(req: http.Request, config: pg.Config, upstream: str) -> http.Response
-    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { commerce.cart.Error, pg.Error, commerce.client.TransportError } {
+priv fn dispatch(req: http.Request, pool: borm_db.Pool, upstream: str) -> http.Response
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto }
+    fails { commerce.cart.Error, borm_db.Error, commerce.client.TransportError } {
     if single_header(req, "Authorization") != .Some("Bearer demo")
         || (try http.header_in(req.rx.view_of(), req.head.headers, "Cookie")).is_ok() {
         return error_response(403, "denied")
@@ -96,12 +95,12 @@ priv fn dispatch(req: http.Request, config: pg.Config, upstream: str) -> http.Re
     let id = req.param(0) ?? ""
     if req.route_id != PRODUCTS && req.route_id != CREATE && !commerce.cart.valid_id(id) { fail commerce.cart.Error.Missing }
     if req.route_id == COMPLETE || req.route_id == STATUS { return proxy(req, upstream, id)? }
-    let body = database(req, config, id)?
+    let body = database(req, pool, id)?
     http.Response.text(200, body).with_content_type("application/json")
 }
 
-priv layer Store(config: pg.Config, upstream: str): http.App
-    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+priv layer Store(pool: borm_db.Pool, upstream: str): http.App
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Stdio } {
     fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
         routes.add(.Post, "/store/carts/{id}", ADDRESS)?
         routes.add(.Get, "/store/shipping-options", OPTIONS)?
@@ -118,7 +117,7 @@ priv layer Store(config: pg.Config, upstream: str): http.App
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        dispatch(req, config, upstream) catch {
+        dispatch(req, pool, upstream) catch {
             commerce.cart.Error.Invalid => error_response(400, "invalid input"),
             commerce.cart.Error.Missing => error_response(404, "not found"),
             commerce.cart.Error.Closed => error_response(409, "cart closed"),
@@ -136,11 +135,11 @@ priv fn env_port(name: str) -> u16 needs { std.sys.Env } fails { std.Malformed, 
     port.to_u16()
 }
 
-priv fn serve_worker(listener: std.os.Fd, config: pg.Config, upstream: str, stopped: std.sync.Atomic<bool>)
-    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+priv fn serve_worker(listener: std.os.Fd, pool: borm_db.Pool, upstream: str, stopped: std.sync.Atomic<bool>)
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, std.sys.Stdio }
     fails { std.sys.IoError } {
     defer stopped.store(true, .Release)
-    provide { Store(config, upstream) } {
+    provide { Store(pool, upstream) } {
         let options = http.ServeOptions { config: http.Config { max_body: 2048, queue_at_cap: true },
             max_conns: 64, tick_ms: .Some(50) }
         http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
@@ -152,15 +151,16 @@ priv fn serve_worker(listener: std.os.Fd, config: pg.Config, upstream: str, stop
     }
 }
 
-pub fn main() fails { std.sys.IoError, pg.Error, std.Malformed, std.Overflow, NotFound } {
+pub fn main() fails { std.sys.IoError, borm_db.Error, std.Malformed, std.Overflow, NotFound } {
     provide { commerce.client.Host, http.Client.Reactor(commerce.client.TRANSPORT) } {
-        let config = pg.Config.from_url(std.os.env("SHOP_URL")?)?
+        let pool = borm_db.Pool.open(borm_db.Config.from_url(std.os.env("SHOP_URL")?)?, 4)?
+        defer pool.close()
         let upstream = "http://127.0.0.1:${env_port("HP_PORT")?}"
         let listener = http.listen_on(http.LOOPBACK, env_port("SHOP_PORT")?)?
         defer std.sys.Net.close_quiet(move listener)
         let stopped = std.sync.Atomic.new(false)
         let outcomes = std.tasks.run_workers(2) { _ =>
-            try { serve_worker(listener, config, upstream, stopped)? }
+            try { serve_worker(listener, pool, upstream, stopped)? }
         }
         while outcomes.len() > 0 {
             let outcome = outcomes.pop_linear() ?? break

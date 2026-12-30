@@ -1,0 +1,306 @@
+priv const HELP: str = """
+Usage: bloodline-cli perf benchmark http EVIDENCE.json
+       bloodline-cli perf benchmark db
+       bloodline-cli perf verify EVIDENCE.json
+       bloodline-cli perf explain [EVIDENCE.json]
+       bloodline-cli perf compare BASELINE.json CANDIDATE.json [--tolerance PERCENT]
+
+Use --dry-run to validate arguments and print the plan.
+"""
+
+priv const PROFILE: str = "catalog-loopback-2t32c-3x5s-v1"
+priv const DESCRIPTION: str = """
+catalog-loopback-2t32c-3x5s-v1
+Three 5-second wrk intervals against GET /items/42 with 2 threads and 32 connections.
+The HTTP harness rejects wrk-reported errors, checks the catalog JSON
+after every interval, and checks four POST echoes with allocation counters.
+Budgets: median throughput >= 10000 requests/s, every interval p99 <= 50 ms,
+every RSS sample <= 32 MiB, and each instrumented echo <= 2 allocations and 2200 bytes.
+Compare requires matching profile, host, Blood and wrk versions. It gates declines
+in median throughput and increases in worst p99, peak sampled RSS and echo allocation
+metrics. The default allowance is 20% per metric. Compare runs on the same quiet host.
+"""
+
+priv struct Invalid { message: str }
+priv struct Blocked { message: str }
+
+@derive(Copy, std.Json)
+priv struct Sample {
+    elapsed: f64,
+    rate: f64,
+    p99_ms: f64,
+    rss_kib: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct Allocations {
+    allocations: u64,
+    bytes: u64,
+}
+
+@derive(std.Json)
+priv struct Evidence {
+    profile: str,
+    host: str,
+    blood: str,
+    wrk: str,
+    echo: Allocations,
+    intervals: Vec<Sample>,
+}
+
+priv fn require(ok: bool, message: str) fails { Invalid } {
+    if !ok { fail Invalid { message: message.clone() } }
+}
+
+priv fn out(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(message)?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    require(std.sys.Fs.stat(path)?.kind == .File, "expected a regular evidence file")?
+    let file = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    require(std.sys.Fs.stat_fd(file)?.kind == .File, "expected a regular evidence file")?
+    let bytes = std.bytes.Bytes.new()
+    let limit: u64 = 65536
+    let offset: u64 = 0
+    while offset <= limit {
+        let count = std.sys.Fs.read_at(file, offset, limit + 1 - offset, mut bytes)?
+        if count == 0 { break }
+        offset += count
+    }
+    require(offset > 0 && offset <= limit, "evidence must contain at most 64 KiB")?
+    bytes.to_str()?
+}
+
+priv fn label(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 { return false }
+    for index in 0..value.len() {
+        let ch = value.byte(index)
+        if ch < 32 || ch > 126 { return false }
+    }
+    true
+}
+
+priv fn positive(value: f64) -> bool {
+    std.f64.is_finite(value) && value > 0.0
+}
+
+priv fn validate(run: Evidence) fails { Invalid } {
+    require(run.profile == PROFILE, "unknown evidence profile")?
+    require(label(run.host) && label(run.blood) && label(run.wrk), "invalid host or tool metadata")?
+    require(run.echo.allocations > 0 && run.echo.bytes > 0, "missing echo measurements")?
+    require(run.intervals.len() == 3, "expected three completed load intervals")?
+    let elapsed = 0.0
+    for row in run.intervals {
+        let duration = row.elapsed - elapsed
+        require(duration >= 4.0 && duration <= 7.0 && positive(row.rate) &&
+            positive(row.p99_ms) && row.rss_kib > 0, "invalid load interval")?
+        elapsed = row.elapsed
+    }
+}
+
+priv fn load(path: str) -> Evidence
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Invalid } {
+    let run = std.json.decode<Evidence>(read(path)?)?
+    validate(run)?
+    run
+}
+
+priv struct Metric {
+    name: str,
+    observed: f64,
+    budget: f64,
+    minimum: bool = false,
+}
+
+priv fn metrics(run: Evidence) -> Vec<Metric> {
+    let rates = run.intervals.map { row => row.rate }
+    rates.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let tail = 0.0
+    let rss: u64 = 0
+    for row in run.intervals {
+        if row.p99_ms > tail { tail = row.p99_ms }
+        if row.rss_kib > rss { rss = row.rss_kib }
+    }
+    [
+        Metric { name: "median_rps", observed: rates[1], budget: 10000.0, minimum: true },
+        Metric { name: "worst_p99_ms", observed: tail, budget: 50.0 },
+        Metric { name: "peak_sampled_rss_kib", observed: rss.to_f64(), budget: 32768.0 },
+        Metric { name: "echo_allocations", observed: run.echo.allocations.to_f64(), budget: 2.0 },
+        Metric { name: "echo_allocated_bytes", observed: run.echo.bytes.to_f64(), budget: 2200.0 },
+    ]
+}
+
+priv fn verify(run: Evidence) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code: u8 = 0
+    for metric in metrics(run) {
+        let pass = if metric.minimum { metric.observed >= metric.budget } else { metric.observed <= metric.budget }
+        let result = if pass { "PASS" } else { "FAIL" }
+        let direction = if metric.minimum { ">=" } else { "<=" }
+        out("$result ${metric.name} ${metric.observed} (budget $direction ${metric.budget})\n")?
+        if !pass { code = 1 }
+    }
+    code
+}
+
+priv fn compare(before: Evidence, after: Evidence, tolerance: u64) -> u8
+    needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    require(before.profile == after.profile && before.host == after.host &&
+        before.blood == after.blood && before.wrk == after.wrk, "incomparable profile, host, or tool versions")?
+    let baseline = metrics(before)
+    let candidate = metrics(after)
+    let code = verify(after)?
+    let allowance = tolerance.to_f64() / 100.0
+    for i in 0..baseline.len() {
+        let old = baseline[i].observed
+        let new = candidate[i].observed
+        let limit = if baseline[i].minimum { old * (1.0 - allowance) } else { old * (1.0 + allowance) }
+        let pass = if baseline[i].minimum { new >= limit } else { new <= limit }
+        let result = if pass { "PASS" } else { "FAIL" }
+        out("$result ${baseline[i].name} $old -> $new (${tolerance}% regression allowance)\n")?
+        if !pass { code = 1 }
+    }
+    code
+}
+
+priv fn run(program: str, args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Process } fails { std.sys.IoError, Blocked } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.cwd = cwd.clone()
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let result = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { .. } => fail Blocked { message: "could not launch $program" },
+    }
+    if result.status is .Code { code } { return code }
+    1
+}
+
+priv fn version(program: str, flag: str, cwd: str, allow_usage: bool = false) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, Blocked, Invalid, std.Malformed } {
+    let command = std.sys.command(program)
+    command.args = [flag.clone()]
+    command.cwd = cwd.clone()
+    command.stdout = .Capture
+    command.stderr = .Capture
+    command.timeout_ns = 5_000_000_000
+    let result = std.sys.run_bytes(command, 8192)?
+    let reported = result.status == (.Code { code: 0 }) || (allow_usage && result.status == (.Code { code: 1 }))
+    if result.spawn.is_some() || !reported {
+        fail Blocked { message: "could not query $program $flag" }
+    }
+    let lines = (if result.stdout.len() > 0 { result.stdout.to_str()? } else { result.stderr.to_str()? }).lines()
+    let first = (lines.get_cloned(0) ?? "").trim()
+    require(label(first), "could not record benchmark environment")?
+    first
+}
+
+priv fn benchmark(path: str, checkout: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, Blocked, std.sys.IoError, std.Malformed, std.json.Bad } {
+    require(!std.sys.Fs.exists(path)?, "choose a new evidence file")?
+    require(std.sys.Fs.stat(std.path.parent(path) ?? ".")?.kind == .Dir, "evidence parent must be a directory")?
+    let compiler = std.sys.which("blood", .AllowScripts) ?? fail Blocked { message: "Blood is required" }
+    let wrk = std.sys.which("wrk", .AllowScripts) ?? fail Blocked { message: "wrk is required for the HTTP workload" }
+    let _ = std.sys.which("ps", .AllowScripts) ?? fail Blocked { message: "ps is required for RSS samples" }
+    let host = version("uname", "-snrm", checkout)?
+    let blood = version(compiler, "--version", checkout)?
+    let wrk_version = version(wrk, "-v", checkout, true)?
+    require(wrk_version.starts_with("wrk "), "could not determine the wrk version")?
+    let temp = std.r#test.TempDir.with_prefix("bloodline-perf-")?
+    defer { std.r#test.TempDir.close_quiet(move temp) }
+    let catalog = std.path.join(temp.path(), "catalog")
+    let alloc = std.path.join(temp.path(), "alloc")
+    let raw = std.path.join(temp.path(), "intervals.jsonl")
+    let compiled = run(compiler, ["build", "sample.catalog.main", "--release", "-o", catalog.clone()], checkout)?
+    if compiled != 0 { return compiled }
+    let built = run(compiler, ["build", "sample.user_allocations.main", "--release", "-o", alloc.clone()], checkout)?
+    if built != 0 { return built }
+    // Keep correctness and error checks in the harness. Apply HTTP budgets to
+    // the saved intervals so measurements remain inspectable after a budget miss.
+    let code = run(compiler, ["run", "tools/qualify_http.blood", "--", move catalog, move alloc, raw.clone(),
+        "--seconds", "15", "--interval", "5", "--min-rps", "0", "--max-p99-ms", "1e12", "--max-rss-mib", "1e12"], checkout)?
+    if code != 0 { return code }
+    let rows = read(raw)?.trim().split("\n")
+    require(rows.len() == 4, "expected the allocation record and three completed load intervals")?
+    let intervals: Vec<Sample> = []
+    for i in 1..rows.len() { intervals.push(std.json.decode<Sample>(rows[i])?) }
+    let evidence = Evidence {
+        profile: PROFILE, host: move host, blood: move blood, wrk: move wrk_version,
+        echo: std.json.decode<Allocations>(rows[0])?, intervals: move intervals,
+    }
+    validate(evidence)?
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer { std.sys.Fs.close(move file) ?? () }
+    std.sys.Fs.write_all(file, "${std.json.encode(evidence)}\n")?
+    verify(evidence)?
+}
+
+priv fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, Blocked, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dry = args.get_cloned(0) == .Some("--dry-run")
+    let words = if dry { args.slice(1, args.len()) } else { args.clone() }
+    let verb = words.get_cloned(0) ?? ""
+    if words.len() == 1 && (verb == "--help" || verb == "-h") {
+        out("${HELP}\n")?
+        return 0
+    }
+    if verb == "explain" || verb == "verify" {
+        require(words.len() == 2 || (verb == "explain" && words.len() == 1), HELP)?
+        if verb == "explain" { out("${DESCRIPTION}\n")? }
+        if words.len() == 1 { return 0 }
+        if dry {
+            out("Read and check HTTP evidence offline.\n")?
+            return 0
+        }
+        let evidence = load(words[1])?
+        if verb == "explain" {
+            out("Host: ${evidence.host}\nBlood: ${evidence.blood}\nwrk: ${evidence.wrk}\n")?
+            for row in evidence.intervals {
+                out("At ${row.elapsed}s: ${row.rate} req/s, p99 ${row.p99_ms} ms, RSS ${row.rss_kib} KiB\n")?
+            }
+        }
+        let code = verify(evidence)?
+        return if verb == "explain" { 0 } else { code }
+    }
+    if verb == "compare" {
+        require(words.len() == 3 || (words.len() == 5 && words[3] == "--tolerance"), HELP)?
+        let tolerance = if words.len() == 3 { 20u64 } else { std.num.parse_u64(words[4]) ?? 100 }
+        require(tolerance < 100, "tolerance must be an integer percentage from 0 to 99")?
+        if dry {
+            out("Compare matching HTTP evidence offline with a $tolerance% regression allowance.\n")?
+            return 0
+        }
+        return compare(load(words[1])?, load(words[2])?, tolerance)?
+    }
+    require(verb == "benchmark", HELP)?
+    let target = words.get_cloned(1) ?? ""
+    require((target == "db" && words.len() == 2) || (target == "http" && words.len() == 3), HELP)?
+    if target == "http" {
+        require(!words[2].is_empty() && !words[2].starts_with("-"), "choose a new evidence file")?
+    }
+    if dry {
+        out(if target == "db" { "Run bloodline-cli db benchmark.\n" }
+            else { "Build release catalog and echo fixtures, run loopback HTTP qualification, and write new evidence.\n" })?
+        return 0
+    }
+    let checkout = std.sys.Env.var("BLOODLINE_ROOT") ?? fail Blocked { message: "run through bloodline-cli" }
+    if target == "db" {
+        return run(std.path.join(checkout, "bloodline-cli"), ["db", "benchmark"], checkout)?
+    }
+    benchmark(words[2], checkout)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        dispatch(std.os.args()) catch {
+            Invalid { message } => { std.sys.Stdio.eprintln("perf: $message"); 2 },
+            Blocked { message } => { std.sys.Stdio.eprintln("perf: $message"); 3 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("perf: ${std.text.show(kind)}: $path"); 2 },
+            std.Malformed { .. } | std.json.Bad { .. } => { std.sys.Stdio.eprintln("perf: malformed evidence"); 2 },
+        }
+    }
+}

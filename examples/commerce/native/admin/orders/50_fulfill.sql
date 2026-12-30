@@ -329,6 +329,7 @@ BEGIN
     END IF;
 
     IF action = 'ship' AND first_shipment THEN
+        PERFORM shop.settle_holds(placed, dispatch_id);
         PERFORM shop.place_order_record(t, oid, 'fulfillment', 'created', dispatch_id);
     END IF;
     IF action = 'ship' AND placed.metadata->>'status' = 'placed' THEN

@@ -6,8 +6,10 @@ public data. Keep the Service private and use a cluster that enforces
 NetworkPolicy and supports the native `preStop.sleep` lifecycle action.
 
 1. Build [the catalog image](../docker/Catalog.Dockerfile) from the repository root.
-   Publish it to your registry and replace the example image in
-   [kustomization.yaml](kustomization.yaml) with your registry name and digest.
+   Publish it to a registry approved by your cluster policy. Set the
+   `newName` and `digest` fields in the [image override](kustomization.yaml)
+   and remove `newTag` before applying it. The checked-in registry is a
+   placeholder.
 2. Review the namespace selector in [networkpolicy.yaml](networkpolicy.yaml).
    It permits callers from namespaces labelled `bloodline.io/consume-catalog=true`.
    The fourth catalog argument, `pod`, makes port 18670 reachable on the pod IP.
@@ -23,6 +25,9 @@ kubectl -n bloodline-catalog rollout status deployment/catalog --timeout=5m
 
 Each worker reads its 64 MiB memory limit and runs as UID 65532 with a read-only
 root filesystem, no Linux capabilities and no mounted service account token.
+The image uses the C.UTF-8 locale and a digest-pinned minimal glibc runtime.
+Scan the built image before publishing it and refresh the base digest when
+upstream publishes security fixes.
 The scheduler needs capacity for a fourth pod during updates. The disruption
 budget requires two available pods during voluntary evictions.
 

@@ -460,6 +460,7 @@ BEGIN
     WHERE r.id = 'rsv_' || shop.pid(t, rid) AND r.external_id = rid
       AND r.metadata->>'tenant' = t AND r.deleted_at IS NULL FOR NO KEY UPDATE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    IF held.metadata ? 'order' THEN PERFORM shop.reject(409); END IF;
     RETURN held;
 END
 $$;

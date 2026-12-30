@@ -10,15 +10,16 @@ cli="$PWD/bloodline-cli"
 "$cli" new ../orders-api
 cd ../orders-api
 blood pkg fetch
-"$cli" make feature invoices
-"$cli" add route invoices deliver
+"$cli" add slice finance/invoices
+"$cli" add command finance/invoices approve
 "$cli" routes
 "$cli" openapi > openapi.json
-"$cli" test invoices
+"$cli" test finance/invoices
+"$cli" verify finance/invoices
 "$cli" dev --fast --once
 ```
 
-Run `"$cli" dev` to serve the API, watch nested sources and run background checks. The invoices route and its tests live in `api/features/invoices/`. Use `add feature` instead when extending a project that keeps features in single files. Both layouts accept `add route`. Use `blood test` for the entire application. The repository's full gate also builds native servers and exercises the transport.
+Run `"$cli" dev` to serve the API, watch nested sources and run background checks. Edit `approve` in `api/finance_invoices_rules.blood`. Keep HTTP decoding and response mapping in `api/finance_invoices_handler.blood`. Use `blood test` for the entire application. The repository's full gate also builds native servers and exercises the transport.
 
 The generator targets the starter's projects feature. It adds an invoices module under the existing project guard, inherits the verified member through `.scope()`, and writes tests for denial and request validation. The generated preview accepts a note. It has no external effects. Replace the starter's deny function with an application verifier before expecting successful responses over HTTP. Keep the test identity in the tests.
 

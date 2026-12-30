@@ -1,0 +1,76 @@
+namespace bloodline_borm
+
+@derive(Copy, sql.Row)
+priv struct ListedEvent { pub id: i64 }
+
+priv fn event_query(minimum: i64) -> bf_select.Select<(i64, i64)> {
+    let id = bf_select.column<i64>("id")
+    bf_select.Select.new(bf_select.row2(id, bf_select.column<i64>("created_at")))
+        .from_table("events").r#where(bf_select.compare(id, .Ge, .I64(minimum)))
+}
+
+priv fn test_cursor_key() -> CursorKey fails { NotFound } {
+    let secret: Vec<u8> = []
+    for _ in 0..32 { secret.push(7) }
+    CursorKey.new(secret).get()?
+}
+
+test "continuation binds the same list before adding the tuple boundary" {
+    let p = Page.new("tenant", "created_at", "id", 100).get()?
+    let key = test_cursor_key()?
+    let north = VerifiedIdentity.from_verified("alice", "store", "north").get()?
+    let south = VerifiedIdentity.from_verified("alice", "store", "south").get()?
+    let other_store = VerifiedIdentity.from_verified("alice", "warehouse", "north").get()?
+    let (first, context) = list_statement(p, key, north, event_query(8), .None)?
+    assert first.sql.contains("LIMIT 101")
+    assert first.binds == [.I64(8), .Text("north")]
+    let token = encode_cursor(key, context, .I64(9), .I64(16))?
+    let (next, _) = list_statement(p, key, north, event_query(8), .Some(token.clone()))?
+    assert next.sql.contains(r#"("created_at", "id") > ($3, $4)"#)
+    assert next.binds == [.I64(8), .Text("north"), .I64(9), .I64(16)]
+    let reordered = Page.new("tenant", "id", "created_at", 100).get()?
+    assert (try list_statement(reordered, key, north, event_query(8), .Some(token.clone()))) is .Err(.Usage)
+    assert (try list_statement(p, key, south, event_query(8), .Some(token.clone()))) is .Err(.Usage)
+    assert (try list_statement(p, key, other_store, event_query(8), .Some(token.clone()))) is .Err(.Usage)
+    assert (try list_statement(p, key, north, event_query(9), .Some(token))) is .Err(.Usage)
+}
+
+test "malformed, modified and oversized cursors fail validation" {
+    let key = test_cursor_key()?
+    let cursor = encode_cursor(key, "scope", .Text("unicode, . / café"), .I64(-7))?
+    assert decode_cursor(key, "scope", cursor)? == [.Text("unicode, . / café"), .I64(-7)]
+    let last = if cursor.ends_with("0") { "1" } else { "0" }
+    let modified = "${cursor[..cursor.len() - 1]}$last"
+    assert (try decode_cursor(key, "scope", modified)) is .Err(.Usage)
+    assert (try decode_cursor(key, "scope", "")) is .Err(.Usage)
+    assert (try decode_cursor(key, "scope", "2.${cursor[2..cursor.len()]}")) is .Err(.Usage)
+    let oversized = ""
+    for _ in 0..MAX_CURSOR_BYTES + 1 { oversized.push("x") }
+    assert (try decode_cursor(key, "scope", oversized)) is .Err(.Usage)
+    assert CursorKey.new([1]).is_none()
+}
+
+test "the lookahead is hidden and the cursor uses the last returned row" {
+    let p = Page.new("tenant", "created_at", "id", 2).get()?
+    let key = test_cursor_key()?
+    let rows = sql.Rows { columns: ["id", "created_at"], items: [
+        sql.Record { vals: [.Int(1), .Int(5)] },
+        sql.Record { vals: [.Int(2), .Int(5)] },
+        sql.Record { vals: [.Int(3), .Int(5)] },
+    ] }
+    let page = list_result<ListedEvent>(p, key, "scope", rows)?
+    assert page.items.len() == 2 && page.items[1].id == 2
+    assert decode_cursor(key, "scope", page.next_cursor.get()?)? == [.I64(5), .I64(2)]
+    let empty = list_result<ListedEvent>(p, key, "scope", sql.Rows { columns: ["id", "created_at"], items: [] })?
+    assert empty.items.is_empty() && empty.next_cursor.is_none()
+}
+
+test "cursor paging rejects offsets while ordinary offset queries still render" {
+    let p = Page.new("tenant", "created_at", "id", 2).get()?
+    let key = test_cursor_key()?
+    let who = VerifiedIdentity.from_verified("alice", "store", "north").get()?
+    let query = event_query(1).offset(4)
+    assert query.render(.Postgres)?.sql.contains("OFFSET 4")
+    assert (try list_statement(p, key, who, query, .None)) is .Err(.Usage)
+    assert (try list_statement(p, key, who, event_query(1).union_all(event_query(2)), .None)) is .Err(.Usage)
+}

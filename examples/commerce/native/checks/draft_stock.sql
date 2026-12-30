@@ -79,6 +79,18 @@ BEGIN
         '{"region_id":"reg_us","items":[{"variant_id":"variant_draft-local","quantity":1}]}')
         #>> '{draft_order,id}';
     PERFORM shop.api_draft_convert('demo','admin',oid,'','','{}');
+    -- A dispatch from the default warehouse cannot spend the other site's hold.
+    SELECT line_item_id INTO STRICT line_key FROM public.reservation_item
+    WHERE metadata->>'order' = oid AND deleted_at IS NULL;
+    BEGIN
+        dispatch := shop.fulfilladmin_create('demo','admin','',jsonb_build_object(
+            'order_id',oid,'location_id','loc_demo','provider_id','manual_manual',
+            'items',jsonb_build_array(jsonb_build_object('id',line_key,'quantity',1))))
+            #>> '{fulfillment,id}';
+        PERFORM shop.fulfilladmin_transition('demo','admin',oid,dispatch,'ship','{"labels":[]}');
+        RAISE EXCEPTION 'Shipment spent a reservation at another warehouse';
+    EXCEPTION WHEN SQLSTATE 'BC409' THEN NULL;
+    END;
     PERFORM shop.fulfill('demo','admin',oid,'{"status":"shipped"}');
     IF NOT EXISTS (SELECT FROM public.fulfillment WHERE id = 'ful_' || oid
         AND location_id = shop.catalog_inventory_location('demo',site)) THEN

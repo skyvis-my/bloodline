@@ -1,0 +1,144 @@
+namespace api.work_check
+
+@derive(Copy, Eq)
+priv enum Failure { Invalid, Empty }
+
+priv fn conserved(before: Vec<bloodline_store.Stock>, after: Vec<bloodline_store.Stock>) -> bool {
+    before.len() == 2 && after.len() == 2 && after[0].units >= 0 && after[1].units >= 0 &&
+        before[0].units + before[1].units == after[0].units + after[1].units
+}
+
+priv fn release(mut state: Vec<bloodline_store.Stock>, n: i64) -> bool {
+    if n < 1 || state.len() != 2 || state[1].units < n { return false }
+    state[0].units += n
+    state[1].units -= n
+    true
+}
+
+priv fn reserve(grant: bloodline_core.Grant, mut state: Vec<bloodline_store.Stock>, move n: i64)
+    -> Result<Option<i64>, Failure> {
+    if state.len() != 2 || state[0].frozen || n > state[0].units { return .Err(.Empty) }
+    assert grant.business_id() == 11 && grant.policy_version() == 1
+    state[0].units -= n
+    state[1].units += n
+    .Ok(.Some(n))
+}
+
+priv fn context(actor: u64, workspace: str) -> bloodline_borm.RequestContext fails { sql.Error } {
+    let .Some(id) = bloodline_borm.VerifiedIdentity.from_verified("$actor", workspace, "1") else { fail sql.Error.Usage }
+    let .Some(ctx) = bloodline_borm.RequestContext.from_verified(id, "test") else { fail sql.Error.Usage }
+    move ctx
+}
+
+priv fn request(actor: u64) -> bloodline_core.Intent {
+    bloodline_core.Intent { key: actor, business_id: 11, expected: 1 }
+}
+
+priv fn validate(n: i64) -> Result<(),Failure> {
+    if n <= 0 { .Err(.Invalid) } else { .Ok(()) }
+}
+
+priv fn submit(p: bloodline_core.Plan, actor: u64, workspace: str, amount: i64)
+    -> bloodline_core.Verdict<Failure> needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let .Some(repo) = bloodline_store.Stock.bind(context(actor,workspace)?,p) else { fail sql.Error.Usage }
+    repo.execute(request(actor),amount,
+        { authority, now, _state, n => bloodline_core.approve(authority, p.target(),
+            bloodline_core.Limits { maker: 1, amount: n.to_u64(), now }) },
+        validate, conserved, reserve)?
+}
+
+// A BEFORE UPDATE trigger can skip the second row without a database error.
+priv fn check_count_rollback(p: bloodline_core.Plan)
+    needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let _ = submit(p,2,"shop",4) catch {
+        sql.Error.Transaction => { return },
+        e => fail e,
+    }
+    fail sql.Error.Usage
+}
+
+priv fn available(p: bloodline_core.Plan, actor: u64) -> Option<i64>
+    needs { std.sys.Clock, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { sql.Error, bf_transactions.Error } {
+    let .Some(reader) = bloodline_store.Stock.bind(context(actor,"shop")?,p) else { fail sql.Error.Usage }
+    reader.project({ _auth, stock => .Some(stock[0].units) })?
+}
+
+priv fn fixture(id: i64, units: i64) -> bloodline_store.Stock {
+    bloodline_store.Stock { id, version: 1, units, frozen: false, label: "fixture" }
+}
+
+pub fn main() fails { sql.Error, std.sys.IoError, bf_transactions.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, crypto.Unaudited } {
+        let .Some(p) = bloodline_core.plan(bloodline_core.Scope { tenant: 1, resource: 2, action: 3 }, [9,2], 1) else { fail sql.Error.Usage }
+        let args = std.os.args()
+        if args.len() != 1 { fail sql.Error.Usage }
+        let url = std.sys.Env.var("HP_DATABASE_URL") ?? fail sql.Error.Usage
+        let pool = bloodline_borm.Pool.open(url, "2", "250")?
+        defer pool.close()
+        let .Some(worker) = bloodline_store.Stock.bind(context(4,"shop")?,p) else { fail sql.Error.Usage }
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            if args[0] == "review" {
+                let .Some(author) = bloodline_store.Stock.bind(context(2,"shop")?,p) else { fail sql.Error.Usage }
+                let .Some(reviewer) = bloodline_store.Stock.bind(context(6,"shop")?,p) else { fail sql.Error.Usage }
+                assert author.finish(.Review(11),.Declined,release,conserved)? == .Review
+                assert reviewer.finish(.Review(11),.Declined,release,conserved)? == .Declined
+                return
+            }
+            if args[0] == "skip" {
+                assert worker.claim<bloodline_store.Stock,i64>()? is .Invalid
+                let .Send(next) = worker.claim<bloodline_store.Stock,i64>()? else { fail sql.Error.Usage }
+                assert next.ticket().business_id() == 101
+                return
+            }
+            if args[0] == "restart" {
+                let .Inquire(next) = worker.claim<bloodline_store.Stock,i64>()? else { fail sql.Error.Usage }
+                let fact = next.inquire({ _target, _id, n => if n == 4 { .Declined } else { .Unknown } })
+                for _ in 0..2 {
+                    assert worker.finish(.Worker(next.ticket()),fact,release,conserved)? == .Declined
+                }
+                return
+            }
+            if args[0] == "revoked" {
+                assert submit(p,2,"shop",4)? is .Denied
+                return
+            }
+            if args[0] == "race" {
+                let decision = submit(p,2,"shop",4)?
+                assert decision is .Applied || decision is .Replayed
+                return
+            }
+            if args[0] == "rollback" {
+                let result: Option<bloodline_core.Verdict<Failure>> = try submit(p,2,"shop",4)
+                assert result is .None
+                return
+            }
+            if args[0] == "count-rollback" {
+                check_count_rollback(p)?
+                return
+            }
+            assert available(p,5)? == .Some(10)
+            assert available(p,4)? is .None
+            assert submit(p,5,"shop",4)? is .Denied
+            assert submit(p,2,"foreign",4)? is .Denied
+            let rows = p.seed<bloodline_store.Stock>([fixture(2,10),fixture(9,0)])
+            for actor in [1u64, 2, 2, 3] {
+                let member = bloodline_core.Principal { actor, tenant: 1 }
+                let expected = bloodline_core.transact<bloodline_store.Stock,i64,i64,Failure>(
+                    mut rows,p,member,request(actor),4,
+                    { who, _state, n => bloodline_core.approve(bloodline_core.Authority {
+                        principal: who, target: p.target(), authenticated: true, expires: 5, ceiling: 10
+                    }, p.target(), bloodline_core.Limits { maker: 1, amount: n.to_u64(), now: 2 }) },
+                    validate,conserved,reserve)
+                let result = submit(p,actor,"shop",4)?
+                assert (expected is .Denied && result is .Denied) || (expected is .Applied && result is .Applied) ||
+                    (expected is .Replayed && result is .Replayed) || (expected is .Conflict && result is .Conflict)
+            }
+            assert submit(p,2,"shop",3)? is .Conflict
+            assert worker.claim<bloodline_store.Stock,i64>()? is .Send(_)
+            assert worker.claim<bloodline_store.Stock,i64>()? is .Idle
+        }
+    }
+}

@@ -85,7 +85,7 @@ END $$;
 ```blood
 // Replace lines 128-129:
     let answer = critical.call_result(mut db, actor.tenant, "market", "view_show",
-        [pg.Param.text(actor.subject), pg.Param.text(raw), pg.Param.text(handle)])?
+        [borm_db.Value.text(actor.subject), borm_db.Value.text(raw), borm_db.Value.text(handle)])?
 ```
 
 **Reason**: Medusa view-configurations.spec.ts:213 expects 400 when accessing another

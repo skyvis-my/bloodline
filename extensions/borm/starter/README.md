@@ -10,6 +10,8 @@ The generated `hp/main.blood` supplies `tls.Disabled` and `crypto.Unaudited` for
 
 ## Extending the application
 
+To opt into PostgreSQL workload limits, create a shared `bloodline_borm.Budget.new(workspace_mib).get()?` at startup. For each verified request, use `bloodline_borm.Governed(pool, budget.for_work(.Lookup, ctx.identity()))` in the transaction provider. Choose the profile in server code. Check that the budget provides at least one slot for each required workload. See `extensions/borm/WORKLOADS.md` in Bloodline for sizing and verification.
+
 Use Borm for all persistence. Create typed queries with `bf_select` or `bf_mutations`, then pass them to `bloodline_borm.read` or `bloodline_borm.insert`. Execute the resulting statement through the scope supplied by `bf_transactions.transaction`. For reviewed database routines, bind values with `bf_expressions.bind` and use `bloodline_borm.routine`. The runtime owns the driver and pool. Reuse the supplied scope when composing operations in one transaction.
 
 In the project example, implement `verify` to authenticate the caller, check
@@ -28,6 +30,47 @@ identity's `job_key`, `idempotency_key`, or `cache_key` with a stable operation
 name and local key. These keys include actor, workspace, and tenant. The
 same intent can reuse its key across requests. Keep authorization ahead of
 cache access and recheck it before executing work that needs current grants.
+
+## Cursor pagination for lists
+
+Use `Page.list` for new lists. Construct a `CursorKey` at startup from at
+least 32 random secret bytes and share it across instances of the application.
+After authenticating and authorizing each request, pass the verified identity
+and the same bound query on every page.
+
+```blood
+@derive(Copy, sql.Row)
+priv struct EventItem { pub id: i64 }
+
+// Inside the authorized handler, with pool, budget, identity and key in scope.
+let page = bloodline_borm.Page.new("tenant", "created_at", "id", 20).get()?
+let query = bf_select.Select.new(bf_select.row2(
+    bf_select.column<i64>("id"), bf_select.column<i64>("created_at")))
+    .from_table("events")
+let result: bloodline_borm.PageResult<EventItem> =
+    page.list(pool, budget, identity, key, move query, after)?
+```
+
+Pass `.None` for `after` on the first request. Return `result.items` and
+`result.next_cursor` to the client, then pass the returned cursor as `after`.
+A missing next cursor means the list is exhausted. A malformed or mismatched
+cursor fails with `sql.Error.Usage`. The signature ties it to the verified
+actor, workspace and tenant, the query and its bound filters, the sort order,
+and the page size. Clients should treat it as opaque. The two boundary values
+are readable, so use columns that can be disclosed to the caller.
+
+Choose two non-null integer or text sort columns in ascending order, with a
+stable tie-breaker that is unique within the tenant. Project both under their
+original names. The response model can omit either field. Add the matching
+tenant-and-sort index with `Page.index`. The limit is 1–100 returned rows,
+and the primary reads one extra row to determine whether another page exists.
+The query supplies its table, projection and filters. Leave ordering, limit,
+and offset to the page, and use one select without a set operation. Each
+request reads current data, so keep sort keys stable across pages.
+
+Existing offset contracts can continue to use `Select.offset`.
+`Page.seek` and `Page.fetch` remain available for callers with positional
+seek values or an explicit replica freshness policy.
 
 ## Running locally
 

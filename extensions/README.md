@@ -2,6 +2,8 @@
 
 Choose a starter for the application layout, individual extensions for optional APIs, and packs for commonly used combinations. The default REST starter includes core APIs only. See the [generated catalog](CATALOG.md) for pack membership and extension requirements.
 
+Typed business operations ship in core. Follow the [operation guide](operations/README.md) and enable the operations extension for audited writes, projections and recovery.
+
 The [ledger](ledger/README.md) and [approval controls](controls/README.md) are optional financial integrations. A database owner installs their SQL explicitly. They are outside the CLI catalog. Run `sh tests/financial.sh` to qualify both with the banking and commerce examples.
 
 Try the [minimal HTTP APIs](../examples/extensions/README.md). From the checkout, run `blood run examples/install.blood` once. Then run `cd examples/extensions/packs/response-optimization && blood run` and request `http://127.0.0.1:18487/books` to try gzip and conditional reads.

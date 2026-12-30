@@ -21,11 +21,14 @@ borm_dir=$(git -C ../../.. ls-tree -r --name-only "$revision" | awk -F/ 'NF == 2
 [ -n "$borm_dir" ]
 git -C ../../.. archive "$revision" bloodline bloodline-cli addons "$borm_dir" skills LICENSE package.lock workspace.blood > "$work/source.tar"
 tar -xf "$work/source.tar" -C "$work/source"
-"$work/source/bloodline-cli" new "$work/app" --profile high-pressure --critical --db postgres
-mkdir "$work/commerce"
-cp package.blood app/*.blood package.lock "$work/commerce/"
+BLOOD_TOOLCHAIN=0.0.25 "$work/source/bloodline-cli" new "$work/app" --profile high-pressure --critical --db postgres
+mkdir -p "$work/commerce/app"
+cp package.blood app/*.blood "$work/commerce/app/"
+cp package.lock "$work/commerce/"
+cp workspace.blood.in "$work/commerce/workspace.blood"
+cp -R ../session "$work/commerce/borm_db"
 (cd "$work/commerce" && blood pkg fetch && blood test commerce && blood run commerce.configure.main -- "$work/app")
-(cd "$work/app" && blood pkg fetch && blood test hp && blood check hp && blood lint hp && blood build hp.main --release -o server)
+(export BLOOD_TOOLCHAIN=0.0.25; cd "$work/app" && blood pkg fetch && blood test hp && blood check hp && blood lint hp && blood build hp.main --release -o server)
 (cd "$work/commerce" && blood build commerce.store.main --release -o "$work/store")
 export PGPASSWORD=$(openssl rand -hex 20)
 echo "$PGPASSWORD" > "$work/pass"

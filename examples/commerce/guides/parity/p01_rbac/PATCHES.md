@@ -165,8 +165,8 @@ namespace native.admin.p01_rbac.roles
 use admin.db
 use pg
 
-pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+pub fn create(mut db: borm_db.Session, actor: admin.identity.Actor, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = bf_select.expr<str>(bf_select.Fragment.sql(
         "shop.p01_api_roles_create($1, $2, $3, $4, $5, $6::jsonb)"))
     let stmt = admin.db.statement("p01_roles_create", result, [
@@ -180,8 +180,8 @@ pub fn create(mut db: pg.Conn, actor: admin.identity.Actor, body: [u8]) -> str
     admin.db.query_row(mut db, stmt)?
 }
 
-pub fn list(mut db: pg.Conn, tenant: str, name_filter: Option<str>) -> str
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+pub fn list(mut db: borm_db.Session, tenant: str, name_filter: Option<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = bf_select.expr<str>(bf_select.Fragment.sql(
         "shop.p01_api_roles_list($1, $2, $3, $4, $5, $6::jsonb)"))
     let stmt = admin.db.statement("p01_roles_list", result, [
@@ -195,16 +195,16 @@ pub fn list(mut db: pg.Conn, tenant: str, name_filter: Option<str>) -> str
     admin.db.query_row(mut db, stmt)?
 }
 
-pub fn get(mut db: pg.Conn, tenant: str, id: str) -> str
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+pub fn get(mut db: borm_db.Session, tenant: str, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = bf_select.expr<str>(bf_select.Fragment.sql(
         "shop.p01_api_roles_get($1, $2, $3, $4, $5, $6::jsonb)"))
     let stmt = admin.db.by_id("p01_rbac_role", tenant, id, result)?
     admin.db.query_row(mut db, stmt)?
 }
 
-pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8]) -> str
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+pub fn update(mut db: borm_db.Session, actor: admin.identity.Actor, id: str, body: [u8]) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = bf_select.expr<str>(bf_select.Fragment.sql(
         "shop.p01_api_roles_update($1, $2, $3, $4, $5, $6::jsonb)"))
     let stmt = admin.db.statement("p01_roles_update", result, [
@@ -218,8 +218,8 @@ pub fn update(mut db: pg.Conn, actor: admin.identity.Actor, id: str, body: [u8])
     admin.db.query_row(mut db, stmt)?
 }
 
-pub fn delete(mut db: pg.Conn, actor: admin.identity.Actor, id: str) -> str
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error, admin.db.Error } {
+pub fn delete(mut db: borm_db.Session, actor: admin.identity.Actor, id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = bf_select.expr<str>(bf_select.Fragment.sql(
         "shop.p01_api_roles_delete($1, $2, $3, $4, $5, $6::jsonb)"))
     let stmt = admin.db.statement("p01_roles_delete", result, [

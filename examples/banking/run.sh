@@ -17,6 +17,7 @@ build="$work/build"
 mkdir -p "$build/ledger"
 cp workspace.blood.in "$build/workspace.blood"
 cp -R ../../bloodline bank "$build/"
+cp -R ../../extensions/borm/session "$build/borm_db"
 for file in package money ids journal; do
     cp "../../extensions/ledger/$file.blood" "$build/ledger/"
 done

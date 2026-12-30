@@ -1,48 +1,54 @@
 priv const FEATURE_FILE: str = r###"namespace api.$name
 
-@derive(std.Json)
-priv struct $contract { note: str }
-
-priv fn validate_$name(draft: $contract) -> Result<(), bloodline.Fault> {
-    if draft.note.trim().is_empty() || draft.note.len() > $field_max {
-        return .Err(.Field { field: "note" })
-    }
-    .Ok(())
-}
-
-priv fn owns_$name(req: http.Request, ctx: api.projects.Member) -> Result<(), bloodline.Fault> {
-    let id = bloodline.number(req, "id")?
-    if id != ctx.project_id { return .Err(.Denied) }
-    .Ok(())
-}
-
-priv fn create(req: http.Request, ctx: api.projects.Member) -> Result<http.Response, bloodline.Fault> {
-    let draft = bloodline.json<$contract>(req, validate_$name)?
-    .Ok(http.Response.json(200, draft))
-}
-
+$items
 pub fn routes(scope: bloodline.Feature<api.projects.Member>) -> bloodline.Feature<api.projects.Member> {
     scope.clone()
         .post("/{id}")
         .require(owns_$name)
         .limit_body($body_max)$contract_step
-        .handle(create)
+        .handle(post_create)
 }
 "###
 
-priv const ROUTE_ITEMS: str = r###"@derive(std.Json)
-priv struct $contract { note: str }
+priv const POLICY: str = r###"@derive(Copy)
+priv struct ProjectGrant { priv id: u64 }
 
-priv fn validate_$name(draft: $contract) -> Result<(), bloodline.Fault> {
+priv fn permit_project(ctx: api.projects.Member, id: u64) -> Result<ProjectGrant, api.projects.Rejection> {
+    if id == 0 || id != ctx.project_id { return .Err(.Denied) }
+    .Ok(ProjectGrant { id })
+}
+
+priv fn owns_$name(req: http.Request, ctx: api.projects.Member) -> Result<(), bloodline.Fault> {
+    match permit_project(ctx, bloodline.number(req, "id")?) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(api.projects.to_fault(reason)),
+    }
+}
+
+"###
+
+priv const ROUTE_ITEMS: str = r###"@derive(std.Json)
+pub struct $contract { pub note: str }
+
+priv fn validate_$name(draft: $contract) -> Result<(), api.projects.Rejection> {
     if draft.note.trim().is_empty() || draft.note.len() > $field_max {
-        return .Err(.Field { field: "note" })
+        return .Err(.InvalidNote)
     }
     .Ok(())
 }
 
-priv fn $name(req: http.Request, ctx: $context) -> Result<http.Response, bloodline.Fault> {
-    let draft = bloodline.json<$contract>(req, validate_$name)?
-    .Ok(http.Response.json(200, draft))
+{{policy}}pub fn $action(ctx: $context, id: u64, move draft: $contract) -> Result<$contract, api.projects.Rejection> {
+    bloodline_core.run(ctx, id, move draft, permit_project, validate_$name) { _grant, move valid =>
+        .Ok(move valid)
+    }
+}
+
+priv fn post_$action(req: http.Request, ctx: $context) -> Result<http.Response, bloodline.Fault> {
+    let id = bloodline.number(req, "id")?
+    match $action(ctx, id, bloodline.body<$contract>(req)?) {
+        .Ok(result) => .Ok(http.Response.json(200, result)),
+        .Err(reason) => .Err(api.projects.to_fault(reason)),
+    }
 }
 
 "###
@@ -383,10 +389,14 @@ priv fn contract(root: str, files: Map<str, str>, module: str) -> str needs { st
 }
 
 priv fn templates(template: str, name: str, context: str, contract_step: str) -> str {
-    template.replace(r"$name", name)
+    let feature = template == FEATURE_FILE
+    template.replace(r"$items", ROUTE_ITEMS)
+        .replace("{{policy}}", if feature { POLICY } else { "" })
+        .replace(r"$action", if feature { "create" } else { name.clone() })
+        .replace(r"$name", name)
         .replace(r"$contract_step", contract_step)
         .replace(r"$contract", draft_name(name))
-        .replace(r"$context", context)
+        .replace(r"$context", if feature { "api.projects.Member" } else { context.clone() })
         .replace(r"$field_max", "100")
         .replace(r"$body_max", "4096")
 }
@@ -505,7 +515,10 @@ priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: b
             fail Invalid { message: "api/$module.blood registers no .require(...) check, so a new route would have no membership rule. Add one inside routes() first." }
         }
         let symbols = declarations(root, module, current)?
-        for pair in [("handler", name.clone()), ("validator", "validate_$name"), ("contract", draft_name(name))] {
+        if !declared(symbols, "permit_project") {
+            fail Invalid { message: "Extract the project check into permit_project(ctx, id) and call it from ${place.check} before adding routes." }
+        }
+        for pair in [("operation", name.clone()), ("handler", "post_$name"), ("validator", "validate_$name"), ("contract", draft_name(name))] {
             let (kind, symbol) = pair
             if declared(symbols, symbol) {
                 fail Invalid { message: "The api/$module $kind name '$symbol' is already declared in that namespace." }
@@ -544,7 +557,7 @@ priv fn edit(root: str, files: Map<str, str>, module: str, name: str, feature: b
         let items = templates(ROUTE_ITEMS, name, context, "")
         let steps: Vec<str> = [".post(\"$step\")", ".require(${place.check})", ".limit_body(4096)"]
         if !contract_step.is_empty() { steps.push(move contract_step) }
-        steps.push(".handle($name)")
+        steps.push(".handle(post_$name)")
         updated = insert(current, place, steps, items)
     }
     edits.push(Edit { path: "api/$module.blood", before: .Some(move current), after: move updated })
@@ -568,9 +581,9 @@ priv fn extract_part(root: str, files: Map<str, str>, kind: str, selector: str) 
     }
     let template = templates(FEATURE_FILE, name, "", "")
     let (start, stop) = match kind {
-        "validator" => ("priv fn validate_", "priv fn owns_"),
-        "policy" => ("priv fn owns_", "priv fn create("),
-        _ => ("priv fn create(", "pub fn routes("),
+        "validator" => ("priv fn validate_", "@derive(Copy)"),
+        "policy" => ("@derive(Copy)", "pub fn create("),
+        _ => ("pub fn create(", "pub fn routes("),
     }
     let begin = template.find(start) ?? fail Invalid { message: "Missing $kind template" }
     let end = template.find(stop) ?? fail Invalid { message: "Missing $kind boundary" }
@@ -616,6 +629,9 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     root = std.sys.Fs.resolve(root)?
     if !std.sys.Fs.exists(root)? || std.sys.Fs.stat(root)?.kind != .Dir { fail Invalid { message: "$root is not a directory" } }
     let files = load(root)?
+    if !std.sys.Fs.exists(std.path.join(root, "bloodline_core/operation.blood"))? || !(files.get("projects") ?? "").contains("pub enum Rejection") {
+        fail Invalid { message: "Update the local Bloodline snapshot before generating operations. This workspace needs the typed REST starter and bloodline_core.run." }
+    }
     let name = items[items.len() - 1]
     if component { return extract_part(root, files, items[0], name)? }
     validate(name, if feature { "feature" } else { "route" })?

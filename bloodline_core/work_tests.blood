@@ -1,0 +1,132 @@
+namespace bloodline_core
+
+@derive(Copy, Eq)
+priv enum Refusal { Zero, Insufficient }
+
+priv fn move_units(mut rows: Unit<u64>, p: Plan, actor: Principal, amount: u64, expired: bool) -> Verdict<Refusal> {
+    let intent = Intent { key: actor.actor, business_id: 7, expected: 1 }
+    transact<u64, u64, u64, Refusal>(mut rows, p, actor, intent, amount,
+        { who, _records, n =>
+            approve(Authority { principal: who, target: p.target(), authenticated: true, ceiling: 12, expires: 10 }, p.target(),
+                Limits { maker: 1, now: if expired { 10 } else { 9 }, amount: n })
+        },
+        { n => if n == 0 { .Err(.Zero) } else { .Ok(()) } },
+        conserved) { grant, mut state, move n =>
+        if state.len() != 2 || n > state[0] { return .Err(.Insufficient) }
+        assert grant.ceiling() == 12 && grant.version() == 1
+        state[0] -= n
+        state[1] += n
+        .Ok(.Some(n))
+    }
+}
+
+priv fn conserved(a: Vec<u64>, b: Vec<u64>) -> bool {
+    a.len() == 2 && b.len() == 2 && a[0] + a[1] == b[0] + b[1]
+}
+
+priv fn restore(mut state: Vec<u64>, n: u64) -> bool {
+    if state.len() != 2 || state[1] < n { return false }
+    state[1] -= n
+    state[0] += n
+    true
+}
+
+test "work preserves typed refusals and reauthorizes before replay" {
+    let scope = target()
+    assert plan(scope, [2,2], 1) is .None
+    let .Some(p) = plan(scope, [9,2], 1) else {
+        assert false
+        return
+    }
+    assert p.resources() == [2,9]
+    let rows = p.seed<u64>([10,0])
+    assert move_units(mut rows, p, user(1), 4, false) is .Denied
+    assert move_units(mut rows, p, user(2), 13, false) is .Denied
+    assert move_units(mut rows, p, user(2), 0, false) is .Rejected(.Zero)
+    assert move_units(mut rows, p, user(2), 11, false) is .Rejected(.Insufficient)
+    assert move_units(mut rows, p, user(2), 4, false) is .Applied
+    assert move_units(mut rows, p, user(2), 4, true) is .Denied
+    assert move_units(mut rows, p, user(2), 4, false) is .Replayed
+    assert move_units(mut rows, p, user(3), 4, false) is .Conflict
+    assert p.history(rows) is .Some(log) && log.len() == 8
+    assert rows.records == [6,4]
+}
+
+test "reloaded work fences old workers and compensates once" {
+    let .Some(p) = plan(target(), [2,9], 1) else {
+        assert false
+        return
+    }
+    let rows = p.seed<u64>([10,0])
+    assert move_units(mut rows, p, user(2), 4, false) is .Applied
+    let .Send(first) = claim<u64,u64>(mut rows, p, user(3), 1) else {
+        assert false
+        return
+    }
+    let ticket = first.ticket()
+    assert first.send({ _s, _id, _n => .Unknown }) == .Unknown
+    let restarted = rows.clone()
+    assert claim<u64,u64>(mut restarted, p, user(4), 15) is .Idle
+    let .Inquire(next) = claim<u64,u64>(mut restarted, p, user(4), 16) else {
+        assert false
+        return
+    }
+    assert complete(mut restarted, p, user(3), ticket, .Confirmed, restore, conserved) == .Stale
+    let result = next.inquire({ _s, _id, n => if n == 4 { .Declined } else { .Unknown } })
+    assert complete(mut restarted, p, user(4), next.ticket(), result, restore, conserved) == .Declined
+    assert complete(mut restarted, p, user(4), next.ticket(), result, restore, conserved) == .Declined
+    assert restarted.records == [10,0]
+    assert complete(mut restarted, p, user(4), next.ticket(), .Confirmed, restore, conserved) == .Review
+}
+
+test "unresolved work reaches independent review after bounded inquiries" {
+    let .Some(p) = plan(target(), [2,9], 1) else {
+        assert false
+        return
+    }
+    let rows = p.seed<u64>([10,0])
+    assert move_units(mut rows, p, user(2), 4, false) is .Applied
+    assert claim<u64,u64>(mut rows, p, user(3), 0) is .Send(_)
+    for turn in 1..8 {
+        assert claim<u64,u64>(mut rows, p, user(3), turn * 3600) is .Inquire(_)
+    }
+    assert claim<u64,u64>(mut rows, p, user(3), 8 * 3600) is .Idle
+    assert p.history(rows) is .Some(log) && log.len() == 10 && log[9].decision == "review"
+    for id in [2u64,3,4] {
+        let authority = Authority { principal: user(id), target: target(), authenticated: true, ceiling: 10, expires: 50000 }
+        assert reviewer(authority, p, 30000, { _who, _scope => false }) is .None
+        let .Some(grant) = reviewer(authority, p, 30000, { _who, _scope => true }) else {
+            assert false
+            return
+        }
+        let expected: Settlement = if id == 4 { .Declined } else { .Review }
+        assert resolve(mut rows, p, grant, 7, .Declined, restore, conserved) == expected
+    }
+    assert rows.records == [10,0]
+}
+
+test "a grant is bound to a target and delegated approval requires explicit permission" {
+    let a = Authority { principal: user(2), target: target(), authenticated: true, ceiling: 5, expires: 10, delegated: true }
+    let other = Scope { tenant: 1, resource: 2, action: 4 }
+    assert authorize(a, other, 1) is .None
+    let limits = Limits { amount: 5, maker: 3, now: 1 }
+    assert approve(a, target(), limits) is .None
+    limits.allow_delegate = true
+    assert approve(a, target(), limits) is .Some(_)
+}
+
+test "a worker ticket cannot settle a matching operation in another workspace" {
+    let .Some(p) = plan(target(), [2,9], 1) else { assert false
+        return }
+    let a = p.bound("east","stock")
+    let b = p.bound("west","stock")
+    let left = a.seed<u64>([10,0])
+    let right = b.seed<u64>([10,0])
+    assert move_units(mut left,a,user(2),4,false) is .Applied
+    assert move_units(mut right,b,user(2),4,false) is .Applied
+    let .Send(job) = claim<u64,u64>(mut left,a,user(3),1) else { assert false
+        return }
+    assert claim<u64,u64>(mut right,b,user(3),1) is .Send(_)
+    assert complete(mut right,b,user(3),job.ticket(),.Declined,restore,conserved) == .Invalid
+    assert right.records == [6,4]
+}

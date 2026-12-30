@@ -2,8 +2,8 @@ FROM ubuntu:24.04 AS toolchain
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang git binutils
 RUN set -eu; case "$TARGETARCH" in \
-    amd64) arch=x86_64; digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; \
-    arm64) arch=arm64; digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; \
+    amd64) arch=x86_64; digest=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;; \
+    arm64) arch=arm64; digest=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8 ;; \
     *) exit 1 ;; esac; \
     curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-$arch.tar.gz" -o /tmp/tool.tar.gz; \
     echo "$digest  /tmp/tool.tar.gz" | sha256sum -c -; mkdir /tool; tar xzf /tmp/tool.tar.gz -C /tool
@@ -15,9 +15,12 @@ RUN printf 'Package { name: "qualifier", entry: "qualifier.main" }\n' > package.
     && rm qualify_http.blood \
     && /tool/blood build --release qualifier.main -o /probe && strip --strip-unneeded /probe
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b AS probe
-COPY --from=probe-build --chmod=0555 /probe /probe
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:0030f5220c09b0a47231272acc7ecf03420603cba76bc586228e2f15ea064551 AS runtime
+ENV LC_ALL=C.UTF-8
 USER 65532:65532
+
+FROM runtime AS probe
+COPY --from=probe-build --chmod=0555 /probe /probe
 ENTRYPOINT ["/probe", "limits"]
 
 FROM toolchain AS build
@@ -32,7 +35,8 @@ COPY examples/sample/ examples/sample/
 COPY examples/plain/ examples/plain/
 RUN /tool/blood build --release sample.catalog.main -o /catalog && strip --strip-unneeded /catalog
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
+FROM runtime
 COPY --from=build --chmod=0555 /catalog /catalog
-USER 65532:65532
+COPY --from=probe-build --chmod=0555 /probe /catalog-probe
+HEALTHCHECK --interval=30s --timeout=2s --start-period=5s CMD ["/catalog-probe", "ready"]
 ENTRYPOINT ["/catalog"]

@@ -10,6 +10,8 @@ Experimental 0.5.0 development build · [Blood 0.0.27](https://github.com/anomal
 - [Build or deploy an API](guides/README.md)
 - [Find code and contribution checks](#find-code-by-task)
 - [Read the benchmark results](#performance)
+- [Build a cursor-first list](extensions/borm/WORKLOADS.md#page-through-a-tenants-records)
+- [Check performance budgets](bench/PERF_CLI.md)
 
 ## One route, one access policy
 
@@ -85,12 +87,16 @@ Check `curl http://127.0.0.1:18486/health` for `ready`. Set `HP_PORT` to overrid
 Stop the server and run these commands from the generated REST workspace. Use the same shell so `$cli` still points to the checkout.
 
 ```sh
-"$cli" make feature invoices
-"$cli" test invoices
+"$cli" add slice finance/invoices
+"$cli" add command finance/invoices approve
+"$cli" test finance/invoices
+"$cli" verify finance/invoices
 "$cli" routes
 ```
 
-Look for `POST /projects/invoices/{id}`. The route inherits the projects guard. Its tests supply a verified fixture, while the running starter denies access until you connect a verifier. Keep the feature in `api/features/invoices/routes.blood` or [extract its controller, validator and policy](guides/DX_WORKFLOWS.md). Existing flat modules still work with `add route`.
+Look for `POST /projects/finance/invoices/{id}/approve`. Edit `approve` in `api/finance_invoices_rules.blood`. The [typed operation](guides/BUSINESS.md#generate-a-vertical-slice) owns authorization, validation and the decision. HTTP and workers call it directly. The running starter denies access until you supply a verifier.
+
+To persist the decision in PostgreSQL, run `"$cli" extensions enable borm`, then `"$cli" add entity invoices amount:i64`. Bind the generated model to verified context and call `repo.execute` in the rules. The [stateful operation guide](extensions/operations/README.md#make-a-decision-stateful) covers permissions, migrations, replay and recovery.
 
 See the [framework source map](bloodline/README.md) for routing, authentication, validation, HTTP, runtime and observability code. They share one `bloodline` package.
 

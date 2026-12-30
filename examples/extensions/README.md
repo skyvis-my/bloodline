@@ -97,6 +97,7 @@ Run `blood run` in the directory containing the linked `main.blood`. Routes requ
 | [image-validation](individual/image-validation/main.blood) | `POST /images` | Validate a multipart PNG named `image` and return 204. |
 | [instrumentation](individual/instrumentation/main.blood) | Public `GET /books`, protected `GET /metrics` | Inspect live request counters. |
 | [jobs](individual/jobs/main.blood) | `POST /digests` | Reserve job capacity, hash the request body and release the byte budget. |
+| [operations](individual/operations/main.blood) | `POST /books/7/reserve` | Share a guarded reservation with a direct caller. Repeats return unchanged. |
 | [receipts](individual/receipts/main.blood) | `POST /publish`, `GET /publish` | Submit a version with an idempotency key and inspect the latest version. |
 | [redis-cache](individual/redis-cache/main.blood) | `GET /books/7/price` | Read through Redis. Set `EXAMPLE_REDIS_URL` to a dedicated local Redis URL. Repeat the request to see `X-Cache: hit`. |
 | [response-cache](individual/response-cache/main.blood) | Public `GET /books` | Revalidate with `If-None-Match`. |
@@ -118,6 +119,7 @@ Use the token that was set during installation. Run these against the correspond
 base=http://127.0.0.1:18487
 auth="Authorization: Bearer $BLOODLINE_EXAMPLE_TOKEN"
 curl -i -H "$auth" -d abc "$base/digests"
+curl -i -H "$auth" -X POST "$base/books/7/reserve"
 curl -i -H "$auth" -F 'avatar=@avatar.png;type=image/png' "$base/avatars"
 curl -i -H "$auth" -H 'Idempotency-Key: attempt1' -H 'Content-Type: application/json' \
   -d '{"version":7}' "$base/publish"

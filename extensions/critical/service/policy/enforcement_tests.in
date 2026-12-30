@@ -61,6 +61,23 @@ test "one semantic key replays whitespace changes and conflicts on changed inten
     }
 }
 
+test "status binds the business identity to the original request" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(test_actor)) } {
+        assert http.call_req(state_get().header("Business-Id", "a|b")).status == 422
+        assert http.call_req(state_get().header("Business-Id", "a").header("Business-Id", "b")).status == 422
+        assert sql.RecorderCtrl.call_count() == 0
+        for _ in 0..3 {
+            sql.RecorderCtrl.push_rows(grant_rows(true))
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["resource","expected","semantic"],
+                items: [sql.Record { vals: [sql.text("i"), sql.int(1), sql.text("order-17|v1:true")] }] })
+        }
+        assert http.call_req(state_get().header("Business-Id", "order-17")).body_text()? == r#"{"result":"confirmed"}"#
+        assert http.call_req(state_get().header("Business-Id", "order-1")).status == 409
+        assert http.call_req(state_get()).status == 409
+    }
+}
+
 priv fn state_change() -> Command {
     Command { tenant: "t", subject: "s", operation: "project.state", resource: "i", expected: 1, key: "k", semantic: "v1:true" }
 }
@@ -221,5 +238,31 @@ test "state requires one JSON media type and accepts a valid document at the byt
         sql.RecorderCtrl.push_rows(grant_rows(true))
         for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
         assert http.call_req(state_post(padded)).status == 200
+    }
+}
+
+priv fn worker_policy(p: Principal, action: Action, resource: str) -> bool {
+    p.tenant == "t" && p.subject == "s" && resource == "i" && action == .SetState
+}
+
+test "direct operations use the same live grants and durable receipts as HTTP" {
+    let state = limits(2, 2, 250)?
+    defer state.release()
+    let p = Principal { tenant: "t", subject: "s" }
+    let input = OperationInput { key: "k", expected: 1, state_value: .Some(true) }
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        assert execute_operation(state, p, .SetState, "other", input.clone(), worker_policy) is .Err(.Denied)
+        assert execute_operation(state, p, .SetState, "i", OperationInput { key: "k", expected: 1 }, worker_policy) is .Err(.Invalid)
+        assert sql.RecorderCtrl.call_count() == 0
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        assert execute_operation(state, p, .SetState, "i", input.clone(), worker_policy) is .Ok(.Applied)
+        sql.RecorderCtrl.push_rows(grant_rows(true))
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_rows(state_saved())
+        assert execute_operation(state, p, .SetState, "i", input.clone(), worker_policy) is .Ok(.Replayed)
+        sql.RecorderCtrl.push_rows(grant_rows(false))
+        assert execute_operation(state, p, .SetState, "i", move input, worker_policy) is .Ok(.Denied)
+        assert state.capacity.active() == 0
     }
 }

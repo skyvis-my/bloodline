@@ -4,7 +4,7 @@ The storefront, checkout server, client, race test and local benchmark run in Bl
 
 ## Run locally
 
-Use a Git checkout containing Bloodline commit `a065a8d`, Blood 0.0.25, the [pinned Borm checkout](../borm.rev) at `$BORM_ROOT` (default `~/Projects/borm`), PostgreSQL server and client tools, curl and OpenSSL. Set `PG_BIN` to override `pg_config --bindir`. Comparison mode also uses Node 22 and npm to run Medusa and an independent HTTP load client. It needs port 18529 and about 1 GB for dependencies. Run as a non-root user with loopback ports 18526–18528 free.
+Use a Git checkout containing Bloodline commit `a065a8d`, Blood 0.0.27 for the storefront, Blood 0.0.25 for the archived checkout server, a Borm checkout containing the server pin `a1c8d3c` at `$BORM_ROOT` (default `~/Projects/borm`), PostgreSQL server and client tools, curl and OpenSSL. Set `PG_BIN` to override `pg_config --bindir`. Comparison mode also uses Node 22 and npm to run Medusa and an independent HTTP load client. It needs port 18529 and about 1 GB for dependencies. Run as a non-root user with loopback ports 18526–18528 free.
 
 ```sh
 sh extensions/borm/commerce/run.sh verify
@@ -12,7 +12,7 @@ sh extensions/borm/commerce/run.sh compare
 sh extensions/borm/commerce/run.sh serve
 ```
 
-Choose one command at a time. Each creates a disposable PostgreSQL cluster and builds a fresh Critical server from the pinned starter. Verify exercises the API, races two carts for the last mug, times seven checkout phases and checks database invariants. Compare starts the full Medusa 2.25.6 Store API on a separate database and measures both servers over HTTP. Serve keeps the API running until Ctrl-C. Stopping it deletes all data.
+The storefront uses the shared [Borm session adapter](../session/driver.blood) and [pinned packages](package.lock). Choose one command at a time. Each creates a disposable PostgreSQL cluster and builds a fresh Critical server from the pinned starter. Verify exercises the API, races two carts for the last mug, times seven checkout phases and checks database invariants. Compare starts the full Medusa 2.25.6 Store API on a separate database and measures both servers over HTTP. Serve keeps the API running until Ctrl-C. Stopping it deletes all data.
 
 During serve, step through [checkout.http](checkout.http) in VS Code REST Client or run the [Blood client](app/client.blood) in a second terminal.
 
