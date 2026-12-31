@@ -12,33 +12,32 @@ priv fn state_once(cmd: Command, budget: bloodline.Budget)
     fails { bf_transactions.Error, sql.Error } {
     let .Some(bound) = bound_route(cmd.operation, true) else { return .Denied }
     if !bound.row.live_acl { return .Denied }
+    let scope = bf_transactions.Scope.conn()
     if MODEL_NAME != "projects" || MODEL_FLAG != "archived" || REQUIRE_PARENT || LOCK_WRITES ||
         bound.row.grant != "project.state.write" || !(bound.row.evidence is .Metadata) ||
-        cmd.operation != "project.state" || sql.Db.dialect() != .Postgres {
+        cmd.operation != "project.state" || scope.dialect() != .Postgres {
         return submit_command(cmd)?
     }
-    let project = scoped_project(cmd, bound)?
+    let scoped = scoped_project(cmd, bound)?
     let raw = std.sys.Random.bytes(16) ?? fail sql.Error.Internal
     let now = std.sys.Clock.wall().ns / 1_000_000
     let remaining = dependency_timeout(budget, 60000) ?? return .Unavailable
     if now <= 0 || remaining <= 1 { return .Unavailable }
     let deadline = now + remaining.to_i64() - 1
-    // Fixed SQL with positional binds. The Borm session handles statement caching.
-    let params: Vec<sql.Val> = [
+    // The function commits in one statement. Recovery must read a fresh receipt.
+    let query = bf_transactions.Sql.import(scope.dialect(), STATE_ONCE, [
         sql.text(cmd.tenant), sql.text(cmd.subject), sql.text(cmd.resource), sql.text(cmd.key),
-        sql.int(cmd.expected), sql.bool(project.archive), sql.text(cmd.business_id),
+        sql.int(cmd.expected), sql.bool(scoped.archive), sql.text(cmd.business_id),
         sql.text(std.enc.hex_str(raw.view_of())), sql.int(deadline),
-    ]
+    ])?
     if Window.expired() { return .Unavailable }
-    let result = sql.Db.run(.Auto, .Query, STATE_ONCE, params, 0) catch {
+    let label = scope.scalar<str>(move query) catch {
+        sql.Error.NotFound => return .Unknown,
         sql.Error.Connection | sql.Error.Timeout | sql.Error.Transaction | sql.Error.Decode | sql.Error.Internal =>
             return replayed(receipt_status(cmd, true)),
         sql.Error.Busy => return .Unavailable,
         _ => ?,
     }
-    let .Rows { rows } = result else { return .Unknown }
-    if rows.len() != 1 || rows.items[0].len() != 1 { return .Unknown }
-    let label = rows.items[0].vals[0].as_str() ?? return .Unknown
     match label {
         "applied" => .Applied, "replayed" => .Replayed, "denied" => .Denied,
         "conflict" => .Conflict, "stale" => .Stale, "expired" => .Unavailable,
