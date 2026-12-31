@@ -175,3 +175,15 @@ cursors returned 422. Run `sh extensions/borm/verify.sh --starters` for the
 [HTTP and worker replay](../../../tests/runtime/critical_http.sh). One write
 produced one receipt, claim, audit record and outbox event. Revocation
 denied both retries and status reads.
+
+### Catalog dispatch
+
+On macOS arm64 with Blood 0.0.28, ten alternating pairs of the
+[dispatch benchmark](../../../bench/PERF_CLI.md#isolating-routing-and-dispatch)
+measured 15.5–24.1% less dispatch time for role-vector guards. The
+public GET was effectively unchanged (−0.1% median paired change).
+Borrowing each guard result saved one allocation
+and 64 bytes per verifier in this fixture. With the new test,
+`BLOOD_NO_VERDICT_CACHE=1 blood test bloodline/routing/group_tests.blood`
+passed 10/11 on the original runtime and 11/11 after the change. Measure
+socket throughput separately with HTTP qualification.

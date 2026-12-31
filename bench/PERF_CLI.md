@@ -47,5 +47,26 @@ results for inspection. Missing benchmark tools return status 3.
 `bloodline-cli perf benchmark db` uses the existing isolated PostgreSQL
 workload runner. Use `--dry-run` to view either benchmark plan.
 
+## Isolating routing and dispatch
+
+Use the [catalog microbenchmark](../examples/sample/benchmarks/catalog_micro.blood)
+to measure work inside the process. The first six cases use the catalog's
+static route table. The other three use heap-backed guard contexts to measure
+direct, checked and nested requests.
+
+```sh
+mkdir -p bench/local
+run=$(mktemp -d "$PWD/bench/local/catalog.XXXXXXXX")
+blood build sample.catalog_micro.main --release -o "$run/catalog"
+"$run/catalog" > "$run/timings.tsv"
+```
+
+Each case checks the response and warms up once. The five measured batches
+each run 100,000 requests through `http.dispatch`, including route matching
+and response policy. Divide each row's time, heap allocations and bytes by
+its request count. HTTP parsing, wire serialization and sockets are excluded.
+Use the same fixture on both revisions and alternate which build runs first.
+Use the loopback qualification above to assess end-to-end throughput.
+
 Run the focused CLI regression suite from the checkout with
 `blood run tests/cli/perf_test.blood`.

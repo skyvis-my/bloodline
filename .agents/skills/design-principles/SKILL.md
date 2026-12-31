@@ -110,3 +110,9 @@ across HTTP and worker entry points against the same persisted state, including
 access after revocation. For fragmented reservations, try whole units at
 eligible sites before rejecting, with a finite search budget under lock.
 See the [live checks](../project-goals/SKILL.md#operation-and-stock-checks).
+
+2026-12-31 — Borrow the verified context through synchronous checks and
+handlers. Check allocations with a heap-backed identity and verify that a
+nested handler receives its own guard's result. Measure loopback throughput
+separately before adding a special validation path. See the
+[dispatch measurements](../project-goals/SKILL.md#catalog-dispatch).

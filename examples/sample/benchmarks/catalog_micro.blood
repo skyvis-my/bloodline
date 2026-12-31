@@ -1,0 +1,70 @@
+namespace sample.catalog_micro
+
+// Time routing and the application on a reused parsed request. The separate
+// HTTP qualification harness includes parsing, response writes and sockets.
+priv fn bench_route(router: http.Router, label: str, fixture: bloodline.RequestFixture, status: u16, body: str)
+    needs { http.App, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(req) = fixture.build() else { assert false; return }
+    let check = http.dispatch(router, mut req)
+    assert check.status == status
+    assert check.header("X-Content-Type-Options") == .Some("nosniff")
+    if status >= 400 { assert check.header("Cache-Control") == .Some("no-store") }
+    let .Text(text) = check.body else { assert false; return }
+    if !body.is_empty() { assert text == body }
+    let n: u64 = 100000
+    for pass in 0..6 {
+        let sum: u64 = 0
+        let allocs = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let start = std.sys.Clock.now()
+        for _ in 0..n {
+            let res = http.dispatch(router, mut req)
+            sum += res.status.to_u64() + res.headers.len()
+            if res.body is .Text(value) { sum += value.len() }
+        }
+        let elapsed = std.sys.Clock.now() - start
+        let count = std.perf.heap_allocs() - allocs
+        let size = std.perf.heap_bytes() - bytes
+        assert sum == n * (status.to_u64() + check.headers.len() + text.len())
+        if pass > 0 { std.sys.Stdio.write_out("$label\t$pass\t$n\t$elapsed\t$count\t$size\n")? }
+    }
+}
+
+priv fn roles(req: http.Request) -> Result<Vec<u64>, bloodline.Fault> { .Ok([1, 2, 3, 4]) }
+
+priv fn member(req: http.Request, ids: Vec<u64>) -> Result<(), bloodline.Fault> {
+    if ids.contains(2) { .Ok(()) } else { .Err(.Denied) }
+}
+
+priv fn read(req: http.Request, ids: Vec<u64>) -> Result<http.Response, bloodline.Fault> {
+    .Ok(http.Response.ok(if ids.contains(1) { "member" } else { "guest" }))
+}
+
+priv layer Guarded(move site: bloodline.Pair<Vec<u64>>): http.App needs { bloodline.Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+pub fn main() fails { http.RouteConflict, std.sys.IoError } {
+    provide { std.sys.Host, bloodline.Unconfigured, sample.catalog.Live(sample.catalog.site()) } {
+        let router = http.compile_app()?
+        std.sys.Stdio.write_out("case\tpass\trequests\tns\tallocations\tbytes\n")?
+        let item = r#"{"id":42,"name":"Ada"}"#
+        bench_route(router, "get", bloodline.RequestFixture.get("/items/42"), 200, item)?
+        bench_route(router, "list", bloodline.RequestFixture.get("/items?limit=1"), 200, "[$item]")?
+        bench_route(router, "missing", bloodline.RequestFixture.get("/items/43"), 404, "")?
+        bench_route(router, "invalid", bloodline.RequestFixture.get("/items/0"), 422, "")?
+        bench_route(router, "ready", bloodline.RequestFixture.get("/health/ready"), 200, "ready")?
+        bench_route(router, "post", bloodline.RequestFixture.post("/items")
+            .header("Content-Type", "application/json").body_text(r#"{"name":"Ada"}"#), 201, item)?
+    }
+    let child = bloodline.guard("/team", roles).get("/me").handle(read)
+    let group = bloodline.guard("/api", roles).get("/me").handle(read)
+        .get("/check").require(member).handle(read).mount("", move child)
+    provide { std.sys.Host, bloodline.Unconfigured, Guarded(bloodline.pair(bloodline.health(), move group)) } {
+        let router = http.compile_app()?
+        bench_route(router, "guard", bloodline.RequestFixture.get("/api/me"), 200, "member")?
+        bench_route(router, "check", bloodline.RequestFixture.get("/api/check"), 200, "member")?
+        bench_route(router, "nested", bloodline.RequestFixture.get("/api/team/me"), 200, "member")?
+    }
+}
