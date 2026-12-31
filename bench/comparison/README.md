@@ -1,34 +1,36 @@
 # Seven frameworks on two public routes
 
-On 31 December 2026 (Malaysia time), [Bloodline 0.5.0 development build](https://github.com/skyvis-my/bloodline/commit/eeeb5157d72b618a962c216fec8890e9196c29b1) served **184,664 JSON requests/s** and **177,537 plaintext requests/s** on an Apple M4 Pro. The median JSON p99 was **0.71 ms**.
+On 31 December 2026 (Malaysia time), [Bloodline 0.5.0 development build](https://github.com/skyvis-my/bloodline/commit/893035e0ac0d4f38766667cb0a174d5f2fcd1655) served **192,396 JSON requests/s** and **195,826 plaintext requests/s** on an Apple M4 Pro. The median JSON p99 was **0.64 ms**.
 
 | Framework | Language | Plaintext req/s | JSON req/s | JSON p99 ms | RSS MiB | First response ms |
 |---|---|---:|---:|---:|---:|---:|
-| Blust | Blood | 190,955 | 187,292 | 0.67 | 2.2 | 5 |
-| Bloodline | Blood | 177,537 | 184,664 | 0.71 | 2.4 | 5 |
-| Axum | Rust | 174,459 | 161,556 | 0.64 | 3.9 | 5 |
-| Gin | Go | 133,449 | 126,268 | 0.97 | 17.1 | 6 |
-| Fastify | Node | 108,988 | 105,925 | 1.15 | 100.8 | 74 |
-| Hono | Node | 108,300 | 102,429 | 1.20 | 97.2 | 47 |
-| Express | Node | 82,139 | 74,651 | 1.63 | 100.2 | 60 |
+| Blust | Blood | 199,010 | 195,010 | 0.62 | 2.2 | 5 |
+| Bloodline | Blood | 195,826 | 192,396 | 0.64 | 2.5 | 6 |
+| Axum | Rust | 177,870 | 168,603 | 0.63 | 3.9 | 5 |
+| Gin | Go | 129,317 | 126,286 | 1.00 | 16.9 | 6 |
+| Fastify | Node | 112,914 | 108,560 | 1.15 | 100.5 | 73 |
+| Hono | Node | 110,184 | 107,299 | 1.15 | 97.3 | 47 |
+| Express | Node | 84,680 | 77,765 | 1.55 | 100.3 | 58 |
 
-All 14 million measured requests completed without reported transport failures or non-2xx responses. Each value is the median of five rounds. Bloodline’s JSON throughput ranged from 160,047 to 187,764 requests/s. Blust’s range was 166,124 to 191,646. The 1.4% gap between their medians was small relative to the variation across rounds.
+All 14 million measured requests completed without reported transport failures or non-2xx responses. Each value is the median of five rounds. Bloodline’s JSON throughput ranged from 184,168 to 196,432 requests/s. Blust’s range was 188,882 to 196,571. The 1.4% gap between their medians was small relative to the variation across rounds.
 
 [Trial ranges and latency](RESULTS.md) · [Raw measurements](runs.tsv) · [Environment](env.jsonl) · [Bloodline fixture](../../examples/sample/benchmarks/comparison.blood)
 
 ## How the runner checks machine load
 
-Before each round the runner waits if the one-minute load average exceeds 0.60 times the online CPU count. It checks again every 10 seconds. On this 14-CPU host the limit was 8.40. The five readings were 4.65, 5.08, 5.76, 5.82 and 5.70. No round needed to wait. Other activity can still affect a round after it starts.
+Before each round the runner waits if the one-minute load average exceeds 0.60 times the online CPU count. It checks again every 10 seconds. On this 14-CPU host the limit was 8.40. The five readings were 3.02, 4.11, 6.12, 5.95 and 6.43. No round needed to wait. Other activity can still affect a round after it starts.
 
 ## What changed since the previous run?
 
-The [30 December comparison](https://github.com/skyvis-my/bloodline/tree/e6acecc81c81b797c4176f0adc9a121b113ed002/bench/comparison) recorded 166,899 JSON requests/s and a 1.03 ms p99 for Bloodline. This run used Blood 0.0.28 and started each round under lower host load. The runs cannot isolate a framework speedup. Plaintext throughput was similar at 178,285 and 177,537 requests/s.
+The [earlier run on 31 December](https://github.com/skyvis-my/bloodline/tree/2338018edaca8461f20a4c5b5ffbe1662fc2f85c/bench/comparison) recorded 184,664 JSON and 177,537 plaintext requests/s for Bloodline. The new medians are 4.2% and 10.3% higher. Both runs used Blood 0.0.28. Dispatch, the comparison server’s event loop and host load changed, so these differences cannot be attributed to dispatch alone.
 
-Bloodline’s first response took 301 ms on its first launch and 5–6 ms on the other four. The table includes every launch. Measure repeated cold starts separately when startup latency matters.
+The [comparison server](../../examples/sample/benchmarks/comparison.blood) now uses `http.serve_on_signals` with default HTTP settings to drain on termination, as the Blust fixture does. The previous run used `http.serve`. Bloodline still sends `X-Content-Type-Options: nosniff` and `X-Frame-Options: SAMEORIGIN` on both responses.
+
+Bloodline’s first response took 435 ms on its first launch and 5–6 ms on the other four. The table includes every launch. Measure repeated cold starts separately when startup latency matters.
 
 ## How does Bloodline compare with Elysia?
 
-The [application benchmark](../http/eeeb515/RESULTS.md) covers a greeting, user lookup, validated creation and a guarded order. It uses wrk and three trials per case. Compare frameworks within each workload.
+The [application benchmark](../http/893035e/RESULTS.md) covers a greeting, user lookup, validated creation and a guarded order. It uses wrk and three trials per case. Compare frameworks within each workload.
 
 ## Reproduce
 
@@ -59,3 +61,16 @@ The five measured rounds rotate server order and launch one process at a time. N
 Each server returns `Hello, World!` at GET / and parses ID 42 for GET /users/42 before serializing Ada's record. The harness checks bodies before and after load and counts transport failures and non-2xx statuses during load. Each route gets 5,000 warmup requests followed by 200,000 measured requests per round. The closed-loop client uses 64 keep-alive connections over IPv4 loopback. These are public routes with logging off. Bloodline retains its normal response protections. Headers and runtime versions differ.
 
 Use `sh bench/report.sh comparison bench/comparison` to regenerate medians from the saved TSV. JSON p99 is the median of five per-round p99s. Memory is process RSS sampled after JSON load, not peak usage. First response includes server startup, a readiness probe at roughly 5 ms intervals and curl process startup in the current driver. This cannot resolve small startup differences reliably. No TLS, database, authentication or large bodies are involved.
+
+## Isolate dispatch and serialization
+
+The [in-process benchmark](../../examples/sample/benchmarks/comparison_micro.blood) runs the same Bloodline routes and handlers as the socket comparison. It checks both response bodies, `nosniff` and `SAMEORIGIN` before timing. Each request has a single Host field, matching the loopback client.
+
+```sh
+mkdir -p bench/local
+run=$(mktemp -d "$PWD/bench/local/dispatch.XXXXXXXX")
+blood build sample.comparison_micro.main --release -o "$run/dispatch"
+"$run/dispatch" > "$run/dispatch.tsv"
+```
+
+The `dispatch` cases start with a parsed request and include route matching, handler execution and response policy. The `wire` cases also serialize each HTTP response into a reused buffer. Neither includes network I/O. Divide each batch’s nanoseconds, allocations and bytes by its request count. Use the median of five measured batches after warmup. Alternate the release builds with the same fixture when comparing revisions.

@@ -1,6 +1,6 @@
 # HTTP execution, scale and telemetry
 
-[Current results](eeeb515/RESULTS.md) · [Catalog concurrency](eeeb515/scale.md) · [Response allocations](eeeb515/payload.md) · [29 December results](774f749/RESULTS.md) · [Earlier results](RESULTS.md)
+[Current results](893035e/RESULTS.md) · [Catalog concurrency](893035e/scale.md) · [Response allocations](893035e/payload.md) · [Previous run on 31 December](eeeb515/RESULTS.md) · [29 December results](774f749/RESULTS.md) · [Earlier results](RESULTS.md)
 
 ## Reproduce
 
@@ -24,9 +24,9 @@ sh bench/run.sh "$out/payload" --payload
 sh bench/report.sh experiments "$out/payload" > "$out/payload.md"
 ```
 
-The separate [dispatch results](eeeb515/micro.md) use the [catalog](../PERF_CLI.md#isolating-routing-and-dispatch) and [policy](../dx/README.md#bloodline-microbenchmarks) microbenchmarks. Run both release binaries outside the load tests.
+The separate [dispatch results](893035e/micro.md) use the [catalog](../PERF_CLI.md#isolating-routing-and-dispatch), [policy](../dx/README.md#bloodline-microbenchmarks) and [public writer](../comparison/README.md#isolate-dispatch-and-serialization) microbenchmarks. Run the three release binaries serially outside the load tests.
 
-For parity only, append `--check` to a run command and choose an unused output directory. To regenerate the published tables without load, run the three report commands with `out=bench/http/eeeb515` and omit output redirection. The published pages add commentary and raw-data links.
+For parity only, append `--check` to a run command and choose an unused output directory. To regenerate the published tables without load, run the three report commands with `out=bench/http/893035e` and omit output redirection. The published pages add commentary and raw-data links.
 
 ## How to read the tables
 

@@ -2,7 +2,7 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**184,664 JSON requests/s** · **2.4 MiB RSS** · **5 ms median first response** in our [five-round loopback benchmark](#performance).
+**192,396 JSON requests/s** · **2.5 MiB RSS** · **6 ms median first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.5.0 development build · [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
@@ -129,15 +129,15 @@ See the [security regression report](https://github.com/skyvis-my/bloodline/blob
 
 ## Performance
 
-The [application benchmark](bench/http/eeeb515/RESULTS.md) covers four request types, 10 to 10,000 static routes and optional instrumentation. The [concurrency test](bench/http/eeeb515/scale.md) varies connections from 1 to 256. The [payload test](bench/http/eeeb515/payload.md) measures 1 KiB and 64 KiB responses. [Dispatch microbenchmarks](bench/http/eeeb515/micro.md) isolate routing, guard checks and response policy.
+The [application benchmark](bench/http/893035e/RESULTS.md) covers four request types, 10 to 10,000 static routes and optional instrumentation. The [concurrency test](bench/http/893035e/scale.md) varies connections from 1 to 256. The [payload test](bench/http/893035e/payload.md) measures 1 KiB and 64 KiB responses. [Dispatch microbenchmarks](bench/http/893035e/micro.md) isolate routing, guard checks, response policy and HTTP serialization.
 
 [Managed API latency](#managed-api-latency) · [.NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
-On 31 December 2026, Bloodline served **184,664 JSON requests/s** and **177,537 plaintext requests/s**. Blust led the JSON comparison at 187,292 requests/s. Their [five-round ranges](bench/comparison/RESULTS.md) overlapped on this shared Apple M4 Pro.
+On 31 December 2026, Bloodline served **192,396 JSON requests/s** and **195,826 plaintext requests/s**. Blust led the JSON comparison at 195,010 requests/s. Their [five-round ranges](bench/comparison/RESULTS.md) overlapped on this shared Apple M4 Pro.
 
-[![Median JSON requests per second on an M4 Pro. Blust 187,292, Bloodline 184,664, Axum 161,556, Gin 126,268, Fastify 105,925, Hono 102,429, Express 74,651.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
+[![Median JSON requests per second on an M4 Pro. Blust 195,010, Bloodline 192,396, Axum 168,603, Gin 126,286, Fastify 108,560, Hono 107,299, Express 77,765.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-Each ratio divides the framework’s throughput by Bloodline’s throughput (1.00×). The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.71 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.28 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+Each ratio divides the framework’s throughput by Bloodline’s throughput (1.00×). The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.64 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.28 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
 
