@@ -2,7 +2,7 @@
 
 **Bloodline puts access rules next to the routes they protect.** Build native HTTP APIs with Blood’s first-party server. Keep the request type, verifier, validation and handler in one feature. If you wire a member-only handler to a public route, the compiler catches it.
 
-**166,899 JSON requests/s** · **2.5 MiB RSS** · **8 ms to first response** in our [five-round loopback benchmark](#performance).
+**184,664 JSON requests/s** · **2.4 MiB RSS** · **5 ms median first response** in our [five-round loopback benchmark](#performance).
 
 Experimental 0.5.0 development build · [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
@@ -129,21 +129,21 @@ See the [security regression report](https://github.com/skyvis-my/bloodline/blob
 
 ## Performance
 
-[HTTP benchmark results](bench/http/774f749/RESULTS.md) cover four request types, 10 to 10,000 static routes and the cost of opt-in instrumentation.
+The [application benchmark](bench/http/eeeb515/RESULTS.md) covers four request types, 10 to 10,000 static routes and optional instrumentation. The [concurrency test](bench/http/eeeb515/scale.md) varies connections from 1 to 256. The [payload test](bench/http/eeeb515/payload.md) measures 1 KiB and 64 KiB responses. [Dispatch microbenchmarks](bench/http/eeeb515/micro.md) isolate routing, guard checks and response policy.
 
 [Managed API latency](#managed-api-latency) · [.NET 11 Minimal API comparison](#bloodline-vs-net-11-minimal-api)
 
-On 30 December 2026, Bloodline and Blust served **166,899** and **171,269** JSON requests/s respectively. See the [five-round ranges](bench/comparison/RESULTS.md) for variation on this shared Apple M4 Pro.
+On 31 December 2026, Bloodline served **184,664 JSON requests/s** and **177,537 plaintext requests/s**. Blust led the JSON comparison at 187,292 requests/s. Their [five-round ranges](bench/comparison/RESULTS.md) overlapped on this shared Apple M4 Pro.
 
-[![Median JSON requests per second on an M4 Pro. Blust 171,269, Bloodline 166,899, Axum 146,403, Gin 108,671, Fastify 92,503, Hono 82,771, Express 71,833.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
+[![Median JSON requests per second on an M4 Pro. Blust 187,292, Bloodline 184,664, Axum 161,556, Gin 126,268, Fastify 105,925, Hono 102,429, Express 74,651.](guides/assets/json-throughput.svg)](bench/comparison/README.md)
 
-Each ratio divides the framework’s throughput by Bloodline’s throughput (1.00×). The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **1.03 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.26 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
+Each ratio divides the framework’s throughput by Bloodline’s throughput (1.00×). The public `GET /users/42` route parses an ID and serializes a small record. Bloodline’s median JSON p99 was **0.71 ms**. Memory is process RSS after JSON load. The run used Blood 0.0.28 and 64 keep-alive connections on an Apple M4 Pro, without authentication, TLS or a database. See the trial ranges before interpreting small differences.
 
 [Full comparison](bench/comparison/README.md) · [Raw runs](bench/comparison/runs.tsv) · [Integrated results](bench/next/RESULTS.md) · [Guarded routes](bench/next/workloads/guarded.md) · [Middleware chains](bench/next/workloads/chains.md) · [Uploads and cookies](bench/next/workloads/uploads.md)
 
 ### Managed API latency
 
-Bloodline now tracks waiting requests so it can skip scanning an empty queue. With **4,096 queue slots configured and none occupied**, p99 latency fell and throughput rose in all eight pairs. With the default queue disabled, performance was essentially unchanged.
+In a separate 28 December 2026 experiment, we measured how tracking waiting requests lets Bloodline skip scanning an empty queue. With **4,096 queue slots configured and none occupied**, p99 latency fell and throughput rose in all eight pairs. With the default queue disabled, performance was essentially unchanged.
 
 | Managed GET / | Default | 4,096 empty slots |
 |---|---:|---:|
@@ -157,7 +157,7 @@ Each change is the median of eight paired runs on a shared Apple M4 Pro with 16 
 
 ### Bloodline vs .NET 11 Minimal API
 
-Bloodline led the short JSON test on throughput. .NET JIT had the lowest p99 latency. The HTTP benchmark used Bloodline revision 842b244.
+In the 28 December 2026 comparison, Bloodline led the short JSON test on throughput. .NET JIT had the lowest p99 latency. The HTTP benchmark used Bloodline revision 842b244.
 
 | GET /users/42 | Bloodline | .NET JIT | .NET Native AOT |
 |---|---:|---:|---:|

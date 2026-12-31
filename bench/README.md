@@ -38,7 +38,9 @@ Run the parser and threshold tests with `(cd bench/harness && blood test run_loa
 
 ## Core, scale and payload experiments
 
-Run from the project root on a quiet machine with Blood 0.0.25, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
+For the full five-part suite with a second Bloodline build, route counts and telemetry, use the [HTTP reproduction instructions](http/README.md#reproduce).
+
+Run from the project root on a quiet machine with Blood 0.0.28, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
 
 ```sh
 sh bench/build.sh
