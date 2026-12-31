@@ -234,3 +234,13 @@ and 64 bytes per verifier in this fixture. With the new test,
 `BLOOD_NO_VERDICT_CACHE=1 blood test bloodline/routing/group_tests.blood`
 passed 10/11 on the original runtime and 11/11 after the change. Measure
 socket throughput separately with HTTP qualification.
+
+### Public writers
+
+2026-12-31 — On Blood 0.0.28, 12 alternating pairs of the
+[comparison microbenchmark](../../../bench/comparison/README.md#isolate-dispatch-and-serialization)
+against `2338018e` reduced median paired dispatch time by 9.3% for plaintext
+and 9.0% for JSON. Including serialization reduced the gains to 2.2% and
+0.9%. With the same server loop, paired socket throughput changed by
+−0.6% and +2.2%. Report loop changes separately and compare the actual
+headers as well as the bodies.

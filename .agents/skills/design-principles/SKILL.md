@@ -139,3 +139,8 @@ handlers. Check allocations with a heap-backed identity and verify that a
 nested handler receives its own guard's result. Measure loopback throughput
 separately before adding a special validation path. See the
 [dispatch measurements](../project-goals/SKILL.md#catalog-dispatch).
+
+2026-12-31 — Keep the server loop and response headers fixed when attributing
+speedups to routing. Preserve the credential check even on a single field.
+HTTP/1.0 can omit Host. See the
+[public writer measurements](../project-goals/SKILL.md#public-writers).
