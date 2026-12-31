@@ -12,7 +12,7 @@ For a protected collection, [page through the tenant’s records](../extensions/
 
 ## Try a retry
 
-Run from the checkout with Blood 0.0.27.
+Run from the checkout with Blood 0.0.28.
 
 ```sh
 blood run sample.business.main

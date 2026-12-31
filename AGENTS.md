@@ -6,7 +6,7 @@ Use [/design-principles](.agents/skills/design-principles/SKILL.md) for trade-of
 
 Use [/empirical-research](.agents/skills/empirical-research/SKILL.md) to evaluate new proposals against these principles, relevant skills and reproducible checks.
 
-Run commands from this directory with Blood 0.0.27. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
+Run commands from this directory with Blood 0.0.28. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
 
 Use `workspace.blood` to identify the root packages. Keep library behavior
 and its unit tests together in `bloodline/`. Use `examples/sample/` for the reference

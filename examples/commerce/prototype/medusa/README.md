@@ -1,6 +1,6 @@
 # Medusa 2.25.6 database models
 
-Run the live comparison from the repository root with Blood 0.0.27, PostgreSQL 18 or 19 (including `pg_trgm` and `unaccent`), Node 22 or 24 and npm. The [storefront prerequisites](../../README.md#run-the-storefront) also apply. Use a non-root account and two free local ports.
+Run the live comparison from the repository root with Blood 0.0.28, PostgreSQL 18 or 19 (including `pg_trgm` and `unaccent`), Node 22 or 24 and npm. The [storefront prerequisites](../../README.md#run-the-storefront) also apply. Use a non-root account and two free local ports.
 
 ```sh
 sh examples/commerce/run.sh models

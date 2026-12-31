@@ -49,7 +49,7 @@ Run one of these commands from the Bloodline checkout. Each requires a fresh des
 ./bloodline-cli new sky --starter borm --with-cache --db postgres
 ```
 
-The PostgreSQL starters use Blood 0.0.27. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.3.0](https://github.com/skyvis-my/borm/releases/tag/v0.3.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
+The PostgreSQL starters use Blood 0.0.28. Run `blood pkg fetch` in the generated project. The manifests use [Borm v0.3.0](https://github.com/skyvis-my/borm/releases/tag/v0.3.0) and the lockfile pins its package hashes. Only Bloodline and its runtime adapter are copied locally. No Borm checkout is required.
 
 For migrations, run `sh extensions/borm/fetch-cli.sh /tmp/borm-cli` from the framework root with a fresh destination. The script checks the release against [borm.rev](borm.rev) and builds the CLI. Run `/tmp/borm-cli/bin/borm` from your generated project. To upgrade, change both manifests, refresh the plain and Redis lockfiles, update the CLI tag and revision together, and run `sh extensions/borm/verify.sh --starters`.
 

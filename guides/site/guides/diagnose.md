@@ -4,7 +4,7 @@ Identify the running binary and reproduce the smallest failing request. Keep the
 
 ## The CLI cannot generate a project
 
-Run `blood --version` and `./bloodline-cli doctor` from the framework root. Use Blood 0.0.27 with its matching standard library and Clang 16 or newer. If package resolution fails, run `blood pkg fetch` in the affected workspace. Check the destination is unused. A partial generation is worth inspecting before choosing a fresh path.
+Run `blood --version` and `./bloodline-cli doctor` from the framework root. Use Blood 0.0.28 with its matching standard library and Clang 16 or newer. If package resolution fails, run `blood pkg fetch` in the affected workspace. Check the destination is unused. A partial generation is worth inspecting before choosing a fresh path.
 
 For PostgreSQL profiles, run `blood pkg fetch` from the generated app. Confirm its lockfile pins the Borm commit in `borm.rev`.
 

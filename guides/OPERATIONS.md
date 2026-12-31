@@ -4,7 +4,7 @@ The [catalog](../examples/sample/catalog.blood) is a stateless reference applica
 
 ## Try a request
 
-Use Blood 0.0.27 in the checkout. The development server compiles edited sources before stopping the previous process. Invalid edits leave the previous binary running. A successful build restarts the process and clears in-memory state.
+Use Blood 0.0.28 in the checkout. The development server compiles edited sources before stopping the previous process. Invalid edits leave the previous binary running. A successful build restarts the process and clears in-memory state.
 
 ```sh
 blood pkg fetch

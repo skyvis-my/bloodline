@@ -2,7 +2,7 @@
 
 GitHub Pages publishes the committed `docs/` directory from main. Edit the landing page in `guides/site/home.html`, the quickstart in `guides/site/guides/start.md` and the guides listed in `guides/site/build.blood`. Styles, JavaScript, the logo and licensed fonts live in `docs/`. The build generates HTML, wave art and a local search index. The comparison chart and headline metrics use the five-round TSV.
 
-Run these commands from the repository root with Blood 0.0.27 on PATH.
+Run these commands from the repository root with Blood 0.0.28 on PATH.
 
 ```sh
 blood run guides/site/build.blood

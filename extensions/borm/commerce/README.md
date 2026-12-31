@@ -4,7 +4,7 @@ The storefront, checkout server, client, race test and local benchmark run in Bl
 
 ## Run locally
 
-Use a Git checkout containing Bloodline commit `a065a8d`, Blood 0.0.27 for the storefront, Blood 0.0.25 for the archived checkout server, a Borm checkout containing the server pin `a1c8d3c` at `$BORM_ROOT` (default `~/Projects/borm`), PostgreSQL server and client tools, curl and OpenSSL. Set `PG_BIN` to override `pg_config --bindir`. Comparison mode also uses Node 22 and npm to run Medusa and an independent HTTP load client. It needs port 18529 and about 1 GB for dependencies. Run as a non-root user with loopback ports 18526–18528 free.
+Use a Git checkout containing Bloodline commit `a065a8d`, Blood 0.0.28 for the storefront, Blood 0.0.25 for the archived checkout server, a Borm checkout containing the server pin `a1c8d3c` at `$BORM_ROOT` (default `~/Projects/borm`), PostgreSQL server and client tools, curl and OpenSSL. Set `PG_BIN` to override `pg_config --bindir`. Comparison mode also uses Node 22 and npm to run Medusa and an independent HTTP load client. It needs port 18529 and about 1 GB for dependencies. Run as a non-root user with loopback ports 18526–18528 free.
 
 ```sh
 sh extensions/borm/commerce/run.sh verify

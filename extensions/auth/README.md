@@ -24,7 +24,7 @@ For an existing session system, choose `auth init --preset verify-only` after en
 
 ## Reproduce the flow
 
-Use Blood 0.0.27 and PostgreSQL with its development utilities on PATH. From the framework root run
+Use Blood 0.0.28 and PostgreSQL with its development utilities on PATH. From the framework root run
 
 ```sh
 sh tests/auth/auth_pg.sh

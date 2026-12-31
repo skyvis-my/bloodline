@@ -17,7 +17,7 @@ the standard library.
 
 ## Verify the project
 
-From the generated directory with Blood 0.0.27 installed, run
+From the generated directory with Blood 0.0.28 installed, run
 
 ```sh
 blood pkg fetch --frozen

@@ -1,6 +1,6 @@
 # Nested routes, uploads and browser sessions
 
-Use Blood 0.0.27. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
+Use Blood 0.0.28. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
 
 ## Compose a feature
 
@@ -54,7 +54,7 @@ cp ../storage-demo/store-files bin/store-files
 (cd tests/integration && blood run integration.store.main -- "$OLDPWD/bin/store-files")
 ```
 
-Blood 0.0.27 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
+Blood 0.0.28 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
 
 The [concurrent example](../examples/sample/transport/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
 

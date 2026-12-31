@@ -78,7 +78,7 @@ The shared ID returned each tenant’s own title. The missing row stayed hidden 
 
 Seven tests passed in the generated package with the [Redis fixtures](../../../extensions/borm/starter/projects/project_cache_test.in) installed. Separate Redis clients exercised remote invalidation, one retry after a superseded read and a direct store read after a second invalidation. Those tests used a fixture store. The HTTP exercise above used PostgreSQL. Neither measured propagation time across deployed replicas.
 
-From the framework checkout, run the suites separately with PostgreSQL tools, Redis, Blood 0.0.27 and the pinned Bloodflow checkout available.
+From the framework checkout, run the suites separately with PostgreSQL tools, Redis, Blood 0.0.28 and the pinned Bloodflow checkout available.
 
 ```sh
 sh extensions/borm/verify.sh --starters

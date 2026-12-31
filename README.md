@@ -4,7 +4,7 @@
 
 **166,899 JSON requests/s** · **2.5 MiB RSS** · **8 ms to first response** in our [five-round loopback benchmark](#performance).
 
-Experimental 0.5.0 development build · [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
+Experimental 0.5.0 development build · [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) · [MIT](LICENSE) · [CI status](https://github.com/skyvis-my/bloodline/actions/workflows/verify.yml)
 
 - [Run your first API](#run-your-first-api)
 - [Build or deploy an API](guides/README.md)
@@ -46,11 +46,11 @@ let routes = deals.commands("/{id}").require(owns)
 
 See the [development guide](guides/DEVELOPMENT.md) to generate a protected feature, export OpenAPI and review access policies.
 
-Install [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27) with its matching standard library and Clang 16 or newer.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its matching standard library and Clang 16 or newer.
 
 **The CLI, starter and server use Blood.** The launcher uses a POSIX shell. The optional OTLP forwarder uses curl for transport. Blood also builds the documentation site.
 
-Already using Blood? Run `blood toolchain install 0.0.27` to install the pinned version alongside your current one. The workspace selects it automatically.
+Already using Blood? Run `blood toolchain install 0.0.28` to install the pinned version alongside your current one. The workspace selects it automatically.
 
 ```sh
 git clone https://github.com/skyvis-my/bloodline.git

@@ -1,6 +1,6 @@
 # Examples
 
-Run commands from the repository root with Blood 0.0.27.
+Run commands from the repository root with Blood 0.0.28.
 
 Start the [minimal API](sample/minimal.blood) with `blood run sample.minimal.main`.
 In another terminal, run `curl http://127.0.0.1:18487/books/7` to get `{"id":7,"title":"Frankenstein","author":"Mary Shelley"}`.

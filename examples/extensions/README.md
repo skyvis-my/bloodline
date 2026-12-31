@@ -1,6 +1,6 @@
 # Minimal HTTP APIs
 
-Start the [Core server](../sample/minimal.blood) from the repository root with Blood 0.0.27.
+Start the [Core server](../sample/minimal.blood) from the repository root with Blood 0.0.28.
 
 ```sh
 blood run sample.minimal.main

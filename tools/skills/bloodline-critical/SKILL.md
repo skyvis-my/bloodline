@@ -9,7 +9,7 @@ Use Critical for a versioned write whose caller may lose the response after comm
 
 ## Generate and verify
 
-Use Blood 0.0.27. The example fetches the pinned Borm packages through its lockfile. Run the following from the Bloodline checkout.
+Use Blood 0.0.28. The example fetches the pinned Borm packages through its lockfile. Run the following from the Bloodline checkout.
 
 ```sh
 sh examples/critical/setup.sh commands archive
