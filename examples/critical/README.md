@@ -1,6 +1,6 @@
 # Critical command example
 
-Run from the Bloodline checkout with Blood 0.0.27. Choose an unused directory.
+Run from the Bloodline checkout with Blood 0.0.28. Choose an unused directory.
 
 ```sh
 sh examples/critical/setup.sh ../commands
@@ -11,14 +11,14 @@ blood test hp
 blood build hp.main --release -o server
 ```
 
-The example installs the `critical-service` pack, adds its own HTTP application and copies its seven migrations into `sql/`. Setup does not connect to a database. The default profile is `state`. Append `archive` or `crud` to the setup command for the other profiles. Each profile needs a separate directory.
+The example installs the `critical-service` pack, adds its own HTTP application and copies its eight migrations into `sql/`. Setup does not connect to a database. The default profile is `state`. Append `archive` or `crud` to the setup command for the other profiles. Each profile needs a separate directory.
 
 ## Critical commands
 
-The command package is separate from the HTTP application. The default installs health and the state write/status pair. Use the state write to archive or restore a project. Both operations require stored grants. The legacy bodyless archive example requires the `archive` profile, which adds two routes governed by application permissions alone. All presets deny commands until you implement the identity and permission hooks. Run `blood test critical` for its HTTP, admission, transaction and delivery tests. The `hp` consumer wires the server and owns two hooks in `hp/main.blood`.
+The command package is separate from the HTTP application. The default installs health and the state write/status pair. Use the state write to archive or restore a project. Both operations require stored grants. The legacy bodyless archive example requires the `archive` profile, which adds two routes that require application permissions and stored grants. All presets deny commands until you implement the identity and permission hooks. Run `blood test critical` for its HTTP, admission, transaction and delivery tests. The `hp` consumer wires the server and owns two hooks in `hp/main.blood`.
 
 1. Implement `identify` with authenticated claims. Return `.Denied` for missing or invalid credentials and `.Unavailable` for an identity provider outage. The default denies access. Never derive a tenant or principal from unverified headers. Cookie authentication is disabled.
-2. Implement `permit` for the exact principal, action and project ID. Check both membership and resource access. Grant `.SetState` and `.StateStatus` independently. With the `archive` profile, also check `.Submit` and `.Status` separately. Each retry checks the current policy. The default grants no action. Keep the hooks free of network and database effects. These hooks evaluate verified claims. The coordinator owns the live grant lookup. The state pair also requires a stored grant row; see below.
+2. Implement `permit` for the exact principal, action and project ID. Check both membership and resource access. Grant `.SetState` and `.StateStatus` independently. With the `archive` profile, also check `.Submit` and `.Status` separately. Each retry checks the current policy. The default grants no action. Keep the hooks free of network and database effects. These hooks evaluate verified claims. The coordinator owns the live grant lookup. Every operation requires a stored grant row.
 
 A principal has a tenant of 1–96 bytes and a subject of 1–150 bytes. Use ASCII letters, digits or `.:_@~-`. The subject must be stable and unique within the tenant. For a federated tenant, return `critical.federated(tenant, issuerAlias, subject)` from `identify` for every principal. Map verified issuers to stable, distinct aliases. The encoded subject must fit 150 bytes. Never mix raw and federated subjects in one tenant. Preserve existing receipt identities or explicitly migrate them.
 
@@ -120,7 +120,7 @@ Access needs two independent decisions. The `identify` and `permit` hooks must a
 
 The state command stores `v1:true` or `v1:false` with the receipt and outbox record. New audit and outbox rows store the generated event ID in the existing request_key column and omit the descriptor by default. Join new evidence to outbox by event ID. Historical audit rows use the original request key. Review any reports before switching. A reviewed StateV1 declaration can opt into the two canonical state descriptors. Equivalent JSON whitespace replays the original result. Changing the boolean, resource or expected version under the same scoped key returns 409. Status uses the original key, resource and version without a body. Bodyless archive receipts keep the empty descriptor.
 
-The state grant is read under a shared Borm lock before reservation, including retries. A fresh recovery transaction rechecks the write grant. Status requires the separate read grant. Archive remains an independent permission. Keep it denied if all state changes must use live grants.
+The state grant is read under a shared Borm lock before reservation, including retries. A fresh recovery transaction rechecks the write grant. Status requires the separate read grant. Archive and status require separate stored grants for `project.archive` and `project.receipt.read`.
 
 ### Capacity and recovery
 
@@ -148,18 +148,33 @@ Use a fresh development database. Review `borm migrate --directory sql --dry-run
 
 Run `./server` with synthetic data. Health is public on loopback. Critical probes readable project and receipt columns before serving. This does not validate write grants, the grant rows a state pair caller needs, or a running dispatcher.
 
+## PostgreSQL state writes
+
+The stock projects model executes the grant lock, key reservation, optional business claim, conditional update, audit and outbox in one parameterized statement inside a Borm transaction. Each step depends on the preceding result. An expired budget, failed claim, stale version or failed evidence write rolls back before commit. Replays use a fresh statement after the reservation conflict so a concurrently committed receipt is visible under READ COMMITTED. Recovery after a lost commit response still checks the live grant. Custom models, parent checks, explicit project locking and other operations keep their existing transaction paths.
+
+### Optional single-call state writes
+
+For the stock PostgreSQL state route with metadata-only audit, install `maintenance/state_once.sql` as the schema owner after migration 08. Grant EXECUTE on `hp.state_once_v1(text,text,text,text,bigint,boolean,text,text,bigint)` only to the application role. Set `HP_STATE_WRITE=single` and restart. Keep the existing table grants. The function runs as the caller, with a fixed search path. Startup checks function identity, volatility, caller privilege and absence of public EXECUTE or definer rights. Keep schema ownership separate from the application role.
+
+Use this mode only when application and database clocks are synchronized. Blood passes an absolute millisecond deadline. PostgreSQL checks it on entry and after the evidence inserts, before implicit commit. Clock skew and final commit latency can affect the observed deadline. Configure server lock and statement timeouts separately. The function rolls back its changes on stale versions, duplicate business IDs, deadline expiry or SQL failure. Lost responses can require additional receipt recovery calls. Fleet quota accounting remains separate. Reads and nonstandard policies retain their existing paths. Switch back to `transaction` before retiring the function.
+
 ## Process limits
 
 Each HTTP worker has its own Borm transaction state. All workers borrow the same PostgreSQL pool. Invalid settings fail startup.
 
 | Variable | Default | Accepted values |
 |---|---:|---|
+| HP_HTTP_MODE | shared | `shared` or `dedicated` |
 | HP_HTTP_WORKERS | 4 | 2–63 |
 | HP_POOL_SIZE | 10 | 2–64 live PostgreSQL connections per process |
+| HP_STATE_WRITE | transaction | `transaction` or `single` with the optional function installed |
+| HP_STATEMENT_CACHE | 16 | 0–128 cached statements per PostgreSQL connection. Use 0 for proxies without prepared statement support. |
 | HP_POOL_WAIT_MS | 250 | 1–500 milliseconds per checkout |
 | HP_REQUEST_TIMEOUT_MS | 2000 | Greater than HP_POOL_WAIT_MS and at most 60000 milliseconds |
 | HP_QUOTA_MODE | local | `local` or `fleet` |
 | HP_PORT | 18526 | 1–65535 on loopback |
+
+Dedicated mode is for trusted, bounded upstream connection pools. Each worker accepts one active HTTP connection, with five-second idle and read-progress limits, and owns a database pool sized to HP_POOL_SIZE divided by HP_HTTP_WORKERS, rounded down. Allow at least two database slots per worker and leave HTTP workers free for probes. Idle keep-alive connections can occupy all workers. Keep shared mode for general clients.
 
 Size the connection budget across replicas, background workers and maintenance sessions. Leave headroom for administration. A checkout timeout bounds one pool wait. It does not limit SQL execution, row-lock waits or total request time. Configure those deadlines separately.
 
@@ -170,3 +185,17 @@ A Critical POST with an ambiguous database error makes one fresh receipt lookup.
 Apply migration 08 with the migration owner. Grant the runtime `SELECT, INSERT` on `hp.business_claims`. Supply a stable `OperationInput.business_id` or the `Business-Id` header alongside the request key, including on status requests. The tenant, operation, resource and business ID identify one action across authorized actors. A second key for that action conflicts. The claim rolls back with a failed change. Keep claims for the lifetime of the business obligation.
 
 Omission preserves request-key-only behavior for existing callers. For operations that require this guarantee, derive or verify the identity in trusted Blood code and reject omissions. An arbitrary client identifier cannot enforce a business rule. PostgreSQL stores the unique claim in the same transaction as the receipt, change, audit and outbox.
+
+### Outbox index maintenance
+
+The bundled dispatcher orders eligible events by lease time and event ID using
+`hp_delivery_pending`. The older `outbox_pending` index supports pending
+lookups by tenant and request key. Maintaining both costs storage and an extra
+index insertion per event.
+
+If you only use the bundled dispatcher, review your query plans and custom
+consumers before running [retire_legacy_pending.sql](maintenance/retire_legacy_pending.sql).
+Keep the index if another consumer depends on that lookup. Run the script
+as the schema owner outside a transaction. The [restore script](maintenance/restore_legacy_pending.sql)
+rebuilds it concurrently. Both scripts are optional and separate from the
+application migrations. Test the trade-off with the [load benchmark](../../bench/critical/README.md).

@@ -31,7 +31,10 @@ The generator targets the starter's projects feature. It adds an invoices module
 ./bloodline-cli openapi > bin/sample.json
 blood run tools/policy.blood -- --allowlist tests/public-allowlist.txt --openapi bin/sample.json
 blood run tools/contracts/contract_cases.blood -- bin/sample.json --format md
+blood run tools/security_regression.blood -- --quick
 ```
+
+The last command runs the named security cases with the same policy and strict checks, each step bounded by a fixed byte cap and deadline, so an oversized or partially executed step fails instead of passing on cached results. Use it after any change to origins, sessions, uploads, limits or public declarations. One of its steps reads the skill effectiveness ledger, so a sweep that was never recorded fails the gate; record each sweep with `blood run tools/skill_effectiveness.blood -- --record`. The daily sweep runs as a scheduled task in the agent client at 02:00 local, in a fresh session, and is not started from this repository — an interrupted schedule therefore shows up as a missing ledger row. See [security regression coverage](../tests/security/README.md).
 
 The access gate treats a registered verifier as evidence that a guard is present. It cannot establish that the verifier implements your application's authorization rules. Generic middleware alone does not count as an identity verifier. Generated cases are offline test inputs. Supply application-specific values and an authorized fixture for cases that should reach validation.
 
@@ -147,6 +150,8 @@ let spec = bloodline.Contract {
 
 Use `.contract(move spec).handle(preview)`. Declare parameters with `.Path`, `.Query` or `.Header`. Optional arguments still validate present values. Object shapes support strings, signed and unsigned integers, real numbers, booleans, nested objects and arrays. Mark the preceding field optional with `.optional()`. Unknown object members fail by default. `.allow_unknown()` explicitly relaxes one shape.
 
+An open shape accepts extra fields only when the entire JSON document is unambiguous. Each object must have unique decoded names, including inside arrays and extra fields. Names are case-sensitive. The document can contain at most 16 nested objects and arrays, counting the root. An unpaired Unicode surrogate escape fails validation. These rules also apply to detailed validation and declared JSON responses.
+
 A failed input contract returns 422. A successful reply that violates its output schema after response hooks is discarded and mapped to an internal error. Use JSON text replies for declared outputs. A handler's domain checks still apply. This is runtime validation and OpenAPI extraction from the explicit declaration. Bloodline does not infer a schema from a handler's Blood type. A handler using `bloodline.json<T>` decodes the validated body again.
 
 ## Compose features
@@ -166,7 +171,7 @@ reply.expect_status(403)
 reply.expect_header("Cache-Control", "no-store")
 ```
 
-Supply a fixture guard or backend through the application's normal layer wiring. The client has an in-memory cookie jar for tests. Use a separate client per identity and origin. It is not a browser cookie implementation. Keep live checks for sockets, streaming, transport limits and cleanup.
+Supply a fixture guard or backend through the application's normal layer wiring. Use a separate test client per identity and origin. Its in-memory jar checks cookie names, prefix requirements and size when reading Set-Cookie. Use `reply.headers("Set-Cookie")` to inspect raw lines, including rejected cookies. The jar does not enforce browser delivery rules for HTTPS, domain or path. Keep live checks for sockets, streaming, transport limits and cleanup.
 
 ## Observe requests
 
@@ -193,7 +198,9 @@ tickets and replay keys never become labels. See the
 
 For access events and sampled OTLP/JSON, see the [buffered sample](../examples/sample/transport/queued.blood) and [local Collector bridge](../tools/OTEL.md). `serve_async_counted` accepts a shared atomic counter for records dropped from the 1,024-entry queue. Read it with `.load(.Relaxed)`. It measures queue saturation only. Collector delivery can fail separately.
 
-Custom instrumentation can use `begin_span` and `RequestSpan.finish`. For downstream calls, pass the active span's `.trace` to code that creates a request with `trace.request(method, url, scope)`. Start with `Trust.none()` and add only approved origins. Disable redirects or check and stamp each final target separately. Stamping removes existing traceparent and tracestate values. It does not remove unrelated credentials or baggage. Prefer a fresh request.
+Custom instrumentation can use `begin_span` and `RequestSpan.finish`. For downstream calls, pass the active span's `.trace` to code that creates a request with `trace.request(method, url, scope)`. Start with `Trust.none()` and add only approved origins. Disable redirects or check and stamp each final target separately. Both `Trace.stamp` and `strip_traceparent` remove every copy of `traceparent`, `tracestate` and `baggage`. Stamping does this even when the destination is untrusted or span creation fails. Only a trusted destination gets a new child traceparent. Use a fresh request because cookies, authorization and other application headers remain untouched.
+
+Keep inbound parent trust disabled unless a trusted component sanitizes incoming headers. With `trust_parent` enabled, a missing, repeated, invalid or oversized traceparent (over 512 bytes) leaves the request on its local trace. The [collector bridge](../tools/OTEL.md) sends the configured path but leaves it out of diagnostics.
 
 ## Reuse route metadata
 
@@ -279,6 +286,8 @@ Body fields are required by default. Append `:optional` to any field declaration
 
 For multiple request sources, implement `TypedModel` with `typed_shape()` and `typed_slots()`. Map names explicitly with `from_path`, `from_header` and `from_query`. Implement `TypedRoute<Context, Model>` on a handler type and finish a chain with `.typed<Context, Model, Handler>()`. Wire values arrive as strings. The decoder refuses collisions between sources and duplicate body keys. See `bloodline/validation/typed_tests.blood` for a four-source request and its generated contract.
 
+Header names compare without regard to ASCII case. Keep one contract argument and one binding per header. To supply two model fields from the same value, use one declaration such as `from_header("X-Team", ["team", "team_id"])`. Separate bindings for `X-Team` and `x-team` fail registration. Standalone `headers_as` and `slots_as` reject the same conflict before reading values. Query and path names remain case-sensitive.
+
 ## Opt-in HTTP modules
 
 Enable modules individually with `bloodline-cli extensions enable NAME` in the target workspace. Use `bloodline-cli packs enable NAME` to install a group from the [extension catalog](../extensions/CATALOG.md). Then compose the chosen API in application code. The test suite checks isolated installation and compares the release output with unused modules enabled.
@@ -290,3 +299,12 @@ Enable modules individually with `bloodline-cli extensions enable NAME` in the t
 | `compression` | Call `encode_reply` for bounded gzip or opt into live Brotli with `Encoding { allow_brotli: true }`. Use `serve_artifact` for prebuilt variants. | Use only for public content. Brotli wins equal weights and uses its default quality. `level` controls gzip only. |
 | `response-cache` | Wrap a public app with `Cached` or call `Cacheable.answer` on a selected response. Use `last_modified` for known modification times. | Choose the final encoded representation before computing an ETag. Test GET, HEAD, conditional 304s and cache exclusions together. |
 | `auth` | Mount `email_routes(prefix, origin)` and `session_routes(prefix, verify)` on one site, then bind the account, challenge, session and mail ports the flow reads. `new DEST --with auth` also copies the numbered migrations to `sql/`. | The account directory stores the canonical email address. Challenges store code digests and sessions store handle digests. The two email routes are public and origin-checked: the trusted origin, the separate secrets and a real delivery sink come from the application, and a development fixture fails production checks. Read the migrations before any of them runs. |
+
+### Configure trusted proxies
+
+Build the policy once at startup. For example, `Proxy.trust(["10.20.0.0/16", "2001:db8::8"], 1)` trusts the named network and one IPv6 address. The hop bound allows one additional trusted intermediary behind the connecting peer. Zero still accepts a client address from the connecting gateway. A hop count alone never grants trust.
+
+- Supply bare IPs or network bases with their prefix lengths. Remove ports, brackets and whitespace. A zero prefix or a CIDR with host bits set fails setup. IPv4 and IPv4-mapped IPv6 match only their own address family.
+- A trusted connection must now include either `Forwarded` with a `for` parameter or `X-Forwarded-For`. A scheme or host alone is insufficient. Use one header family. Limit each field value to 1,024 ASCII bytes. The resolver reads right to left and takes scheme and host overrides only from the immediate gateway.
+- In `Forwarded`, quote IPv6 addresses and authorities with ports. Each parameter name must be unique within its element. The supported subset excludes escapes and quoted commas or semicolons.
+- Use ASCII DNS labels, dotted IPv4 or bracketed IPv6 for the host. Keep the authority within 253 bytes. Ports must be decimal from 1 through 65535 without leading zeroes. Use a separate host allowlist for routing.

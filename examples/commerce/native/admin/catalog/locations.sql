@@ -396,12 +396,12 @@ DECLARE
     set_id text := shop.uid('fset_');
     query jsonb := COALESCE(NULLIF(current_setting('shop.query', true), '')::jsonb, '{}');
 BEGIN
-    IF query <> '{}' AND query <> '{"fields":"id,*fulfillment_sets"}' THEN PERFORM shop.reject(400); END IF;
+    IF query <> '{}' AND query NOT IN ('{"fields":"*fulfillment_sets"}', '{"fields":"id,*fulfillment_sets"}') THEN PERFORM shop.reject(400); END IF;
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
     IF body - ARRAY['name','type'] <> '{}'
         OR jsonb_typeof(body->'name') IS DISTINCT FROM 'string'
         OR body->>'name' !~ '[^[:space:]]' OR octet_length(body->>'name') > 512
-        OR NOT COALESCE(body->>'type' IN ('shipping','return'), false)
+        OR NOT COALESCE(body->>'type' IN ('shipping','pickup','return'), false)
     THEN PERFORM shop.reject(400); END IF;
     site := shop.catalog_location_lock(t, rid);
     site_country := shop.catalog_location_document(site)->>'country';

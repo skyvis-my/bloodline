@@ -80,9 +80,9 @@ DECLARE
         'deleted_at','canceled_at','email','currency_code','currency','payment','fulfillment_status',
         'subject','quote','items','lines','subtotal','discount_total','tax_total','shipping_total'];
     defaults CONSTANT text[] := ARRAY['id','display_id','custom_display_id','status','version','summary',
-        'total','metadata','locale','created_at','updated_at','region_id','currency','payment','fulfillment_status',
+        'total','metadata','locale','created_at','updated_at','region_id','currency','currency_code','payment','fulfillment_status',
         'subject','quote','items','lines','subtotal','discount_total','tax_total','shipping_total'];
-    item_fields CONSTANT text[] := ARRAY['items.product_id','items.title','items.quantity','items.unit_price',
+    item_fields CONSTANT text[] := ARRAY['items.id','items.product_id','items.title','items.quantity','items.unit_price',
         'items.variant_id','items.variant_title','items.variant_sku','items.metadata','items.detail','items.product_title','items.product_description','items.tax_lines',
         'shipping_address','billing_address','shipping_methods','shipping_methods.name','shipping_methods.shipping_option',
         'shipping_methods.tax_lines','customer','sales_channel','payment_status','payment_collections',
@@ -125,7 +125,7 @@ BEGIN
 END;
 $$;
 
-GRANT SELECT (id, shipping_method_id, code, rate, description, deleted_at)
+GRANT SELECT (id, shipping_method_id, tax_rate_id, code, rate, description, deleted_at)
     ON public.order_shipping_method_tax_line TO shop;
 
 CREATE FUNCTION shop.order_shipping_view(placed public."order", expand_option boolean, expand_tax boolean)
@@ -135,7 +135,9 @@ DECLARE
     methods jsonb;
 BEGIN
     SELECT coalesce(jsonb_agg(jsonb_build_object(
-        'id', m.id, 'name', coalesce(placed.metadata#>>ARRAY['order_words','shipping_option',m.shipping_option_id,'name'],
+        'id', m.id, 'name', coalesce(shop.cart_translation(t, 'shipping_option',
+                shop.shipping_option_external(t, m.shipping_option_id), placed.locale) ->> 'name',
+            placed.metadata#>>ARRAY['order_words','shipping_option',m.shipping_option_id,'name'],
             m.name), 'amount', trim_scale(m.amount * 100),
         'shipping_option_id', shop.shipping_option_external(t,m.shipping_option_id))
         || CASE WHEN expand_option THEN
@@ -214,7 +216,8 @@ BEGIN
             CASE WHEN count(*) = 0 THEN 'not_paid'
                 WHEN sum(p.refunded_amount) > 0 THEN CASE WHEN sum(p.refunded_amount) >= sum(p.captured_amount)
                     THEN 'refunded' ELSE 'partially_refunded' END
-                WHEN sum(p.captured_amount) > 0 THEN CASE WHEN sum(p.captured_amount) >= sum(p.amount)
+                WHEN sum(p.captured_amount) > 0 THEN CASE WHEN sum(p.captured_amount) >=
+                    coalesce((placed.metadata#>>'{quote,total}')::numeric / 100, sum(p.amount))
                     THEN 'captured' ELSE 'partially_captured' END
                 WHEN bool_and(p.status = 'canceled') THEN 'canceled'
                 ELSE shop.order_payment(placed) END
@@ -303,7 +306,7 @@ BEGIN
         ) summary ON true
         CROSS JOIN LATERAL (
             SELECT coalesce(sc.metadata->>'external_id', o.sales_channel_id) AS channel,
-                coalesce(c.metadata->>'subject', c.metadata->>'external_id', o.customer_id) AS customer,
+                o.customer_id AS customer,
                 coalesce(r.metadata->>'external_id', o.region_id) AS region,
                 coalesce((summary.totals->>'current_order_total')::numeric * 100,
                     (o.metadata #>> '{quote,total}')::numeric, 0) AS amount
@@ -321,8 +324,13 @@ BEGIN
           AND shop.admin_order_matches(to_jsonb(visible.amount), total_bounds)
           AND (coalesce(term, '') = '' OR NOT EXISTS (
             SELECT FROM regexp_split_to_table(term, '[[:space:]]+') AS token(value)
-            CROSS JOIN LATERAL (SELECT '%' || token.value || '%' AS pattern) search
-            WHERE (o.id ILIKE search.pattern OR o.display_id::text ILIKE search.pattern
+            CROSS JOIN LATERAL (SELECT '%' || token.value || '%' AS pattern,
+                token.value ~ '^[0-9]+$' AS amount_of_digits) search
+            -- display_id comes from one shared sequence, so a numeric term has to
+            -- name it exactly; substring matches would return other orders' ids.
+            WHERE (o.id ILIKE search.pattern
+                OR o.display_id::text = CASE WHEN search.amount_of_digits THEN token.value END
+                OR (NOT search.amount_of_digits AND o.display_id::text ILIKE search.pattern)
                 OR o.custom_display_id ILIKE search.pattern OR o.email ILIKE search.pattern OR EXISTS (
                     SELECT FROM public.order_address a
                     WHERE a.id IN (o.shipping_address_id, o.billing_address_id) AND a.deleted_at IS NULL
@@ -347,8 +355,7 @@ BEGIN
             'currency_code', (p.entry).currency_code, 'metadata', coalesce((p.entry).metadata->'admin_metadata', '{}'::jsonb),
             'sales_channel_id', p.channel, 'customer_id', p.customer,
             'created_at', (p.entry).created_at, 'updated_at', (p.entry).updated_at,
-            'deleted_at', (p.entry).deleted_at, 'canceled_at', (p.entry).canceled_at,
-            'fulfillment_status', coalesce((p.entry).metadata->'fulfillment_status', (p.entry).metadata->'status')
+            'deleted_at', (p.entry).deleted_at, 'canceled_at', (p.entry).canceled_at
         ), picked, 'items') || shop.admin_order_relations(p.entry, picked) ORDER BY CASE WHEN NOT descending THEN p.sort_value END,
            CASE WHEN descending THEN p.sort_value END DESC NULLS LAST, p.id), '[]'::jsonb),
         'count', (SELECT count(*) FROM matches), 'limit', page_limit, 'offset', page_offset)

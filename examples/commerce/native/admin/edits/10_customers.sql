@@ -61,14 +61,15 @@ DECLARE
     fields text[] := string_to_array(body->>'fields', ',');
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR octet_length(body::text) > 8192
-       OR body - ARRAY['q', 'groups', 'groups[]', 'customer_group_id', 'fields'] <> '{}'::jsonb
+       OR body - ARRAY['q', 'email', 'groups', 'groups[]', 'customer_group_id', 'fields', 'limit', 'offset']
+         <> '{}'::jsonb
        OR (single AND body - 'fields' <> '{}'::jsonb)
     THEN PERFORM shop.reject(400); END IF;
 
     IF EXISTS (SELECT FROM jsonb_each(body)
         WHERE (jsonb_typeof(value) <> 'string' OR value = '""'::jsonb)
           AND NOT (key IN ('groups', 'groups[]') AND jsonb_typeof(value) = 'array'))
-       OR (SELECT count(*) FROM jsonb_object_keys(body - ARRAY['q', 'fields'])) > 1
+       OR (SELECT count(*) FROM jsonb_object_keys(body - ARRAY['q', 'email', 'fields', 'limit', 'offset'])) > 1
        OR (fields IS NOT NULL AND (
            NOT fields <@ ARRAY['*groups', '*addresses']
            OR (SELECT count(DISTINCT field) FROM unnest(fields) AS f(field)) <> cardinality(fields)))
@@ -84,24 +85,39 @@ BEGIN
     RETURN fields;
 END $$;
 
+-- Medusa paginates the customer list with limit 50 and offset 0 defaults and
+-- reports the whole filtered total next to the requested page.
 CREATE FUNCTION shop.api_get_customers(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     fields text[] := shop.admin_customer_query(body, false);
     group_filter jsonb := coalesce(body->'groups', body->'groups[]', body->'customer_group_id');
+    take integer := shop.ops_page(body->>'limit', 50, 100);
+    skip integer := shop.ops_page(body->>'offset', 0, 1000000);
+    result jsonb;
 BEGIN
-    RETURN (SELECT jsonb_build_object('count', count(*), 'customers', coalesce(
-        jsonb_agg(shop.admin_customer_details(c, fields) ORDER BY c.created_at, coalesce(c.metadata->>'subject', c.id)),
-        '[]'::jsonb))
-    FROM public.customer c
-    WHERE c.metadata->>'tenant' = t AND c.deleted_at IS NULL
-      AND (NOT body ? 'q' OR strpos(lower(concat_ws(' ', c.email, c.first_name, c.last_name, c.phone)),
-                                    lower(body->>'q')) > 0)
-      AND (group_filter IS NULL OR EXISTS (
-           SELECT FROM public.customer_group_customer m
-           JOIN public.customer_group g ON g.id = m.customer_group_id
-           WHERE m.customer_id = c.id AND m.deleted_at IS NULL AND group_filter ? g.id
-             AND g.deleted_at IS NULL AND g.metadata->>'tenant' = t)));
+    WITH matched AS (
+        SELECT c.* FROM public.customer c
+        WHERE c.metadata->>'tenant' = t AND c.deleted_at IS NULL
+          AND (NOT body ? 'email' OR lower(c.email) = lower(body->>'email'))
+          AND (NOT body ? 'q' OR strpos(lower(concat_ws(' ', c.email, c.first_name, c.last_name,
+                                    c.company_name, c.phone)), lower(body->>'q')) > 0)
+          AND (group_filter IS NULL OR EXISTS (
+               SELECT FROM public.customer_group_customer m
+               JOIN public.customer_group g ON g.id = m.customer_group_id
+               WHERE m.customer_id = c.id AND m.deleted_at IS NULL AND group_filter ? g.id
+                 AND g.deleted_at IS NULL AND g.metadata->>'tenant' = t))
+    ), picked AS (
+        SELECT m.* FROM matched m
+        ORDER BY m.created_at, coalesce(m.metadata->>'subject', m.id), m.id
+        LIMIT take OFFSET skip
+    )
+    SELECT jsonb_build_object(
+        'count', (SELECT count(*) FROM matched), 'limit', take, 'offset', skip,
+        'customers', coalesce(jsonb_agg(shop.admin_customer_details(p, fields)
+            ORDER BY p.created_at, coalesce(p.metadata->>'subject', p.id), p.id), '[]'::jsonb))
+    INTO result FROM picked p;
+    RETURN result;
 END $$;
 
 CREATE FUNCTION shop.api_get_customers_one(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -229,11 +245,12 @@ CREATE FUNCTION shop.api_dataexports_customers(t text, who text, rid text, sub_i
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     query jsonb := coalesce(nullif(current_setting('shop.query', true), '')::jsonb, '{}'::jsonb);
-    default_fields text[] := ARRAY['id', 'subject', 'email', 'first_name', 'last_name', 'phone',
-                                   'created_at', 'updated_at'];
+    default_fields text[] := ARRAY['id', 'subject', 'email', 'company_name', 'first_name', 'last_name',
+                                   'phone', 'created_at', 'updated_at'];
     fields text[];
     query_fields text[];
-    filters jsonb := coalesce(body->'filter', '{}'::jsonb);
+    filters jsonb := coalesce(body->'filter', '{}'::jsonb) || CASE WHEN jsonb_typeof(query) = 'object'
+        THEN query - 'fields' ELSE '{}'::jsonb END;
     format text := coalesce(body->>'format', 'csv');
     batch_size integer;
     artifact_id text;
@@ -248,7 +265,10 @@ BEGIN
                                    AND body->>'batch_size' ~ '^[0-9]{1,4}$') IS NOT TRUE)
        OR jsonb_typeof(filters) <> 'object'
        OR filters - ARRAY['id', 'subject', 'email'] <> '{}'::jsonb
-       OR jsonb_typeof(query) <> 'object' OR query - 'fields' <> '{}'::jsonb
+       OR jsonb_typeof(query) <> 'object'
+       OR (body ? 'filter' AND jsonb_typeof(body->'filter') <> 'object')
+       OR EXISTS (SELECT FROM jsonb_each(body->'filter') f
+           WHERE query ? f.key AND query->f.key IS DISTINCT FROM f.value)
        OR (query ? 'fields' AND (jsonb_typeof(query->'fields') = 'string'
                                  AND octet_length(query->>'fields') BETWEEN 1 AND 1024) IS NOT TRUE)
     THEN PERFORM shop.reject(400); END IF;

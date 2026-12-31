@@ -8,6 +8,20 @@ The [Critical example](../../examples/critical/README.md) owns the HTTP applicat
 authorization hooks and migrations. Run `sh examples/critical/setup.sh ../commands`
 from the repository root for the state write and receipt lookup.
 
+The service pack binds each action to its HTTP contract when it mounts the
+route. State writes accept one required boolean under the configured field
+name, with a 256-byte limit. Status, lookup and other commands accept no
+body. Command routes reject query parameters. The actor must match the
+method, route and resource before JSON validation. The transaction still
+checks the current database grant on every write, replay and status read.
+
+State results and CRUD lookups use closed JSON shapes. Archive, restore,
+create and delete retain their text replies, restricted to the decisions
+declared for that action. Bloodline validates these labels after response
+hooks. All profiles pass the strict route audit without write exceptions. Run `sh extensions/borm/verify.sh --borm` to compare the generated
+profiles with their reviewed contracts and `sh extensions/borm/verify.sh --starters`
+to exercise the state service over HTTP against PostgreSQL.
+
 For an existing standard API starter, choose the installation that fits the application.
 
 | Command | Installs |
@@ -80,6 +94,14 @@ See the [Commerce adapter](../../examples/commerce/admin/server.blood) and
 The CLI installs [critical](runtime/) with the [Borm session adapter](../borm/session/driver.blood). For an application with its own workspace, stage both members as `critical` and `borm_db`. The [commerce runner](../../examples/commerce/run.sh) shows the layout.
 
 ### Upgrade an existing caller
+
+`critical.Listing.order` now takes a `critical.Sort`. For a fixed column, replace
+`order: "id"` with `order: critical.sort_field("id")?` in a function returning
+an option. For a caller-selected order, use
+`critical.stable_order(raw, ["created_at", "id"], "id")`. For example,
+`-created_at` sorts newest first with `id` as the tie-breaker. Handle
+`.None` as invalid input. Both the selected field and the unique column must
+appear in the route's allowed list.
 
 Open a shared `borm_db.Pool` at startup and pass it to `critical.run`. Each callback borrows the same `mut db: borm_db.Session` for its attempt. Pass a Borm statement to `db.query(statement)?` or `db.exec(statement)?`. Use `borm_db.cell(rows, row, column)` to read a result. Handle `borm_db.Error` through `Fault.from_store`. The adapter retains SQLSTATE for retry classification and excludes driver messages from public errors.
 

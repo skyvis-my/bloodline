@@ -79,4 +79,18 @@ describe("Store product inventory by sales channel",()=>{
     await attach("api-keys/"+fixture.publishableKey1.id+"/sales-channels",fixture.salesChannel1.id)
   })
   cases({api,adminHeaders,getContainer,...fixture})
+  it("combines regional price and channel quantity without exposing warehouse records",async()=>{
+    const single = await key({title:"Combined",type:"publishable"})
+    await attach("api-keys/"+single.id+"/sales-channels",fixture.salesChannel1.id)
+    const headers = {"x-publishable-api-key":single.token}
+    const path = "/store/products/"+fixture.product.id
+    const fields = "variants.inventory_quantity,variants.calculated_price"
+    const {data} = await api.get(path+"?region_id=reg_us&fields="+fields,{headers})
+    const [row] = data.product.variants
+    assert.equal(row.inventory_quantity,1)
+    assert.equal(row.calculated_price.calculated_amount,3000)
+    assert.equal(row.inventory_items,undefined)
+    await api.get(path+"?fields=variants.inventory_items.inventory.location_levels.*",
+      {validateStatus:status=>status===400})
+  })
 })

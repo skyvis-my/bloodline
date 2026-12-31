@@ -35,7 +35,7 @@ $$;
 CREATE FUNCTION shop.catalog_inventory_document(t text, rid text, item_id text) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
     SELECT to_jsonb(i) - ARRAY['deleted_at','thumbnail'] || jsonb_build_object(
-        'id', rid, 'sku', rid, 'object', 'inventory-item',
+        'id', rid, 'sku', coalesce(i.metadata->>'sku', rid), 'object', 'inventory-item',
         'metadata', i.metadata->'document',
         'stocked_quantity', levels.stocked, 'reserved_quantity', levels.reserved,
         'location_levels', levels.documents) || coalesce(i.metadata->'measurements', '{}'::jsonb)
@@ -80,10 +80,12 @@ DECLARE
     term text := body->>'q';
     sought_sku text := body->>'sku';
     shelves jsonb := body->'location_levels[location_id]';
+    sought jsonb := body->'id';
     locations text[];
+    identifiers text[];
     result jsonb;
 BEGIN
-    IF body - ARRAY['q','sku','fields','limit','offset','location_levels[location_id]'] <> '{}'
+    IF body - ARRAY['q','sku','fields','limit','offset','id','location_levels[location_id]'] <> '{}'
        OR body ? 'limit' AND coalesce(body->>'limit', '') !~ '^[0-9]{1,7}$'
        OR body ? 'offset' AND coalesce(body->>'offset', '') !~ '^[0-9]{1,7}$'
        OR body ? 'fields' AND coalesce(body->>'fields','') NOT IN (
@@ -104,12 +106,22 @@ BEGIN
         locations := ARRAY(SELECT shop.catalog_inventory_location(t, e.value)
             FROM jsonb_array_elements_text(shelves) AS e(value));
     END IF;
+    IF sought IS NOT NULL THEN
+        IF jsonb_typeof(sought) = 'string' THEN sought := jsonb_build_array(sought); END IF;
+        IF jsonb_typeof(sought) <> 'array' OR jsonb_array_length(sought) NOT BETWEEN 1 AND 16 OR EXISTS (
+            SELECT FROM jsonb_array_elements(sought) AS e(value)
+            WHERE jsonb_typeof(e.value) <> 'string' OR NOT shop.catalog_inventory_sku(e.value #>> '{}')
+        ) THEN PERFORM shop.reject(400); END IF;
+        identifiers := ARRAY(SELECT shop.catalog_inventory_id(t, e.value)
+            FROM jsonb_array_elements_text(sought) AS e(value));
+    END IF;
 
     WITH matched AS (
         SELECT owned.* FROM shop.catalog_inventory_items(t, NULL) owned
         JOIN public.inventory_item i ON i.id = owned.physical_id
-        WHERE (sought_sku IS NULL OR owned.external_id = sought_sku)
-          AND (term IS NULL OR strpos(lower(owned.external_id), lower(term)) > 0
+        WHERE (sought_sku IS NULL OR coalesce(i.metadata->>'sku', owned.external_id) = sought_sku)
+          AND (identifiers IS NULL OR owned.physical_id = ANY(identifiers))
+          AND (term IS NULL OR strpos(lower(owned.external_id), lower(term)) > 0 OR strpos(lower(i.metadata->>'sku'), lower(term)) > 0
              OR strpos(lower(i.title), lower(term)) > 0 OR strpos(lower(i.description), lower(term)) > 0)
           AND (locations IS NULL OR EXISTS (SELECT FROM public.inventory_level l
               WHERE l.inventory_item_id = i.id AND l.deleted_at IS NULL AND l.location_id = ANY(locations)))
@@ -210,6 +222,8 @@ DECLARE
     stocked numeric;
     incoming numeric;
 BEGIN
+    IF coalesce(nullif(current_setting('shop.query', true), ''), '{}')::jsonb NOT IN
+        ('{}'::jsonb, '{"fields":"*location_levels"}'::jsonb) THEN PERFORM shop.reject(400); END IF;
     IF body ?| ARRAY['id','unit_price','stock'] THEN
         RETURN shop.publish(t, who, rid, body);
     END IF;
@@ -226,7 +240,13 @@ BEGIN
         coalesce((body->>'requires_shipping')::boolean, true),
         jsonb_build_object('bloodline', jsonb_build_object('tenant', t, 'external_id', sku),
             'document', body->'metadata', 'measurements', shop.catalog_inventory_measurements(body)))
-    ON CONFLICT DO NOTHING;
+    ON CONFLICT (id) DO UPDATE SET
+        title = excluded.title, description = excluded.description, origin_country = excluded.origin_country,
+        hs_code = excluded.hs_code, mid_code = excluded.mid_code, material = excluded.material,
+        unit_of_measure = excluded.unit_of_measure, weight = excluded.weight, length = excluded.length,
+        height = excluded.height, width = excluded.width, requires_shipping = excluded.requires_shipping,
+        metadata = excluded.metadata, updated_at = now(), deleted_at = NULL
+    WHERE i.deleted_at IS NOT NULL AND i.metadata#>>'{bloodline,tenant}' = t AND i.sku = excluded.sku;
     IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
 
     FOR shelf IN SELECT value FROM jsonb_array_elements(coalesce(body->'location_levels','[]'::jsonb)) LOOP
@@ -325,18 +345,23 @@ BEGIN
 
     PERFORM l.id FROM public.inventory_level l
     WHERE l.inventory_item_id = item_id AND l.deleted_at IS NULL ORDER BY l.id FOR NO KEY UPDATE;
+    IF EXISTS (SELECT FROM public.reservation_item r WHERE r.inventory_item_id = item_id
+               AND r.deleted_at IS NULL AND r.metadata->>'kind' = 'shelf') THEN
+        RAISE SQLSTATE 'BC432' USING MESSAGE = 'reserved';
+    END IF;
     IF shop.active_order_stock(t, item_id)
-       OR EXISTS (SELECT FROM public.inventory_level l WHERE l.inventory_item_id = item_id
-                  AND l.deleted_at IS NULL AND l.reserved_quantity > 0)
        OR EXISTS (SELECT FROM public.reservation_item r WHERE r.inventory_item_id = item_id AND r.deleted_at IS NULL)
-       OR EXISTS (SELECT FROM public.product_variant_inventory_item vi
-                  JOIN public.product_variant v ON v.id = vi.variant_id AND v.deleted_at IS NULL
-                  WHERE vi.inventory_item_id = item_id AND vi.deleted_at IS NULL) THEN
+       OR EXISTS (SELECT FROM public.inventory_level l WHERE l.inventory_item_id = item_id
+                  AND l.deleted_at IS NULL AND l.reserved_quantity > 0) THEN
         PERFORM shop.reject(409);
     END IF;
 
     UPDATE public.inventory_level SET deleted_at = now(), updated_at = now()
     WHERE inventory_item_id = item_id AND deleted_at IS NULL;
+    -- Variant links are detached, not a reason to refuse: the variant keeps selling and
+    -- Medusa drops the association so a replacement item can be linked afterwards.
+    UPDATE public.product_variant_inventory_item vi SET deleted_at = now(), updated_at = now()
+    WHERE vi.inventory_item_id = item_id AND vi.deleted_at IS NULL;
     UPDATE public.inventory_item SET deleted_at = now(), updated_at = now() WHERE id = item_id;
     RETURN jsonb_build_object('id', rid, 'object', 'inventory_item', 'deleted', true);
 END
@@ -344,7 +369,8 @@ $$;
 
 CREATE FUNCTION shop.catalog_reservation_document(held public.reservation_item, item jsonb)
 RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object('id', held.external_id, 'quantity', trim_scale(held.quantity),
+    SELECT jsonb_build_object('id', held.external_id, 'object', 'reservation',
+        'quantity', trim_scale(held.quantity),
         'created_at', held.created_at) ||
         CASE WHEN held.metadata->>'kind' = 'counter' THEN
             jsonb_build_object('product_id', held.metadata->>'item')
@@ -358,12 +384,115 @@ RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog 
 $$;
 
 CREATE FUNCTION shop.api_get_reservations(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    handle constant text := '^[a-z0-9][a-z0-9_-]{0,63}$';
+    amount constant text := '^[0-9]{1,10}([.][0-9]{1,9})?$';
+    phrasing constant text := '^[^[:cntrl:]]+$';
+    weights constant text[] := ARRAY['quantity','quantity[$eq]','quantity[$gt]','quantity[$gte]',
+        'quantity[$lt]','quantity[$lte]'];
+    moments constant text[] := ARRAY['created_at[$eq]','created_at[$gt]','created_at[$gte]',
+        'created_at[$lt]','created_at[$lte]'];
+    allowed constant text[] := ARRAY['q','fields','id','inventory_item_id','location_id','line_item_id',
+        'description','description[$ilike]','limit','offset'] || weights || moments;
+    term text := body->>'q';
+    partial text := body->>'description[$ilike]';
+    ids text[] := shop.owner_filter(body, 'id', handle);
+    items text[] := shop.owner_filter(body, 'inventory_item_id', handle);
+    places text[] := shop.owner_filter(body, 'location_id', handle);
+    marks text[] := shop.owner_filter(body, 'line_item_id', handle);
+    notes text[] := shop.owner_filter(body, 'description', phrasing);
+    equals numeric;
+    above numeric;
+    at_least numeric;
+    under numeric;
+    at_most numeric;
+    page_limit integer;
+    page_offset integer;
+    bound text;
+    raw text;
+    result jsonb;
+BEGIN
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body - allowed <> '{}'::jsonb
+       OR (body ? 'fields' AND body->>'fields' IS DISTINCT FROM '+inventory_item.*') THEN
+        PERFORM shop.reject(400);
+    END IF;
+    IF body ? 'q' AND (jsonb_typeof(body->'q') <> 'string'
+       OR coalesce(octet_length(term), 0) NOT BETWEEN 1 AND 128 OR term ~ '[[:cntrl:]]') THEN
+        PERFORM shop.reject(400);
+    END IF;
+    IF EXISTS (SELECT FROM unnest(notes) note WHERE length(note) > 512) THEN PERFORM shop.reject(400); END IF;
+    IF body ? 'description[$ilike]' AND (jsonb_typeof(body->'description[$ilike]') <> 'string'
+       OR length(partial) > 512 OR partial !~ phrasing) THEN PERFORM shop.reject(400); END IF;
+    IF body ? 'limit' AND coalesce(body->>'limit', '') !~ '^[0-9]{1,7}$'
+       OR body ? 'offset' AND coalesce(body->>'offset', '') !~ '^[0-9]{1,7}$' THEN
+        PERFORM shop.reject(400);
+    END IF;
+    page_limit := coalesce((body->>'limit')::integer, 50);
+    page_offset := coalesce((body->>'offset')::integer, 0);
+    IF page_limit > 100 OR page_offset > 10000 THEN PERFORM shop.reject(400); END IF;
+    FOREACH bound IN ARRAY weights LOOP
+        IF body ? bound AND (jsonb_typeof(body->bound) <> 'string'
+           OR coalesce(body->>bound, '') !~ amount) THEN PERFORM shop.reject(400); END IF;
+    END LOOP;
+    equals := coalesce(NULLIF(body->>'quantity', ''), NULLIF(body->>'quantity[$eq]', ''))::numeric;
+    above := NULLIF(body->>'quantity[$gt]', '')::numeric;
+    at_least := NULLIF(body->>'quantity[$gte]', '')::numeric;
+    under := NULLIF(body->>'quantity[$lt]', '')::numeric;
+    at_most := NULLIF(body->>'quantity[$lte]', '')::numeric;
+    FOREACH bound IN ARRAY moments LOOP
+        IF body ? bound THEN
+            raw := body->>bound;
+            IF jsonb_typeof(body->bound) IS DISTINCT FROM 'string' OR octet_length(raw) > 64
+               OR raw COLLATE "C" !~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)([.][0-9]+)?(Z|[-+]([01][0-5]|0[6-9]):[0-5][0-9])$' THEN
+                PERFORM shop.reject(400);
+            END IF;
+            BEGIN
+                PERFORM raw::timestamptz;
+            EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+                PERFORM shop.reject(400);
+            END;
+        END IF;
+    END LOOP;
+
+    WITH matched AS (
+        SELECT r.id, r.external_id FROM public.reservation_item r
+        WHERE r.metadata->>'tenant' = t AND r.deleted_at IS NULL
+          AND (cardinality(ids) = 0 OR r.external_id = ANY(ids))
+          AND (cardinality(items) = 0 OR coalesce(r.metadata->>'item', '') = ANY(items))
+          AND (cardinality(places) = 0 OR coalesce(r.metadata->>'location', '') = ANY(places))
+          AND (cardinality(marks) = 0 OR coalesce(r.line_item_id, '') = ANY(marks))
+          AND (cardinality(notes) = 0 OR coalesce(r.description, '') = ANY(notes))
+          AND (partial IS NULL OR coalesce(r.description, '') ILIKE partial)
+          AND (equals IS NULL OR r.quantity = equals)
+          AND (above IS NULL OR r.quantity > above)
+          AND (at_least IS NULL OR r.quantity >= at_least)
+          AND (under IS NULL OR r.quantity < under)
+          AND (at_most IS NULL OR r.quantity <= at_most)
+          AND (NOT body ? moments[1] OR r.created_at = (body->>moments[1])::timestamptz)
+          AND (NOT body ? moments[2] OR r.created_at > (body->>moments[2])::timestamptz)
+          AND (NOT body ? moments[3] OR r.created_at >= (body->>moments[3])::timestamptz)
+          AND (NOT body ? moments[4] OR r.created_at < (body->>moments[4])::timestamptz)
+          AND (NOT body ? moments[5] OR r.created_at <= (body->>moments[5])::timestamptz)
+          AND (term IS NULL OR strpos(lower(coalesce(r.description, '')), lower(term)) > 0
+             OR strpos(lower(coalesce(r.metadata->>'item', '')), lower(term)) > 0
+             OR strpos(lower(coalesce(r.line_item_id, '')), lower(term)) > 0)
+    ), page AS (
+        SELECT matched.id, matched.external_id FROM matched ORDER BY matched.external_id, matched.id
+        LIMIT page_limit OFFSET page_offset
+    )
     SELECT jsonb_build_object('reservations', coalesce(jsonb_agg(
-        shop.catalog_reservation_document(r, shop.catalog_inventory_document(t, r.metadata->>'item', r.inventory_item_id))
-        ORDER BY r.external_id), '[]'::jsonb))
-    FROM public.reservation_item r
-    WHERE r.metadata->>'tenant' = t AND r.deleted_at IS NULL
+        CASE WHEN held.metadata->>'kind' = 'counter' THEN shop.catalog_reservation_document(held, NULL)
+        ELSE (shop.catalog_reservation_document(held, item.doc) - 'object') ||
+            jsonb_build_object('inventory_item', (item.doc - ARRAY['object','location_levels']) ||
+                jsonb_build_object('thumbnail', i.thumbnail)) END
+        ORDER BY page.external_id, page.id), '[]'::jsonb),
+        'count', (SELECT count(*) FROM matched), 'limit', page_limit, 'offset', page_offset)
+    INTO result FROM page JOIN public.reservation_item held ON held.id = page.id
+    JOIN public.inventory_item i ON i.id = held.inventory_item_id
+    CROSS JOIN LATERAL (SELECT shop.catalog_inventory_document(t, held.metadata->>'item', i.id) AS doc) item;
+    RETURN result;
+END
 $$;
 
 CREATE FUNCTION shop.api_get_reservations_one(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -392,6 +521,10 @@ DECLARE
     wanted numeric;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
+    IF coalesce(nullif(current_setting('shop.query', true), ''), '{}')::jsonb NOT IN
+        ('{}'::jsonb, '{"fields":"*inventory_item.location_levels"}'::jsonb) THEN
+        PERFORM shop.reject(400);
+    END IF;
     IF counter THEN
         IF body - ARRAY['id','product_id','quantity'] <> '{}'
            OR jsonb_typeof(body->'id') IS DISTINCT FROM 'string'
@@ -445,6 +578,9 @@ BEGIN
     IF NOT FOUND THEN
         IF NOT counter AND NOT EXISTS (SELECT FROM public.inventory_level l WHERE l.inventory_item_id = item_id
             AND l.location_id = physical_location AND l.deleted_at IS NULL) THEN PERFORM shop.reject(404); END IF;
+        IF NOT counter THEN
+            RAISE EXCEPTION 'Not enough stock available for item % at location %', item_external, location_external USING ERRCODE = 'BC431';
+        END IF;
         PERFORM shop.reject(409);
     END IF;
     RETURN shop.api_get_reservations_one(t, who, reservation_id, '', '', '{}');
@@ -474,6 +610,10 @@ BEGIN
         raw_reserved_quantity = shop.raw(l.reserved_quantity + change), updated_at = now()
     WHERE l.inventory_item_id = held.inventory_item_id AND l.location_id = held.location_id
       AND l.deleted_at IS NULL AND l.reserved_quantity + change BETWEEN 0 AND l.stocked_quantity;
+    IF NOT FOUND AND change > 0 AND held.metadata->>'kind' = 'shelf' THEN
+        RAISE EXCEPTION 'Not enough stock available for item % at location %',
+            held.metadata->>'item', held.metadata->>'location' USING ERRCODE = 'BC431';
+    END IF;
     IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
 END
 $$;

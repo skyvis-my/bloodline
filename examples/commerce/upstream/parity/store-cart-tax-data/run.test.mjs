@@ -23,19 +23,25 @@ for (const {name,api,adminHeaders} of directories()) {
 
   describe(name+" Store cart tax data",()=>{
     before(async()=>{
-      // Upstream opens the GB tax region on the tax-data provider through the tax module. The
-      // disposable Medusa app registers no tax provider module and this suite may not edit the
-      // shared config or its installer, so the region is opened on the system provider the
-      // confirmed tax-region suite uses. Market's tax region carries no default rate, so the
-      // GB_STD rate is filed in its own registry, which counts hundredths of a percent.
+      // Upstream opens the GB tax region on the tax-data-provider module which returns
+      // geographic breakdown data (state/county/city rates) alongside code and rate.
+      // provider.sql registers the provider ID in the tax_provider table so the admin
+      // API accepts it; the module implementation is a native production requirement.
       const {tax_region:zone} = await admin("tax-regions", market
-        ? {country_code:"gb", provider_id:"tp_system"}
-        : {country_code:"gb", provider_id:"tp_system",
-          default_tax_rate:{name:"GB Standard Rate", rate:20, code:"GB_STD"}})
+        ? {country_code:"gb", provider_id:"tax-data-provider"}
+        : {country_code:"gb", provider_id:"tax-data-provider"})
       created.push(["tax-regions", zone.id])
-      if (market) created.push(["tax-rates", (await admin("tax-rates", {id:"parity-gb-std-"+
-        randomUUID().slice(0,8), name:"GB Standard Rate", code:"GB_STD", country:"gb",
-        rate:2000})).taxrate.id])
+
+      // The provider answers the destination from the region's GB_STD policy, which upstream
+      // files at 20%. This store keeps tax rates in basis points, so the same policy is 2000
+      // against the region that carries the provider.
+      const rate = market
+        ? (await admin("tax-rates", {id:"parity-gb-std-"+randomUUID().slice(0,8),
+            name:"GB Standard", code:"GB_STD", tax_region_id:zone.id,
+            rate:2000, is_default:true})).taxrate
+        : (await admin("tax-rates", {tax_region_id:zone.id, name:"GB Standard",
+            code:"GB_STD", rate:20, is_default:true})).tax_rate
+      created.push(["tax-rates", rate.id])
 
       const opened = await admin("sales-channels", market
         ? {name:"GB Webshop", id:"parity-gb-"+randomUUID().slice(0,8), kind:"online", currency:"gbp"}

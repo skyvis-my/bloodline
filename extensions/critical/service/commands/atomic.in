@@ -14,9 +14,14 @@ priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
     if !s.in_transaction() { fail Aborted.Invalid }
 
     if Window.expired() { fail Aborted.Expired }
-    if !allowed_in_scope(s, cmd, true)? { return .Denied }
+    if MODEL_NAME == "projects" && MODEL_FLAG == "archived" && !REQUIRE_PARENT && !LOCK_WRITES &&
+        cmd.operation == Action.SetState.operation() && s.dialect() == .Postgres {
+        let .Some(bound) = bound_route(cmd.operation, true) else { return .Denied }
+        return write_state(s, cmd, bound)?
+    }
+    let .Some(grant) = authorized_route(s, cmd, true)? else { return .Denied }
     if Window.expired() { fail Aborted.Expired }
-    let _ = scoped_project(cmd)?
+    let project = scoped_project(cmd, grant)?
     let claim = record_query(cmd, .Receipt, "")?
     let reserved = s.exec(move claim)?
     if reserved != 0i64 && reserved != 1i64 { fail Aborted.Invalid }
@@ -36,25 +41,48 @@ priv fn run_atomic(s: bf_transactions.Scope, cmd: Command) -> Decision
         if Window.expired() { fail Aborted.Expired }
     }
 //%end
-    change(s, cmd)?
+    let mutation = archive_query(project)?
     let raw = std.sys.Random.bytes(16) ?? fail Aborted.Invalid
     let event_id = std.enc.hex_str(raw.view_of())
-    for target in [RecordTarget.Audit, RecordTarget.Event] {
-        if Window.expired() { fail Aborted.Expired }
-        let q = record_query(cmd, target, event_id)?
-        if s.exec(move q)? != 1 { fail Aborted.Invalid }
+    // All three statements share one transaction. A missed CAS rolls back both evidence rows.
+    if Window.expired() { fail Aborted.Expired }
+    let audit = record_query(cmd, .Audit(grant.row.evidence), event_id)?
+    let event = record_query(cmd, .Event, event_id)?
+    if Window.expired() { fail Aborted.Expired }
+    let batch = s.batch()
+    let mutation_slot = batch.exec(move mutation) catch {
+        e => { bf_transactions.Batch.discard(move batch); fail e },
     }
+    let audit_slot = batch.exec(move audit) catch {
+        e => { bf_transactions.Batch.discard(move batch); fail e },
+    }
+    let event_slot = batch.exec(move event) catch {
+        e => { bf_transactions.Batch.discard(move batch); fail e },
+    }
+    let results = bf_transactions.Batch.run(move batch)?
+    defer bf_transactions.BatchResults.discard(move results)
+    if results.len() != 3 { fail Aborted.Invalid }
+    let rows = results.exec(mutation_slot)?
+    if rows == 0 { fail Aborted.Stale }
+    if rows != 1 || results.exec(audit_slot)? != 1 || results.exec(event_slot)? != 1 { fail Aborted.Invalid }
     if Window.expired() { fail Aborted.Expired }
     .Applied
 }
 
-priv fn allowed_in_scope(s: bf_transactions.Scope, cmd: Command, write: bool) -> bool
+// Keep the exact route whose permission was locked for this transaction.
+priv struct BoundRoute { action: Action, row: Route }
+
+priv fn bound_route(operation: str, write: bool) -> Option<BoundRoute> {
+    let .Some(action) = binding(operation, write) else { return .None }
+    .Some(BoundRoute { action, row: route(action) })
+}
+
+priv fn authorized_route(s: bf_transactions.Scope, cmd: Command, write: bool) -> Option<BoundRoute>
     needs { Window, bf_transactions.TxState, sql.Db } fails { bf_transactions.Error, sql.Error } {
-    let .Some(action) = binding(cmd.operation, write) else { return false }
-    if !route(action).live_acl { return !REQUIRE_PARENT }
-    if !grant_allowed(s, cmd, action.permission())? { return false }
-    if !REQUIRE_PARENT { return true }
-    parent_allowed(s, cmd, "parent.${action.permission()}")?
+    let .Some(bound) = bound_route(cmd.operation, write) else { return .None }
+    if !bound.row.live_acl || !grant_allowed(s, cmd, bound.row.grant)? { return .None }
+    if REQUIRE_PARENT && !parent_allowed(s, cmd, "parent.${bound.row.grant}")? { return .None }
+    .Some(move bound)
 }
 
 priv fn receipt_status(cmd: Command, recovering: bool) -> Decision needs { Window, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx } {
@@ -67,7 +95,7 @@ priv fn receipt_status(cmd: Command, recovering: bool) -> Decision needs { Windo
     let seen: Decision = bf_transactions.transaction(|mut tx| {
         let s = tx.scope()
         if Window.expired() { expired }
-        else if !allowed_in_scope(s, cmd, recovering)? { Decision.Denied }
+        else if authorized_route(s, cmd, recovering)?.is_none() { Decision.Denied }
         else if Window.expired() { expired }
 //%crud
         else if cmd.operation == Action.Lookup.operation() { lookup(s, cmd)? }

@@ -59,33 +59,10 @@ priv fn field_note(doc: std.json.Value, key: str) -> str {
     "$key=${value_note(found)}"
 }
 
-priv struct ProtectiveHeader { name: str, value: str }
-
-// A refusal has to stay uncacheable and un-sniffed, so one table states the expectation and every
-// non-2xx case in this suite is judged against it.
-priv const PROTECTIVE_HEADERS: [ProtectiveHeader; 2] = [
-    ProtectiveHeader { name: "Cache-Control", value: "no-store" },
-    ProtectiveHeader { name: "X-Content-Type-Options", value: "nosniff" },
-]
-
-priv fn header_note(res: http.ClientResponse, want: ProtectiveHeader) -> str {
-    if res.headers.get(want.name) is .Some(got) {
-        if got == want.value { return "" }
-        return "${want.name}=${brief_text(got)} expected ${want.value}"
-    }
-    "${want.name} is absent, expected ${want.value}"
-}
-
-// First unmet expectation, or empty text once the reply is guarded. Only refusals are judged, and
-// the gap is measured before the reply is taken, so a wrong status keeps reporting the status
-// rather than a header gap sitting behind it.
+// Only refusals are judged, and the gap is measured before the reply is taken, so a wrong status
+// keeps reporting the status rather than a header gap sitting behind it.
 priv fn protective_gap(res: http.ClientResponse) -> str {
-    if res.status < 400 { return "" }
-    for want in PROTECTIVE_HEADERS {
-        let note = header_note(res, want)
-        if !note.is_empty() { return note }
-    }
-    ""
+    bloodline.guarded_gap(res, bloodline.REFUSAL_FLOOR)
 }
 
 priv fn require_guarded(gap: str, status: u16, path: str, case: str) fails { Failure } {
@@ -95,6 +72,23 @@ priv fn require_guarded(gap: str, status: u16, path: str, case: str) fails { Fai
 
 priv fn call_with(actor: str, method: http.Method, path: str, expected: u16, body: str, opts: CallOptions)
     -> std.json.Value needs { http.Client } fails { Failure } {
+    let reply = send_case(actor, method, path, expected, body, opts)?
+    if reply.header("X-Trial-Retry") is .Some(kind) && !reply.replayed(true) {
+        let retry = send_case(actor, method, path, expected, body, opts)?
+        if !retry.replayed(true) {
+            fail Failure { detail: "unmarked retry on ${diagnostic_path(path)}" }
+        }
+        let _ = send_case("unknown", method, path, 403, body, opts)?
+        if kind == "body" {
+            let changed = if body == "{}" { r#"{"changed":true}"# } else { "{}" }
+            let _ = send_case(actor, method, path, 409, changed, opts)?
+        }
+    }
+    reply.checked_case(expected, path, case_tag(method, opts.label)) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
+priv fn send_case(actor: str, method: http.Method, path: str, expected: u16, body: str, opts: CallOptions)
+    -> bloodline.Reply needs { http.Client } fails { Failure } {
     let case = case_tag(method, opts.label)
     let req = request(actor, method, path, body, opts.key, opts.version)?
     if opts.representation {
@@ -106,9 +100,11 @@ priv fn call_with(actor: str, method: http.Method, path: str, expected: u16, bod
     if opts.replayed && !reply.replayed(true) {
         fail Failure { detail: "missing replay marker on ${diagnostic_path(path)} ($case)" }
     }
-    let doc = reply.checked_case(expected, path, case) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+    if reply.status() != expected {
+        let _ = reply.checked_case(expected, path, case) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+    }
     require_guarded(gap, expected, path, case)?
-    doc
+    reply
 }
 
 priv fn call(actor: str, method: http.Method, path: str, expected: u16, body: str = "", key: str = "", version: u64 = 0, representation: bool = false, replayed: bool = false)
@@ -116,8 +112,52 @@ priv fn call(actor: str, method: http.Method, path: str, expected: u16, body: st
     call_with(actor, method, path, expected, body, CallOptions { key:key.clone(), version, representation, replayed })?
 }
 
+priv fn path_field(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    bloodline.required_path(doc, key) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
+priv fn path_array(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    bloodline.required_path_array(doc, key) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
 priv fn field(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
-    doc.get(key) ?? fail Failure { detail: "absent member $key" }
+    bloodline.required_member(doc, key) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
+priv fn call_field(actor: str, method: http.Method, path: str, member: str, body: str = "")
+    -> std.json.Value needs { http.Client } fails { Failure } {
+    field(call(actor, method, path, 200, body)?, member)?
+}
+
+priv fn array_item(rows: std.json.Value, index: u64, label: str) -> std.json.Value fails { Failure } {
+    bloodline.required_item(rows, index, label) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
+}
+
+priv fn check_text(doc: std.json.Value, key: str, want: str) fails { Failure } {
+    if !bloodline.expect_text(doc, key, want) { fail Failure { detail: "unexpected text for $key" } }
+}
+
+priv fn check_uint(doc: std.json.Value, key: str, want: u64) fails { Failure } {
+    if !bloodline.expect_uint(doc, key, want) { fail Failure { detail: "expected $key to equal $want" } }
+}
+
+priv fn field_text(doc: std.json.Value, key: str) -> str fails { Failure } {
+    field(doc, key)?.as_str() ?? fail Failure { detail: "expected text for $key" }
+}
+
+priv fn mismatch(doc: std.json.Value, label: str) -> Failure {
+    Failure { detail: "$label mismatch, got ${response_note(doc)}" }
+}
+
+priv fn response_note(doc: std.json.Value) -> str {
+    if doc.is_object() { return "object with ${doc.len()} fields" }
+    if doc.is_array() { return "array with ${doc.len()} items" }
+    if doc.is_null() { return "null" }
+    "scalar"
+}
+
+priv fn first_field(doc: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    bloodline.required_first(doc, key) catch { bloodline.ReplyFailure { detail } => fail Failure { detail } }
 }
 
 // Length and index assertions are only meaningful on a real array, so a string or object reports
@@ -456,9 +496,9 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn probe(actor: str, method: str, path: str, status: u16, decision: str, payload: str = "") needs { http.Client } fails { Failure } {
+priv fn probe(actor: str, method: str, path: str, status: u16, decision: str, payload: str = "", key: str = "stock-test") needs { http.Client } fails { Failure } {
     let verb: http.Method = if payload.is_empty() { .Get } else { .Post }
-    let req = request(actor,verb,"/store/commands/status",payload,"stock-test",0)?
+    let req = request(actor,verb,"/store/commands/status",payload,key,0)?
     let _ = req.headers.set("Command-Method",method) ?? fail Failure { detail: "command method" }
     let _ = req.headers.set("Command-Path",path) ?? fail Failure { detail: "command path" }
     let res = http.Client.execute(req) ?? fail Failure { detail: "probe transport" }

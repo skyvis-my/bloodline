@@ -11,6 +11,17 @@ GRANT SELECT ON public.image TO shop;
 GRANT UPDATE (stocked_quantity, raw_stocked_quantity, updated_at) ON public.inventory_level TO shop;
 GRANT UPDATE (amount, raw_amount, updated_at) ON public.price TO shop;
 
+-- The tax-line upsert needs read access to every column its ON CONFLICT branch assigns,
+-- which PostgreSQL checks even when the statement inserts no rows.
+GRANT SELECT (id, item_id, tax_rate_id, code, deleted_at, metadata, rate, data, provider_id, updated_at)
+    ON public.cart_line_item_tax_line TO shop;
+GRANT INSERT (id, item_id, tax_rate_id, code, rate, provider_id, data, metadata)
+    ON public.cart_line_item_tax_line TO shop;
+GRANT UPDATE (tax_rate_id, code, rate, provider_id, data, metadata, updated_at)
+    ON public.cart_line_item_tax_line TO shop;
+-- shop.cart_provider_data gates provider payloads on the Medusa provider row, so the store role
+-- reads installed state without depending on an admin lane grant.
+GRANT SELECT ON public.tax_provider TO shop;
 GRANT SELECT, INSERT ON public.cart TO shop;
 GRANT SELECT, INSERT, DELETE ON public.cart_line_item TO shop;
 GRANT UPDATE (metadata, email, completed_at, updated_at) ON public.cart TO shop;
@@ -29,7 +40,7 @@ GRANT USAGE ON SEQUENCE public.order_display_id_seq TO shop;
 
 GRANT SELECT, INSERT ON public.cart_payment_collection, public.payment_collection,
     public.payment_session, public.payment, public.capture, public.refund TO shop;
-GRANT UPDATE (status, authorized_at, updated_at) ON public.payment_session TO shop;
+GRANT UPDATE (status, authorized_at, updated_at, deleted_at) ON public.payment_session TO shop;
 GRANT UPDATE (status, authorized_amount, raw_authorized_amount, captured_amount,
     raw_captured_amount, refunded_amount, raw_refunded_amount, completed_at, updated_at)
     ON public.payment_collection TO shop;

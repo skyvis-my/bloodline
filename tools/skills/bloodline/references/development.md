@@ -34,7 +34,7 @@ For a single guarded feature use `bloodline.locked(move feature)` and the [start
 
 For a strict JSON contract use `.contract(spec)` before `.handle` or `.write`. The [project example](../assets/starter/api/projects.blood) declares a closed request and response schema once. Use a typed guard and ownership check before validation. For an explicit public feature and a typed feature without automatic public allowlist checks use `bloodline.pair(bloodline.health(), move feature)` and delegate the concrete layer to `site.register(mut b)?` and `site.handle(req)`. See the generated starter. Keep explicit App mounts for more groups or custom mapping. Leave the public schema disabled unless its disclosure is intentional.
 
-For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument directly. Other properties are ignored, duplicate selected names are rejected and the bounds are inclusive.
+For one required bounded unsigned JSON field, register `feature.post_uint("", bloodline.UIntField { name: "quantity", minimum: 1, maximum: 10 }, create)`. The callback receives request, context and u64 after the guard succeeds. Use the numeric argument directly. Bounds are inclusive. Duplicate names and extra properties are rejected by default. Only set `allow_unknown: true` when the callback deliberately ignores other properties.
 
 ## Per-route checks
 

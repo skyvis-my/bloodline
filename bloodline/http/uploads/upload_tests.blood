@@ -30,6 +30,37 @@ test "nested multipart rules preserve repeated files and reject ambiguous scalar
     }
 }
 
+test "one multipart name cannot be both text and a file in either order" {
+    let group = public_group("api", "/api/").scope("/v1/", document_routes)
+    let count = "--B\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n1\r\n"
+    let file = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n"
+    let empty = "--B\r\nContent-Disposition: form-data; name=\"doc\"\r\n\r\n\r\n"
+    let text = "--B\r\nContent-Disposition: form-data; name=\"doc\"\r\n\r\nvalue\r\n"
+    let end = "--B--\r\n"
+    let media = "multipart/form-data; boundary=B"
+    provide { Unconfigured, Serve(single(move group)) } {
+        assert submit_docs("$count$file$end") == 200
+        for parts in ["$empty$file", "$file$empty", "$file$text"] {
+            let body = "$count$parts$end"
+            let req = wired("/", ["Content-Type: $media"], body).get()?
+            assert multipart(req, MultipartLimits {}) is .Err(.Invalid)
+            let reply = http.call_req(http.TestReq.post("/api/v1/docs").header("Content-Type", media)
+                .body_bytes(std.bytes.of_str(body)))
+            assert reply.status == 422 && reply.body_text()? == r#"{"error":"invalid"}"#
+        }
+    }
+}
+
+test "multipart text has its own byte limit even when the file budget is larger" {
+    let head = "--B\r\nContent-Disposition: form-data; name=\"label\"\r\n\r\n"
+    let media = "Content-Type: multipart/form-data; boundary=B"
+    let limits = MultipartLimits { max_field_bytes: 2 }
+    let ok = wired("/", [media.clone()], "${head}é\r\n--B--\r\n").get()?
+    assert multipart(ok, limits)?.text("label")? == "é"
+    let excess = wired("/", [media], "${head}éx\r\n--B--\r\n").get()?
+    assert multipart(excess, limits) is .Err(.TooLarge)
+}
+
 test "nested verifier denial short circuits parsing and keeps the child hook" {
     let leaf = guard("/v1", deny_identity).scope("", document_routes)
     leaf.after(mark)
@@ -49,6 +80,16 @@ test "the outer guard cannot be replaced by an accepting inner group" {
     provide { Unconfigured, Serve(single(move tree)) } {
         assert submit_docs("bad") == 403
     }
+}
+
+test "the upload byte ceiling is derived from the rule and never from the body" {
+    let tight = upload_ceiling(FileRule { name: "doc" })
+    let larger = upload_ceiling(FileRule { name: "doc", size: 1_048_576, count: 4 })
+    assert larger > tight
+    assert tight == 65536 + 56 * 8192 + 57 * (8192 + 80) + 76
+    assert upload_ceiling(FileRule { name: "doc", count: 4 }) > upload_ceiling(FileRule { name: "doc", count: 2 })
+    assert upload_ceiling(FileRule { name: "doc", count: 65 }) == 0
+    assert upload_ceiling(FileRule { name: "doc", size: std.u64.MAX, count: 1 }) == 0
 }
 
 priv fn split_decoder(limit: u64) -> UploadDecoder {
@@ -85,14 +126,37 @@ test "all stream splits preserve near delimiters and enforce the decoded byte ca
     assert small.feed(raw, mut output) is .Err(.TooLarge)
 }
 
-test "allowlisting a PNG without an image inspector refuses the upload" {
-    let group = public_group("api", "/api/v1").post("/docs").multipart().file("doc")
-        .accept(["image/png"]).handle(documents)
-    let field = "--B\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n1\r\n"
-    let file = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\ndata\r\n"
-    provide { Unconfigured, Serve(single(move group)) } {
-        assert submit_docs("$field$file--B--\r\n") == 422
+test "upload registration rejects unusable budgets and media policies" {
+    for (name, media, bytes, files) in [
+        ("doc", "text/plain", 4u64, 1u64), ("doc", "text/plain", 4, 64),
+        ("", "text/plain", 4, 1), ("doc", "text/*", 4, 1), ("doc", "bad", 4, 1),
+        ("doc", "text/plain", 0, 1), ("doc", "text/plain", 4, 0), ("doc", "text/plain", 4, 65),
+        ("doc", "text/plain", std.u64.MAX, 2), ("doc", "image/png", 4, 1),
+        ("doc", "image/jpeg; x=1", 4, 1), ("doc", "image/svg+xml", 4, 1),
+    ] {
+        let child = public_group("docs", "").post("/docs").multipart().file(name)
+            .accept([media.clone()]).max_size(bytes).max_files(files).handle(documents)
+        let group = public_group("api", "").mount("/api/v1", move child)
+        provide { Unconfigured, Serve(single(move group)) } {
+            let valid = name == "doc" && media == "text/plain" && bytes == 4 && (files == 1 || files == 64)
+            assert (st_conflict()? == "registered") == valid
+        }
     }
+    let missing = public_group("api", "").post("/docs").multipart().file("doc").handle(documents)
+    provide { Unconfigured, Serve(single(move missing)) } {
+        assert st_conflict()? != "registered"
+    }
+}
+
+test "the upload body ceiling reaches the router without widening a stricter route" {
+    let group = public_group("api", "").post("/docs").multipart().file("doc")
+        .accept(["text/plain"]).max_size(4).handle(documents)
+        .post("/tight").limit_body(1024).multipart().file("doc").accept(["text/plain"]).handle(documents)
+    group.limit_body(2_000_000)
+    let site = single(move group)
+    let rows = site.route_inventory()
+    assert rows[0].max_body == upload_ceiling(FileRule { name: "doc", size: 4 })
+    assert rows[1].max_body == 1024
 }
 
 test "streaming reuses output across chunks without leaking rejected bytes" {
@@ -109,6 +173,8 @@ test "streaming reuses output across chunks without leaking rejected bytes" {
 
 test "multipart separators cannot hide empty parameters or an empty header line" {
     assert boundary_of("multipart/form-data; boundary=B;") is .Err(.Invalid)
+    assert boundary_of("multipart/form-data; boundary=B; Boundary=C") is .Err(.Invalid)
+    assert part_headers(b"Content-Disposition: form-data; name=\"doc\"; Name=\"other\"") is .Err(.Invalid)
     assert part_headers(b"Content-Disposition: form-data; name=\"doc\";") is .Err(.Invalid)
     assert part_headers(b"Content-Disposition: form-data;; name=\"doc\"") is .Err(.Invalid)
     assert part_headers(b"Content-Disposition: form-data; name=\"doc\"\r\n") is .Err(.Invalid)
@@ -145,6 +211,31 @@ test "multipart filename checks apply in both parameter orders" {
     assert plain.media.is_empty()
 }
 
+priv fn shaped_name(file: str) -> Result<str, Fault> {
+    let head = "Content-Disposition: form-data; name=\"doc\"; filename=\"$file\""
+    .Ok(part_headers(head)?.filename)
+}
+
+test "a stored name keeps its shape and never names a hidden file or a device" {
+    for bad in [".env", "._sidecar", "...", "report.", "report ", "a*b", "a?b", "a<b", "a>b",
+                "a|b", "a;b", "CON.txt", "nul", "COM1", "LPT9.log"] {
+        assert part_headers("Content-Disposition: form-data; name=\"doc\"; filename=\"$bad\"") is .Err(.Invalid)
+    }
+    let long = std.text.repeat("k", 256)
+    assert shaped_name(long) is .Err(.Invalid)
+    assert shaped_name(std.text.repeat("k", 255))? == std.text.repeat("k", 255)
+    assert shaped_name("invoice-2026_01 (final).csv")? == "invoice-2026_01 (final).csv"
+    assert shaped_name("a b c d e")? == "a b c d e"
+    assert shaped_name("报告.pdf")? == "报告.pdf"
+    assert shaped_name("COM12.txt")? == "COM12.txt"
+    assert shaped_name("a.b.txt")? == "a.b.txt"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("Content-Disposition: form-data; name=\"doc\"; filename=\"")
+    raw.push_byte(255u8)
+    raw.push_str(".txt\"")
+    assert part_headers(raw.view_of()) is .Err(.Invalid)
+}
+
 test "a streaming opening boundary must match the key and end with CRLF" {
     let out = std.bytes.Bytes.new()
     for prefix in ["--Bxx", "--C\r\n"] {
@@ -158,4 +249,18 @@ test "a streaming opening boundary must match the key and end with CRLF" {
 test "line-heavy multipart data can end with a carriage return immediately before the boundary" {
     let body = b"1\r\n2\r\n3\r\n4\r\n5\r\r\n--B--"
     assert delimiter(body, 0, b"\r\n--B")? == body.len - 7
+}
+
+test "upload rules match bare media types and retain explicit parameter restrictions" {
+    let field = "--B\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\n1\r\n"
+    let file = "--B\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.csv\"\r\nContent-Type: "
+    let end = "\r\n\r\ndata\r\n--B--\r\n"
+    let group = public_group("api", "/api/v1").post("/docs").multipart().file("doc")
+        .accept(["text/csv", "text/plain; charset=utf-8"]).handle(documents)
+    provide { Unconfigured, Serve(single(move group)) } {
+        assert submit_docs("$field${file}text/csv; charset=utf-8$end") == 200
+        assert submit_docs("$field${file}text/plain; charset=utf-8$end") == 200
+        assert submit_docs("$field${file}text/plain; charset=utf-16$end") == 422
+        assert submit_docs("$field${file}image/png; x=1$end") == 422
+    }
 }

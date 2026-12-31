@@ -114,6 +114,57 @@ BEGIN
     END IF;
     IF method->>'name' IS NULL THEN RETURN '[]'::jsonb; END IF;
     RETURN jsonb_build_array(jsonb_build_object('shipping_option_id', choice, 'amount', method->'amount',
+        'id', 'casm_' || held.id,
+        'data', coalesce((SELECT picked.value->'data'
+            FROM jsonb_each(coalesce(held.metadata->'delivery_choices','{}'::jsonb)) AS picked(key,value)
+            WHERE picked.value->>'option_id' = choice LIMIT 1), '{}'::jsonb),
+        'is_tax_inclusive', coalesce((SELECT pref.is_tax_inclusive FROM public.price_preference pref
+            WHERE pref.attribute = shop.pid(t,'currency_code') AND lower(pref.value) = held.currency_code
+              AND pref.deleted_at IS NULL ORDER BY pref.id LIMIT 1), false),
         'name', coalesce(shop.cart_translation(t, 'shipping_option', choice, held.locale)->>'name', method->>'name')));
 END;
+$$;
+
+-- Before shipping or a committed quote, derive Store merchandise totals from
+-- the same unit prices, adjustments and applicable tax rates as the line view.
+GRANT SELECT (cart_id,id,amount,reference,reference_id,deleted_at) ON public.credit_line TO shop;
+CREATE FUNCTION shop.cart_merchandise_totals(cart jsonb)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+    WITH inputs AS (
+        SELECT item,n,(item->>'subtotal')::numeric AS gross,
+            (item->>'discount_total')::numeric AS discount,
+            (item->>'is_tax_inclusive')::boolean AS inclusive,
+            coalesce((item#>>'{tax_lines,0,rate}')::numeric,0) AS rate
+        FROM jsonb_array_elements(cart->'items') WITH ORDINALITY lines(item,n)
+    ), amounts AS (
+        SELECT *,gross-discount AS net,
+            trim_scale(rate / CASE WHEN inclusive THEN 100+rate ELSE 100 END) AS tax_factor
+        FROM inputs
+    ), priced AS (
+        SELECT *,net*tax_factor AS tax,gross*tax_factor AS original_tax,
+            CASE WHEN inclusive THEN net ELSE net*(1+tax_factor) END AS total,
+            CASE WHEN inclusive THEN gross ELSE gross*(1+tax_factor) END AS original_total
+        FROM amounts
+    ), summary AS (
+        SELECT coalesce(jsonb_agg(item || jsonb_build_object('subtotal',original_total-original_tax,
+            'tax_total',tax,'total',total,'original_subtotal',original_total-original_tax,
+            'original_tax_total',original_tax,'original_total',original_total) ORDER BY n),'[]') AS items,
+            coalesce(sum(tax),0) AS tax,coalesce(sum(total),0) AS total,
+            coalesce(sum(original_tax),0) AS original_tax,coalesce(sum(original_total),0) AS original_total
+        FROM priced
+    ), credits AS (
+        SELECT coalesce(sum(amount*100),0) AS credit,coalesce(jsonb_agg(jsonb_build_object(
+            'id',id,'amount',amount*100,'reference',reference,'reference_id',reference_id) ORDER BY id),'[]') AS rows
+        FROM public.credit_line WHERE cart_id=cart->>'id' AND deleted_at IS NULL
+    )
+    SELECT cart || jsonb_build_object('items',items,'credit_lines',rows,
+        'credit_line_total',credit,'credit_line_subtotal',credit,'credit_line_tax_total',0,
+        'discount_subtotal',original_total-total-(original_tax-tax),'discount_tax_total',original_tax-tax,
+        'item_subtotal',original_total-original_tax,'item_tax_total',tax,'item_total',total,
+        'original_item_subtotal',original_total-original_tax,'original_item_tax_total',original_tax,
+        'original_item_total',original_total,'original_tax_total',original_tax,'original_total',original_total,
+        'original_shipping_subtotal',0,'original_shipping_tax_total',0,'original_shipping_total',0,
+        'shipping_subtotal',0,'shipping_tax_total',0,'subtotal',original_total-original_tax,
+        'tax_total',tax,'total',trim_scale(greatest(total-credit,0)))
+    FROM summary CROSS JOIN credits
 $$;

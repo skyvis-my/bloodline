@@ -22,6 +22,25 @@ and leaves every optional setting untouched.
 - **Minimize disclosure.** Return only the fields the caller may see. Keep secrets,
   session tokens and private payloads out of errors, logs and traces.
 
+### Check each decision as early as the facts allow
+
+Trace a failure back to the first point where Bloodline could have prevented it.
+For each input, ask four questions.
+
+1. **Identity.** Do declaration, validation and use refer to the same value?
+   Resolve names once under the rules of their source. Reject competing rules
+   when the final route is registered.
+2. **Authority.** Who may supply or receive the value? Check the peer and the
+   permitted operation before trusting a claim or exposing protected data.
+3. **Budget.** How much work can the value create? Bound bytes, counts and
+   nesting before allocating or expanding input.
+4. **Completion.** What survives an error? On failure, stop processing and
+   discard partial output before anything can commit.
+
+Keep the check in the shared framework path. Record the earliest decision and
+its [regression case](../../tests/security/README.md#tracing-an-advisory) so
+future changes exercise the same rule.
+
 ## Choose between designs
 
 Protect security and data integrity first. If an existing default puts either

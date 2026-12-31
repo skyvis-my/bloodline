@@ -3,20 +3,49 @@ namespace critical
 
 priv const MARK_MAX: u64 = 63
 
+// An ORDER BY list that has already been checked. A name enters only through `sort_field` or
+// `stable_order`, each of which applies the identifier grammar and, for `stable_order`, the route's
+// own column allowlist, so the text inside can be written into a statement without re-quoting it.
+// The same value serves the window a listing body spells and the ORDER BY the page reads, which is
+// what stops a listing from sorting rows by one key and ranking them by another.
+pub struct Sort {
+    priv text: str
+}
+
 pub struct Listing {
     pub tenant: str,
     pub key: str,
-    pub order: str,
+    pub order: Sort,
     pub body: str,
     pub binds: Vec<str>,
     pub limit: u64,
     pub offset: u64,
 }
 
+// One column, ascending, for the order a route owns rather than one a caller spelled. A name the
+// grammar refuses has no place in a statement, so it is refused here rather than at the page.
+pub fn sort_field(name: str) -> Option<Sort> {
+    if !ident_ok(name) { return .None }
+    .Some(Sort { text: "\"$name\" ASC" })
+}
+
+// The ORDER BY list, spelled for a statement. Reading it out is the only way to place a sort
+// somewhere `page` does not reach, such as the row-number window a listing body carries.
+pub fn Sort.sql(order: Sort) -> str { order.text.clone() }
+
+// The order read as a target list. A direction token is legal only in an ORDER BY: PostgreSQL
+// parses `"placed" ASC` in a projection as `"placed" AS asc`, because `ASC` is an unreserved
+// keyword, so the page would expose the name under `asc` and its own aggregate could not find it.
+priv fn projected(order: str) -> str {
+    let names: Vec<str> = []
+    for part in order.split(",") { names.push(part.trim().split(" ")[0].clone()) }
+    std.text.join(names, ", ")
+}
+
 pub fn page(list: Listing) -> Option<bf_pg_tx.Bound> {
     if !identity_shape_ok(list.tenant,96) || list.body.is_empty() { return .None }
     if list.key == "count" || list.key == "offset" || list.key == "limit" { return .None }
-    if !ident_ok(list.key) || !ident_ok(list.order) { return .None }
+    if !ident_ok(list.key) { return .None }
     let top = std.i64.MAX.to_u64()
     if list.limit > top { return .None }
     if list.offset > top { return .None }
@@ -24,14 +53,15 @@ pub fn page(list: Listing) -> Option<bf_pg_tx.Bound> {
     let after = list.binds.len() + 2
     let wide = bf_mutations.Dialect.Postgres.placeholder(after)
     let back = bf_mutations.Dialect.Postgres.placeholder(after + 1)
-    let column = "\"${list.order}\""
+    let column = list.order.sql()
+    let keys = projected(column.clone())
     let params: Vec<borm_db.Value> = [borm_db.Value.text(list.tenant)]
     for at in 0..list.binds.len() { params.push(borm_db.Value.text(list.binds[at].clone())) }
     params.push(borm_db.Value.text("${list.limit}"))
     params.push(borm_db.Value.text("${list.offset}"))
     let projection = """
         json_build_object('${list.key}', COALESCE((SELECT json_agg(doc ORDER BY ${column}) FROM
-                (SELECT ${column}, doc FROM filtered WHERE tenant = $1
+                (SELECT ${keys}, doc FROM filtered WHERE tenant = $1
                     ORDER BY ${column} LIMIT ${wide}::bigint OFFSET ${back}::bigint) kept), '[]'::json),
             'count', (SELECT count(*) FROM filtered WHERE tenant = $1),
             'limit', ${wide}::bigint, 'offset', ${back}::bigint)
@@ -65,30 +95,36 @@ priv const SHELL: str = """
         AND ($3 = '' OR cap.enabled = ($3 = 'true'))
     """
 
-priv fn cut(limit: u64, offset: u64) -> Listing {
-    Listing { tenant: "demo", key: "tax_providers", order: "id", body: SHELL,
-        binds: ["[]", "true"], limit, offset }
+priv fn cut(limit: u64, offset: u64) -> Option<Listing> {
+    let order = sort_field("id")?
+    .Some(Listing { tenant: "demo", key: "tax_providers", order, body: SHELL,
+        binds: ["[]", "true"], limit, offset })
 }
 
-priv fn spaced(marks: u64) -> Listing {
+priv fn spaced(marks: u64) -> Option<Listing> {
+    let order = sort_field("made")?
     let binds: Vec<str> = []
     for at in 0..marks { binds.push("x${at}") }
     let body = if marks == 4 { "$SHELL AND $4::text <> $5::text" } else { SHELL.clone() }
-    Listing { tenant: "demo", key: "labels", order: "made", body, binds, limit: 20, offset: 0 }
+    .Some(Listing { tenant: "demo", key: "labels", order, body, binds, limit: 20, offset: 0 })
 }
 
-priv fn under(key: str) -> Listing {
-    Listing { tenant: "demo", key: key.clone(), order: "id", body: SHELL, binds: ["[]","true"], limit: 20, offset: 0 }
+priv fn under(key: str) -> Option<Listing> {
+    let order = sort_field("id")?
+    .Some(Listing { tenant: "demo", key: key.clone(), order, body: SHELL, binds: ["[]","true"],
+        limit: 20, offset: 0 })
 }
 
-priv fn by(order: str) -> Listing {
-    Listing { tenant: "demo", key: "modules", order: order.clone(), body: SHELL, binds: ["[]","true"], limit: 20, offset: 0 }
+priv fn by(order: str) -> Option<Listing> {
+    let held = sort_field(order)?
+    .Some(Listing { tenant: "demo", key: "modules", order: held, body: SHELL, binds: ["[]","true"],
+        limit: 20, offset: 0 })
 }
 
 priv fn filled(width: u64) -> str { std.text.repeat("a", width) }
 
 test "the total is counted before the window cuts" {
-    let stmt = page(cut(20, 0)).get()?
+    let stmt = page(cut(20, 0).get()?).get()?
     assert stmt.sql.contains("WITH filtered AS (")
     let scoped = stmt.sql.find("WHERE tenant = $1")?
     let again = stmt.sql.find_from("WHERE tenant = $1", scoped + 1)?
@@ -98,26 +134,27 @@ test "the total is counted before the window cuts" {
 }
 
 test "a page past the end keeps the total it stepped past" {
-    let stepped = page(cut(20, 4_000)).get()?
+    let stepped = page(cut(20, 4_000).get()?).get()?
     assert stepped.params.len() == 5
     assert !stepped.sql.contains("count(*) OVER") && !stepped.sql.contains("max(")
-    assert stepped.sql.contains("COALESCE((SELECT json_agg(doc ORDER BY \"id\")")
-    let alone = page(cut(0, 0)).get()?
+    assert stepped.sql.contains("COALESCE((SELECT json_agg(doc ORDER BY \"id\" ASC)")
+    let alone = page(cut(0, 0).get()?).get()?
     assert alone.sql.contains("'[]'::json") && alone.sql.contains("LIMIT $4::bigint")
 }
 
 test "the window continues the body's numbering" {
-    assert page(spaced(5)).is_none()
-    let two = page(spaced(2)).get()?
+    assert page(spaced(5).get()?).is_none()
+    let two = page(spaced(2).get()?).get()?
     assert two.params.len() == 5
     assert two.sql.contains("LIMIT $4::bigint OFFSET $5::bigint") && !two.sql.contains("$6")
-    let four = page(spaced(4)).get()?
+    let four = page(spaced(4).get()?).get()?
     assert four.params.len() == 7
     assert four.sql.contains("LIMIT $6::bigint OFFSET $7::bigint") && !four.sql.contains("$8")
 }
 
 test "no bound value reaches the statement text" {
-    let stmt = page(Listing { tenant: "private-tenant", key: "tax_providers", order: "id", body: SHELL,
+    let stmt = page(Listing { tenant: "private-tenant", key: "tax_providers",
+        order: sort_field("id").get()?, body: SHELL,
         binds: ["[\"private-handle\"]", "false"], limit: 3, offset: 9_000 }).get()?
     assert stmt.params.len() == 5
     assert !stmt.sql.contains("private-") && !stmt.sql.contains("9000") && !stmt.sql.contains("false")
@@ -125,46 +162,69 @@ test "no bound value reaches the statement text" {
 }
 
 test "a name that could end its own literal is refused" {
-    for reserved in ["count","offset","limit"] { assert page(under(reserved)).is_none() }
+    for reserved in ["count","offset","limit"] { assert page(under(reserved).get()?).is_none() }
     for mark in ["", "Tax_Providers", "tax providers", "a'b", "a\"b", "a--b", "a;b", "a$$b", "$1", "a%b",
         "-", "9lives", "_ x", filled(MARK_MAX + 1)] {
         assert !ident_ok(mark)
-        assert page(under(mark)).is_none()
-        assert page(by(mark)).is_none()
+        assert page(under(mark).get()?).is_none()
+        assert sort_field(mark).is_none()
+        assert by(mark).is_none()
     }
     for mark in ["tax_providers", "modules", "_9", "a0", filled(MARK_MAX)] {
         assert ident_ok(mark)
-        assert page(under(mark)).is_some()
-        assert page(by(mark)).is_some()
+        assert page(under(mark).get()?).is_some()
+        assert page(by(mark).get()?).is_some()
     }
 }
 
 test "the window is refused whole when it will not fit the cast" {
     let top = std.i64.MAX.to_u64()
-    assert page(cut(0, 0)).is_some()
-    assert page(cut(top, 0)).is_some()
-    assert page(cut(0, top)).is_some()
-    assert page(cut(1, top)).is_none()
-    assert page(cut(top, 1)).is_none()
-    assert page(cut(top + 1, 0)).is_none()
-    assert page(cut(0, top + 1)).is_none()
-    assert page(Listing { tenant: "", key: "modules", order: "key", body: SHELL, binds: [],
+    assert page(cut(0, 0).get()?).is_some()
+    assert page(cut(top, 0).get()?).is_some()
+    assert page(cut(0, top).get()?).is_some()
+    assert page(cut(1, top).get()?).is_none()
+    assert page(cut(top, 1).get()?).is_none()
+    assert page(cut(top + 1, 0).get()?).is_none()
+    assert page(cut(0, top + 1).get()?).is_none()
+    assert page(Listing { tenant: "", key: "modules", order: sort_field("key").get()?, body: SHELL, binds: [],
         limit: 20, offset: 0 }).is_none()
 }
 
-pub fn stable_order(raw: str, allowed: Vec<str>, unique: str) -> Option<str> {
+// The column a caller asked for and the one that breaks its tie both reach the window, so a page
+// turns over the same order its rows were ranked by instead of a bare name the body cannot carry.
+test "the order a listing ranks by is the order the window reads" {
+    let order = stable_order("-made", ["made", "id"], "id").get()?
+    let stmt = page(Listing { tenant: "demo", key: "labels", order, body: SHELL,
+        binds: ["[]", "true"], limit: 20, offset: 0 }).get()?
+    assert stmt.sql.contains(r#"json_agg(doc ORDER BY "made" DESC, "id" ASC)"#)
+    assert stmt.sql.contains(r#"ORDER BY "made" DESC, "id" ASC LIMIT $4::bigint OFFSET $5::bigint"#)
+    assert stmt.sql.contains(r#"(SELECT "made", "id", doc FROM filtered"#)
+    assert !stmt.sql.contains(r#"SELECT "made" DESC"#) && !stmt.sql.contains(r#"SELECT "id" ASC,"#)
+}
+
+// The same rule for the single name a route owns: the page reads the column it projected, and a
+// direction token would have renamed it to `asc`.
+test "the projected order keeps the name the aggregate reads" {
+    let stmt = page(cut(20, 0).get()?).get()?
+    assert stmt.sql.contains(r#"(SELECT "id", doc FROM filtered"#)
+    assert !stmt.sql.contains(r#"SELECT "id" ASC, doc"#)
+}
+
+pub fn stable_order(raw: str, allowed: Vec<str>, unique: str) -> Option<Sort> {
     if !ident_ok(unique) || !allowed.contains(unique) { return .None }
     let desc = raw.starts_with("-")
     let field = if raw.is_empty() { unique.clone() } else if desc { raw[1..raw.len()].clone() } else { raw.clone() }
     if !ident_ok(field) || !allowed.contains(field) { return .None }
     let direction = if desc { "DESC" } else { "ASC" }
     let tie = if field==unique { "" } else { ", \"$unique\" ASC" }
-    .Some("\"$field\" $direction$tie")
+    .Some(Sort { text: "\"$field\" $direction$tie" })
 }
 
 test "descending nonunique order keeps a unique tie breaker and rejects SQL expressions" {
-    assert stable_order("-name",["code","name"],"code").get()? == "\"name\" DESC, \"code\" ASC"
+    assert stable_order("-name",["code","name"],"code").get()?.sql() == r#""name" DESC, "code" ASC"#
     assert stable_order("name desc",["code","name desc"],"code").is_none()
     assert stable_order("-private",["code"],"code").is_none()
-    assert stable_order("",["code"],"code").get()? == "\"code\" ASC"
+    assert stable_order("",["code"],"code").get()?.sql() == r#""code" ASC"#
+    assert sort_field("code").get()?.sql() == r#""code" ASC"#
+    assert sort_field("code desc").is_none()
 }

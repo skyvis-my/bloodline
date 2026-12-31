@@ -3,6 +3,16 @@
 BEGIN READ ONLY;
 
 DO $$
+BEGIN
+    PERFORM shop.api_error(400, 'not_allowed', 'private promotion detail');
+    RAISE EXCEPTION 'Validator returned without refusing the request';
+EXCEPTION WHEN SQLSTATE 'BC400' THEN
+    IF SQLERRM <> 'Commerce command refused' THEN
+        RAISE EXCEPTION 'Validator exposed internal details';
+    END IF;
+END $$;
+
+DO $$
 DECLARE
     relation regclass;
 BEGIN
@@ -12,11 +22,40 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Missing or mismatched command journal';
     END IF;
+    IF NOT EXISTS (SELECT FROM critical.journal WHERE operation = 'checkout')
+       OR EXISTS (SELECT FROM critical.journal j WHERE j.operation = 'checkout'
+           AND shop.ops_audit_document(j, ARRAY['resource_type'])->>'resource_type' IS DISTINCT FROM 'order')
+       OR shop.ops_resource_type('POST', '/admin/orders/order_1') IS DISTINCT FROM 'order'
+       OR shop.ops_resource_type('DELETE', '/store/orders/order_1') IS DISTINCT FROM 'order'
+       OR shop.ops_resource_type('POST', '/admin/products/tea/stock') IS NOT NULL THEN
+        RAISE EXCEPTION 'Unexpected audit resource type';
+    END IF;
+    IF EXISTS (
+        SELECT date_trunc('hour',created_at,'UTC'),
+            CASE WHEN operation IN ('POST','DELETE','checkout') THEN operation ELSE 'other' END,
+            count(*), count(command_id) FROM critical.journal GROUP BY 1,2
+        EXCEPT ALL SELECT hour, operation, committed, keyed FROM critical.command_metrics
+    ) THEN
+        RAISE EXCEPTION 'Command metrics disagree with committed journal entries';
+    END IF;
     IF (SELECT count(*) FROM critical.commands
         WHERE (tenant, subject, operation, resource) = ('demo', 'admin', 'POST', '/admin/products/tea/stock')
           AND request_key IN ('receive-tea', 'receive-more')) <> 2
        OR (SELECT count(*) FROM critical.journal WHERE resource = '/admin/products/tea/stock') <> 2 THEN
         RAISE EXCEPTION 'Expected one journal entry per committed restock';
+    END IF;
+
+    -- The HTTP trial retries one grant and submits a second independent grant.
+    -- Read persisted balances after restart, independently of the response projection.
+    IF (SELECT count(*) FROM critical.commands
+        WHERE (tenant, subject, operation, resource) = ('demo', 'admin', 'POST', '/admin/store-credit-accounts')
+          AND request_key IN ('credit-grant', 'credit-fresh')) <> 2
+       OR (SELECT count(*) FROM critical.journal WHERE resource = '/admin/store-credit-accounts') <> 2
+       OR (SELECT count(*) FROM public.customer
+           WHERE deleted_at IS NULL AND has_account AND metadata->>'tenant' = 'demo'
+             AND metadata->>'subject' = 'alice'
+             AND metadata->'credit' @> '{"subject":"alice","currency":"usd","balance":5000,"granted":5000}') <> 1 THEN
+        RAISE EXCEPTION 'Expected two committed USD grants and a 5000-cent balance after restart';
     END IF;
 
     FOREACH relation IN ARRAY ARRAY[

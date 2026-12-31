@@ -6,6 +6,7 @@ import {directories} from "../../currency/currency-fixture.mjs"
 
 for (const {name,api,adminHeaders} of directories()) {
   const market = name === "market"
+  if (process.env.COMMERCE_SUBJECT === "native" && !market) continue
   const label = "Cart contract " + randomUUID().slice(0, 8)
   const region = {}, otherRegion = {}, noAutomaticRegion = {}
   const salesChannel = {}, shippingProfile = {}, product = {}, customer = {}, cart = {}
@@ -56,7 +57,7 @@ for (const {name,api,adminHeaders} of directories()) {
         sales_channels:[{id:salesChannel.id}],
         options:[{title:"Size",values:["S"]}],
         variants:[{title:"S",sku:randomUUID(),options:{Size:"S"},manage_inventory:false,
-          prices:[{amount:1500,currency_code:"usd"},{amount:1300,currency_code:"dkk"}]}],
+          prices:[{amount:1500,currency_code:"usd"},{amount:1500,currency_code:"eur"},{amount:1300,currency_code:"dkk"}]}],
       }))
       const group = await create("customer-groups","customer_group",{name:label})
       await api.post("/admin/customer-groups/"+group.id+"/customers",{add:[market ? "alice" : customer.id]},adminHeaders)

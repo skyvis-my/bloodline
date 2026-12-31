@@ -4,7 +4,7 @@ A client sends a project change and loses the connection. Did the server commit?
 
 ## Check the generated application
 
-Use Blood 0.0.27 and follow the [database starter guide](../../../extensions/borm/README.md) to install the matching Borm migration CLI. From the framework root run the following.
+Use Blood 0.0.28 and follow the [database starter guide](../../../extensions/borm/README.md) to install the matching Borm migration CLI. From the framework root run the following.
 
 ```sh
 cli="$PWD/bloodline-cli"
@@ -36,7 +36,7 @@ VALUES ('harbour', 'operator7', 'p1', 'project.state.write', true),
        ('harbour', 'operator7', 'p1', 'project.state.read', true);
 ```
 
-The API role must never provision its own grants. A caller also needs the corresponding application permission. The default profile requires stored grants for both state operations. The optional `archive` routes use independent application permissions.
+The API role must never provision its own grants. A caller also needs the corresponding application permission. The default profile requires stored grants for both state operations. The optional `archive` routes require both application permissions and stored grants. Provision `project.archive` for writes and `project.receipt.read` for status reads.
 
 ## Submit and reconcile
 

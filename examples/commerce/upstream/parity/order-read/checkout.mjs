@@ -1,9 +1,31 @@
 import {randomUUID} from "node:crypto"
 
+// Market seeds no retail sales channel and no country for a stock location, yet completion needs
+// both: the channel attach 404s on an unknown channel and fulfillment sets 400 on a country-less
+// location. Their ids are fixed, so a repeat create by the sibling order suites is expected.
+const native=process.env.COMMERCE_SUBJECT==="native"
+const depot="order-depot"
+
 export async function orderCheckout({api,adminHeaders,storeHeaders},stock=20){
   const admin=async(path,body)=>(await api.post("/admin/"+path,body,adminHeaders)).data
   const store=async(path,body)=>(await api.post("/store/"+path,body,storeHeaders)).data
-  const {stock_location:location}=await admin("stock-locations",{name:"Order depot"})
+  const mint=async(path,body)=>(await api.post("/admin/"+path,body,
+    {...adminHeaders,validateStatus:status=>status<300||status===409})).data
+  let location
+  if(native){
+    await mint("sales-channels",{id:"retail",name:"Order retail",kind:"retail",currency:"usd"})
+    const {stock_location:placed}=await mint("stock-locations",{id:depot,name:"Order depot",country:"us"})
+    location=placed??{id:depot}
+    // Market refuses a store cart that names a sales channel it cannot scope to a publishable key,
+    // so the fixed retail channel is attached to one and the shopper client carries it.
+    const {api_key:key}=await mint("api-keys",{title:"Order reads",type:"publishable"})
+    if(key?.id){
+      await mint("api-keys/"+key.id+"/sales-channels",{add:["retail"]})
+      storeHeaders.headers["x-publishable-api-key"]=key.id
+    }
+  }else{
+    location=(await admin("stock-locations",{name:"Order depot"})).stock_location
+  }
   await admin("stock-locations/"+location.id+"/sales-channels",{add:["retail"]})
   await admin("stock-locations/"+location.id+"/fulfillment-providers",{add:["manual_manual"]})
   const {shipping_profile:profile}=await admin("shipping-profiles",{name:"Parcel",type:"default"})

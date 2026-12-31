@@ -1,0 +1,89 @@
+namespace hp.matched
+
+// Direct sql.pg success path for the state fixture, without Borm or HTTP.
+priv fn command(id: u64, i: u64, read: bool, cache: bool)
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let tenant = "test${i % 1024}"
+    let subject = "worker${(i / 1024) % 4}"
+    let resource = "item$i"
+    let op = "project.state"
+    let permission = if read { "project.state.read" } else { "project.state.write" }
+    let scope = sql.TxScope.In(id)
+    if !read {
+        let raw = std.sys.Random.bytes(16) ?? fail sql.Error.Internal
+        let result = sql.Db.run(scope, .Query, STATE_WRITE, [
+            sql.text(tenant), sql.text(subject), sql.text(op), sql.text("k$i"),
+            sql.text(resource), sql.int(1), sql.text("b$i|v1:true"), sql.text("b$i"),
+            sql.bool(true), sql.text(std.enc.hex_str(raw.view_of())), sql.text("v1:true"),
+            sql.text(permission), sql.text(""),
+        ], if cache { 3u64 } else { 0u64 })?
+        let .Rows { rows } = result else { fail sql.Error.Decode }
+        if rows.len() != 1 || rows.items[0].vals != [sql.text("applied")] { fail sql.Error.Transaction }
+        return
+    }
+    let grant = sql.Db.run(scope, .Query,
+        r#"SELECT "resource" FROM "hp"."grants" WHERE (((("tenant" = $1) AND ("subject" = $2)) AND ("resource" = $3)) AND ("permission" = $4)) AND ("enabled" = $5) LIMIT 1 FOR SHARE"#,
+        [sql.text(tenant), sql.text(subject), sql.text(resource), sql.text(permission), sql.bool(true)], if cache { 1u64 } else { 0u64 })?
+    let .Rows { rows } = grant else { fail sql.Error.Decode }
+    if rows.len() != 1 || rows.items[0].vals[0].as_str() != .Some(resource) { fail sql.Error.Transaction }
+    if read {
+        let result = sql.Db.run(scope, .Query,
+            r#"SELECT "resource", "expected", "semantic" FROM "hp"."receipts" WHERE ((("tenant" = $1) AND ("subject" = $2)) AND ("operation" = $3)) AND ("request_key" = $4)"#,
+            [sql.text(tenant), sql.text(subject), sql.text(op), sql.text("k$i")], if cache { 2u64 } else { 0u64 })?
+        let .Rows { rows: saved } = result else { fail sql.Error.Decode }
+        if saved.len() != 1 || saved.items[0].vals != [sql.text(resource), sql.int(1), sql.text("b$i|v1:true")] { fail sql.Error.Transaction }
+        return
+    }
+}
+
+priv fn single_write(i: u64, cache: bool) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let raw = std.sys.Random.bytes(16) ?? fail sql.Error.Internal
+    let deadline = std.sys.Clock.wall().ns / 1_000_000 + 1999
+    let result = sql.Db.run(.Auto, .Query, STATE_ONCE, [
+        sql.text("test${i % 1024}"), sql.text("worker${(i / 1024) % 4}"), sql.text("item$i"),
+        sql.text("k$i"), sql.int(1), sql.bool(true), sql.text("b$i"),
+        sql.text(std.enc.hex_str(raw.view_of())), sql.int(deadline),
+    ], if cache { 4u64 } else { 0u64 })?
+    let .Rows { rows } = result else { fail sql.Error.Decode }
+    if rows.len() != 1 || rows.items[0].vals != [sql.text("applied")] { fail sql.Error.Transaction }
+}
+
+pub fn main() fails { sql.Error, std.sys.IoError } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited } {
+        let url = std.sys.Env.var("HP_DATABASE_URL") ?? fail sql.Error.Usage
+        let client = std.num.parse_u64(std.sys.Env.var("CLIENT_ID") ?? "") ?? fail sql.Error.Usage
+        let clients = std.num.parse_u64(std.sys.Env.var("CLIENTS") ?? "") ?? fail sql.Error.Usage
+        let cache = std.num.parse_u64(std.sys.Env.var("STAGE_PREPARED") ?? "0") ?? fail sql.Error.Usage
+        let read = std.sys.Env.var("PG_OP") == .Some("read")
+        let single = !read && std.sys.Env.var("STAGE_SINGLE") == .Some("1")
+        let connection = pg.Config.from_url(url) ?? fail sql.Error.Usage
+        let config = sql.pg.PoolConfig.from_pg(connection)
+        config.max_size = 1
+        config.stmt_cache = if cache > 0 { .Lru { cap: cache } } else { .Off }
+        let pool = sql.pg.Pool.open(config)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let samples: Vec<(u64, u64)> = []
+            for n in 0u64..(4096u64 / clients) {
+                let start = std.sys.Clock.now()
+                if single {
+                    single_write(n * clients + client, cache > 0)?
+                } else {
+                    let id = sql.Db.begin(.Deferred)?
+                    command(id, n * clients + client, read, cache > 0) catch {
+                        err => { sql.Db.rollback(id)?; fail err },
+                    }
+                    sql.Db.commit(id)?
+                }
+                let done = std.sys.Clock.now()
+                samples.push((start, done))
+            }
+            let output = ""
+            for sample in samples {
+                let (start, done) = sample
+                output.push("${done-start} $start $done\n")
+            }
+            std.sys.Stdio.write_out(output)?
+        }
+    }
+}

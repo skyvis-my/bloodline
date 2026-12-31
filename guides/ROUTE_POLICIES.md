@@ -60,3 +60,40 @@ handler. Guarded responses retain the default no-store policy. For a
 stateful backend, use `tag.not_modified(req)` and `tag.apply(mut reply)`
 inside the authorized read, as in the
 [collaboration example](../examples/collaboration/main.blood).
+
+## Declare backend wire contracts
+
+Pass a `bloodline.ServiceContract` as the first argument of `service_route`,
+`service_operation`, chain `service`, `cursor_service` and `Services.bind`.
+Older calls without the argument fail compilation. Prefer a closed JSON shape.
+
+```blood
+let input = bloodline.Shape.new().uint("quantity", 1, 100)
+let output = bloodline.Shape.new().flag("accepted")
+routes.service_operation(.Json { input: .Some(move input), output: move output },
+    .Post, "/orders", 42, prepare)
+```
+
+Use `.Json { input: .None, output: shape }` for a bodyless request. Registration
+refuses open nested JSON objects, repeated members, invalid bounds and an
+existing input or output decoder that the service would replace. Arguments,
+access checks and smaller body limits are preserved. Successful JSON responses
+are checked after hooks. A mismatch returns the application's internal fault.
+A response check cannot roll back a transaction the backend already committed.
+
+For a backend that owns command decoding, `.BackendJson { fields: names }`
+checks the successful JSON object's top-level names and rejects duplicate or
+undeclared members. It permits projections, including an empty object. Names
+do not constrain nested values. The exporter records the allowlist as
+`x-bloodline-response-fields`.
+
+Use `.Bodyless` for a handler-defined response with no request bytes.
+`.HandlerManaged` delegates decoding and encoding to the service, for example
+a signed binary upload or event stream. Review the handler's own checks before
+selecting it. OpenAPI identifies delegated responses with
+`x-bloodline-handler-managed`. Existing chain contracts still apply.
+
+For command routes, declare `CommandSpec.output` on every action. Use
+`.Some(shape)` for a JSON response or `.None` for a successful response
+with zero bytes. A bodyless action does not widen the JSON schema of its
+siblings. Command inputs and outputs must be closed, including nested records.

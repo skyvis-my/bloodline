@@ -55,7 +55,10 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         'id', shop.shipping_external_id(t, z.id),
         'name', coalesce(z.metadata->>'label', z.name),
         'fulfillment_set_id', coalesce(shop.shipping_external_id(t, z.fulfillment_set_id), z.fulfillment_set_id),
+        'fulfillment_set', jsonb_build_object('id',
+            coalesce(shop.shipping_external_id(t, z.fulfillment_set_id), z.fulfillment_set_id)),
         'created_at', z.created_at, 'updated_at', z.updated_at,
+        'deleted_at', z.deleted_at,
         'metadata', nullif(z.metadata - ARRAY['label','country'], '{}'::jsonb),
         'geo_zones', coalesce((
             SELECT jsonb_agg(jsonb_build_object(
@@ -106,7 +109,8 @@ BEGIN
     FOREACH token IN ARRAY string_to_array(query->>'fields', ',')
     LOOP
         IF token <> '*' THEN token := ltrim(token, '*'); END IF;
-        IF token NOT IN ('*','id','name','type','country','fulfillment_set_id','created_at','updated_at',
+        IF token NOT IN ('*','id','name','type','country','fulfillment_set_id','fulfillment_set',
+            'deleted_at','created_at','updated_at',
             'metadata','service_zones','geo_zones') OR token = ANY(requested) THEN
             PERFORM shop.reject(400);
         END IF;
@@ -132,7 +136,9 @@ $$;
 
 CREATE FUNCTION shop.shipping_set_response(t text, s public.fulfillment_set, fields text[]) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT CASE WHEN s.metadata ? 'country'
+    -- A country alone does not make a warehouse: the stock-location association route files the
+    -- location country onto a plain fulfillment set, and only that route writes location_id.
+    SELECT CASE WHEN s.metadata ? 'country' AND NOT s.metadata ? 'location_id'
         THEN jsonb_build_object('warehouse', shop.shipping_set_project(shop.shipping_warehouse_document(t, s), fields))
         ELSE jsonb_build_object('fulfillment_set', shop.shipping_set_project(shop.shipping_set_document(t, s), fields))
     END;
@@ -201,7 +207,7 @@ BEGIN
     IF creating OR body ? 'name' THEN label := shop.shipping_set_label(body); END IF;
     IF body ? 'type' THEN
         kind := body->>'type';
-        IF kind IS NULL OR kind NOT IN ('shipping','return') THEN PERFORM shop.reject(400); END IF;
+        IF kind IS NULL OR kind NOT IN ('shipping','pickup','return') THEN PERFORM shop.reject(400); END IF;
     ELSIF creating AND country IS NULL THEN
         PERFORM shop.reject(400);
     END IF;
@@ -478,7 +484,7 @@ BEGIN
     UPDATE public.location_fulfillment_set l SET deleted_at = now(), updated_at = now()
     WHERE l.fulfillment_set_id = parent_set.id AND l.deleted_at IS NULL;
     UPDATE public.fulfillment_set s SET deleted_at = now(), updated_at = now() WHERE s.id = parent_set.id;
-    IF parent_set.metadata ? 'country' THEN
+    IF parent_set.metadata ? 'country' AND NOT parent_set.metadata ? 'location_id' THEN
         RETURN jsonb_build_object('warehouse', jsonb_build_object('id', rid, 'deleted', true));
     END IF;
     RETURN jsonb_build_object('id', rid, 'object', 'fulfillment_set', 'deleted', true);

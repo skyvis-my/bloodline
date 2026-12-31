@@ -82,8 +82,12 @@ $$;
 
 CREATE FUNCTION shop.api_staffroles_me(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    physical_id text := shop.pid(t, who);
 BEGIN
-    RETURN shop.api_get_users_one(t, who, who, '', '', '{}'::jsonb);
+    RETURN shop.api_get_users_one(t, who, who, '', '', '{}'::jsonb)
+        || shop.identity_availability(physical_id)
+        || jsonb_build_object('roles', shop.identity_assigned(physical_id));
 END $$;
 
 CREATE FUNCTION shop.api_staffroles_me_revise(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -101,9 +105,11 @@ END $$;
 CREATE FUNCTION shop.api_staffroles_roles(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
-    seats jsonb := shop.staffroles_roster(shop.staffroles_user(t, rid, false));
+    physical_id text := shop.staffroles_user(t, rid, false);
+    seats jsonb := shop.staffroles_roster(physical_id);
 BEGIN
-    RETURN jsonb_build_object('roles', seats, 'count', jsonb_array_length(seats), 'offset', 0, 'limit', 16);
+    RETURN shop.identity_availability(physical_id) || jsonb_build_object(
+        'roles', seats, 'count', jsonb_array_length(seats), 'offset', 0, 'limit', 16);
 END $$;
 
 CREATE FUNCTION shop.api_staffroles_roles_grant(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -114,6 +120,7 @@ DECLARE
     seat text;
     store_id text;
 BEGIN
+    IF NOT shop.identity_roles_known(seats) THEN PERFORM shop.reject(400); END IF;
     FOREACH seat IN ARRAY seats LOOP
         IF strpos(seat, ':') = 0 THEN CONTINUE; END IF;
         IF split_part(seat, ':', 1) <> 'store' THEN PERFORM shop.reject(400); END IF;
@@ -149,6 +156,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     removed integer;
 BEGIN
+    IF shop.identity_strands_super(physical_id, seats) THEN PERFORM shop.reject(400); END IF;
     UPDATE public.user_rbac_role g SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
     WHERE g.user_id = physical_id AND g.rbac_role_id = ANY(seats) AND g.deleted_at IS NULL;
     GET DIAGNOSTICS removed = ROW_COUNT;

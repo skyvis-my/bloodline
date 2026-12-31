@@ -31,6 +31,10 @@ pub enum Claim {
 
 priv enum ReplayRecord {
     InFlight { fingerprint: str },
+    // The command may have run but no answer could be recorded for it. The key stays claimed for the
+    // rest of the window so a retry is answered instead of allowed to repeat a write nobody can
+    // prove landed, and the slot is still bounded by the expiry a saved reply gets.
+    Doubtful { fingerprint: str, expires_ms: u64 },
     Saved { fingerprint: str, reply: SavedReply, expires_ms: u64 },
 }
 
@@ -135,6 +139,15 @@ pub fn ReplayStore.abort(s: ReplayStore, ticket: u64) -> bool {
     std.sync.Shared.with_mutex(s.shared, { mut t => replay_abort(mut t, ticket) })
 }
 
+// Retire a ticket whose command cannot be answered either way: the reply was refused by the handler
+// after it had reached its own failure path, or a result that could not be stored came back from a
+// command that ran. Unlike abort, this keeps the key claimed, so the window the caller set is what
+// releases it.
+pub fn ReplayStore.doubt(s: ReplayStore, ticket: u64, now_ms: u64) -> bool {
+    if !s.usable() || ticket == NO_TICKET { return false }
+    std.sync.Shared.with_mutex(s.shared, { mut t => replay_doubt(mut t, s.ttl_ms, ticket, now_ms) })
+}
+
 priv fn replay_claim(mut table: ReplayTable, capacity: u64, joined: str,
     fingerprint: str, now_ms: u64) -> Claim {
     let hit = replay_probe(table, joined, fingerprint, now_ms)
@@ -150,6 +163,12 @@ priv fn replay_claim(mut table: ReplayTable, capacity: u64, joined: str,
     .Fresh(ticket)
 }
 
+priv fn stamp_expiry(mut table: ReplayTable, ttl_ms: u64, now_ms: u64) -> u64 {
+    let expires_ms = std.u64.saturating_add(now_ms, ttl_ms)
+    table.earliest_saved_ms = std.num.min(table.earliest_saved_ms, expires_ms)
+    expires_ms
+}
+
 priv fn replay_complete(mut table: ReplayTable, ttl_ms: u64, ticket: u64, reply: SavedReply,
     now_ms: u64) -> bool {
     let key = match table.tickets.remove(ticket) { .Some(k) => move k, .None => return false }
@@ -157,10 +176,20 @@ priv fn replay_complete(mut table: ReplayTable, ttl_ms: u64, ticket: u64, reply:
         table.tickets.insert(ticket, move key)
         return false
     } }
-    let expires_ms = std.u64.saturating_add(now_ms, ttl_ms)
-    table.earliest_saved_ms = std.num.min(table.earliest_saved_ms, expires_ms)
+    let expires_ms = stamp_expiry(mut table, ttl_ms, now_ms)
     table.entries.insert_str_view(key, .Saved { fingerprint: move held, reply: reply.clone(),
         expires_ms: expires_ms })
+    true
+}
+
+priv fn replay_doubt(mut table: ReplayTable, ttl_ms: u64, ticket: u64, now_ms: u64) -> bool {
+    let key = match table.tickets.remove(ticket) { .Some(k) => move k, .None => return false }
+    let held = match replay_held(table, key) { .Some(f) => move f, .None => {
+        table.tickets.insert(ticket, move key)
+        return false
+    } }
+    let expires_ms = stamp_expiry(mut table, ttl_ms, now_ms)
+    table.entries.insert_str_view(key, .Doubtful { fingerprint: move held, expires_ms: expires_ms })
     true
 }
 
@@ -178,6 +207,9 @@ priv fn replay_probe(table: ReplayTable, joined: str, fingerprint: str,
         .Some(record) => match record {
             .InFlight { fingerprint: held } => ReplayProbe {
                 present: true, same: held == fingerprint, live: true
+            },
+            .Doubtful { fingerprint: held, expires_ms } => ReplayProbe {
+                present: true, same: held == fingerprint, live: now_ms < expires_ms
             },
             .Saved { fingerprint: held, reply, expires_ms } => {
                 let same = held == fingerprint
@@ -220,14 +252,14 @@ priv fn replay_sweep(mut table: ReplayTable, now_ms: u64) -> u64 {
 priv fn replay_keep(record: ReplayRecord, now_ms: u64) -> bool {
     match record {
         .InFlight { .. } => true,
-        .Saved { expires_ms, .. } => now_ms < expires_ms,
+        .Saved { expires_ms, .. } | .Doubtful { expires_ms, .. } => now_ms < expires_ms,
     }
 }
 
 priv fn replay_expiry(record: ReplayRecord) -> u64 {
     match record {
         .InFlight { .. } => std.u64.MAX,
-        .Saved { expires_ms, .. } => expires_ms,
+        .Saved { expires_ms, .. } | .Doubtful { expires_ms, .. } => expires_ms,
     }
 }
 
@@ -256,3 +288,9 @@ priv fn replay_reply_ok(reply: SavedReply) -> bool {
     reply.status >= MIN_REPLAY_STATUS && reply.status <= MAX_REPLAY_STATUS &&
         reply.body.len() <= MAX_REPLAY_BODY_BYTES
 }
+
+// A refusal the framework can name answers for the request itself, so the command was rejected before
+// it ran and the key is free again. A 500 comes out of the handler's own failure path, and a handler
+// that wrote before failing cannot be told apart from one that refused before writing, so a retry
+// with the same key must be answered rather than allowed to run the command a second time.
+priv fn replay_releasable(fault: Fault) -> bool { fault != .Internal }

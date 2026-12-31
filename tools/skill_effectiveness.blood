@@ -1,0 +1,572 @@
+// Skill effectiveness ledger for /security-regression: one validated record per sweep, so a research
+// pass that stops producing findings, or starts producing churn, is measured instead of assumed.
+// An empty ledger is reported as unmeasured, never as clean, and a malformed or oversized record
+// refuses the whole read. The caps below are fixed on purpose: split a sweep into more records
+// rather than raising them.
+priv const LEDGER: str = "tests/security/skill-regression.jsonl"
+priv const MAX_FILE: u64 = 256 * 1024
+priv const MAX_LINE: u64 = 2_048
+priv const MAX_RUNS: u64 = 400
+priv const MAX_COUNT: u64 = 1_000_000
+priv const MAX_SECONDS: u64 = 86_400
+priv const MAX_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_NOTE: u64 = 160
+priv const MAX_TAG: u64 = 16
+priv const STALE_AFTER: u64 = 3
+priv const WIDTH: u64 = 24
+priv const BLANKS: str = "                        "
+
+priv const HELP: str = r#"Usage: blood run tools/skill_effectiveness.blood -- [OPTIONS]
+  (no option)   Print the ledger, its trend and any signal. Exit zero.
+  --gate        Same report, exit one when a signal blocks: no sweep recorded, or a recorded red step.
+  --record      Append one measured sweep. Requires --day, --toolchain and every count.
+  --self-test   Check the validators and the warning rules in memory. Touches no file.
+  --help        This text.
+
+Record fields: --day=YYYY-MM-DD --toolchain=0.0.28 --untested=none|library|pack|gate|supply
+  --advisories=N --covered=N --added=N --false=N --steps=N --passed=N --seconds=N --peak=N --note=TEXT
+Bounds: 256 KiB ledger, 400 records, 2 KiB per record, 160 bytes of note, counts under 1,000,000.
+Blocking signals: unmeasured, gate-red. Effectiveness signals: short, idle, stale, churn, noisy,
+bytes-growth, slow-growth. The signals are reported to whoever runs the sweep; only the blocking ones fail the gate,
+so a day that honestly found nothing stays green while a day that was never measured does not.
+A shortfall inside a lane named by --untested is reported as short, never as gate-red.
+--steps and --passed count the scope that actually ran; name any skipped lane in --untested rather than
+recording a subset as if it were the whole gate.
+An --untested group prints an attention line: that lane was not exercised, which is not a pass.
+Run from the Bloodline checkout."#
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Run {
+    day: str
+    toolchain: str
+    advisories: u64
+    covered: u64
+    added: u64
+    false_positives: u64
+    steps: u64
+    passed: u64
+    seconds: u64
+    peak_bytes: u64
+    untested: str
+    note: str
+}
+
+priv struct Ledger { raw: str, runs: Vec<Run> }
+
+priv struct Flags {
+    help: bool = false
+    record: bool = false
+    gate: bool = false
+    self_test: bool = false
+    day: str = ""
+    toolchain: str = ""
+    untested: str = ""
+    note: str = ""
+    advisories: Option<u64> = .None
+    covered: Option<u64> = .None
+    added: Option<u64> = .None
+    false_positives: Option<u64> = .None
+    steps: Option<u64> = .None
+    passed: Option<u64> = .None
+    seconds: Option<u64> = .None
+    peak: Option<u64> = .None
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    if text.len() >= width || width > WIDTH { return text.clone() }
+    let gap = width - text.len()
+    let cut = if gap >= BLANKS.len() { BLANKS.len() - 1u64 } else { gap }
+    "${text.clone()}${BLANKS[0..cut]}"
+}
+
+priv fn cut(text: str, budget: u64) -> str {
+    let end = if text.len() <= budget { text.len() } else { budget }
+    text[0..end].clone()
+}
+
+// YYYY-MM-DD as a sortable number, or .None. Rejects a misplaced separator, a short year and an
+// impossible month or day of month.
+priv fn day_key(text: str) -> Option<u64> {
+    if text.len() != 10u64 { return .None }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    let year = std.num.parse_u64(text[0..4]) ?? return .None
+    let month = std.num.parse_u64(text[5..7]) ?? return .None
+    let dom = std.num.parse_u64(text[8..10]) ?? return .None
+    if year < 2000u64 || month == 0u64 || month > 12u64 || dom == 0u64 || dom > 31u64 { return .None }
+    .Some(year * 10000u64 + month * 100u64 + dom)
+}
+
+priv fn day_shape(text: str) -> bool { day_key(text).is_some() }
+
+priv fn tag_shape(text: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max { return false }
+    let n: u64 = 0
+    while n < text.len() {
+        let c = text.byte(n)
+        let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            c == '-' || c == '.'
+        if !ok { return false }
+        n += 1u64
+    }
+    true
+}
+
+// A record is one line, so a note carries no quote, backslash or break.
+priv fn note_shape(text: str) -> bool {
+    if text.len() > MAX_NOTE { return false }
+    let n: u64 = 0
+    while n < text.len() {
+        let c = text.byte(n)
+        if c == '"' || c == '\\' || c == '\n' || c == '\r' { return false }
+        n += 1u64
+    }
+    true
+}
+
+priv fn group_name(text: str) -> bool {
+    for name in ["none", "library", "pack", "gate", "supply"] {
+        if name == text { return true }
+    }
+    false
+}
+
+priv fn need_str(doc: std.json.Value, key: str) -> str fails { Problem } {
+    let v = doc.get(key) ?? fail Problem { message: "Record has no $key" }
+    v.as_str() ?? fail Problem { message: "Field $key is not text" }
+}
+
+priv fn need_num(doc: std.json.Value, key: str, max: u64) -> u64 fails { Problem } {
+    let v = doc.get(key) ?? fail Problem { message: "Record has no $key" }
+    let n = v.as_u64() ?? fail Problem { message: "Field $key is not a count" }
+    if n > max { fail Problem { message: "Field $key exceeds $max" } }
+    n
+}
+
+priv fn parse_run(line: str) -> Run fails { Problem } {
+    if line.len() > MAX_LINE { fail Problem { message: "A record exceeds $MAX_LINE bytes" } }
+    let doc = std.json.Value.parse(line) ?? fail Problem { message: "Malformed record" }
+    let day = need_str(doc, "day")?
+    if !day_shape(day) { fail Problem { message: "Bad day $day, expected YYYY-MM-DD" } }
+    let toolchain = need_str(doc, "toolchain")?
+    if !tag_shape(toolchain, MAX_TAG) { fail Problem { message: "Bad toolchain $toolchain" } }
+    let note = need_str(doc, "note")?
+    if !note_shape(note) { fail Problem { message: "Note is too long or holds a quote or break" } }
+    let untested = need_str(doc, "untested")?
+    if !group_name(untested.clone()) {
+        fail Problem { message: "untested must be none, library, pack, gate or supply" }
+    }
+    let steps = need_num(doc, "steps", MAX_COUNT)?
+    if steps == 0u64 { fail Problem { message: "steps must be at least one" } }
+    let passed = need_num(doc, "passed", MAX_COUNT)?
+    if passed > steps { fail Problem { message: "passed $passed exceeds steps $steps" } }
+    Run {
+        day: day.clone(),
+        toolchain: toolchain.clone(),
+        note: note.clone(),
+        steps: steps,
+        passed: passed,
+        advisories: need_num(doc, "advisories", MAX_COUNT)?,
+        covered: need_num(doc, "covered", MAX_COUNT)?,
+        added: need_num(doc, "added", MAX_COUNT)?,
+        false_positives: need_num(doc, "false_positives", MAX_COUNT)?,
+        seconds: need_num(doc, "seconds", MAX_SECONDS)?,
+        peak_bytes: need_num(doc, "peak_bytes", MAX_BYTES)?,
+        untested: untested.clone(),
+    }
+}
+
+priv fn load() -> Ledger needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(LEDGER)? { return Ledger { raw: "".clone(), runs: [] } }
+    let text = std.sys.Fs.read_text(LEDGER)?
+    if text.len() > MAX_FILE { fail Problem { message: "$LEDGER exceeds $MAX_FILE bytes" } }
+    let runs: Vec<Run> = []
+    let last: u64 = 0u64
+    for line in text.split("\n") {
+        if !line.trim().is_empty() {
+            let run = parse_run(line)?
+            let key = day_key(run.day.clone()) ?? fail Problem { message: "Bad day ${run.day}" }
+            if !runs.is_empty() && key <= last {
+                fail Problem { message: "Records ascend by day: ${run.day} repeats an earlier one" }
+            }
+            if runs.len() >= MAX_RUNS {
+                fail Problem { message: "$LEDGER holds more than $MAX_RUNS records" }
+            }
+            runs.push(run)
+            last = key
+        }
+    }
+    Ledger { raw: text.clone(), runs: runs }
+}
+
+// One forward pass. The running locals end holding the newest record, and the high-water marks are
+// folded from the earlier records only, so growth compares the latest sweep against history instead
+// against itself.
+priv fn assess(runs: Vec<Run>) -> Vec<str> {
+    let warns: Vec<str> = []
+    if runs.is_empty() {
+        warns.push("unmeasured: no sweep has been recorded".clone())
+        return warns
+    }
+    let day: str = "".clone()
+    let advisories: u64 = 0u64
+    let covered: u64 = 0u64
+    let added: u64 = 0u64
+    let misses: u64 = 0u64
+    let steps: u64 = 0u64
+    let passed: u64 = 0u64
+    let seconds: u64 = 0u64
+    let peak: u64 = 0u64
+    let untested: str = "".clone()
+    let high_bytes: u64 = 0
+    let high_secs: u64 = 0
+    let blank: u64 = 0
+    for row in runs.view_of() {
+        if peak > high_bytes { high_bytes = peak }
+        if seconds > high_secs { high_secs = seconds }
+        if row.added == 0u64 { blank += 1u64 } else { blank = 0 }
+        day = row.day.clone()
+        advisories = row.advisories
+        covered = row.covered
+        added = row.added
+        misses = row.false_positives
+        steps = row.steps
+        passed = row.passed
+        seconds = row.seconds
+        peak = row.peak_bytes
+        untested = row.untested.clone()
+    }
+    // A shortfall the record already declares is a lane that did not run, not a step that went red
+    // silently. Only an undeclared shortfall blocks the gate.
+    if passed != steps {
+        if untested == "none" {
+            warns.push("gate-red: $passed of $steps steps on $day".clone())
+        } else {
+            warns.push("short: $passed of $steps steps on $day, $untested untested".clone())
+        }
+    }
+    if advisories == 0u64 && covered == 0u64 && added == 0u64 {
+        warns.push("idle: $day reviewed nothing and changed nothing".clone())
+    }
+    if advisories > 0u64 && misses * 2u64 > advisories {
+        warns.push("noisy: $misses of $advisories findings were not cover".clone())
+    }
+    if added > 0u64 && added > covered {
+        warns.push("churn: $added cases added against $covered classes already covered".clone())
+    }
+    if blank >= STALE_AFTER {
+        warns.push("stale: $STALE_AFTER consecutive records added no case".clone())
+    }
+    if runs.len() > 1u64 {
+        if high_bytes > 0u64 && peak > high_bytes * 2u64 {
+            warns.push("bytes-growth: peak $peak is over twice the prior high $high_bytes".clone())
+        }
+        if high_secs > 0u64 && seconds > high_secs * 2u64 {
+            warns.push("slow-growth: ${seconds}s is over twice the prior high ${high_secs}s".clone())
+        }
+    }
+    warns
+}
+
+priv fn blocking(warn: str) -> bool { warn.starts_with("unmeasured") || warn.starts_with("gate-red") }
+
+// Only measurement integrity fails the regression gate: a sweep that never recorded, and a recorded
+// sweep that saw a red step. The effectiveness signals describe research quality and are handed to
+// whoever owns the skill, so an honest day that found nothing stays green while an unmeasured one does not.
+priv fn blocks(runs: Vec<Run>) -> Vec<str> {
+    let hard: Vec<str> = []
+    for warn in assess(runs).view_of() {
+        if blocking(warn) { hard.push(warn.clone()) }
+    }
+    hard
+}
+
+priv fn flag_num(flag: str, text: str, max: u64) -> u64 fails { Problem } {
+    let n = std.num.parse_u64(text) ?? fail Problem { message: "$flag wants a number" }
+    if n > max { fail Problem { message: "$flag exceeds $max" } }
+    n
+}
+
+priv fn split_flag(flag: str, arg: str) -> str fails { Problem } {
+    if arg.len() <= flag.len() + 1u64 { fail Problem { message: "$flag wants a value" } }
+    arg[(flag.len() + 1u64)..arg.len()].clone()
+}
+
+priv fn parse(args: Vec<str>) -> Flags fails { Problem } {
+    let o = Flags {}
+    for flag in args {
+        if flag == "--record" { o.record = true }
+        else if flag == "--gate" { o.gate = true }
+        else if flag == "--self-test" { o.self_test = true }
+        else if flag == "--help" || flag == "-h" { o.help = true }
+        else if flag.starts_with("--day=") { o.day = split_flag("--day", flag.clone())? }
+        else if flag.starts_with("--toolchain=") {
+            o.toolchain = split_flag("--toolchain", flag.clone())?
+        }
+        else if flag.starts_with("--note=") { o.note = split_flag("--note", flag.clone())? }
+        else if flag.starts_with("--untested=") { o.untested = split_flag("--untested", flag.clone())? }
+        else if flag.starts_with("--advisories=") {
+            o.advisories = .Some(flag_num("--advisories", split_flag("--advisories", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--covered=") {
+            o.covered = .Some(flag_num("--covered", split_flag("--covered", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--added=") {
+            o.added = .Some(flag_num("--added", split_flag("--added", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--false=") {
+            o.false_positives = .Some(flag_num("--false", split_flag("--false", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--steps=") {
+            o.steps = .Some(flag_num("--steps", split_flag("--steps", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--passed=") {
+            o.passed = .Some(flag_num("--passed", split_flag("--passed", flag.clone())?, MAX_COUNT)?)
+        }
+        else if flag.starts_with("--seconds=") {
+            o.seconds = .Some(flag_num("--seconds", split_flag("--seconds", flag.clone())?, MAX_SECONDS)?)
+        }
+        else if flag.starts_with("--peak=") {
+            o.peak = .Some(flag_num("--peak", split_flag("--peak", flag.clone())?, MAX_BYTES)?)
+        }
+        else { fail Problem { message: "Unknown option $flag. See skill_effectiveness --help." } }
+    }
+    o
+}
+
+priv fn wanted(flag: str, value: Option<u64>) -> u64 fails { Problem } {
+    value ?? fail Problem { message: "--record needs $flag" }
+}
+
+priv fn append(ledger: Ledger, f: Flags) needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    if f.day.is_empty() { fail Problem { message: "--record needs --day=YYYY-MM-DD" } }
+    if f.toolchain.is_empty() { fail Problem { message: "--record needs --toolchain=VERSION" } }
+    if f.untested.is_empty() { fail Problem { message: "--record needs --untested=none or a group name" } }
+    if !group_name(f.untested.clone()) {
+        fail Problem { message: "--untested must be none, library, pack, gate or supply" }
+    }
+    if ledger.runs.len() >= MAX_RUNS { fail Problem { message: "$LEDGER holds $MAX_RUNS records" } }
+    let run = Run {
+        day: f.day.clone(),
+        toolchain: f.toolchain.clone(),
+        untested: f.untested.clone(),
+        note: f.note.clone(),
+        steps: wanted("--steps", f.steps)?,
+        passed: wanted("--passed", f.passed)?,
+        advisories: wanted("--advisories", f.advisories)?,
+        covered: wanted("--covered", f.covered)?,
+        added: wanted("--added", f.added)?,
+        false_positives: wanted("--false", f.false_positives)?,
+        seconds: wanted("--seconds", f.seconds)?,
+        peak_bytes: wanted("--peak", f.peak)?,
+    }
+    parse_run(std.json.encode(run.clone()))?
+    let key = day_key(run.day.clone()) ?? fail Problem { message: "Bad day ${run.day}" }
+    for prior in ledger.runs.view_of() {
+        if prior.day == run.day { fail Problem { message: "${run.day} is already recorded" } }
+        let older = day_key(prior.day.clone()) ?? fail Problem { message: "Bad day ${prior.day}" }
+        if older >= key { fail Problem { message: "Records ascend by day: ${run.day} follows ${prior.day}" } }
+    }
+    let head = if ledger.raw.is_empty() {
+        "".clone()
+    } else if ledger.raw.byte(ledger.raw.len() - 1u64) == '\n' {
+        ledger.raw.clone()
+    } else {
+        "${ledger.raw}\n"
+    }
+    std.sys.write_text(LEDGER, "$head${std.json.encode(run)}\n")?
+}
+
+priv fn report(o: Flags, ledger: Ledger) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${pad("day".clone(), 12u64)}${pad("tool".clone(), 8u64)}${pad("adv".clone(), 5u64)}${pad("cov".clone(), 5u64)}${pad("new".clone(), 5u64)}${pad("fp".clone(), 4u64)}${pad("steps".clone(), 8u64)}${pad("sec".clone(), 6u64)}${pad("peak".clone(), 10u64)}${pad("untested".clone(), 10u64)}note\n")?
+    for row in ledger.runs.view_of() {
+        let counts = "${row.passed}/${row.steps}"
+        std.sys.Stdio.write_out("${pad(row.day.clone(), 12u64)}${pad(row.toolchain.clone(), 8u64)}${pad("${row.advisories}", 5u64)}${pad("${row.covered}", 5u64)}${pad("${row.added}", 5u64)}${pad("${row.false_positives}", 4u64)}${pad(counts, 8u64)}${pad("${row.seconds}", 6u64)}${pad("${row.peak_bytes}", 10u64)}${pad(row.untested.clone(), 10u64)}${cut(row.note.clone(), 60u64)}\n")?
+    }
+    for gap in ledger.runs.view_of() {
+        if gap.untested != "none" {
+            std.sys.Stdio.write_out("attention: ${gap.day} did not run the ${gap.untested} group, so that lane is untested, not passed\n")?
+        }
+    }
+    let warns = assess(ledger.runs)
+    let hard = blocks(ledger.runs)
+    if warns.is_empty() {
+        std.sys.Stdio.write_out("signals: none\n")?
+    } else {
+        for warn in warns.view_of() {
+            let label = if blocking(warn) { "blocker" } else { "warning" }
+            std.sys.Stdio.write_out("$label: $warn\n")?
+        }
+    }
+    std.sys.Stdio.eprintln("skill_effectiveness: ${ledger.runs.len()} records, ${hard.len()} blocking, ${warns.len() - hard.len()} signals")
+    if o.gate && !hard.is_empty() { 1 } else { 0 }
+}
+
+priv fn probe(label: str, want: bool, got: bool, mut misses: Vec<str>) {
+    if want != got { misses.push(label.clone()) }
+}
+
+// Each soft signal must be reported and must not block: the gate stays green on a quiet day and red on
+// an unmeasured one. Both halves are asserted, so a signal cannot move class by losing its rule.
+priv fn soft(label: str, rows: Vec<Run>, mut misses: Vec<str>) {
+    if !warn_has(rows, label) { misses.push("signal $label is not reported".clone()) }
+    if block_has(rows, "".clone()) { misses.push("signal $label blocks the gate".clone()) }
+}
+
+priv fn warn_has(rows: Vec<Run>, needle: str) -> bool {
+    for warn in assess(rows).view_of() {
+        if warn.starts_with(needle) { return true }
+    }
+    false
+}
+
+priv fn block_has(rows: Vec<Run>, needle: str) -> bool {
+    for warn in blocks(rows).view_of() {
+        if warn.starts_with(needle) { return true }
+    }
+    false
+}
+
+priv fn accepts(line: str) -> bool {
+    try {
+        let run = parse_run(line)?
+        day_shape(run.day)
+    } catch {
+        Problem { .. } => false,
+    }
+}
+
+priv fn row(day: str, advisories: u64, covered: u64, added: u64, misses: u64, steps: u64,
+    passed: u64, seconds: u64, peak: u64) -> Run {
+    Run { day: day.clone(), toolchain: "0.0.0".clone(), advisories: advisories, covered: covered,
+        added: added, false_positives: misses, steps: steps, passed: passed, seconds: seconds,
+        peak_bytes: peak, untested: "none".clone(), note: "probe".clone() }
+}
+
+priv fn blank() -> Run { row("2026-12-29".clone(), 12u64, 9u64, 0u64, 0u64, 28u64, 28u64, 200u64, 19000u64) }
+
+priv fn middle() -> Run { row("2026-12-30".clone(), 15u64, 12u64, 0u64, 0u64, 28u64, 28u64, 210u64, 19500u64) }
+
+priv fn fresh() -> Run { row("2026-12-31".clone(), 20u64, 18u64, 1u64, 0u64, 29u64, 29u64, 220u64, 20000u64) }
+
+// A sweep whose shortfall sits in a lane it declared untested, so the record stays truthful and the gate
+// stays green, while the same shortfall with nothing declared blocks.
+priv fn lane(day: str, steps: u64, passed: u64, untested: str) -> Run {
+    Run { day: day.clone(), toolchain: "0.0.0".clone(), advisories: 28u64, covered: 9u64,
+        added: 1u64, false_positives: 0u64, steps: steps, passed: passed, seconds: 240u64,
+        peak_bytes: 19818u64, untested: untested.clone(), note: "probe".clone() }
+}
+
+priv fn self_test() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let misses: Vec<str> = []
+    let long = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    probe("day rejects a short string", false, day_shape("2026-1-1".clone()), mut misses)
+    probe("day rejects a wrong separator", false, day_shape("2026/12/31".clone()), mut misses)
+    probe("day rejects month 13", false, day_shape("2026-13-31".clone()), mut misses)
+    probe("day rejects day 0", false, day_shape("2026-12-00".clone()), mut misses)
+    probe("day rejects a short year", false, day_shape("1999-12-31".clone()), mut misses)
+    probe("day accepts today", true, day_shape("2026-12-31".clone()), mut misses)
+    probe("tag rejects empty", false, tag_shape("".clone(), MAX_TAG), mut misses)
+    probe("tag rejects a path", false, tag_shape("0.0.28/edge".clone(), MAX_TAG), mut misses)
+    probe("tag accepts a version", true, tag_shape("0.0.28".clone(), MAX_TAG), mut misses)
+    probe("note rejects a quote", false, note_shape("said \"no\"".clone()), mut misses)
+    probe("note rejects a break", false, note_shape("two\nlines".clone()), mut misses)
+    probe("note rejects an overrun", false, note_shape(long.clone()), mut misses)
+    probe("note accepts plain text", true, note_shape("upload names already covered".clone()), mut misses)
+    probe("an empty ledger is unmeasured", true, warn_has([], "unmeasured".clone()), mut misses)
+    probe("a short blank streak is not stale", false, warn_has([blank(), middle()], "stale".clone()), mut misses)
+    probe("a full blank streak is stale", true, warn_has([blank(), middle(), blank()], "stale".clone()), mut misses)
+    probe("a fresh case clears the streak", false, warn_has([blank(), middle(), fresh()], "stale".clone()), mut misses)
+    probe("a red gate is caught", true, warn_has([row("2026-12-31".clone(), 1u64, 1u64, 0u64, 0u64,
+        28u64, 27u64, 200u64, 19000u64)], "gate-red".clone()), mut misses)
+    probe("noise is caught", true, warn_has([row("2026-12-31".clone(), 4u64, 0u64, 0u64, 3u64,
+        28u64, 28u64, 200u64, 19000u64)], "noisy".clone()), mut misses)
+    probe("nothing reviewed is caught", true, warn_has([row("2026-12-31".clone(), 0u64, 0u64, 0u64,
+        0u64, 28u64, 28u64, 200u64, 19000u64)], "idle".clone()), mut misses)
+    probe("churn is caught", true, warn_has([blank(), row("2026-12-30".clone(), 6u64, 1u64, 5u64, 0u64,
+        28u64, 28u64, 210u64, 19500u64)], "churn".clone()), mut misses)
+    probe("byte growth is caught", true, warn_has([blank(), row("2026-12-30".clone(), 9u64, 9u64, 1u64,
+        0u64, 28u64, 28u64, 210u64, 90000u64)], "bytes-growth".clone()), mut misses)
+    probe("slow growth is caught", true, warn_has([blank(), row("2026-12-30".clone(), 9u64, 9u64, 1u64,
+        0u64, 28u64, 28u64, 900u64, 19500u64)], "slow-growth".clone()), mut misses)
+    probe("a steady run adds nothing", false, warn_has([blank(), middle(), fresh()], "churn".clone()), mut misses)
+    probe("an empty ledger blocks the gate", true, block_has([], "unmeasured".clone()), mut misses)
+    probe("a red step blocks the gate", true, block_has([row("2026-12-31".clone(), 1u64, 1u64, 0u64, 0u64,
+        28u64, 27u64, 200u64, 19000u64)], "gate-red".clone()), mut misses)
+    probe("a clean sweep blocks nothing", false, block_has([blank(), middle(), fresh()], "".clone()), mut misses)
+    probe("a declared lane explains a red step", false, block_has([lane("2026-12-31".clone(), 28u64,
+        27u64, "supply".clone())], "".clone()), mut misses)
+    probe("a declared shortfall is still reported", true, warn_has([lane("2026-12-31".clone(), 28u64,
+        27u64, "supply".clone())], "short".clone()), mut misses)
+    probe("the same shortfall with nothing declared blocks", true, block_has([lane("2026-12-31".clone(),
+        28u64, 27u64, "none".clone())], "gate-red".clone()), mut misses)
+    soft("idle".clone(), [row("2026-12-31".clone(), 0u64, 0u64, 0u64, 0u64, 28u64, 28u64, 200u64, 19000u64)], mut misses)
+    soft("noisy".clone(), [row("2026-12-31".clone(), 4u64, 0u64, 0u64, 3u64, 28u64, 28u64, 200u64, 19000u64)], mut misses)
+    soft("churn".clone(), [blank(), row("2026-12-30".clone(), 6u64, 1u64, 5u64, 0u64, 28u64, 28u64, 210u64, 19500u64)], mut misses)
+    soft("stale".clone(), [blank(), middle(), blank()], mut misses)
+    soft("bytes-growth".clone(), [blank(), row("2026-12-30".clone(), 9u64, 9u64, 1u64, 0u64, 28u64, 28u64, 210u64, 90000u64)], mut misses)
+    soft("slow-growth".clone(), [blank(), row("2026-12-30".clone(), 9u64, 9u64, 1u64, 0u64, 28u64, 28u64, 900u64, 19500u64)], mut misses)
+    probe("malformed json refuses", false, accepts("{not json".clone()), mut misses)
+    probe("a missing field refuses", false, accepts(r#"{"day":"2026-12-31"}"#), mut misses)
+    probe("an oversized count refuses", false, accepts(r#"{"day":"2026-12-31","toolchain":"0.0.28","advisories":99999999,"covered":1,"added":1,"false_positives":0,"steps":1,"passed":1,"seconds":1,"peak_bytes":1,"untested":"none","note":"x"}"#), mut misses)
+    probe("a quote in a note refuses", false, accepts(r#"{"day":"2026-12-31","toolchain":"0.0.28","advisories":1,"covered":1,"added":1,"false_positives":0,"steps":1,"passed":1,"seconds":1,"peak_bytes":1,"untested":"none","note":"a \" quote"}"#), mut misses)
+    probe("passed above steps refuses", false, accepts(r#"{"day":"2026-12-31","toolchain":"0.0.28","advisories":1,"covered":1,"added":1,"false_positives":0,"steps":2,"passed":3,"seconds":1,"peak_bytes":1,"untested":"none","note":"x"}"#), mut misses)
+    probe("a bad day refuses", false, accepts(r#"{"day":"2026-13-31","toolchain":"0.0.28","advisories":1,"covered":1,"added":1,"false_positives":0,"steps":1,"passed":1,"seconds":1,"peak_bytes":1,"untested":"none","note":"x"}"#), mut misses)
+    probe("a bad group refuses", false, accepts(r#"{"day":"2026-12-31","toolchain":"0.0.28","advisories":1,"covered":1,"added":1,"false_positives":0,"steps":1,"passed":1,"seconds":1,"peak_bytes":1,"untested":"alL","note":"x"}"#), mut misses)
+    probe("a well-formed record parses", true, accepts(r#"{"day":"2026-12-31","toolchain":"0.0.28","advisories":3,"covered":2,"added":1,"false_positives":0,"steps":29,"passed":29,"seconds":240,"peak_bytes":19818,"untested":"none","note":"upload names already covered"}"#), mut misses)
+    for miss in misses.view_of() { std.sys.Stdio.eprintln("self-test failed: $miss") }
+    std.sys.Stdio.eprintln("skill_effectiveness: self-test ${misses.len()} failures")
+    if misses.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let status = try { body()? }
+            catch {
+                Problem { message } => {
+                    std.sys.Stdio.eprintln("skill_effectiveness: $message")
+                    2
+                },
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("skill_effectiveness: the ledger could not be read or written ($kind)")
+                    2
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("skill_effectiveness: the ledger is not valid text")
+                    2
+                },
+            }
+        status
+    }
+}
+
+priv fn body() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError, std.Malformed } {
+    let o = parse(std.os.args())?
+    if o.help {
+        std.sys.Stdio.write_out("$HELP\n")?
+        return 0
+    }
+    if o.self_test {
+        if o.record || o.gate { fail Problem { message: "--self-test takes no other mode" } }
+        return self_test()?
+    }
+    if o.record && o.gate { fail Problem { message: "--record and --gate are separate modes" } }
+    if !o.record && (!o.day.is_empty() || !o.toolchain.is_empty() || !o.untested.is_empty() ||
+        !o.note.is_empty() ||
+        o.advisories.is_some() || o.covered.is_some() || o.added.is_some() ||
+        o.false_positives.is_some() || o.steps.is_some() || o.passed.is_some() ||
+        o.seconds.is_some() || o.peak.is_some()) {
+        fail Problem { message: "Record fields need --record; a report reads only the ledger" }
+    }
+    if !std.sys.Fs.exists("workspace.blood")? {
+        fail Problem { message: "Run from the Bloodline checkout: no workspace.blood here" }
+    }
+    let ledger = load()?
+    if o.record {
+        append(ledger, o)?
+        std.sys.Stdio.eprintln("skill_effectiveness: recorded ${o.day}")
+        return 0
+    }
+    report(o, ledger)?
+}

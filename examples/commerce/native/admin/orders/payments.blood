@@ -4,6 +4,8 @@ priv fn orders_payments() needs { http.Client } fails { Failure } {
     let fixture = orders_fixture("orders-payments-placed")?
     let order = fixture.id
     let total = fixture.total
+    let over = total + 1
+    let absent_order = "cart_00000000000000000000000000000000"
 
     let base = "/admin/payment-collections"
     let claim = "{\"order_id\":\"$order\",\"amount\":$total}"
@@ -11,7 +13,14 @@ priv fn orders_payments() needs { http.Client } fails { Failure } {
     let paid_body = "{\"order_id\":\"$order\"}"
     let _ = call("alice", .Post, base, 403, claim)?
     let _ = call("second-admin", .Post, base, 404, claim)?
-    let created = field(call("admin", .Post, base, 200, claim)?, "payment_collection")?
+    // The checkout snapshot is the only affordable ceiling, and a stranger's order stays invisible.
+    let _ = call("admin", .Post, base, 409, "{\"order_id\":\"$order\",\"amount\":$over}")?
+    let _ = call("admin", .Post, base, 400, "{\"order_id\":\"$order\",\"amount\":0}")?
+    let _ = call("admin", .Post, base, 400, "{\"order_id\":\"$order\",\"amount\":\"$total\"}")?
+    let _ = call("admin", .Post, base, 400, "{\"order_id\":\"$order\",\"amount\":$total,\"currency\":\"usd\"}")?
+    let _ = call("admin", .Post, base, 400, r#"{"order_id":"cart_short","amount":1}"#)?
+    let _ = call("admin", .Post, base, 404, "{\"order_id\":\"$absent_order\",\"amount\":1}")?
+    let created = call_field("admin", .Post, base, "payment_collection", claim)?
     let deleted_id = field(created, "id")?.as_str() ?? fail Failure { detail: "withdrawn payment collection ID missing" }
     let deleted = call("admin", .Delete, "$base/$deleted_id", 200)?
     check_text(deleted, "id", deleted_id.clone())?
@@ -20,14 +29,26 @@ priv fn orders_payments() needs { http.Client } fails { Failure } {
     }
     let _ = call("admin", .Get, "$base/$deleted_id", 404)?
 
-    let collection = field(call("admin", .Post, base, 200, claim)?, "payment_collection")?
+    let collection = call_field("admin", .Post, base, "payment_collection", claim)?
     let cid = field(collection, "id")?.as_str() ?? fail Failure { detail: "payment collection ID missing" }
     let path = "$base/$cid"
     check_text(collection, "order_id", order.clone())?
     check_text(collection, "status", "pending")?
     let _ = call("admin", .Post, base, 409, claim)?
     let _ = call("second-admin", .Get, path, 404)?
-    let opened = field(call("admin", .Post, "$path/payment-sessions", 200, session_body)?, "payment_collection")?
+    // Both collection lanes answer 404 before they touch the ledger, for another tenant or a
+    // collection that was never issued.
+    let stranger = "$base/paycol_00000000000000000000000000000000"
+    let _ = call("admin", .Post, "$stranger/payment-sessions", 404, session_body)?
+    let _ = call("admin", .Delete, stranger, 404)?
+    let _ = call("admin", .Post, "$base/paycol_short/payment-sessions", 404, session_body)?
+    let _ = call("second-admin", .Post, "$path/payment-sessions", 404, session_body, "orders-session-foreign")?
+    let _ = call("second-admin", .Delete, path, 404, "", "orders-delete-foreign")?
+    let _ = call("admin", .Post, "$path/payment-sessions", 400, r#"{"provider_id":"carrier"}"#)?
+    let _ = call("admin", .Post, "$path/payment-sessions", 400, r#"{"data":{"reference":"counter-7"}}"#)?
+    let _ = call("admin", .Post, "$path/payment-sessions", 400, r#"{"provider_id":"offline","data":"counter-7"}"#)?
+    let _ = call("admin", .Post, "$path/payment-sessions", 400, "{\"provider_id\":\"offline\",\"amount\":$total}")?
+    let opened = call_field("admin", .Post, "$path/payment-sessions", "payment_collection", session_body)?
     let sessions = array_field(opened, "payment_sessions")?
     let session = sessions.at(0) ?? fail Failure { detail: "payment session missing" }
     let sid = field(session, "id")?.as_str() ?? fail Failure { detail: "payment session ID missing" }
@@ -35,14 +56,28 @@ priv fn orders_payments() needs { http.Client } fails { Failure } {
 
     let paid_path = "$path/mark-as-paid"
     let _ = call("second-admin", .Post, paid_path, 404, paid_body)?
+    let _ = call("admin", .Post, paid_path, 400, r#"{"provider_id":"offline"}"#)?
+    let _ = call("admin", .Post, paid_path, 400, "{\"order_id\":\"$order\",\"provider_id\":\"carrier\"}")?
+    let _ = call("admin", .Post, paid_path, 400, "{\"order_id\":\"$order\",\"amount\":$total}")?
+    let _ = call("admin", .Post, paid_path, 409, "{\"order_id\":\"$absent_order\"}")?
     let _ = call("admin", .Post, paid_path, 200, paid_body)?
+    let settled = field(call("admin", .Post, paid_path, 200, paid_body, "orders-paid-retry")?, "payment_collection")?
+    check_text(settled, "status", "completed")?
+    if !bloodline.expect_uint(settled, "captured_amount", total) || array_field(settled, "payments")?.len() != 1 {
+        fail Failure { detail: "a repeated mark-as-paid settled the collection twice" }
+    }
     let authorized_path = "/admin/orders/$order/payment-sessions/authorize"
     let authorize = "{\"payment_session_id\":\"$sid\"}"
+    let _ = call("second-admin", .Post, authorized_path, 404, authorize)?
+    let _ = call("admin", .Post, "/admin/orders/$absent_order/payment-sessions/authorize", 404, authorize)?
+    let _ = call("admin", .Post, authorized_path, 400, "{\"payment_session_id\":\"$sid\",\"order_id\":\"$order\"}")?
+    let _ = call("admin", .Post, authorized_path, 400, r#"{"payment_session_id":"paysess_short"}"#)?
+    let _ = call("admin", .Post, authorized_path, 404, r#"{"payment_session_id":"paysess_00000000000000000000000000000000"}"#)?
     let checked = call("admin", .Post, authorized_path, 200, authorize)?
     if field(checked, "is_authorized")?.as_bool() != .Some(true) {
         fail Failure { detail: "the paid order did not authorize for the full total" }
     }
-    let confirmed = field(call("admin", .Get, path, 200)?, "payment_collection")?
+    let confirmed = call_field("admin", .Get, path, "payment_collection")?
     check_text(confirmed, "status", "completed")?
     let captures = array_field(confirmed, "payments")?
     if captures.len() != 1 || !bloodline.expect_uint(confirmed, "captured_amount", total) {
@@ -51,6 +86,12 @@ priv fn orders_payments() needs { http.Client } fails { Failure } {
     let capture = captures.at(0) ?? fail Failure { detail: "payment capture missing" }
     check_text(capture, "session_id", sid)?
     check_text(capture, "created_by", "admin")?
+    // Re-opening a settled collection recovers the pending session instead of minting another one.
+    let reopened = call_field("admin", .Post, "$path/payment-sessions", "payment_collection", session_body)?
+    if array_field(reopened, "payment_sessions")?.len() != 1 || array_field(reopened, "payments")?.len() != 1 ||
+        !bloodline.expect_uint(reopened, "captured_amount", total) {
+        fail mismatch(reopened, "orders payments reopened (payment_sessions, payments, captured_amount)")
+    }
     let _ = call("admin", .Delete, path, 409)?
     orders_cancel_paid(order, path, total)?
 }
@@ -63,10 +104,10 @@ priv fn orders_cancel_paid(order: str, collection: str, total: u64) needs { http
     let cancel = "/admin/orders/$order/cancel"
     let _ = call("admin", .Post, cancel, 200, "", "orders-cancel-paid")?
     let _ = call("admin", .Post, cancel, 400, "", "orders-cancel-again")?
-    let settled = field(call("admin", .Get, collection, 200)?, "payment_collection")?
+    let settled = call_field("admin", .Get, collection, "payment_collection")?
     let reversals = array_field(settled, "reversals")?
-    let first = reversals.at(0) ?? fail Failure { detail: settled.encode() }
-    let rest = reversals.at(1) ?? fail Failure { detail: settled.encode() }
+    let first = array_item(reversals, 0, "reversals")?
+    let rest = array_item(reversals, 1, "reversals")?
     if reversals.len() != 2 || !bloodline.expect_uint(first, "amount", 1) ||
         !bloodline.expect_uint(rest, "amount", total - 1) || !bloodline.expect_uint(settled, "captured_amount", 0) ||
         trial_checkout_stock()? != stock + 2 {

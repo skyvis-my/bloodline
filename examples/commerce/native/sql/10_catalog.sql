@@ -1,3 +1,17 @@
+CREATE FUNCTION shop.requested_channel(t text, body jsonb) RETURNS text
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
+DECLARE
+    channel text := coalesce(body->>'sales_channel_id',body->>'sales_channel_id[]',body->>'sales_channel_id[0]');
+BEGIN
+    IF channel IS NOT NULL THEN
+        IF num_nonnulls(body->>'sales_channel_id',body->>'sales_channel_id[]',body->>'sales_channel_id[0]') <> 1
+            OR channel = '' THEN PERFORM shop.reject(400); END IF;
+        IF NOT coalesce(nullif(current_setting('shop.channels',true),'')::jsonb ? shop.pid(t,channel),false)
+            THEN RAISE SQLSTATE 'BC422'; END IF;
+    END IF;
+    RETURN shop.pid(t,channel);
+END $$;
+
 CREATE FUNCTION shop.product_rows(t text, storefront boolean, sought_id text)
 RETURNS TABLE (internal_id text, id text, title text, unit_price numeric, stock numeric, metadata jsonb)
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
@@ -45,6 +59,7 @@ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     storefront boolean := coalesce((body->>'storefront')::boolean, true);
     term text := body->>'q';
+    channel text := shop.requested_channel(t,body);
     requested_limit text := body->>'limit';
     requested_offset text := body->>'offset';
     page_limit integer;
@@ -67,7 +82,8 @@ BEGIN
     WITH matches AS (
         SELECT p.id, p.title, p.unit_price, p.stock
         FROM shop.product_rows(t, storefront, NULL) p
-        WHERE term IS NULL OR strpos(lower(p.title), lower(term)) > 0
+        WHERE (term IS NULL OR strpos(lower(p.title), lower(term)) > 0)
+          AND (channel IS NULL OR shop.channel_allows(p.internal_id,channel))
     ), page AS (
         SELECT * FROM matches ORDER BY id
         LIMIT CASE WHEN storefront OR term IS NOT NULL OR requested_limit IS NOT NULL

@@ -30,6 +30,14 @@ For split shipments, create a fulfillment with `POST /admin/orders/{id}/fulfillm
 
 Cancelling a placed order restores the inventory consumed by its current version and refunds the outstanding offline capture once. Active item-level fulfillments or an external payment in progress can block cancellation with HTTP 409. See the [native order checks](../native/admin/orders/ops.blood) for examples.
 
+## Order transfers
+
+A registered shopper can request a guest order with `POST /store/orders/{id}/transfer/request` and an empty JSON object. The guest receives an approval code at the original order email. Submit `{"token":"<code>"}` to `POST /store/orders/{id}/transfer/accept` or `/decline` without a bearer. The code expires after 24 hours. The first decision consumes it. The requester can withdraw the pending request through `POST /store/orders/{id}/transfer/cancel`. A transfer leaves the payment and cart with the original buyer.
+
+An admin can assign an order immediately to a guest with `POST /admin/orders/{id}/transfer/guest` and `{"email":"guest@example.test"}`. This finds or creates a guest in the current tenant, updates the order email and records a confirmed change. For an existing registered customer, use `POST /admin/orders/{id}/transfer` with `customer_id` to request acceptance.
+
+Run `sh examples/commerce/run.sh native contracts account` to check these flows against a temporary database. The test mailbox reads only queued approvals for the fixture address. The tests send no external email.
+
 ## Quote and commit
 
 A line edit clears the quote. Quote with `{"email":"alice@example.test","address":"1 Main St","country":"us","coupon":"SAVE10"}`. Use an empty coupon string for regular pricing. Two teas cost 2,400 cents. The example deducts 240, computes 108 tax on the discounted goods and adds 300 delivery, for a total of 2,568 cents. The promotion caps savings at 500 cents and preserves a minimum payable goods value of 1,000 cents. Standard shipping is free from 3,000 discounted cents.
@@ -184,6 +192,20 @@ Send `{"email":"guest@example.test"}` to `POST /admin/customers` to create a gue
 Post `{"first_name":"Morgan","metadata":{"plan":"silver"}}` to `/admin/customers/{id}` to patch the profile. Missing fields are retained. An empty string removes a metadata key. Use `GET /admin/customers?q=guest&fields=*addresses,*groups` for matching profiles and their relationships.
 
 An Admin address can start with just a first or last name. Setting `is_default_billing` or `is_default_shipping` on creation transfers that default from the previous address in the same transaction. A partial address is a contact record. Checkout still requires its own delivery details.
+
+## Store return requests
+
+Use `POST /store/returns` as the shopper who placed the order. Supply the order ID and the fulfilled order line IDs. Each item accepts an optional `reason_id` and `note`. For example, a request for one unit can use the following body.
+
+```json
+{
+  "order_id": "cart_example",
+  "items": [{"id": "ordli_example", "quantity": 1, "note": "Unopened"}],
+  "return_shipping": {"option_id": "so_example"}
+}
+```
+
+Omit `return_shipping` when no shipping method is needed. A selected option must support returns and have a price in the order currency. A failed request leaves no draft behind. A successful request appears under `GET /admin/returns/{id}` and counts against the fulfilled quantity available to return. The older whole-order request with `order_id` and `reason` still requires delivery.
 
 ## Storefront profiles and addresses
 

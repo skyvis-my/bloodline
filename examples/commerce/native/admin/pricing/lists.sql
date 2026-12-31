@@ -407,7 +407,7 @@ BEGIN
             OR jsonb_typeof(body->'title') IS DISTINCT FROM 'string'
             OR (body ? 'description' AND jsonb_typeof(body->'description') <> 'string')
             OR (body ? 'status' AND coalesce(body->>'status', '') NOT IN ('active','draft'))
-            OR coalesce(body->>'type', 'sale') <> 'sale'
+            OR coalesce(body->>'type', 'sale') NOT IN ('sale','override')
             OR jsonb_typeof(body->'metadata') NOT IN ('object','null')
             OR (body ? 'rules' AND (jsonb_typeof(body->'rules') <> 'object'
                 OR (body->'rules') - 'customer.groups.id' <> '{}'::jsonb)) THEN
@@ -441,10 +441,10 @@ BEGIN
     metadata := jsonb_build_object('tenant', t, 'external_id', list_key,
         'document', coalesce(nullif(body->'metadata', 'null'::jsonb), '{}'::jsonb));
     IF catalog THEN metadata := metadata || jsonb_build_object('catalog_currency', currency); END IF;
-    INSERT INTO public.price_list (id, title, description, status, starts_at, ends_at, metadata, rules_count)
+    INSERT INTO public.price_list (id, title, description, status, starts_at, ends_at, metadata, rules_count, type)
     VALUES (shop.pid(t, 'price_list_' || list_key), title, description, status, start_time, end_time,
-        metadata, CASE WHEN coalesce(jsonb_array_length(audience), 0) = 0 THEN 0 ELSE 1 END)
-    ON CONFLICT (id) DO UPDATE SET title = excluded.title, description = excluded.description,
+        metadata, CASE WHEN coalesce(jsonb_array_length(audience), 0) = 0 THEN 0 ELSE 1 END, coalesce(body->>'type','sale'))
+    ON CONFLICT (id) DO UPDATE SET type = excluded.type, title = excluded.title, description = excluded.description,
         status = excluded.status, starts_at = excluded.starts_at, ends_at = excluded.ends_at,
         metadata = excluded.metadata, rules_count = excluded.rules_count, deleted_at = NULL,
         created_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
@@ -801,7 +801,7 @@ END;
 $$;
 
 GRANT SELECT, INSERT ON public.price_list, public.price_list_rule, public.price_rule TO shop;
-GRANT UPDATE (title, description, status, starts_at, ends_at, metadata, rules_count,
+GRANT UPDATE (type, title, description, status, starts_at, ends_at, metadata, rules_count,
     created_at, updated_at, deleted_at) ON public.price_list TO shop;
 GRANT UPDATE (deleted_at, updated_at) ON public.price_list_rule, public.price_rule TO shop;
 GRANT UPDATE (deleted_at) ON public.price TO shop;

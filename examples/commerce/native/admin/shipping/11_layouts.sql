@@ -212,6 +212,7 @@ $$;
 CREATE FUNCTION shop.api_fulfillmentcfg_providers(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
+    fields text[] := string_to_array(coalesce(body->>'fields', 'id,is_enabled'), ',');
     ids text[];
     locations text[];
     search text := body->>'q';
@@ -220,7 +221,11 @@ DECLARE
     result jsonb;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
-       OR body - ARRAY['id', 'stock_location_id', 'is_enabled', 'q', 'limit', 'offset'] <> '{}'
+       OR (body ? 'fields' AND jsonb_typeof(body->'fields') <> 'string')
+       OR cardinality(fields) NOT BETWEEN 1 AND 4
+       OR NOT fields <@ ARRAY['id','name','created_at','is_enabled']
+       OR cardinality(fields) <> (SELECT count(DISTINCT f) FROM unnest(fields) f)
+       OR body - ARRAY['fields', 'id', 'stock_location_id', 'is_enabled', 'q', 'limit', 'offset'] <> '{}'
        OR (body ? 'q' AND (jsonb_typeof(body->'q') <> 'string' OR search <> btrim(search)
            OR octet_length(search) NOT BETWEEN 1 AND 64 OR search COLLATE "C" ~ '[[:cntrl:]]'))
        OR (body ? 'is_enabled' AND (jsonb_typeof(body->'is_enabled') <> 'string'
@@ -252,7 +257,7 @@ BEGIN
     ), listed AS (
         SELECT * FROM visible ORDER BY id LIMIT page_size OFFSET page_start
     )
-    SELECT jsonb_build_object('fulfillment_providers', coalesce((SELECT jsonb_agg(doc ORDER BY id) FROM listed), '[]'),
+    SELECT jsonb_build_object('fulfillment_providers', coalesce((SELECT jsonb_agg(shop.shipping_set_project(doc, fields) ORDER BY id) FROM listed), '[]'),
         'count', (SELECT count(*) FROM visible), 'limit', page_size, 'offset', page_start) INTO result;
     RETURN result;
 END

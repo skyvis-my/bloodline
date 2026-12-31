@@ -303,7 +303,7 @@ BEGIN
     IF (SELECT count(*) FROM jsonb_object_keys(words)) NOT BETWEEN 1 AND 8 OR EXISTS (
         SELECT FROM jsonb_each(words) AS entry(key, value)
         WHERE key COLLATE "C" !~ '^[a-z][a-z0-9_]{0,31}$'
-            OR length(kind || '-' || item || '-' || key || '-' || loc) > 64
+            OR length(shop.pricing_translations_address(kind, item, loc)) > 96
             OR jsonb_typeof(value) <> 'string' OR (value #>> '{}') COLLATE "C" !~ '[^[:space:]]'
             OR octet_length(value #>> '{}') > 1024
     ) THEN PERFORM shop.reject(400); END IF;

@@ -8,14 +8,24 @@ const names={first_name:"Admin",last_name:"User"}
 
 // The original suite seeds its actor with createAdminUser, which writes through
 // the user and auth modules. Neither parity server offers module access, so each
-// seed uses the staff create path that the server actually exposes.
+// seed reaches it through the routes that server actually exposes.
+async function seedNative({api,adminHeaders}){
+  const {status,data}=await api.post("/admin/users",
+    {id:"usr-admin-parity",email,role:"admin",...names},adminHeaders)
+  assert.equal(status,200)
+  // createAdminUser persists an emailpass credential, which is the state the
+  // auth-providers and reset-password bodies assume. The native create route
+  // stores the row only, so the link is stated here; the after() hook drops it
+  // again when it deletes the user through the staff-linked identity.
+  const {data:{providers}}=await api.post(`/admin/users/${data.user.id}/auth-providers`,
+    {add:["emailpass"],remove:[]},adminHeaders)
+  const linked=providers?.map((p)=>typeof p==="string"?p:p?.provider)
+  assert.deepEqual(linked,["emailpass"],"native seed needs one emailpass link")
+  return data.user
+}
+
 async function seed({name,api,adminHeaders}){
-  if(name==="market"){
-    const {status,data}=await api.post("/admin/users",
-      {id:"usr-admin-parity",email,role:"admin",...names},adminHeaders)
-    assert.equal(status,200)
-    return data.user
-  }
+  if(name==="market") return seedNative({api,adminHeaders})
   // Medusa has no admin user create route. Staff arrive from an invite that the
   // invitee redeems after registering a password of their own. Its invite
   // validator is strict and takes no role, so only the address is sent.

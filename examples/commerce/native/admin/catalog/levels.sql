@@ -102,6 +102,7 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('shop.catalog.level:' || t, 0));
     inventory_id := shop.catalog_level_lock_item(t, item);
     location_id := shop.catalog_inventory_location(t, place);
+    IF location_id IS NULL THEN RAISE SQLSTATE 'BC429' USING MESSAGE = place; END IF;
     PERFORM FROM public.stock_location s
     WHERE s.id = location_id AND s.deleted_at IS NULL FOR SHARE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
@@ -132,6 +133,7 @@ DECLARE
     reserved numeric;
     incoming numeric;
     held numeric;
+    violations text;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body = '{}' THEN PERFORM shop.reject(400); END IF;
     modern := NOT (body ? 'available' OR body ? 'reserved');
@@ -139,6 +141,14 @@ BEGIN
         IF body - ARRAY['stocked_quantity','incoming_quantity','id'] <> '{}'
            OR NOT (body ? 'stocked_quantity' OR body ? 'incoming_quantity')
            OR (body ? 'id' AND NOT batch) THEN PERFORM shop.reject(400); END IF;
+        IF NOT batch THEN
+            SELECT string_agg(format('Value for field %L too small, expected at least: ''0''', key), '; ' ORDER BY pos)
+            INTO violations FROM unnest(ARRAY['stocked_quantity','incoming_quantity']) WITH ORDINALITY AS fields(key,pos)
+            WHERE jsonb_typeof(body->key) = 'number' AND body->key < '0'::jsonb;
+            IF violations IS NOT NULL THEN
+                RAISE SQLSTATE 'BC430' USING MESSAGE = 'Invalid request: ' || violations;
+            END IF;
+        END IF;
         IF body ? 'stocked_quantity' THEN stocked := shop.catalog_level_quantity(body->'stocked_quantity'); END IF;
         IF body ? 'incoming_quantity' THEN incoming := shop.catalog_level_quantity(body->'incoming_quantity'); END IF;
     ELSE
@@ -185,13 +195,22 @@ BEGIN
         AND l.deleted_at IS NULL AND (by_id IS NULL OR by_id = coalesce(l.metadata->>'catalog_level_id', l.id))
     FOR UPDATE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    IF NOT batch AND EXISTS (
+        SELECT FROM public.reservation_item r WHERE r.inventory_item_id = inventory_id
+            AND r.location_id = stock_location_id AND r.deleted_at IS NULL
+            AND r.metadata->>'kind' = 'shelf') THEN
+        RAISE SQLSTATE 'BC428' USING MESSAGE = 'reserved';
+    END IF;
     -- The published default shelf is required by native product reads and checkout.
     IF result.id = 'ilevel_' || substr(inventory_id, 7) OR result.reserved_quantity > 0
-       OR result.incoming_quantity > 0 OR (batch AND NOT forced AND result.stocked_quantity > 0)
+       OR result.incoming_quantity > 0
        OR shop.active_order_stock(t, inventory_id, result.id)
        OR EXISTS (SELECT FROM public.reservation_item r WHERE r.inventory_item_id = inventory_id
           AND r.location_id = stock_location_id AND r.deleted_at IS NULL) THEN
         PERFORM shop.reject(409);
+    END IF;
+    IF batch AND NOT forced AND result.stocked_quantity > 0 THEN
+        RAISE SQLSTATE 'BC425' USING MESSAGE = place;
     END IF;
     UPDATE public.inventory_level SET deleted_at = now(), updated_at = now() WHERE id = result.id;
     RETURN result;
@@ -317,7 +336,7 @@ DECLARE
     response jsonb := shop.catalog_level_doc(level, rid, shop.catalog_level_external_location(level));
 BEGIN
     RETURN jsonb_build_object('id', response->'id', 'deleted', true, 'object', 'inventory-level',
-        'location_level', response || '{"deleted":true}', 'parent', shop.catalog_level_parent(t, rid));
+        'parent', shop.catalog_level_parent(t, rid));
 END $$;
 
 CREATE FUNCTION shop.catalog_level_batch(t text, item text, body jsonb) RETURNS jsonb

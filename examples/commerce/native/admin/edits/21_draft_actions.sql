@@ -166,6 +166,9 @@ BEGIN
     IF body->'unit_price' = 'null'::jsonb THEN
         body := body || jsonb_build_object('unit_price', coalesce(line->'_base_price', '0'::jsonb));
     END IF;
+    IF jsonb_typeof(body->'metadata') = 'object' THEN
+        body := jsonb_set(body, '{metadata}', coalesce(nullif(line->'metadata', 'null'::jsonb), '{}'::jsonb) || (body->'metadata'));
+    END IF;
     line := line || body || jsonb_build_object('action_id', action_id);
     verb := CASE
         WHEN line->>'quantity' = '0' THEN 'ITEM_REMOVE'

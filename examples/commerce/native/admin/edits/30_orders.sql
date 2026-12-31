@@ -45,6 +45,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
                       WHEN 'confirmed' THEN 'applied' WHEN 'canceled' THEN 'cancelled'
                       ELSE change.status END,
         'requested', change.metadata->>'requested', 'note', change.internal_note,
+        'description', change.description,
         'version', change.metadata->'version', 'created_at', change.created_at,
         'applied_at', change.confirmed_at, 'actions', coalesce((
             SELECT jsonb_agg(a.details ORDER BY a.ordering, a.id)
@@ -68,13 +69,49 @@ END;
 $$;
 
 CREATE FUNCTION shop.api_get_order_edits(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object('edits', coalesce(
-        jsonb_agg(shop.edit_document(c)->'edit' ORDER BY c.metadata->>'external_id'), '[]'::jsonb))
-    FROM public.order_change c
-    JOIN public."order" o ON o.id = c.order_id
-    WHERE c.change_type = 'bloodline_edit' AND c.deleted_at IS NULL
-      AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL AND NOT o.is_draft_order;
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    page_limit integer;
+    page_offset integer;
+    filters jsonb := body - ARRAY['limit', 'offset'];
+BEGIN
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object'
+       OR filters - ARRAY['id', 'order_id', 'status', 'q'] <> '{}'
+       OR (body ? 'limit' AND coalesce(body->>'limit', '') !~ '^[0-9]{1,3}$')
+       OR (body ? 'offset' AND coalesce(body->>'offset', '') !~ '^[0-9]{1,5}$') THEN
+        PERFORM shop.reject(400);
+    END IF;
+    page_limit := coalesce((body->>'limit')::integer, 20);
+    page_offset := coalesce((body->>'offset')::integer, 0);
+    IF page_limit > 100 OR page_offset > 10000 THEN PERFORM shop.reject(400); END IF;
+
+    RETURN (
+        WITH visible AS MATERIALIZED (
+            SELECT c.id, c.created_at
+            FROM public.order_change c
+            JOIN public."order" o ON o.id = c.order_id
+            WHERE c.change_type = 'bloodline_edit' AND c.deleted_at IS NULL
+              AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL AND NOT o.is_draft_order
+              AND (NOT filters ? 'id' OR c.metadata->>'external_id' = filters->>'id'
+                   OR filters->'id' ? (c.metadata->>'external_id'))
+              AND (NOT filters ? 'order_id' OR c.order_id = filters->>'order_id'
+                   OR filters->'order_id' ? c.order_id)
+              AND (NOT filters ? 'status' OR filters->>'status' = CASE c.status
+                   WHEN 'pending' THEN 'proposed' WHEN 'confirmed' THEN 'applied'
+                   WHEN 'canceled' THEN 'cancelled' ELSE c.status END)
+              AND (NOT filters ? 'q' OR strpos(lower(concat_ws(' ', c.metadata->>'external_id', c.order_id,
+                   c.internal_note, c.description)), lower(filters->>'q')) > 0)
+        ), page AS (
+            SELECT coalesce(jsonb_agg(shop.edit_document(c)->'edit' ORDER BY c.created_at DESC, c.id),
+                '[]'::jsonb) AS rows
+            FROM (SELECT v.id FROM visible v ORDER BY v.created_at DESC, v.id
+                LIMIT page_limit OFFSET page_offset) p
+            JOIN public.order_change c ON c.id = p.id
+        )
+        SELECT jsonb_build_object('edits', rows, 'order_edits', rows,
+            'count', (SELECT count(*) FROM visible), 'limit', page_limit, 'offset', page_offset) FROM page
+    );
+END;
 $$;
 
 CREATE FUNCTION shop.api_get_order_edits_one(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -103,15 +140,16 @@ DECLARE
     note text := body->>'note';
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
-       OR body - ARRAY['id', 'order_id', 'requested', 'note'] <> '{}'::jsonb
+       OR body - ARRAY['id', 'order_id', 'requested', 'note', 'description'] <> '{}'::jsonb
        OR jsonb_typeof(body->'id') IS DISTINCT FROM 'string'
        OR jsonb_typeof(body->'order_id') IS DISTINCT FROM 'string'
        OR jsonb_typeof(body->'requested') IS DISTINCT FROM 'string'
-       OR jsonb_typeof(body->'note') IS DISTINCT FROM 'string'
+       OR (body ? 'note' AND jsonb_typeof(body->'note') IS DISTINCT FROM 'string')
+       OR (body ? 'description' AND jsonb_typeof(body->'description') IS DISTINCT FROM 'string')
        OR external_id COLLATE "C" !~ '^[a-z0-9][a-z0-9_-]{0,63}$'
        OR order_id COLLATE "C" !~ '^[a-z0-9][a-z0-9_-]{0,63}$'
        OR requested NOT IN ('placed', 'shipped', 'delivered', 'cancelled')
-       OR octet_length(note) > 512 THEN
+       OR octet_length(note) > 512 OR octet_length(body->>'description') > 512 THEN
         PERFORM shop.reject(400);
     END IF;
 
@@ -119,9 +157,17 @@ BEGIN
     WHERE o.id = order_id AND o.metadata->>'tenant' = t
       AND o.deleted_at IS NULL AND NOT o.is_draft_order FOR UPDATE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    -- Medusa keeps at most one open edit per order; confirmed edits stay addressable.
+    IF EXISTS (
+        SELECT FROM public.order_change c
+        WHERE c.order_id = placed.id AND c.change_type = 'bloodline_edit'
+          AND c.status IN ('pending', 'requested') AND c.deleted_at IS NULL
+    ) THEN PERFORM shop.reject(409); END IF;
 
-    INSERT INTO public.order_change AS c (id, order_id, version, change_type, internal_note, created_by, metadata)
-    VALUES (shop.edit_id(t, external_id), placed.id, placed.version, 'bloodline_edit', note, who,
+    INSERT INTO public.order_change AS c (id, order_id, version, change_type, internal_note, description,
+        created_by, metadata)
+    VALUES (shop.edit_id(t, external_id), placed.id, placed.version, 'bloodline_edit', note,
+        body->>'description', who,
         jsonb_build_object('external_id', external_id, 'version', 1, 'requested', requested))
     ON CONFLICT DO NOTHING RETURNING c.* INTO change;
     IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
@@ -136,7 +182,7 @@ DECLARE
 BEGIN
     IF change.status <> 'pending' THEN PERFORM shop.reject(404); END IF;
     DELETE FROM public.order_change c WHERE c.id = change.id;
-    RETURN jsonb_build_object('edit', jsonb_build_object('id', rid, 'deleted', true));
+    RETURN jsonb_build_object('edit', jsonb_build_object('id', rid, 'object', 'order-edit', 'deleted', true));
 END;
 $$;
 CREATE FUNCTION shop.api_get_order_changes(t text, who text, rid text, sub_id text, third_id text, body jsonb)

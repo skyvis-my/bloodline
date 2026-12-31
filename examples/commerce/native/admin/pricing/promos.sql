@@ -24,7 +24,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
         CASE WHEN lane = 'rules' THEN '{}'::jsonb ELSE jsonb_build_object(
             'promotion_id',shop.pricing_promos_external(t,pid),'description',r.description,
             'attribute_id',r.attribute,'operator_label',CASE r.operator
-                WHEN 'in' THEN 'In' WHEN 'eq' THEN 'Equals' WHEN 'ne' THEN 'Not In' END,
+                WHEN 'in' THEN 'In' WHEN 'eq' THEN 'Equals' WHEN 'ne' THEN 'Not In'
+                WHEN 'gte' THEN 'Greater than or equal' END,
             'created_at',shop.pricing_promos_clock(r.created_at),
             'updated_at',shop.pricing_promos_clock(r.updated_at)) END
         ORDER BY r.created_at,r.id),'[]'::jsonb)
@@ -175,7 +176,7 @@ BEGIN
     IF jsonb_array_length(items) > 32 THEN PERFORM shop.reject(400); END IF;
     FOR item IN SELECT * FROM jsonb_array_elements(items) LOOP
         IF jsonb_typeof(item) <> 'object' OR item - ARRAY['attribute','operator','values','description'] <> '{}'::jsonb
-            OR coalesce(item->>'operator','') NOT IN ('in','eq','ne') THEN PERFORM shop.reject(400); END IF;
+            OR coalesce(item->>'operator','') NOT IN ('in','eq','ne','gte') THEN PERFORM shop.reject(400); END IF;
         attribute_name := shop.pricing_promos_text(item,'attribute',255,true);
         values_doc := item->'values';
         IF jsonb_typeof(values_doc) = 'string' THEN values_doc := jsonb_build_array(values_doc); END IF;
@@ -238,6 +239,9 @@ BEGIN
     buymin := shop.pricing_promos_number(combined,'buy_rules_min_quantity',0,1000000000,true);
     PERFORM shop.pricing_promos_text(combined,'description',1024);
     PERFORM shop.pricing_promos_text(combined,'currency_code',255);
+    IF kind <> 'buyget' AND strategy = 'cheapest_first' THEN RAISE SQLSTATE 'BC447'; END IF;
+    IF making AND kind = 'buyget' AND (applyq IS NULL OR buymin IS NULL
+        OR coalesce(doc->'buy_rules','[]'::jsonb) = '[]'::jsonb) THEN RAISE SQLSTATE 'BC448'; END IF;
     IF method_type NOT IN ('fixed','percentage') OR target NOT IN ('order','shipping_methods','items')
         OR (doc ? 'allocation' AND method_allocation IS NULL)
         OR (doc ? 'target_selection_strategy' AND doc->>'target_selection_strategy' IS NULL)
@@ -245,7 +249,6 @@ BEGIN
         OR (target IN ('items','shipping_methods') AND method_allocation IS NULL)
         OR (NOT legacy AND method_type = 'percentage' AND (method_value <= 0 OR method_value > 100))
         OR strategy NOT IN ('most_expensive_first','cheapest_first')
-        OR (kind <> 'buyget' AND strategy <> 'most_expensive_first')
         OR (minq IS NOT NULL AND (kind = 'buyget' OR target <> 'items'))
         OR (kind = 'buyget' AND (maxq IS NULL OR applyq IS NULL OR buymin IS NULL OR maxq < applyq))
         OR (method_allocation = 'across' AND maxq IS NOT NULL)
@@ -337,8 +340,10 @@ DECLARE
     cap numeric;
     method jsonb;
     internal jsonb;
+    fields text := (nullif(current_setting('shop.query', true), '')::jsonb)->>'fields';
 BEGIN
     PERFORM shop.pricing_lock_promotions(t);
+    PERFORM shop.pricing_promos_fields(fields);
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR octet_length(body::text) > 65536 THEN
         PERFORM shop.reject(400);
     END IF;
@@ -376,8 +381,8 @@ BEGIN
         OR jsonb_typeof(body->'additional_data') NOT IN ('null','object') THEN PERFORM shop.reject(400); END IF;
     automatic := coalesce((body->>'is_automatic')::boolean,false);
     inclusive := coalesce((body->>'is_tax_inclusive')::boolean,false);
-    usage_limit := shop.pricing_promos_number(body,'limit',1,100000000,true);
-    IF automatic AND usage_limit IS NOT NULL THEN PERFORM shop.reject(400); END IF;
+    usage_limit := shop.pricing_promos_number(body,'limit',0,100000000,true);
+    IF automatic AND usage_limit IS NOT NULL THEN RAISE SQLSTATE 'BC449'; END IF;
     internal := jsonb_build_object('tenant',t,'code',code,'metadata',body->'metadata','description',method->'description',
         'legacy_method',legacy,'rate_bps',rate,'minimum',minimum,'cap',cap);
     pid := shop.pid(t,external);
@@ -385,8 +390,10 @@ BEGIN
     VALUES (pid,t || ':' || code,kind,state,linked,automatic,inclusive,usage_limit,jsonb_build_object('_bloodline',internal));
     PERFORM shop.pricing_promos_method(pid,kind,method,true,legacy);
     PERFORM shop.pricing_promos_lane_insert(pid,NULL,'rules',body->'rules');
-    IF legacy THEN RETURN shop.api_pricerules_get(t,who,external,'','','{}'::jsonb); END IF;
-    RETURN jsonb_build_object('promotion',shop.pricing_promos_view(t,pid));
+    IF legacy THEN
+        RETURN shop.api_pricerules_get(t,who,external,'','',jsonb_strip_nulls(jsonb_build_object('fields',fields)));
+    END IF;
+    RETURN jsonb_build_object('promotion',shop.pricing_promos_view(t,pid,fields));
 EXCEPTION WHEN unique_violation THEN PERFORM shop.reject(409);
 END
 $$;
@@ -547,9 +554,10 @@ BEGIN
     state := CASE WHEN body ? 'status' THEN shop.pricing_promos_text(body,'status',12,true) ELSE p.status END;
     automatic := coalesce((body->>'is_automatic')::boolean,p.is_automatic);
     inclusive := coalesce((body->>'is_tax_inclusive')::boolean,p.is_tax_inclusive);
-    usage_limit := CASE WHEN body ? 'limit' THEN shop.pricing_promos_number(body,'limit',1,100000000,true) ELSE p."limit" END;
+    usage_limit := CASE WHEN body ? 'limit' THEN shop.pricing_promos_number(body,'limit',0,100000000,true) ELSE p."limit" END;
     IF kind NOT IN ('standard','buyget') OR state NOT IN ('draft','active','inactive')
         OR (automatic AND usage_limit IS NOT NULL) THEN PERFORM shop.reject(400); END IF;
+    IF usage_limit IS NOT NULL AND usage_limit < p.used THEN RAISE SQLSTATE 'BC453'; END IF;
     IF body ? 'application_method' OR kind <> p.type THEN
         PERFORM shop.pricing_promos_method(p.id,kind,coalesce(body->'application_method','{}'::jsonb),false);
         IF body ? 'application_method' THEN internal := internal || '{"legacy_method":false}'::jsonb; END IF;

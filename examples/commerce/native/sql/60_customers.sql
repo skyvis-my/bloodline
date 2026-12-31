@@ -94,3 +94,57 @@ VALUES
     ('cus_alice', 'alice@example.test', 'Alice', true, '{"tenant":"demo","subject":"alice"}'),
     ('cus_bob', 'bob@example.test', 'Bob', true, '{"tenant":"demo","subject":"bob"}'),
     ('cus_other', 'other@example.test', 'Other', true, '{"tenant":"second","subject":"other"}');
+
+-- An auth identity is shared state: the same identity can carry a customer and a user actor.
+-- Dropping it because one actor was removed would log the other actor out, so the surviving
+-- actor decides here rather than at the caller. Actor keys are the *_id entries of app_metadata;
+-- "tenant" is scope, not an actor, and a key written null no longer claims one.
+CREATE FUNCTION shop.admin_customer_erase(t text, identity text, handle text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    shared boolean;
+    providers bigint;
+    kept jsonb;
+BEGIN
+    IF NULLIF(t, '') IS NULL OR NULLIF(handle, '') IS NULL THEN
+        PERFORM shop.reject(400);
+    END IF;
+    -- A shopper registered without an auth identity is still removable, so a missing identity is a
+    -- result, not a rejected request.
+    IF identity IS NULL THEN RETURN jsonb_build_object('identity', 'absent', 'providers', 0); END IF;
+    SELECT a.app_metadata INTO kept FROM public.auth_identity a
+    WHERE a.id = identity AND (a.app_metadata->>'tenant') = t AND a.deleted_at IS NULL;
+    IF NOT FOUND THEN RETURN jsonb_build_object('identity', 'absent', 'providers', 0); END IF;
+    -- The handle has to be the actor this identity actually carries, so a caller cannot sever one
+    -- customer by naming another customer's identity.
+    IF kept->>'customer_id' IS DISTINCT FROM handle THEN PERFORM shop.reject(404); END IF;
+
+    SELECT EXISTS (
+        SELECT FROM jsonb_each(kept)
+        WHERE key ~ '^[a-z][a-z0-9]*_id$' AND key <> 'customer_id'
+          AND value NOT IN ('null'::jsonb, '""'::jsonb)
+    ) INTO shared;
+
+    IF shared THEN
+        -- The write repeats the read's scope, so no caller can reach a row the read refused even if
+        -- this function is reordered later.
+        UPDATE public.auth_identity a SET
+            app_metadata = jsonb_set(a.app_metadata, '{customer_id}', 'null'::jsonb, true),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE a.id = identity AND (a.app_metadata->>'tenant') = t
+          AND (a.app_metadata->>'customer_id') = handle;
+        RETURN jsonb_build_object('identity', 'kept', 'providers',
+            (SELECT count(*) FROM public.provider_identity p
+             WHERE p.auth_identity_id = identity AND p.deleted_at IS NULL));
+    END IF;
+
+    DELETE FROM public.provider_identity p
+    WHERE p.auth_identity_id = identity
+      AND EXISTS (SELECT FROM public.auth_identity a WHERE a.id = p.auth_identity_id
+          AND (a.app_metadata->>'tenant') = t AND (a.app_metadata->>'customer_id') = handle);
+    GET DIAGNOSTICS providers = ROW_COUNT;
+    DELETE FROM public.auth_identity a
+    WHERE a.id = identity AND (a.app_metadata->>'tenant') = t
+      AND (a.app_metadata->>'customer_id') = handle;
+    RETURN jsonb_build_object('identity', 'deleted', 'providers', providers);
+END $$;

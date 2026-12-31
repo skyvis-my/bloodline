@@ -54,8 +54,8 @@ DECLARE
     variant_key text;
     image_key text;
     handle text;
-    adding jsonb := body->'add';
-    removing jsonb := body->'remove';
+    adding jsonb := coalesce(body->'add','[]');
+    removing jsonb := coalesce(body->'remove','[]');
     changed_add text[] := ARRAY[]::text[];
     changed_remove text[] := ARRAY[]::text[];
     linked_count bigint;
@@ -161,7 +161,11 @@ BEGIN
         ON CONFLICT (variant_id, inventory_item_id) DO UPDATE SET
             required_quantity = excluded.required_quantity, deleted_at = NULL, updated_at = now()
         WHERE l.deleted_at IS NOT NULL;
-        IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+        -- Repeating the same link is a no-op. Changing its quantity requires the update route.
+        IF NOT FOUND AND NOT EXISTS (
+            SELECT FROM public.product_variant_inventory_item l WHERE l.variant_id=variant_key
+            AND l.inventory_item_id=item_key AND l.deleted_at IS NULL AND l.required_quantity=amount
+        ) THEN PERFORM shop.reject(409); END IF;
     ELSIF lane = 'update' THEN
         UPDATE public.product_variant_inventory_item l SET required_quantity = amount, updated_at = now()
         WHERE l.variant_id = variant_key AND l.inventory_item_id = item_key AND l.deleted_at IS NULL;
@@ -182,7 +186,13 @@ DECLARE
     document jsonb;
 BEGIN
     SELECT coalesce(jsonb_agg(jsonb_build_object('inventory_item_id', item.handle,
-        'required_quantity', trim_scale(l.required_quantity), 'created_at', l.created_at)
+        'required_quantity', trim_scale(l.required_quantity), 'created_at', l.created_at,
+        -- Both link writes advertise this projection, so the item the link points at travels with it,
+        -- spelled the way the variant read already spells it.
+        'inventory', jsonb_build_object('id', item.handle,
+            'sku', coalesce(i.metadata->>'sku', item.handle), 'title', i.title,
+            'unit_of_measure', i.unit_of_measure, 'requires_shipping', i.requires_shipping,
+            'manage_inventory', true))
         ORDER BY item.handle COLLATE "C"), '[]'::jsonb)
     INTO items
     FROM public.product_variant_inventory_item l

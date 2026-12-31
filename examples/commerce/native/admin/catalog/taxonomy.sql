@@ -44,7 +44,8 @@ $$;
 CREATE FUNCTION shop.admin_taxonomy_category_page(t text, rid text, options jsonb) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
-    term text := options->>'q';
+    -- An empty or blank q is "no search term", so it lists everything instead of matching nothing.
+    term text := nullif(btrim(options->>'q'), '');
     handle_filter text := options->>'handle';
     external text := options->>'external_id';
     parent_filter text := options->>'parent_category_id';
@@ -333,8 +334,9 @@ LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     selected text := options->>'fields';
     selection text[] := string_to_array(selected, ',');
-    external text := coalesce(options->>'external_id', options->>'external_id[]');
-    term text := options->>'q';
+    external jsonb := coalesce(options->'external_id', options->'external_id[]');
+    -- An empty or blank q is "no search term", so it lists everything instead of matching nothing.
+    term text := nullif(btrim(options->>'q'), '');
     title_filter text := options->>'title';
     allowed text[] := ARRAY['q','limit','offset','external_id','external_id[]'] ||
         CASE WHEN kind = 'collection' THEN ARRAY['title'] ELSE ARRAY['fields'] END;
@@ -345,7 +347,7 @@ DECLARE
 BEGIN
     IF options - allowed <> '{}'::jsonb OR options ?& ARRAY['external_id','external_id[]']
         OR EXISTS (SELECT FROM jsonb_each_text(options) AS p(key, value)
-            WHERE p.value IS NULL OR octet_length(p.value) NOT BETWEEN 1 AND 128)
+            WHERE p.value IS NULL OR octet_length(p.value) > 128 OR (p.value = '' AND p.key <> 'q'))
         OR (options ? 'limit' AND options->>'limit' !~ '^[0-9]{1,7}$')
         OR (options ? 'offset' AND options->>'offset' !~ '^[0-9]{1,7}$')
         OR (selected IS NOT NULL AND (
@@ -360,7 +362,7 @@ BEGIN
 
     WITH matches AS (
         SELECT * FROM shop.taxonomy_rows(t, kind, NULL) entry
-        WHERE (external IS NULL OR entry.external_id = external)
+        WHERE (external IS NULL OR external ? entry.external_id)
           AND (term IS NULL OR strpos(lower(entry.label), lower(term)) > 0)
           AND (title_filter IS NULL OR entry.label = title_filter)
     ), page AS (
@@ -476,21 +478,19 @@ BEGIN
     ELSIF kind = 'tag' THEN
         PERFORM FROM public.product_tag g
         WHERE g.id = rid AND g.metadata->>'tenant' = t AND g.deleted_at IS NULL FOR UPDATE;
-        IF FOUND THEN
-            DELETE FROM public.product_tags link USING public.product p
-            WHERE link.product_tag_id = rid AND link.product_id = p.id AND p.metadata->>'tenant' = t;
-            UPDATE public.product_tag SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
-            WHERE id = rid;
-        END IF;
+        IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+        DELETE FROM public.product_tags link USING public.product p
+        WHERE link.product_tag_id = rid AND link.product_id = p.id AND p.metadata->>'tenant' = t;
+        UPDATE public.product_tag SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+        WHERE id = rid;
     ELSE
         PERFORM FROM public.product_type y
         WHERE y.id = rid AND y.metadata->>'tenant' = t AND y.deleted_at IS NULL FOR UPDATE;
-        IF FOUND THEN
-            UPDATE public.product p SET type_id = NULL, updated_at = statement_timestamp()
-            WHERE p.type_id = rid AND p.metadata->>'tenant' = t;
-            UPDATE public.product_type SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
-            WHERE id = rid;
-        END IF;
+        IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+        UPDATE public.product p SET type_id = NULL, updated_at = statement_timestamp()
+        WHERE p.type_id = rid AND p.metadata->>'tenant' = t;
+        UPDATE public.product_type SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+        WHERE id = rid;
     END IF;
     RETURN jsonb_build_object('id', rid, 'object', CASE WHEN kind = 'collection' THEN kind ELSE 'product_' || kind END,
         'deleted', true);

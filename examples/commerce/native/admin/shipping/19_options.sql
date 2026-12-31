@@ -73,8 +73,7 @@ BEGIN
                     'price_set_id', shop.shipping_option_external(t, p.price_set_id),
                     'attribute', CASE WHEN r.attribute = 'item_total_ne' THEN 'item_total' ELSE r.attribute END,
                     'operator', CASE WHEN r.attribute = 'item_total_ne' THEN 'ne' ELSE r.operator END,
-                    'value', CASE WHEN r.attribute IN ('item_total','item_total_ne') THEN to_jsonb(r.value::numeric)
-                                  ELSE to_jsonb(r.value) END)
+                    'value', to_jsonb(r.value))
                 ORDER BY r.attribute, r.operator, r.id), '[]') AS rules
         FROM public.price_rule r WHERE r.price_id = p.id AND r.deleted_at IS NULL
     ) priced
@@ -82,7 +81,7 @@ BEGIN
 
     doc := jsonb_build_object('id', shop.shipping_option_external(t, o.id), 'name', o.name,
         'created_at', o.created_at, 'updated_at', o.updated_at);
-    widened := jsonb_build_object('deleted_at', o.deleted_at, 'is_return', false,
+    widened := jsonb_build_object('deleted_at', o.deleted_at, 'is_return', coalesce((o.metadata->>'is_return')::boolean,false),
         'country', o.metadata->>'legacy_country', 'currency', prices->0->>'currency_code',
         'amount', prices->0->'amount', 'price_set_id', shop.shipping_option_external(t, price_set),
         'type_id', CASE WHEN NOT legacy THEN shop.shipping_option_external(t, o.shipping_option_type_id) END);
@@ -94,15 +93,18 @@ BEGIN
         JOIN public.fulfillment_set s ON s.id = z.fulfillment_set_id AND s.metadata->>'tenant' = t
         WHERE z.id = o.service_zone_id;
         SELECT p.* INTO profile FROM public.shipping_profile p
-        WHERE p.id = o.shipping_profile_id AND shop.shipping_registry_tenant(p.id) = t;
-        SELECT k.* INTO option_type FROM public.shipping_option_type k WHERE k.id = o.shipping_option_type_id;
+        WHERE p.id = o.shipping_profile_id AND p.deleted_at IS NULL
+          AND shop.shipping_registry_tenant(p.id) = t;
+        SELECT k.* INTO option_type FROM public.shipping_option_type k
+        WHERE k.id = o.shipping_option_type_id AND k.deleted_at IS NULL;
         SELECT to_jsonb(fp) || jsonb_build_object('name', CASE WHEN fp.id = 'manual_manual' THEN 'Manual Fulfillment'
             ELSE fp.id END, 'metadata', NULL) INTO provider
         FROM public.fulfillment_provider fp WHERE fp.id = o.provider_id;
         doc := doc || jsonb_build_object('price_type', o.price_type, 'prices', prices,
-            'provider_id', o.provider_id, 'provider', provider, 'service_zone_id', shop.shipping_option_external(t, zone.id),
-            'service_zone', CASE WHEN zone.id IS NOT NULL THEN shop.shipping_zone_document(t, zone) END,
-            'shipping_profile_id', shop.shipping_option_external(t, profile.id),
+            'provider_id', o.provider_id, 'provider', provider,
+            'service_zone_id', shop.shipping_option_external(t, o.service_zone_id),
+            'service_zone', CASE WHEN zone.id IS NOT NULL THEN shop.shipping_zone_document(t, zone) - 'geo_zones' END,
+            'shipping_profile_id', shop.shipping_option_external(t, o.shipping_profile_id),
             'shipping_profile', CASE WHEN profile.id IS NOT NULL THEN shop.shipping_profile_document(t, profile) END,
             'type', CASE WHEN option_type.id IS NOT NULL THEN shop.shipping_type_document(t, option_type) END,
             'data', o.data, 'metadata', o.metadata->'document',
@@ -197,7 +199,7 @@ BEGIN
             JOIN public.location_fulfillment_set l ON l.fulfillment_set_id = z.fulfillment_set_id AND l.deleted_at IS NULL
             JOIN public.stock_location s ON s.id = l.stock_location_id AND s.deleted_at IS NULL AND s.metadata->>'tenant' = t
             WHERE z.id = o.service_zone_id AND shop.shipping_option_external(t, s.id) = ANY(shop.shipping_option_filter(body->'stock_location_id'))))
-          AND coalesce(body->>'is_return', 'false') = 'false'
+          AND (NOT body ? 'is_return' OR coalesce(o.metadata->>'is_return','false') = body->>'is_return')
           AND strpos(lower(o.name), lower(coalesce(body->>'q',''))) > 0
     ), page AS (
         SELECT m.o FROM matched m ORDER BY (m.o).created_at DESC, (m.o).id LIMIT page_size OFFSET skip
@@ -424,8 +426,30 @@ BEGIN
         lane := jsonb_build_array(jsonb_build_object('currency_code', body->'currency', 'amount', body->'amount'));
         PERFORM shop.shipping_option_legacy_support(t);
     ELSE
+        -- Medusa's create schema only names these three as required; provider_id and prices are
+        -- checked by the same validator but are reported after them, so they stay a plain 400.
+        IF creating THEN
+            IF NOT body ?& ARRAY['service_zone_id','shipping_profile_id','price_type'] THEN
+                PERFORM shop.refuse('invalid_data', 'Invalid request: ' || concat_ws('; ',
+                    CASE WHEN NOT body ? 'service_zone_id' THEN 'Field ''service_zone_id'' is required' END,
+                    CASE WHEN NOT body ? 'shipping_profile_id' THEN 'Field ''shipping_profile_id'' is required' END,
+                    CASE WHEN NOT body ? 'price_type' THEN 'Field ''price_type'' is required' END));
+            END IF;
+            IF NOT body ?| ARRAY['type','type_id'] THEN
+                PERFORM shop.refuse('invalid_data',
+                    'Invalid request: Exactly one of ''type'' or ''type_id'' must be provided, but not both');
+            END IF;
+        ELSIF body ?& ARRAY['type','type_id'] THEN
+            PERFORM shop.refuse('invalid_data',
+                'Invalid request: Only one of ''type'' or ''type_id'' can be provided');
+        END IF;
+        IF body ?& ARRAY['type','type_id'] AND creating THEN
+            PERFORM shop.refuse('invalid_data',
+                'Invalid request: Exactly one of ''type'' or ''type_id'' must be provided, but not both');
+        END IF;
         IF NOT shop.shipping_option_keys(body, ARRAY['name','shipping_profile_id','provider_id','price_type',
-            'type','type_id','prices','rules','data','metadata'] || CASE WHEN creating THEN ARRAY['service_zone_id'] ELSE ARRAY[]::text[] END)
+            'type','type_id','prices','rules','data','metadata'] || CASE WHEN creating THEN ARRAY['service_zone_id','is_return'] ELSE ARRAY[]::text[] END)
+            OR (body ? 'is_return' AND jsonb_typeof(body->'is_return') <> 'boolean')
             OR (creating AND NOT body ?& ARRAY['service_zone_id','shipping_profile_id','price_type','provider_id','prices'])
             OR (body ? 'price_type' AND coalesce(body->>'price_type','') NOT IN ('flat','calculated'))
             OR (body ? 'type_id' AND NOT shop.shipping_option_item_id(body, 'type_id'))
@@ -462,9 +486,11 @@ BEGIN
         END IF;
         provider := coalesce(body->>'provider_id', held.provider_id);
         IF body ? 'provider_id' THEN
+            -- Medusa rejects an unattached provider on the option document, not the route.
             PERFORM FROM public.fulfillment_provider p
             WHERE p.id = provider AND p.is_enabled AND p.deleted_at IS NULL;
-            IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+            IF NOT FOUND THEN PERFORM shop.refuse('invalid_data',
+                'Providers (' || provider || ') are not enabled for the service location'); END IF;
 
             -- A set attached to a location may only use providers attached to that location.
             IF EXISTS (SELECT FROM public.location_fulfillment_set link
@@ -474,7 +500,7 @@ BEGIN
                        AND lp.fulfillment_provider_id = provider AND lp.deleted_at IS NULL
                     JOIN public.stock_location s ON s.id = link.stock_location_id AND s.deleted_at IS NULL
                        AND s.metadata->>'tenant' = t
-                    WHERE link.fulfillment_set_id = zone_set AND link.deleted_at IS NULL) THEN PERFORM shop.reject(404); END IF;
+                    WHERE link.fulfillment_set_id = zone_set AND link.deleted_at IS NULL) THEN PERFORM shop.reject(400); END IF;
         END IF;
         IF body ? 'type' THEN
             IF NOT shop.shipping_option_keys(body->'type', ARRAY['label','description','code']) THEN PERFORM shop.reject(400); END IF;
@@ -495,7 +521,7 @@ BEGIN
         INSERT INTO public.shipping_option (id, name, service_zone_id, shipping_profile_id, shipping_option_type_id,
             provider_id, price_type, data, metadata)
         VALUES (oid, body->>'name', zone_id, profile_id, type_id, provider, coalesce(body->>'price_type','flat'),
-            body->'data', jsonb_build_object('tenant',t,'document',body->'metadata','legacy_country',body->'country'))
+            body->'data', jsonb_build_object('tenant',t,'document',body->'metadata','is_return',coalesce(body->'is_return','false'::jsonb),'legacy_country',body->'country'))
         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, metadata = EXCLUDED.metadata,
             updated_at = now(), deleted_at = NULL
         WHERE legacy AND shipping_option.deleted_at IS NOT NULL AND shipping_option.service_zone_id = zone_id
@@ -618,6 +644,15 @@ DECLARE
     owner text;
     missing boolean := false;
 BEGIN
+    -- The batch route resolves the option before it reads the batch, so a missing option is a
+    -- rejected relation rather than a bare 404. The id shape is tested first so the phrase never
+    -- carries an unbounded caller value.
+    IF (coalesce(rid, '') COLLATE "C" !~ '^[a-z0-9][a-z0-9_-]{0,63}$') THEN
+        PERFORM shop.reject(400);
+    ELSIF NOT EXISTS (SELECT FROM public.shipping_option WHERE id = shop.pid(t, rid)) THEN
+        PERFORM shop.refuse('not_found',
+            'You tried to set relationship shipping_option_id: ' || rid || ', but such entity does not exist');
+    END IF;
     IF NOT shop.shipping_option_keys(body, ARRAY['create','update','delete'])
         OR jsonb_typeof(add) <> 'array' OR jsonb_typeof(revise) <> 'array' OR jsonb_typeof(drop_ids) <> 'array' THEN
         PERFORM shop.reject(400);

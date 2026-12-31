@@ -1,5 +1,5 @@
 GRANT SELECT (order_id, change_type, status, deleted_at, metadata) ON public.order_change TO shop;
-GRANT UPDATE (title, metadata, updated_at, deleted_at) ON public.product TO shop;
+GRANT UPDATE (title, status, weight, length, width, height, metadata, updated_at, deleted_at) ON public.product TO shop;
 GRANT INSERT, DELETE, UPDATE (url, rank, updated_at, deleted_at) ON public.image TO shop;
 
 -- An image can be replaced only by its owning product. Removing an image also
@@ -64,6 +64,12 @@ BEGIN
                     jsonb_build_array(jsonb_build_object('_product', product_key))))) THEN
         PERFORM shop.reject(409);
     END IF;
+    WITH removed AS (
+        UPDATE public.product_product_option SET deleted_at=now(),updated_at=now()
+        WHERE product_id=product_key AND deleted_at IS NULL RETURNING id
+    )
+    UPDATE public.product_product_option_value v SET deleted_at=now(),updated_at=now()
+    FROM removed WHERE v.product_product_option_id=removed.id AND v.deleted_at IS NULL;
     UPDATE public.product_variant SET deleted_at = now(), updated_at = now()
     WHERE product_id = product_key AND deleted_at IS NULL;
     UPDATE public.product SET deleted_at = now(), updated_at = now() WHERE id = product_key;
@@ -78,9 +84,11 @@ DECLARE
     key text;
     product_key text;
     seen text[] := '{}';
-    result jsonb := '{"created":[],"updated":[],"deleted":[]}';
+    -- Medusa reports a batch deletion as a single tombstone object, not a list of ids.
+    result jsonb := '{"created":[],"updated":[],"deleted":{"ids":[],"object":"product","deleted":true}}';
     snapshot jsonb;
     qty numeric;
+    blank text[] := '{}'::text[];
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
     IF body - ARRAY['create','update','delete'] <> '{}' THEN PERFORM shop.reject(400); END IF;
@@ -93,7 +101,13 @@ BEGIN
                 key := entry#>>'{}';
             ELSE
                 IF jsonb_typeof(entry) <> 'object' THEN PERFORM shop.reject(400); END IF;
-                IF entry - ARRAY['id','title','unit_price','stock','metadata','images'] <> '{}'
+                IF lane = 'create' AND entry ?| ARRAY['options','variants','shipping_profile_id','status','handle'] THEN
+                    snapshot := shop.catalog_product_create(t,who,'',entry)->'product';
+                    result := jsonb_set(result, ARRAY['created'], result->'created' || snapshot);
+                    seen := array_append(seen,snapshot->>'id');
+                    CONTINUE;
+                END IF;
+                IF entry - ARRAY['id','title','unit_price','stock','metadata','images','weight','length','width','height','variants'] <> '{}'
                    OR (entry ? 'id' AND jsonb_typeof(entry->'id') <> 'string')
                    OR (entry ? 'title' AND (jsonb_typeof(entry->'title') <> 'string'
                         OR btrim(entry->>'title') = '' OR octet_length(entry->>'title') > 512))
@@ -117,15 +131,29 @@ BEGIN
             product_key := shop.pid(t, key);
             IF lane = 'delete' THEN
                 PERFORM shop.api_catalog_delete(t, who, key, '', '', '{}');
-                result := jsonb_set(result, '{deleted}', result->'deleted' || entry);
+                result := jsonb_set(result, ARRAY['deleted','ids'],
+                    result->'deleted'->'ids' || entry);
                 CONTINUE;
             END IF;
             IF lane = 'create' THEN
                 PERFORM shop.publish(t, who, '', jsonb_build_object('id',key,'title',entry->>'title',
                     'unit_price',0,'stock',0));
             END IF;
+            -- Medusa clears a metadata key by sending an empty string and stores an
+            -- explicit null, so a plain merge would keep every retired key forever.
+            blank := '{}'::text[];
+            IF entry ? 'metadata' THEN
+                SELECT coalesce(array_agg(k), '{}'::text[]) INTO blank
+                FROM jsonb_object_keys(entry->'metadata') AS keys(k)
+                WHERE entry->'metadata' -> k = '""'::jsonb;
+            END IF;
             UPDATE public.product p SET title = coalesce(entry->>'title',p.title),
-                metadata = p.metadata || coalesce(entry->'metadata','{}'), updated_at = now()
+                weight = CASE WHEN entry ? 'weight' THEN shop.catalog_dimension(entry->'weight') ELSE p.weight END,
+                length = CASE WHEN entry ? 'length' THEN shop.catalog_dimension(entry->'length') ELSE p.length END,
+                width = CASE WHEN entry ? 'width' THEN shop.catalog_dimension(entry->'width') ELSE p.width END,
+                height = CASE WHEN entry ? 'height' THEN shop.catalog_dimension(entry->'height') ELSE p.height END,
+                metadata = (p.metadata - blank) || (coalesce(entry->'metadata','{}') - blank),
+                updated_at = now()
             WHERE p.id = product_key AND p.metadata->>'tenant' = t
               AND p.metadata->>'external_id' = key AND p.deleted_at IS NULL;
             IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
@@ -140,8 +168,10 @@ BEGIN
                 IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
             END IF;
             IF entry ? 'images' THEN PERFORM shop.catalog_images(t, product_key, entry->'images'); END IF;
-            SELECT to_jsonb(p) - 'internal_id' INTO snapshot FROM shop.product_rows(t,false,key) p;
-            IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+            IF entry ? 'variants' THEN
+                PERFORM shop.catalog_patch_variants(t,key,entry->'variants');
+            END IF;
+            SELECT shop.catalog_product_detail(t,key,'{}')->'product' INTO snapshot;
             result := jsonb_set(result, ARRAY[lane || 'd'], result->(lane || 'd') || snapshot);
         END LOOP;
     END LOOP;
@@ -151,11 +181,63 @@ EXCEPTION WHEN unique_violation OR foreign_key_violation OR lock_not_available O
     PERFORM shop.reject(409);
 END $$;
 
+CREATE FUNCTION shop.catalog_patch_variants(t text, rid text, items jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    parent public.product;
+    item jsonb;
+BEGIN
+    IF jsonb_typeof(items) <> 'array' THEN PERFORM shop.reject(400); END IF;
+    parent := shop.catalog_variant_parent(t,rid,true);
+    FOR item IN SELECT jsonb_array_elements(items) LOOP
+        IF jsonb_typeof(item->'id') IS DISTINCT FROM 'string' THEN PERFORM shop.reject(400); END IF;
+        PERFORM shop.catalog_variant_validate(item-'id',false,false);
+        PERFORM shop.catalog_variant_write(t,parent,item->>'id',item-'id',false,false);
+    END LOOP;
+END $$;
+
 CREATE FUNCTION shop.catalog_edit(t text, who text, rid text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    parent public.product;
+    links jsonb;
+    edits jsonb := body - ARRAY['collection_id','type_id','tags','status','option_ids'];
+    option_ids text[];
+    changed integer;
 BEGIN
-    IF body ? 'id' OR jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
-    PERFORM shop.api_catalog_batch(t,who,'','','',jsonb_build_object('update',
-        jsonb_build_array(body || jsonb_build_object('id',rid))));
-    RETURN shop.product_get(t,who,rid,'{"storefront":false}');
+    IF body ? 'id' OR body = '{}' OR jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
+    parent := shop.catalog_variant_parent(t,rid,true);
+    IF body ? 'option_ids' THEN
+        option_ids := shop.catalog_groups_ids(body->'option_ids',128,false);
+        UPDATE public.product_product_option l SET rank=ordered.position-1, updated_at=now()
+        FROM unnest(option_ids) WITH ORDINALITY ordered(id,position)
+        JOIN shop.catalog_option_defs(t) d ON d.id=ordered.id
+        WHERE l.product_id=parent.id AND l.product_option_id=d.internal_id AND l.deleted_at IS NULL;
+        GET DIAGNOSTICS changed = ROW_COUNT;
+        IF changed <> cardinality(option_ids) OR changed <> (SELECT count(*) FROM public.product_product_option l
+            WHERE l.product_id=parent.id AND l.deleted_at IS NULL) THEN PERFORM shop.reject(400); END IF;
+    END IF;
+    IF edits <> '{}' THEN
+        PERFORM shop.api_catalog_batch(t,who,'','','',jsonb_build_object('update',
+            jsonb_build_array(edits || jsonb_build_object('id',rid))));
+    END IF;
+    IF body ? 'status' THEN
+        IF coalesce(body->>'status','') NOT IN ('draft','proposed','published','rejected') THEN PERFORM shop.reject(400); END IF;
+        UPDATE public.product SET status = body->>'status', updated_at = now() WHERE id = parent.id;
+    END IF;
+    IF body ?| ARRAY['tags','collection_id','type_id'] THEN
+        links := shop.api_get_products_one_taxonomy(t,who,rid,'','','{}')->'catalog_links';
+        IF body ? 'tags' THEN
+            IF jsonb_typeof(body->'tags') <> 'array' THEN PERFORM shop.reject(400); END IF;
+            links := links || jsonb_build_object('tags',body->'tags');
+        END IF;
+        PERFORM shop.api_post_products_one_taxonomy(t,who,rid,'','',jsonb_build_object(
+            'categories',jsonb_path_query_array(links,'$.categories[*].id'),
+            'tags',coalesce((SELECT jsonb_agg(tag->'id') FROM jsonb_array_elements(links->'tags') tag),'[]'),
+            'collections',CASE WHEN NOT body ? 'collection_id' THEN jsonb_path_query_array(links,'$.collections[*].id')
+                WHEN body->>'collection_id' IS NULL THEN '[]' ELSE jsonb_build_array(body->'collection_id') END,
+            'types',CASE WHEN NOT body ? 'type_id' THEN jsonb_path_query_array(links,'$.types[*].id')
+                WHEN body->>'type_id' IS NULL THEN '[]' ELSE jsonb_build_array(body->'type_id') END));
+    END IF;
+    RETURN shop.catalog_product_detail(t,rid,'{}');
 END $$;

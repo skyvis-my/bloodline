@@ -153,7 +153,7 @@ BEGIN
             updated_at = now()
         WHERE l.id = part.level_id AND l.location_id = held.location_id AND l.deleted_at IS NULL
           AND l.inventory_item_id = held.inventory_item_id AND l.reserved_quantity >= part.units
-          AND l.stocked_quantity >= l.reserved_quantity
+          AND (dispatch_key IS NULL OR l.stocked_quantity >= l.reserved_quantity)
           AND EXISTS (SELECT FROM shop.stock_locations(t) site WHERE site.location_id = l.location_id);
         IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
         UPDATE public.reservation_item SET
@@ -264,7 +264,7 @@ END;
 $$;
 
 CREATE FUNCTION shop.allocate_stock(t text, channel text, demand_rows shop.stock_demand[],
-    previous public."order" DEFAULT NULL, reserve_for text DEFAULT NULL)
+    previous public."order" DEFAULT NULL, reserve_for text DEFAULT NULL, reserve_backorders boolean DEFAULT false)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     hold_order text := coalesce(reserve_for, CASE WHEN previous.metadata @> '{"stock_reserved":true}' THEN previous.id END);
@@ -365,12 +365,22 @@ BEGIN
         SELECT d.line_id, d.item_id, d.allow_backorder, d.required - coalesce(sum(m.quantity), 0) AS quantity
         FROM demand d LEFT JOIN matched m USING (line_id, item_id)
         GROUP BY d.line_id, d.item_id, d.allow_backorder, d.required
-    ), snapshot AS (
+    ), portions AS (
         SELECT m.line_id, m.item_id, m.level_id, m.location_id, m.quantity AS required, m.quantity AS consumed
         FROM matched m
         UNION ALL
-        SELECT r.line_id, r.item_id, NULL, NULL, r.quantity, 0
-        FROM remaining r WHERE r.quantity > 0
+        -- Keep backorders against an eligible level even at zero availability.
+        -- Cancellation releases the hold and shipping waits for replenishment.
+        SELECT r.line_id, r.item_id, site.level_id, site.location_id, r.quantity,
+            CASE WHEN site.level_id IS NULL THEN 0 ELSE r.quantity END
+        FROM remaining r LEFT JOIN LATERAL (
+            SELECT l.level_id, l.location_id FROM shop.stock_levels(eligible_locations) l
+            WHERE reserve_backorders AND hold_order IS NOT NULL AND r.allow_backorder AND l.item_id = r.item_id
+            ORDER BY l.available DESC, l.location_id COLLATE "C" LIMIT 1
+        ) site ON true WHERE r.quantity > 0
+    ), snapshot AS (
+        SELECT line_id, item_id, level_id, location_id, sum(required) AS required, sum(consumed) AS consumed
+        FROM portions GROUP BY line_id, item_id, level_id, location_id
     )
     SELECT coalesce(jsonb_agg(jsonb_build_object('line_id', s.line_id, 'item_id', s.item_id,
         'level_id', s.level_id, 'location_id', s.location_id, 'required', s.required, 'consumed', s.consumed)
@@ -379,7 +389,9 @@ BEGIN
         EXISTS (SELECT FROM remaining r WHERE NOT r.allow_backorder AND r.quantity > 0)
     INTO inventory, shortage FROM snapshot s;
 
-    IF shortage THEN PERFORM shop.reject(409); END IF;
+    IF shortage OR (reserve_backorders AND EXISTS (
+        SELECT FROM jsonb_array_elements(inventory) part WHERE part->>'level_id' IS NULL
+    )) THEN PERFORM shop.reject(409); END IF;
     IF hold_order IS NOT NULL THEN
         -- A dispatch takes whole line units from one warehouse. Each site must
         -- hold the same whole number of units of every component of that line.
@@ -437,12 +449,12 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.allocate_cart_stock(t text, cart_key text, channel text)
+CREATE FUNCTION shop.allocate_cart_stock(t text, cart_key text, channel text, reserve boolean DEFAULT false)
 RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$
     SELECT shop.allocate_stock(t, channel, ARRAY(
         SELECT ROW('line_' || d.line_id, d.item_id, d.required, d.allow_backorder)::shop.stock_demand
         FROM shop.cart_stock(t, cart_key) d
-    ));
+    ), NULL, CASE WHEN reserve THEN cart_key END, reserve);
 $$;
 
 CREATE FUNCTION shop.order_components(placed public."order")

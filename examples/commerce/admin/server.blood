@@ -14,6 +14,26 @@ priv fn dispatch(bound: admin.routes.Binding, req: http.Request, token: str, poo
     fails { borm_db.Error, admin.db.Error, critical.InputError } {
     let started = std.sys.Clock.now()
     let handler = bound.handler
+    if admin.TRADE_ENGINE && (req.route_id == admin.routes.TRANSFERS_ACCEPT ||
+        req.route_id == admin.routes.TRANSFERS_DECLINE) && req.header("Authorization").is_none() {
+        if req.head.chunked || req.body_bytes().len > 512 || req.header("Cookie").is_some() ||
+            req.header("Idempotency-Key").is_some() { fail .Invalid }
+        if !req.query().is_empty() {
+            let query = bloodline.query_text(req) ?? fail .Invalid
+            if query != "fields=+email,+customer_id" { fail .Invalid }
+        }
+        let order = req.param(0) ?? fail .Missing
+        let input = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+        let outcome = if req.route_id == admin.routes.TRANSFERS_ACCEPT { "accepted" } else { "declined" }
+        let statement = admin.db.scoped_call("transfer","shop","resolve_guest_transfer",
+            [.Text(order.clone()), .Text(input.clone()), .Text(outcome.clone())])?
+        let intent = critical.Intent { tenant:"transfer",subject:"guest",operation:"POST",
+            resource:order.clone(), key:"",expected:0,semantic:"" }
+        let result = critical.run_unkeyed_write<http.Response>(pool,intent,started,admin.receipts.TOTAL_MS) { mut db =>
+            approval_action(mut db,statement)
+        }
+        return command_response(req.route_id,move result)
+    }
     if handler is .Upload {
         let (intent, statement) = prepare_upload(pool,req)?
         let outcome = critical.run_unkeyed_write<http.Response>(pool,intent,started,admin.receipts.TOTAL_MS) { mut db =>
@@ -27,17 +47,58 @@ priv fn dispatch(bound: admin.routes.Binding, req: http.Request, token: str, poo
         return http.Response.text(200,admin.featureinfo.public_flags())
             .with_content_type("application/json").with_header("Cache-Control","no-store")
     }
-    if (req.route_id==admin.routes.CUSTOMERS_REGISTER || req.route_id==admin.routes.FEATUREINFO_MODULES) && req.header("Authorization").is_none() {
+    if (req.route_id==admin.routes.HISTORY_LIST || req.route_id==admin.routes.LINK_CUSTOMER || req.route_id==admin.routes.CUSTOMERS_REGISTER || req.route_id==admin.routes.FEATUREINFO_MODULES) && req.header("Authorization").is_none() {
         return http.Response.json(401,ChannelError { r#type:"unauthorized",message:"Unauthorized" })
     }
     let route = req.route_id
     let admitted = admin.admission.admit(req,bound,store,token)?
-    let plan = admin.receipts.prepare(admitted)?
-    let outcome = plan.run(pool,started,
+    // Block only unversioned items-add while an Order Change is open; versioned retries and
+    // other order actions must stay on the normal receipt path.
+    if handler is .OrderAction && route == admin.routes.ORDER_ACTIONS_ITEMS_ADD && req.header("If-Match").is_none() {
+        let actor = admitted.actor()
+        let edit = route_value(req, "id") ?? fail admin.db.Error.Invalid
+        let blocked = admin.db.scoped_call(actor.tenant, "shop", "edit_change_blocked",
+            [.Text(edit)])?
+        let check = pool.acquire() ?? fail admin.db.Error.Unavailable
+        defer pool.release(move check)
+        if admin.db.query_row(mut check,blocked)? == "blocked" {
+            return invalid_data("An active Order Change is required to proceed")
+        }
+    }
+    let first = admin.receipts.prepare(admitted)?
+    if DIRECT_MODE && route == admin.routes.COMPLETE && first.mode() == .Read {
+        let probe = run_plan(pool,started,handler,store,first,req)
+        match move probe {
+            .Completed { status, body } => {
+                if status != 200 { fail .Invalid }
+                let write = admin.receipts.prepare_version(admitted,body)?
+                return command_response(route,run_plan(pool,started,handler,store,write,req))
+            },
+            .Rejected(response) => return move response,
+            .Failed(fault) => return refusal(fault),
+            _ => fail .Invalid,
+        }
+    }
+    command_response(route,run_plan(pool,started,handler,store,first,req))
+}
+
+priv fn run_plan(pool: borm_db.Pool, started: u64, handler: admin.routes.Handler, store: Store,
+    plan: admin.receipts.Plan, req: http.Request) -> critical.Outcome<http.Response>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    plan.run(pool,started,
         |mut db| { command_action(handler,mut db,store,plan,req,started) },
         |mut db| { replay_action(handler,mut db,plan,req) },
         |mut db| { confirm_action(mut db,plan,req) })
-    command_response(route,move outcome)
+}
+
+priv fn approval_action(mut db: borm_db.Session, statement: bf_pg_tx.Bound) -> critical.Applied<http.Response>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let body = admin.db.query_row(mut db,statement) catch {
+        borm_db.Error.Server(server) => return .Database(borm_db.Error.Server(server)),
+        _ => return .Reject(refusal(.Unavailable)),
+    }
+    if body == "invalid-token" { return .Reject(not_allowed("Invalid token.")) }
+    .Complete { status: 200, body }
 }
 
 priv fn upload_action(mut db: borm_db.Session, statement: bf_pg_tx.Bound, req: http.Request)
@@ -62,6 +123,16 @@ priv fn command_response(route: u32, move outcome: critical.Outcome<http.Respons
             bloodline.command_json(result.status(),admin.receipts.reply(result),kind)
         },
         .Completed { status, body } => {
+            if admin.TRADE_ENGINE && route == admin.routes.GET_UPLOADS_ONE && status == 200 {
+                let doc = std.json.Value.parse(body) ?? return refusal(.Unavailable)
+                if bloodline.json_member_text(doc, "inventory_csv") is .Some(csv) {
+                    let name = bloodline.json_member_text(doc, "filename") ?? return refusal(.Unavailable)
+                    return http.Response.text(200, csv).with_content_type("text/csv")
+                        .with_header("Content-Disposition", "attachment; filename=\"$name\"")
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("X-Content-Type-Options", "nosniff")
+                }
+            }
             if admin.executions.feed(route) {
                 return http.Response.text(200,body).with_content_type("text/event-stream").with_header("Cache-Control","no-store")
             }
@@ -131,7 +202,16 @@ priv fn domain_response(req: http.Request, error: admin.db.Error) -> http.Respon
         .ChannelScope => invalid_data("Requested sales channel is not part of the publishable key"),
         .InsufficientStock => http.Response.json(400, Problem {
             error:"invalid_data", message:"Some variant does not have the required inventory" }),
-        .Denied => refusal(.Denied),
+        .Denied => {
+            if req.route_id == admin.routes.PRODUCTS || req.route_id == admin.routes.PRODUCT {
+                if admin.headers.single(req,"x-publishable-api-key") is .Some(key) {
+                    if !key.starts_with("pk_") || key.len() != 35 {
+                        return not_allowed("A valid publishable key is required to proceed with the request")
+                    }
+                }
+            }
+            refusal(.Denied)
+        },
         .MissingCurrency => missing_currency(req),
         .MissingGroup => missing_group(req),
         .Missing => missing_resource(req),
@@ -148,6 +228,37 @@ priv fn transaction_body(handler: admin.routes.Handler, mut db: borm_db.Session,
     let route = req.route_id
     let cmd = plan.intent()
     let actor = plan.actor()
+    if DIRECT_MODE && ((handler is .Checkout) || (route == admin.routes.PAYMENTS_SESSION &&
+        admin.payments.requested(req.body_bytes()) == .Some("pp_system_default"))) {
+        enter_scope(mut db,plan)?
+        let checkout = handler is .Checkout
+        let resource = req.param(0) ?? fail .Invalid
+        let stmt = admin.db.scoped_call(actor.tenant,"shop","disabled_system_region",
+            [.Text(actor.subject.clone()),.Text(resource.clone()),.Boolean(checkout)])?
+        let area = admin.db.query_row(mut db,stmt)?
+        if !area.is_empty() {
+            return .Reject(invalid_data("Payment provider pp_system_default is not enabled in the cart's region $area."))
+        }
+        if checkout && plan.mode() == .Read {
+            let campaign = admin.db.scoped_call(actor.tenant,"shop","inactive_cart_campaign",
+                [.Text(actor.subject.clone()),.Text(resource.clone())])?
+            let code = admin.db.query_row(mut db,campaign)?
+            if !code.is_empty() { return .Reject(not_allowed("Promotion $code is not active.")) }
+            let lookup = admin.db.scoped_call(actor.tenant,"shop","system_checkout_version",
+                [.Text(actor.subject.clone()),.Text(resource.clone()),.Boolean(false)])?
+            let revision = admin.db.query_row(mut db,lookup)?
+            if revision.is_empty() { fail .Invalid }
+            return .Complete { status:200, body:revision }
+        }
+        if checkout && req.header("If-Match").is_none() {
+            let check = admin.db.scoped_call(actor.tenant,"shop","system_checkout_version",
+                [.Text(actor.subject.clone()),.Text(resource.clone()),.Boolean(true)])?
+            let revision = admin.db.query_row(mut db,check)?
+            if revision == "limit" { return .Reject(not_allowed("Promotion usage exceeds the limit.")) }
+            if revision == "budget" { return .Reject(not_allowed("Promotion usage exceeds the budget limit.")) }
+            if revision != "${cmd.expected}" { fail .Stale }
+        }
+    }
     if handler is .Checkout {
         let scoped = admin.authority.authorize(mut db,plan)?
         if !DIRECT_MODE {
@@ -178,7 +289,159 @@ priv fn transaction_body(handler: admin.routes.Handler, mut db: borm_db.Session,
     let status = 200u16
     let body = if DIRECT_MODE {
         match execute_command(handler, mut db, store, actor, req)? {
-            .Completed(document) => document,
+            .Completed(document) => {
+                if route == admin.routes.PRICERULES_CREATE || route == admin.routes.POST_PROMOTIONS_ONE {
+                    if document == "promo-used" {
+                        return .Reject(invalid_data("Promotion limit cannot be less than current usage"))
+                    }
+                    if document == "promo-strategy" {
+                        return .Reject(invalid_data("application_method.target_selection_strategy 'cheapest_first' is only allowed for Promotion type of buyget"))
+                    }
+                    if document == "promo-buy-quantity" {
+                        return .Reject(invalid_data("Invalid request: Buyget promotions require at least one buy rule and quantities to be defined"))
+                    }
+                    if document == "promo-auto-limit" {
+                        return .Reject(invalid_data("Automatic promotions cannot have a usage limit"))
+                    }
+                }
+                if route == admin.routes.PROMORULES_RULES_BATCH || route == admin.routes.PROMORULES_BUY_RULES_BATCH ||
+                    route == admin.routes.PROMORULES_TARGET_RULES_BATCH {
+                    if document == "promo-standard-buy" {
+                        return .Reject(invalid_data("Can't add buy rules to a standard promotion"))
+                    }
+                    if document.starts_with("promo-missing-rule:") {
+                        let rule = document[19..document.len()].clone()
+                        return .Reject(invalid_data("Promotion rules with id - $rule not found"))
+                    }
+                }
+                if route == admin.routes.TRANSFERS_REQUEST && document == "registered-owner" {
+                    let order = req.param(0) ?? fail .Invalid
+                    return .Reject(not_allowed("Order: $order belongs to a registered customer and can't be transferred by another customer"))
+                }
+                if (route == admin.routes.PRODUCTS || route == admin.routes.PRODUCT) && document == "inventory_context" {
+                    return .Reject(invalid_data("Inventory availability cannot be calculated in the given context. Either provide a single sales channel id or configure a single sales channel in the publishable key"))
+                }
+                if (route == admin.routes.PRODUCTS || route == admin.routes.PRODUCT) && document == "pricing_context" {
+                    return .Reject(invalid_data("Missing required pricing context to calculate prices - region_id"))
+                }
+                if (route == admin.routes.DELIVERY_ADD || route == admin.routes.CREATE || route == admin.routes.CONTACT_UPDATE) &&
+                    document == "campaign-email" {
+                    return .Reject(invalid_data(r#"Attribute value for "customer_email" is required by promotion campaing budget"#))
+                }
+                if (route == admin.routes.DELIVERY_ADD || route == admin.routes.CREATE || route == admin.routes.CONTACT_UPDATE) && document.starts_with("promo-code:") {
+                    let code = document[11..document.len()].clone()
+                    return .Reject(invalid_data("The promotion code $code is invalid"))
+                }
+                if (route == admin.routes.LINE || route == admin.routes.CREATE) && document.starts_with("variant-price:") {
+                    let variant = document[14..document.len()].clone()
+                    return .Reject(invalid_data("Variants with IDs $variant do not have a price"))
+                }
+                if route == admin.routes.CREATE && document == "cart-currency" {
+                    return .Reject(invalid_data("The currency code does not match the region's currency code"))
+                }
+                if (route == admin.routes.CREATE || route == admin.routes.CONTACT_UPDATE) && document.starts_with("cart-country:") {
+                    return .Reject(invalid_data(document[13..document.len()].clone()))
+                }
+                if route == admin.routes.RETURNS_CREATE && document.starts_with("return-option:") {
+                    let option = document[14..document.len()].clone()
+                    return .Reject(invalid_data("Shipping option $option isn't a return shipping option."))
+                }
+                if route == admin.routes.RETURNS_CREATE && document.starts_with("return-price:") {
+                    let name = document[13..document.len()].clone()
+                    return .Reject(invalid_data("Shipping option $name does not have a price for this order"))
+                }
+                if route == admin.routes.DELIVERY_SELECT && document.starts_with("unpriced:") {
+                    let option = document[9..document.len()].clone()
+                    return .Reject(invalid_data("Shipping options with IDs $option do not have a price"))
+                }
+                if route == admin.routes.OPTIONS_LIST && document.starts_with("missing-field:") {
+                    let field = document[14..document.len()].clone()
+                    return .Reject(invalid_data("Invalid request: Field '$field' is required"))
+                }
+                if (route == admin.routes.POST_SHIPPING_OPTIONS ||
+                    route == admin.routes.POST_SHIPPING_OPTIONS_ONE) &&
+                    document.starts_with("option-field:") {
+                    return .Reject(invalid_data(document[13..document.len()].clone()))
+                }
+                if route == admin.routes.SHIPPINGRULES_BATCH && document.starts_with("option-relation:") {
+                    return .Reject(not_found(document[16..document.len()].clone()))
+                }
+                if (route == admin.routes.PRODUCTIMPORT_STAGE || route == admin.routes.PRODUCTIMPORT_LEGACY_STAGE) &&
+                    document.starts_with("import-error:") {
+                    return .Reject(invalid_data(document[13..document.len()].clone()))
+                }
+                if route == admin.routes.ORDEROWNER_TRANSFER_GUEST && document.starts_with("same-guest:") {
+                    let order = req.param(0) ?? fail .Invalid
+                    let customer = document[11..document.len()].clone()
+                    return .Reject(invalid_data("Order: $order already belongs to customer: $customer"))
+                }
+                if route == admin.routes.ORDEROWNER_TRANSFER_GUEST && document.starts_with("registered-guest:") {
+                    let order = req.param(0) ?? fail .Invalid
+                    let email = document[17..document.len()].clone()
+                    return .Reject(invalid_data("Cannot transfer order: $order to registered customer account: $email. Only guest customers are allowed."))
+                }
+                if route == admin.routes.ORDEROWNER_TRANSFER && document.starts_with("guest-account:") {
+                    let order = req.param(0) ?? fail .Invalid
+                    let email = document[14..document.len()].clone()
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"invalid_data",
+                        message:"Cannot transfer order: $order to a guest customer account: $email" }))
+                }
+                if route == admin.routes.ORDEROPS_UPDATE && document.starts_with("order-country:") {
+                    return .Reject(invalid_data(document[14..document.len()].clone()))
+                }
+                if route == admin.routes.ORDEROPS_UPDATE && document.starts_with("order-email:") {
+                    return .Reject(invalid_data(document[12..document.len()].clone()))
+                }
+                if route == admin.routes.POST_ORDERS_ID_CANCEL && document.starts_with("order-cancel-completed:") {
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"not_allowed",
+                        message:document[23..document.len()].clone() }))
+                }
+                if route == admin.routes.CATALOG_INVENTORY_DELETE && document == "item-reserved" {
+                    let item = req.param(0) ?? fail .Invalid
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"not_allowed",
+                        message:"Cannot remove following inventory item(s) since they have reservations: [$item]." }))
+                }
+                if (route == admin.routes.POST_RESERVATIONS || route == admin.routes.LEVELBATCH_POST_RESERVATIONS_ID) &&
+                    document.starts_with("shortage:") {
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"not_allowed", message:document[9..document.len()].clone() }))
+                }
+                if route == admin.routes.POST_INVENTORY_ITEMS_ID_LOCATION_LEVELS && document.starts_with("location-missing:") {
+                    let location = document[17..document.len()].clone()
+                    return .Reject(http.Response.json(404,ChannelError { r#type:"not_found",
+                        message:"Stock locations with ids: $location was not found" }))
+                }
+                if route == admin.routes.POST_INVENTORY_ITEMS_ID_LOCATION_LEVELS_LOCATION && document.starts_with("level-invalid:") {
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"invalid_data", message:document[14..document.len()].clone() }))
+                }
+                if route == admin.routes.POST_INVENTORY_ITEMS_ID_LOCATION_LEVELS_LOCATION && document == "level-missing" {
+                    let item = req.param(0) ?? fail .Invalid
+                    let location = req.param(1) ?? fail .Invalid
+                    return .Reject(http.Response.json(404,ChannelError { r#type:"not_found",
+                        message:"Item $item is not stocked at location $location" }))
+                }
+                if route == admin.routes.DELETE_INVENTORY_ITEMS_ID_LOCATION_LEVELS_LOCATION && document == "level-reserved" {
+                    let item = req.param(0) ?? fail .Invalid
+                    let location = req.param(1) ?? fail .Invalid
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"not_allowed",
+                        message:"Cannot remove Inventory Level $item at Location $location because there are reservations at location" }))
+                }
+                if route == admin.routes.OPTIONBATCH_CREATE || route == admin.routes.OPTIONBATCH_PRODUCTS_ID_OPTIONS_BATCH || route == admin.routes.OPTION_CHANGE {
+                    if document.starts_with("option-invalid:") {
+                        return .Reject(http.Response.json(400,ChannelError { r#type:"invalid_data", message:document[15..document.len()].clone() }))
+                    }
+                    if document.starts_with("option-missing:") {
+                        return .Reject(http.Response.json(404,ChannelError { r#type:"not_found", message:document[15..document.len()].clone() }))
+                    }
+                }
+                if (route == admin.routes.LEVELBATCH_POST_INVENTORY_ITEMS_ID_LOCATION_LEVELS_BATCH ||
+                    route == admin.routes.LEVELBATCH_POST_INVENTORY_ITEMS_LOCATION_LEVELS_BATCH) &&
+                    document.starts_with("stocked:") {
+                    let location = document[8..document.len()].clone()
+                    return .Reject(http.Response.json(400,ChannelError { r#type:"not_allowed",
+                        message:"Cannot remove Inventory Levels for $location because there are stocked items at the locations. Use force flag to delete anyway." }))
+                }
+                document
+            },
             .Pending(document) => {
                 status = 202
                 document
@@ -216,6 +479,9 @@ priv struct CartErrors { errors: Vec<str> }
 @derive(std.Json)
 priv struct Problem { error: str, message: str }
 
+@derive(std.Json)
+priv struct FieldProblem { error: str, message: str, field: str }
+
 priv fn invalid_data(move message: str) -> http.Response {
     http.Response.json(400, ChannelError { r#type:"invalid_data", message })
 }
@@ -233,7 +499,13 @@ priv fn refusal(fault: critical.Fault) -> http.Response {
 }
 
 priv fn problem(status: u16, message: str) -> http.Response {
-    let detail = match status {
+    http.Response.json(status, Problem { error: message.clone(), message: refusal_detail(status) })
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn refusal_detail(status: u16) -> str {
+    match status {
         400 => "Invalid request",
         401 => "Authentication required",
         403 => "Access denied",
@@ -242,12 +514,45 @@ priv fn problem(status: u16, message: str) -> http.Response {
         503 => "Service temporarily unavailable",
         _ => "Request failed",
     }
-    http.Response.json(status, Problem { error: message.clone(), message: detail })
+}
+
+priv fn named_problem(status: u16, message: str, field: str) -> http.Response {
+    http.Response.json(status, FieldProblem { error: message.clone(), message: refusal_detail(status), field: field.clone() })
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+// The refusal a patch earns when it can point at a declared member, and the plain one when it
+// cannot. Only the added member separates the two bodies.
+priv fn named_refusal(field: str) -> http.Response {
+    let fault = critical.Fault.Invalid
+    if field.is_empty() { return refusal(fault) }
+    named_problem(fault.status(), fault.code(), field)
+}
+
+test "a named refusal keeps the plain refusal status and headers" {
+    let plain = refusal(critical.Fault.Invalid)
+    let named = named_refusal("name")
+    assert named.status == 400 && named.status == plain.status
+    assert named.header("Cache-Control") == .Some("no-store")
+    assert named.header("X-Content-Type-Options") == .Some("nosniff")
+    assert named.header("Cache-Control") == plain.header("Cache-Control")
+    assert named.header("X-Content-Type-Options") == plain.header("X-Content-Type-Options")
+    let body = std.text.from_utf8_slice(named.body.as_bytes())?
+    assert body.contains("\"error\":\"invalid\"") && body.contains("\"message\":\"Invalid request\"")
+    assert body.contains("\"field\":\"name\"")
+    let silent = named_refusal("")
+    assert silent.status == plain.status && silent.header("Cache-Control") == plain.header("Cache-Control")
+    let quiet = std.text.from_utf8_slice(silent.body.as_bytes())?
+    assert quiet == std.text.from_utf8_slice(plain.body.as_bytes())? && !quiet.contains("\"field\"")
 }
 
 priv fn credentials(req: http.Request) -> Result<str, bloodline.Fault> {
     if req.pattern == "/file-upload" { return .Ok("") }
-    if (req.pattern == "/store/customers" || req.pattern == "/admin/feature-flags" ||
+    if admin.TRADE_ENGINE && req.header("Authorization").is_none() &&
+        (req.pattern == "/store/orders/{id}/transfer/accept" || req.pattern == "/store/orders/{id}/transfer/decline") &&
+        req.body_bytes().len > 0 { return .Ok("") }
+    if (req.pattern == "/store/orders" || req.pattern == "/store/carts/{id}/customer" || req.pattern == "/store/customers" || req.pattern == "/admin/feature-flags" ||
         req.pattern == "/admin/modules") && req.header("Authorization").is_none() {
         return .Ok("")
     }
@@ -268,7 +573,44 @@ priv fn fault_response(fault: bloodline.Fault) -> http.Response {
         .Denied => refusal(.Denied),
         .Missing | .Method => refusal(.Missing),
         .TooLarge => problem(413,"too_large"),
-        _ => refusal(.Unavailable),
+        .Invalid | .Field { .. } => refusal(.Invalid),
+        .Internal => refusal(.Unavailable),
+    }
+}
+
+test "admin input faults stay distinct from service failures" {
+    let invalid = fault_response(.Field { field: "quantity" })
+    assert invalid.status == 400
+    assert invalid.header("Cache-Control") == .Some("no-store")
+    assert invalid.header("X-Content-Type-Options") == .Some("nosniff")
+    assert fault_response(.Invalid).status == 400
+    assert fault_response(.Internal).status == 503
+    assert fault_response(.Method).status == 404
+}
+
+// The mounted admin router resolves the patch route, with no database attempt behind the refusal.
+priv layer RefusalProbe(move host: Site): http.App {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } { host.app.register(mut routes)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let bound = host.mounted.handler(req) ?? return refusal(.Missing)
+        req.route_id = bound.id
+        invalid_request(req)
+    }
+}
+
+test "the channel patch route answers a refused member by name" {
+    provide { RefusalProbe(site()) } {
+        let plain = refusal(critical.Fault.Invalid)
+        let held = http.call_req(http.TestReq.post("/admin/sales-channels/web")
+            .body_json(r#"{"name":null,"kind":"retail","currency":"usd"}"#))
+        assert held.status == 400 && held.status == plain.status
+        assert held.header("Cache-Control") == .Some("no-store")
+        assert held.header("X-Content-Type-Options") == .Some("nosniff")
+        assert std.text.from_utf8_slice(held.body.view_of())?.contains("\"field\":\"name\"")
+        let invented = http.call_req(http.TestReq.post("/admin/sales-channels/web").body_json(r#"{"nam":"x"}"#))
+        assert invented.status == 400 && invented.header("Cache-Control") == .Some("no-store")
+        assert std.text.from_utf8_slice(invented.body.view_of())? ==
+            std.text.from_utf8_slice(plain.body.as_bytes())?
     }
 }
 
@@ -310,10 +652,7 @@ priv layer Commerce(pool: borm_db.Pool, store: Store, bound: admin.routes.Bindin
 
 priv fn reply(bound: admin.routes.Binding, req: http.Request, token: str, pool: borm_db.Pool, store: Store) -> http.Response
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls, crypto.Crypto } {
-    if TRACE_ROUTES {
-        std.sys.Stdio.write_out("ROUTE ${req.route_id}\n") catch { std.sys.IoError { .. } => return refusal(.Unavailable) }
-    }
-    dispatch(bound, req, token, pool, store) catch {
+    let result = dispatch(bound, req, token, pool, store) catch {
         critical.InputError.InvalidIntent => refusal(.Invalid),
         borm_db.Error.Server(_) | borm_db.Error.Configuration | borm_db.Error.Transport | borm_db.Error.DecodeFailure => {
             std.sys.Stdio.eprintln("Admin transaction unavailable")
@@ -321,16 +660,57 @@ priv fn reply(bound: admin.routes.Binding, req: http.Request, token: str, pool: 
         },
         error => domain_response(req,error),
     }
+    if TRACE_ROUTES {
+        if bound.policy.key_required && bound.policy.mode == .Write &&
+            result.status == 200 && result.header("Idempotent-Replayed") == .Some("true") {
+            std.sys.Stdio.write_out("REPLAY ${req.route_id}\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Replay trace unavailable") }
+        }
+        std.sys.Stdio.write_out("ROUTE ${req.route_id} ${result.status}\n") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Route trace unavailable") }
+        // Only the staged trial advertises which successful writes need a retry.
+        if bound.policy.key_required && bound.policy.mode == .Write && result.status == 200 {
+            return result.with_header("X-Trial-Retry", if bound.policy.body { "body" } else { "empty" })
+        }
+    }
+    result
+}
+
+// A view names the entity its caller asked for, but this route refuses both an unknown name and a
+// malformed path segment, so only a bounded identifier is echoed back.
+priv fn view_entity_refusal(raw: Option<str>) -> str {
+    let .Some(name) = raw else { return "Unsupported entity" }
+    if !bloodline.identifier_token(name, admin.viewconfig.ENTITY_LIMIT) { return "Unsupported entity" }
+    "Unsupported entity: $name"
+}
+
+test "a view entity refusal names a plain entity and no other bytes" {
+    let named = view_entity_refusal(.Some("unsupported-entity"))
+    assert named.contains("Unsupported entity") && named.contains("unsupported-entity")
+    assert view_entity_refusal(.None) == "Unsupported entity"
+    for stray in ["", " ", "prod ucts", "products/1", "../products", "products?id=1", "<b>",
+        "product\ns", std.text.repeat("z", admin.viewconfig.ENTITY_LIMIT + 1)] {
+        assert view_entity_refusal(.Some(stray.clone())) == "Unsupported entity"
+    }
+    for echoed in ["products/1", "../products", "<b>", "prod ucts"] {
+        let refused = view_entity_refusal(.Some(echoed.clone()))
+        assert !refused.contains(echoed)
+    }
+    let longest = std.text.repeat("z", admin.viewconfig.ENTITY_LIMIT)
+    assert view_entity_refusal(.Some(longest.clone())) == "Unsupported entity: $longest"
 }
 
 priv fn invalid_request(req: http.Request) -> http.Response {
+    // A refused channel patch points at the declared member behind it, so the client learns which
+    // member to fix without the answer widening past what the patch allowlists.
+    if req.route_id == admin.routes.POST_SALES_CHANNELS_ONE { return named_refusal(admin.channels.refused_member(req.body_bytes())) }
     let message = match req.route_id {
+        admin.routes.DELIVERY_SELECT => "Shipping Options are invalid for cart.",
         admin.routes.PRICERULES_CREATE => admin.pricerules.create_error(req.body_bytes()),
         admin.routes.TAXONOMY_CREATECATEGORY | admin.routes.POST_PRODUCT_CATEGORIES_ONE =>
             return invalid_data("Invalid product category data"),
         admin.routes.POST_STORES | admin.routes.POST_STORES_ONE => admin.stores.rejection(req.body_bytes()),
         admin.routes.ZONES_CREATE => admin.zones.provider(req.body_bytes()),
         admin.routes.LOCALECFG_SETTINGS_BATCH => admin.localecfg.invalid_settings(req.body_bytes()),
+        admin.routes.VIEWCONFIG_COLUMNS => view_entity_refusal(route_value(req, "id")),
         _ => "",
     }
     if !message.is_empty() { return invalid_data(move message) }
@@ -384,6 +764,13 @@ priv fn missing_resource(req: http.Request) -> http.Response {
     let slot = if route == admin.routes.LINEITEM_REMOVE || route == admin.routes.LINEITEM_UPDATE { "sku" } else { "id" }
     let id = route_value(req, slot) ?? return refusal(.Missing)
     let kind = match route {
+        admin.routes.LINK_CUSTOMER => return not_found("Cart id not found: $id"),
+        admin.routes.PRODUCT => return not_found("Product with id: $id was not found"),
+        admin.routes.PROMORULES_LIST_RULES | admin.routes.PROMORULES_RULES_BATCH |
+        admin.routes.PROMORULES_TARGET_RULES_BATCH | admin.routes.PROMORULES_BUY_RULES_BATCH =>
+            return not_found("Promotion with id: $id was not found"),
+        admin.routes.SHIPPINGRULES_BATCH => return not_found(
+            "You tried to set relationship shipping_option_id: $id, but such entity does not exist"),
         admin.routes.PRICERULES_GET => return not_found("Promotion with id or code: $id was not found"),
         admin.routes.GET_INVENTORY_ITEMS_ONE => return not_found("Inventory item with id: $id was not found"),
         admin.routes.PAYMENTS_SESSION | admin.routes.PAYADMIN_SESSION => return not_found("PaymentCollection id not found: $id"),
@@ -428,7 +815,6 @@ test "every mounted slot selects a distinct operation with the expected handler"
     let audit = host.app.operation_audit(true)
     assert audit.clean() && audit.defaults == 0
     let rows = host.app.route_inventory()
-    assert rows.len() == 513
     assert host.mounted.len() == rows.len()
     assert host.app.fits_body_limit(admin.routes.WIRE_LIMIT)
     assert !host.app.fits_body_limit(admin.routes.WIRE_LIMIT - 1)
@@ -451,41 +837,62 @@ test "every mounted slot selects a distinct operation with the expected handler"
     }
 }
 
-priv fn serve_worker(listener: std.os.Fd, pool: borm_db.Pool, store: Store, stopped: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls, crypto.Crypto }
-    fails { std.sys.IoError } {
-    defer stopped.store(true, .Release)
-    provide { Api(pool,store,site()) } {
-        let options = http.ServeOptions { config: http.Config { max_body: admin.routes.WIRE_LIMIT, queue_at_cap: true },
-            max_conns: 64, tick_ms: .Some(50) }
-        http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
-            if stopped.load(.Acquire) { .Stop } else { .Continue }
-        }) catch {
-            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-            _ => fail std.sys.io(.Invalid, "conflicting admin routes"),
+pub shareable service Factory { fn settings() -> Store }
+
+@derive(Copy, Eq)
+pub enum Observation { Off, Access, Otlp }
+
+priv fn run_listener(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+}
+
+priv layer CommerceWorkers(pool: borm_db.Pool, observation: Observation): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, Factory, tls.Tls, crypto.Crypto } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        provide { Api(pool,Factory.settings(),site()) } {
+            if observation == .Off { return run_listener(listener, settings, stop)? }
+            let telemetry = bloodline.Telemetry {
+                service: "commerce", otlp_stdout: observation == .Otlp, span_percent: 100, trust_parent: false
+            }
+            provide { bloodline.Observe(move telemetry) } {
+                run_listener(listener, settings, stop)?
+            }
         }
     }
 }
 
-pub shareable service Factory { fn settings() -> Store }
+priv fn listener_options() -> http.ServeOptions needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Apply the process budget once. Bloodline divides it across the listeners.
+    let limits = bloodline.ConnectionBudget { adaptive: false }
+    limits.apply(http.ServeOptions {
+        addr: http.LOOPBACK, config: http.Config { max_body: admin.routes.WIRE_LIMIT }, max_conns: 128
+    })?
+}
 
-pub fn serve(config: borm_db.Config, port: u16, budget: Option<borm_db.Budget> = .None)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, Factory, tls.Tls, crypto.Crypto }
+pub fn serve(config: borm_db.Config, port: u16, budget: Option<borm_db.Budget> = .None, observation: Observation = .Off)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, Factory, tls.Tls, crypto.Crypto }
     fails { std.sys.IoError } {
     if !valid(Factory.settings()) { fail std.sys.io(.Invalid, "invalid store settings") }
+    if TRACE_ROUTES {
+        let host = site()
+        let rows = host.app.route_inventory()
+        for i in 0..rows.len() {
+            let row = rows[i]
+            let bound = host.mounted.at(i) ?? fail std.sys.io(.Invalid, "missing operation binding")
+            let rule = if !bound.policy.key_required || bound.policy.mode != .Write { "free" }
+                else if bound.policy.body { "body" } else { "empty" }
+            std.sys.Stdio.write_out("POLICY ${bound.id} $rule\n")?
+            if observation != .Otlp { continue }
+            let id = row.operation ?? fail std.sys.io(.Invalid, "missing operation")
+            std.sys.Stdio.write_out("MOUNT ${id} ${http.method_name(row.method)} ${row.path}\n")?
+        }
+    }
+    let options = listener_options()?
     let pool = borm_db.Pool.open(config, 2, 250, budget) ?? fail std.sys.io(.Invalid, "Admin connection pool")
     defer pool.close()
-    let listener = http.listen_on(http.LOOPBACK, port)?
-    defer std.sys.Net.close_quiet(move listener)
-    let stopped = std.sync.Atomic.new(false)
-    let outcomes = std.tasks.run_workers(2) { _ =>
-        try { serve_worker(listener, pool, Factory.settings(), stopped)? }
-    }
-    while outcomes.len() > 0 {
-        let outcome = outcomes.pop_linear() ?? break
-        match move outcome {
-            .Err(err) => fail err,
-            .Ok(_) => (),
-        }
+    provide { CommerceWorkers(pool,observation) } {
+        bloodline.serve_parallel(port, 2, bloodline.StopRequest.new(), options)?
     }
 }

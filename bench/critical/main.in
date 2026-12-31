@@ -1,0 +1,107 @@
+namespace hp.stages
+
+// Installed only in the disposable PostgreSQL starter test workspace.
+priv fn policy(p: critical.Principal, action: critical.Action, resource: str) -> bool {
+    p.tenant.starts_with("test") && p.subject.starts_with("worker") &&
+        resource.starts_with("item") && (action == .StateStatus || action == .SetState)
+}
+
+priv fn identify(req: http.Request) -> critical.Identity {
+    if req.header("Authorization") != .Some("Bearer test-worker") { return .Denied }
+    .Verified(critical.Principal { tenant: (req.header("X-Bench-Tenant") ?? "test").clone(), subject: (req.header("X-Bench-Worker") ?? "worker").clone() })
+}
+
+priv fn verify(req: http.Request) -> Result<critical.Actor, bloodline.Fault> {
+    critical.authorize(req, identify, policy)
+}
+
+priv layer CommandWorkers(pool: bloodline_borm.Pool, state: critical.Limits, stage: str, local_url: str, cache: u64): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        if !local_url.is_empty() {
+            let local = bloodline_borm.Pool.open(local_url, "2", "250", cache) ?? fail std.sys.io(.Invalid, "worker pool")
+            defer local.close()
+            provide { CommandWorkers(local, state, stage, "", cache) } {
+                bloodline.WorkerFactory.run(listener, settings, stop)?
+            }
+            return
+        }
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            if stage != "full" {
+                provide { critical.Stage(stage, critical.bench_routes(stage, verify), critical.commands(verify)) } {
+                    http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+                }
+                return
+            }
+            provide { critical.Silent, critical.Server(critical.commands(verify), state) } {
+                http.serve_on(listener, settings, |_ms: u64| -> http.TickAction { stop.tick() })?
+            }
+        }
+    }
+}
+
+pub fn main() fails { sql.Error, std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, crypto.Unaudited } {
+        let env = bloodline.EnvConfig.new()
+        let serve = std.sys.Env.var("CRITICAL_TEST_PORT").is_some()
+        let port = env.port("CRITICAL_TEST_PORT", .Some("18526"))
+        let value = env.url("HP_DATABASE_URL", .None, ["postgres", "postgresql"])
+        let url = bloodline.EnvConfig.finish<str>(move env, move value) ?? fail sql.Error.Usage
+        let slots = if std.sys.Env.var("STAGE_LOAD") == .Some("on") { 40u64 } else { 8u64 }
+        let single = std.sys.Env.var("STAGE_SINGLE") == .Some("1")
+        let state = critical.configured_limits(slots, slots, 250, 2000, false, single)?
+        defer state.release()
+        let cache = std.num.parse_u64(std.sys.Env.var("STAGE_PREPARED") ?? "0") ?? fail sql.Error.Usage
+        let pool = bloodline_borm.Pool.open(url, "$slots", "250", cache)?
+        defer pool.close()
+        if single {
+            provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+                critical.require_state_once() catch { _ => fail sql.Error.Usage }
+            }
+        }
+        // Optional Unix listener
+        if slots == 40 && std.sys.Env.var("STAGE_SERIAL") != .Some("on") {
+            let profile = std.sys.Env.var("STAGE") ?? fail sql.Error.Usage
+            let local_url = if std.sys.Env.var("STAGE_LOCAL") == .Some("1") { url.clone() } else { "" }
+            provide { CommandWorkers(pool, state, profile, local_url, cache) } {
+                let workers = std.num.parse_u64(std.sys.Env.var("STAGE_WORKERS") ?? "40") ?? fail sql.Error.Usage
+                if workers < 2 || workers > slots || (!local_url.is_empty() && workers * 2 > slots) { fail sql.Error.Usage }
+                let options = http.ServeOptions { addr: http.LOOPBACK }
+                if std.sys.Env.var("STAGE_DEDICATED") == .Some("1") {
+                    options.max_conns = workers
+                    options.config.idle_ms = 5000
+                    options.config.read_progress_ms = 5000
+                }
+                bloodline.serve_parallel(port, workers, bloodline.StopRequest.new(), options)?
+            }
+            return
+        }
+        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+            if serve {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                let stage = std.sys.Env.var("STAGE") ?? fail sql.Error.Usage
+                if stage != "full" {
+                    let stages: Vec<str> = ["core","guard","schema","command","borm"]
+                    if !stages.contains(stage) { fail sql.Error.Usage }
+                    provide { critical.Stage(stage, critical.bench_routes(stage, verify), critical.commands(verify)) } {
+                        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+                    }
+                    return
+                }
+                provide { critical.Silent, critical.Server(critical.commands(verify), state) } {
+                    let options = http.ServeOptions {}
+                    if std.sys.Env.var("STAGE_SEQUENTIAL") == .Some("1") {
+                        // One timed client and room for the untimed two-client race.
+                        options.max_conns = 2
+                        options.config.idle_ms = 5000
+                        options.config.read_progress_ms = 5000
+                    }
+                    http.serve_on(listener, options, |_ms: u64| -> http.TickAction { .Continue })?
+                }
+                return
+            }
+        }
+    }
+}

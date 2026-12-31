@@ -22,10 +22,23 @@
 -- 6. Transfer token stripping in changes and preview responses
 
 -- Missing READ behaviors (documented for integrator):
--- 1. Order translation re-rendering: When locale changes, item titles/descriptions, shipping method names,
---    and tax line descriptions should be re-translated. The READ path returns whatever is stored in
---    order_words metadata. The WRITE path to update order_words when locale changes is missing.
---    See: admin/order-translation.spec.ts declarations 84-95
+-- 1. Order translation renders on the read, not on the write. Verified usage:
+--    shop.order_document() resolves Admin item wording through shop.cart_translation()
+--    against the locale the order carries and emits product_title, product_description,
+--    variant_title and items[].tax_lines (native/sql/33_orderread.sql:33-41, :64-92). Item
+--    tax wording follows the rate the line was quoted with, read from the order's
+--    pricing_line_taxes (basis points) and keyed by the cart line id the order line is cut
+--    from, then the order_words snapshot, then the stored rate name, so a NULL locale
+--    answers with the originals. shop.order_shipping_view() reads the same lookup for
+--    shipping_methods[].name before its order_words snapshot, and that view's tax_lines and
+--    order_words -> tax_rate/<id> -> name stay as before (native/sql/34_admin_orderread.sql:138-151).
+--    Because the render reads the order's current locale, an Admin locale write needs no line
+--    rewrite while an unrelated update leaves the frozen wording untouched.
+--    Remaining gap: shipping_methods[].tax_lines has no writer in this lane, so a shipping
+--    method answers without tax lines and the pinned shipping tax case passes only vacuously.
+--    The pinned response contract omits the item word and tax fields too, so checks/fields.json
+--    trails the projection; nothing enforces the registry against a live reply.
+--    See: parity/order-translation/cases.mjs declarations 5-48, 49-96 and 97-144
 --
 -- 2. Fulfillment provider data masking in store orders: Store order detail should mask
 --    fulfillments[].data, fulfillments[].metadata, fulfillments[].provider_id.

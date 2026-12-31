@@ -20,6 +20,11 @@ after each window, and four instrumented POST echo checks. The echo gate runs
 first. The harness samples server RSS after each window and reports the last
 of the four echo measurements after all four pass.
 
+Profile v2 uses a dedicated typed echo fixture that requires a 1,000-byte name.
+This keeps the allocation workload fixed while the public sample limits names to
+120 characters. The CLI still reads v1 evidence but rejects comparisons between
+profiles. Measure both revisions with the same fixture and driver.
+
 | Metric | Default limit |
 | --- | ---: |
 | Median requests per second | ≥ 10,000 |
@@ -38,7 +43,7 @@ checks absolute candidate budgets and applies a 20% regression allowance per
 metric. Use `--tolerance PERCENT` to choose an integer from 0 to 99. Read the
 individual intervals with `perf explain` and repeat trials when the difference
 is close to normal run-to-run variation. The profile measures a local catalog
-route and an instrumented echo on the sample API.
+route and an instrumented typed echo.
 
 Verification and comparison return status 1 on a budget miss and 2 for
 unreadable, invalid or incompatible evidence. Explain prints the same budget

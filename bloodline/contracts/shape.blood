@@ -36,7 +36,6 @@ pub struct Shape {
     priv members: Vec<ShapeMember>,
     priv strict: bool = true,
     priv positions: Vec<u8> = [],
-    priv repeated_names: bool = false,
     priv depth: u64 = 1,
     priv nodes: u64 = 1,
     priv void: bool = false,
@@ -134,7 +133,7 @@ pub fn Shape.allow_unknown(move shape: Shape) -> Shape {
 }
 
 pub fn Shape.reuse(shape: Shape) -> Shape {
-    let copy = Shape { members: [], strict: shape.strict, repeated_names: shape.repeated_names,
+    let copy = Shape { members: [], strict: shape.strict,
         positions: shape.positions.clone(), depth: shape.depth, nodes: shape.nodes, void: shape.void }
     for m in shape.members { copy.members.push(clone_member(m)) }
     move copy
@@ -159,12 +158,34 @@ pub fn Shape.validate(shape: Shape, raw: str) -> Result<(), Fault> {
 }
 
 pub fn Shape.validate_bytes(shape: Shape, raw: [u8]) -> Result<(), Fault> {
+    match validation_document(shape, raw)? {
+        .Some(doc) => scan_document_root(shape, doc),
+        .None => .Ok(()),
+    }
+}
+
+// The fallback scan needs a document, and a caller that also decodes the body
+// would otherwise parse the same bytes twice. Hand the built document back and
+// report absent when the streaming pull accepted the body without one.
+priv fn validation_document(shape: Shape, raw: [u8]) -> Result<Option<std.json.Doc>, Fault> {
     if shape.void { return .Err(.Invalid) }
-    if pull_matches(shape, raw) ?? false { return .Ok(()) }
-    let doc = std.json.Doc.parse_bytes(raw) ?? return .Err(.Invalid)
+    if pull_matches(shape, raw) ?? false { return .Ok(.None) }
+    let doc = std.json.Doc.parse_bytes_with(raw, ENVELOPE_PARSE) ?? return .Err(.Invalid)
+    .Ok(.Some(move doc))
+}
+
+priv fn scan_document_root(shape: Shape, doc: std.json.Doc) -> Result<(), Fault> {
     let root = doc.root()
     if !root.is_object() { return .Err(.Invalid) }
-    scan(shape, root, "")
+    scan(shape, root, "")?
+    if ambiguous_extras(shape, root) { return .Err(.Invalid) }
+    .Ok(())
+}
+
+// Declared members have already been checked in schema order. An open
+// object anywhere in the shape can carry additional, unexamined names.
+priv fn ambiguous_extras(shape: Shape, root: std.json.DocNode) -> bool {
+    !strict_tree(shape) && duplicate_path(root).is_some()
 }
 
 priv fn sane(of: Scalar) -> bool {
@@ -204,11 +225,10 @@ priv fn indexed_slot(shape: Shape, key: [u8]) -> u64 {
 }
 
 priv fn index_member(mut shape: Shape, name: str) {
-    if shape.repeated_names { return }
     let count = shape.members.len()
     if count < LINEAR_MEMBERS {
         for prior in shape.members {
-            if prior.name == name { shape.repeated_names = true; break }
+            if prior.name == name { shape.void = true; break }
         }
         return
     }
@@ -221,7 +241,7 @@ priv fn index_member(mut shape: Shape, name: str) {
         }
     }
     let slot = member_bucket(shape, name)
-    if shape.positions[slot] != 0 { shape.repeated_names = true }
+    if shape.positions[slot] != 0 { shape.void = true }
     else { shape.positions[slot] = (count + 1).to_u8() }
 }
 
@@ -232,6 +252,7 @@ priv fn declare(move shape: Shape, move member: ShapeMember, span: u64, levels: 
         return voided(move shape)
     }
     index_member(mut shape, member.name)
+    if shape.void { return move shape }
     shape.nodes += span
     shape.depth = std.num.max(shape.depth, levels)
     shape.members.push(move member)
@@ -330,7 +351,7 @@ priv fn min_code_points(bytes: u64) -> u64 {
 // need the normal scan to preserve error order.
 priv fn scan_indexed(shape: Shape, node: std.json.DocNode, trail: str) -> Result<bool, Fault> {
     let count = shape.members.len()
-    if (shape.strict && node.len() > count) || shape.repeated_names || count > 64 { return .Ok(false) }
+    if (shape.strict && node.len() > count) || count > 64 { return .Ok(false) }
     let values: [Option<std.json.DocNode>; 64] = [.None; 64]
     let fields = node.fields()
     let next: u64 = 0
@@ -366,6 +387,7 @@ priv fn scan_indexed(shape: Shape, node: std.json.DocNode, trail: str) -> Result
 }
 
 priv fn scan(shape: Shape, node: std.json.DocNode, trail: str) -> Result<(), Fault> {
+    if shape.void { return .Err(.Invalid) }
     if !node.is_object() { return .Err(.Field { field: trail.clone() }) }
     if scan_indexed(shape, node, trail)? { return .Ok(()) }
     for m in shape.members {
@@ -541,16 +563,17 @@ priv fn whole_i64(node: std.json.DocNode) -> Option<i64> {
 priv fn pull_matches(shape: Shape, raw: [u8]) -> bool fails { std.json.Bad } {
     let reader = std.json.Pull.with_surrogates(raw, .Reject)
     let scratch = std.bytes.Bytes.new()
-    // Skipping a large undeclared subtree costs more than indexing the
-    // document. Limit speculative skips to small top-level payloads.
-    pull_object(shape, mut reader, mut scratch, raw.len <= 1024)? && reader.at_end()
+    // Only skip extras after the complete input has passed the same depth,
+    // Unicode and key checks as a typed body. Larger inputs use the document.
+    let skip = !shape.strict && raw.len <= 1024 && unique_bytes(raw)
+    pull_object(shape, mut reader, mut scratch, skip)? && reader.at_end()
 }
 
 // Recursion follows the bounded schema. Any mismatch falls back to the
 // document validator for duplicate detection and ordered field errors.
 priv fn pull_object(shape: Shape, mut reader: std.json.Pull, mut scratch: std.bytes.Bytes, skip_unknown: bool = false) -> bool fails { std.json.Bad } {
     // Each declaration needs a distinct bit in seen.
-    if shape.members.len() > 64 || shape.repeated_names { return false }
+    if shape.members.len() > 64 || shape.void { return false }
     // Wide permissive contracts can require a second parse for extra fields.
     if !shape.strict && shape.members.len() > LINEAR_PULL_MEMBERS { return false }
     let seen: u64 = 0

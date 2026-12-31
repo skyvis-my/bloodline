@@ -141,3 +141,29 @@ BEGIN
 END;
 $$;
 
+-- ============================================================
+-- p01_rbac: authorization tables for the Admin gate (lane admin)
+-- ============================================================
+
+-- Same catalog the native profile guards with, so both profiles describe one policy model.
+-- The gate itself lives in native/admin/lane-rbac-admin and is native-profile only.
+ALTER TABLE public.rbac_role ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS public.rbac_route_policy (
+    route integer NOT NULL,
+    grant_resource text NOT NULL,
+    grant_action text NOT NULL,
+    when_key text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (route, grant_resource, grant_action, when_key)
+);
+
+CREATE TABLE IF NOT EXISTS public.rbac_actor_role (
+    tenant text NOT NULL,
+    subject text NOT NULL,
+    role_id text NOT NULL REFERENCES public.rbac_role(id),
+    deleted_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant, subject, role_id)
+);
+

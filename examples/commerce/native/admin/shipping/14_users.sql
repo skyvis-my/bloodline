@@ -28,6 +28,7 @@ DECLARE
     wanted_email text := body->>'email';
     wanted_first_name text := body->>'first_name';
     wanted_last_name text := body->>'last_name';
+    wanted_role text := body->>'role_id';
     width_text text := coalesce(body->>'limit', '50');
     start_text text := coalesce(body->>'offset', '0');
     width integer;
@@ -47,12 +48,13 @@ BEGIN
         (body ? 'q' AND (octet_length(term) > 64 OR term !~ '[^[:space:]]')) OR
         (body ? 'email' AND NOT shop.staff_user_email(wanted_email)) OR
         (body ? 'first_name' AND (wanted_first_name = '' OR NOT shop.staff_user_name(wanted_first_name))) OR
-        (body ? 'last_name' AND (wanted_last_name = '' OR NOT shop.staff_user_name(wanted_last_name))) THEN
+        (body ? 'last_name' AND (wanted_last_name = '' OR NOT shop.staff_user_name(wanted_last_name))) OR
+        (body ? 'role_id' AND wanted_role COLLATE "C" !~ '^[a-z0-9][a-z0-9_-]{0,31}$') THEN
         PERFORM shop.reject(400);
     END IF;
 
     FOR filter_name, filter_value IN SELECT key, value FROM jsonb_each(body) LOOP
-        IF filter_name IN ('q', 'email', 'first_name', 'last_name', 'limit', 'offset') THEN
+        IF filter_name IN ('q', 'email', 'first_name', 'last_name', 'limit', 'offset', 'role_id') THEN
             IF jsonb_typeof(filter_value) <> 'string' THEN PERFORM shop.reject(400); END IF;
         ELSIF filter_name IN ('id', 'id[]') OR filter_name ~ '^id\[([0-9]|1[0-5])\]$' THEN
             IF jsonb_typeof(filter_value) <> 'array' THEN
@@ -81,6 +83,10 @@ BEGIN
                 AND (wanted_email IS NULL OR u.email = wanted_email)
                 AND (wanted_first_name IS NULL OR u.first_name = wanted_first_name)
                 AND (wanted_last_name IS NULL OR u.last_name = wanted_last_name)
+                AND (wanted_role IS NULL OR EXISTS (SELECT 1 FROM public.user_rbac_role seat
+                    WHERE seat.user_id = u.id AND seat.deleted_at IS NULL
+                        AND coalesce(nullif(split_part(seat.rbac_role_id, ':', 3), ''),
+                            seat.rbac_role_id) = wanted_role))
                 AND (term IS NULL OR strpos(lower(u.email), lower(term)) > 0
                     OR strpos(lower(u.first_name), lower(term)) > 0
                     OR strpos(lower(u.last_name), lower(term)) > 0)
@@ -166,6 +172,7 @@ BEGIN
     WHERE u.id = user_key AND u.metadata->>'tenant' = t AND u.deleted_at IS NULL FOR UPDATE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
 
+    IF shop.identity_strands_super(user_key, ARRAY[shop.identity_super_role()]) THEN PERFORM shop.reject(400); END IF;
     DELETE FROM public.auth_password_reset_token r USING public.auth_identity a
     WHERE a.app_metadata->>'tenant' = t AND a.app_metadata->>'user_id' = user_key
         AND r.auth_identity_id = a.id;

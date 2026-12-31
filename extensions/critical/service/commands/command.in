@@ -44,9 +44,6 @@ priv fn grant_actor(principal: Principal, action: Action, resource: str,
 }
 
 @derive(std.Json)
-priv struct Prepared { pub command: Option<Command> }
-
-@derive(std.Json)
 priv struct Command {
     pub tenant: str, pub subject: str, pub operation: str,
     pub resource: str, pub key: str, pub expected: i64, pub semantic: str = "", pub business_id: str = "",
@@ -109,17 +106,34 @@ pub fn execute_operation(state: Limits, principal: Principal, action: Action, id
     }
 }
 
+// Check the actor binding before Bloodline inspects the JSON representation.
+priv fn command_access(req: http.Request, actor: Actor) -> Result<(), bloodline.Fault> {
+    if actor.unavailable { return .Ok(()) }
+    let .Some(action) = actor.grant else { return .Err(.Denied) }
+    if !identity_shape_ok(actor.tenant,96) || !identity_shape_ok(actor.subject,150) ||
+        req.header("Cookie").is_some() || matched(req) != .Some(action) ||
+        actor.resource != bloodline.param(req,action.resource())? { return .Err(.Denied) }
+    if !req.query().is_empty() { return .Err(.Invalid) }
+    .Ok(())
+}
+
+// The synchronous Backend accepts a private string key. Identity and key
+// validators exclude LF. Operation and semantic come from the route, and
+// the final integer keeps optional empty fields inside the record.
+priv fn command_key(c: Command) -> str {
+    "${c.tenant}\n${c.subject}\n${c.operation}\n${c.resource}\n${c.key}\n${c.business_id}\n${c.semantic}\n${c.expected}"
+}
+
 priv fn prepare_command(req: http.Request, actor: Actor) -> Result<str, bloodline.Fault> {
-    let .Some(action) = matched(req) else { return .Err(.Denied) }
-    if actor.unavailable { return .Ok(std.json.encode(Prepared { command: .None })) }
-    if !identity_shape_ok(actor.tenant, 96) || !identity_shape_ok(actor.subject, 150) || req.header("Cookie").is_some() { return .Err(.Denied) }
-    let id = capture(req, action)?
-    if actor.grant != .Some(action) || actor.resource != id { return .Err(.Denied) }
+    if actor.unavailable { return .Ok("null") }
+    // command_access already bound the grant and resource to this route.
+    let .Some(action) = actor.grant else { return .Err(.Denied) }
+    let id = actor.resource
 //%crud
     if action == .Lookup {
         if !key_valid(id) || !req.body_bytes().is_empty() { return .Err(.Invalid) }
-        return .Ok(std.json.encode(Prepared { command: .Some(Command { tenant: actor.tenant.clone(),
-            subject: actor.subject.clone(), operation: action.operation(), resource: id.clone(), key: "", expected: 0 }) }))
+        return .Ok(command_key(Command { tenant: actor.tenant.clone(),
+            subject: actor.subject.clone(), operation: action.operation(), resource: id.clone(), key: "", expected: 0 }))
     }
 //%end
     let .Some(key) = bloodline.unique_wire_header(req.head, req.rx.view_of(), "Idempotency-Key") else { return .Err(.Invalid) }
@@ -145,7 +159,7 @@ priv fn prepare_command(req: http.Request, actor: Actor) -> Result<str, bloodlin
     match move prepared {
         .Err(.Denied) => .Err(.Denied),
         .Err(.Invalid) => .Err(.Invalid),
-        .Ok(cmd) => .Ok(std.json.encode(Prepared { command: .Some(cmd.clone()) })),
+        .Ok(cmd) => .Ok(command_key(cmd)),
     }
 }
 
@@ -171,9 +185,15 @@ priv fn respond(d: Decision) -> Result<http.Response, bloodline.Fault> {
 priv layer CommandBackend: bloodline.Backend needs { CommandStore } {
     fn execute(key: str, req: http.Request) -> Result<http.Response, bloodline.Fault> {
         let .Some(action) = matched(req) else { return .Err(.Denied) }
-        let prepared = std.json.decode<Prepared>(key) ?? return .Err(.Internal)
-        let .Some(cmd) = prepared.command else { return respond(.Unavailable) }
-        if cmd.operation != action.operation() { return .Err(.Denied) }
+        if key == "null" { return respond(.Unavailable) }
+        let fields = key.split("\n")
+        if fields.len() != 8 { return .Err(.Internal) }
+        let operation = action.operation()
+        if fields[2] != operation { return .Err(.Denied) }
+        let expected = std.num.parse_i64(fields[7]) ?? return .Err(.Internal)
+        let cmd = Command { tenant: fields[0].clone(), subject: fields[1].clone(),
+            operation: move operation, resource: fields[3].clone(), key: fields[4].clone(),
+            business_id: fields[5].clone(), semantic: fields[6].clone(), expected }
         let decision = execute_keyed(action, cmd)
 //%crud
         if action == .Lookup && decision is .Snapshot(view) {
@@ -212,18 +232,19 @@ pub layer Server(move site: Site, state: Limits): http.App
         let budget = bloodline.Budget.start(state.timeout_ms)
         let correlation = correlation_id()
         defer budget.release()
-        let lane: u64 = admitted(req)
+        let action = matched(req)
+        let lane = match action { .Some(a) => a.lane(), .None => LANE_HEALTH }
         if budget.exhausted() || (lane == LANE_HEALTH && !state.admit_health(bloodline.now_ms())) || !enter_lane(state, lane) {
             let res = http.Response.text(503, "unavailable")
             bloodline.header(mut res, "X-Content-Type-Options", "nosniff")
             bloodline.header(mut res, "Cache-Control", "no-store")
-            observe(req, 503, correlation, started)
+            observe(req, action, 503, correlation, started)
             return move res
         }
         defer leave_lane(state, lane)
         provide { Live(state, budget), GovernedStore(state, budget), CommandBackend } {
             let res = site.inner.handle(req)
-            observe(req, res.status, correlation, started)
+            observe(req, action, res.status, correlation, started)
             return move res
         }
     }

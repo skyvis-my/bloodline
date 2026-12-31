@@ -37,11 +37,30 @@ priv struct Price {
     price: u64
 }
 
+@derive(std.Json)
 priv struct Draft {
     id: str,
     name: str,
     currency: str,
     prices: Vec<Price>
+}
+
+// A filed list names the four columns the row holds and at least one product number. The money
+// and width ceilings are the column ceilings, and the price entry is closed so a stray member
+// cannot ride along with a number.
+priv fn pricelist_shape() -> bloodline.Shape {
+    let entry = bloodline.Shape.new()
+        .text_bytes("product_id", 1, ID_LIMIT)
+        .uint("price", 0, MAX_PRICE)
+    bloodline.Shape.new()
+        .text_bytes("id", 1, ID_LIMIT)
+        .text_bytes("name", 1, NAME_LIMIT)
+        .text_bytes("currency", CURRENCY_WIDTH, CURRENCY_WIDTH)
+        .objects("prices", entry, 1, MAX_PRICES)
+}
+
+priv fn pricelist_input(body: [u8]) -> Result<Draft, bloodline.Fault> {
+    bloodline.decode<Draft>(body, pricelist_shape())
 }
 
 pub fn list(mut db: borm_db.Session, tenant: str) -> str
@@ -132,30 +151,18 @@ pub fn create(mut db: borm_db.Session, tenant: str, body: [u8]) -> str
 }
 
 priv fn parse(body: [u8]) -> Option<Draft> {
-    let value = bloodline.exact_object(body, 4) ?? return .None
-    let id = bloodline.json_member_text(value, "id") ?? return .None
-    let name = bloodline.json_member_text(value, "name") ?? return .None
-    let currency = bloodline.json_member_text(value, "currency") ?? return .None
-    let listed = value.get("prices") ?? return .None
-    if !listed.is_array() || listed.len() < 1 || listed.len() > MAX_PRICES { return .None }
-    if !valid_id(id) || name.trim().is_empty() || name.len() > NAME_LIMIT ||
-        !valid_currency(currency) { return .None }
-    let prices: Vec<Price> = []
+    let .Ok(draft) = pricelist_input(body) else { return .None }
+    if !valid_id(draft.id) || draft.name.trim().is_empty() || !valid_currency(draft.currency) { return .None }
     let named: Vec<str> = []
-    for at in 0..listed.len() {
-        let entry = listed.at(at) ?? return .None
-        if !entry.is_object() || entry.len() != 2 { return .None }
-        let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
-        let price = bloodline.json_uint(entry, "price") ?? return .None
-        if !valid_product(product_id) || price > MAX_PRICE { return .None }
-        named.push(product_id.clone())
-        prices.push(Price { product_id, price })
+    for at in 0..draft.prices.len() {
+        if !valid_product(draft.prices[at].product_id) { return .None }
+        named.push(draft.prices[at].product_id.clone())
     }
     named.sort()
     for at in 1..named.len() {
         if named[at - 1] == named[at] { return .None }
     }
-    .Some(Draft { id, name, currency, prices })
+    .Some(move draft)
 }
 
 pub fn valid_id(id: str) -> bool { bloodline.identifier(id, ID_LIMIT) }
@@ -255,7 +262,7 @@ priv struct View {
     pub search: str
     pub wanted: str
     pub states: str
-    pub sort: str
+    pub sort: critical.Sort
     pub limit: u64
     pub offset: u64
 }
@@ -445,9 +452,9 @@ pub fn picked(raw: str) -> Option<View> {
 }
 
 // $1 is the tenant the plan binds, and the projection, the filters and the window follow it.
-priv fn shelf(sort: str) -> str {
+priv fn shelf(sort: critical.Sort) -> str {
     """
-        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort}) AS position,
+        SELECT $1::text AS tenant,row_number() OVER (ORDER BY ${sort.sql()}) AS position,
             market.sale_list_document(l,$2::jsonb,$3::jsonb) AS doc
         FROM market.pricelists l
         WHERE l.tenant = $1 AND l.price_type IS NOT NULL
@@ -465,8 +472,9 @@ priv fn shelf(sort: str) -> str {
 
 priv fn listing(mut db: borm_db.Session, tenant: str, view: View) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
+    let rank = critical.sort_field("position") ?? fail admin.db.Error.Invalid
     let stmt = critical.page(critical.Listing {
-        tenant: tenant.clone(), key: "price_lists", order: "position", body: shelf(view.sort),
+        tenant: tenant.clone(), key: "price_lists", order: rank, body: shelf(view.sort),
         binds: [view.keys.clone(), view.names.clone(), view.search.clone(),
             view.wanted.clone(), view.states.clone()],
         limit: view.limit, offset: view.offset }) ?? fail admin.db.Error.Invalid
@@ -604,6 +612,22 @@ test "refuses prices that are not an array of complete entries" {
     assert parse(sent(id: "eu", name: "EU", currency: "eur", prices: PAIR)).is_some()
 }
 
+test "the declared entry closes its own members and the widths count bytes" {
+    assert parse(sent(id: "eu", name: "EU", currency: "eur",
+        prices: r#"[{"price":1,"product_id":"tea"}]"#)).is_some()
+    for prices in [r#"[{"product_id":"tea","product_id":"mint","price":1}]"#,
+        r#"[{"product_id":"tea","price":1,"price":1}]"#,
+        r#"[{"product_id":"tea","price":1.0}]"#,
+        r#"[{"product_id":"tea","price":{"value":1}}]"#,
+        r#"{"product_id":"tea","price":1}"#,
+        r#"[{"product_id":"tea","price":1},{"product_id":"tea","price":1,"note":"x"}]"#] {
+        assert parse(sent(id: "eu", name: "EU", currency: "eur", prices: prices.clone())).is_none()
+    }
+    let full = std.text.repeat("é", NAME_LIMIT / 2)
+    assert parse(sent(id: "eu", name: full.clone(), currency: "eur", prices: "[${TEA}]")).is_some()
+    assert parse(sent(id: "eu", name: "${full}a", currency: "eur", prices: "[${TEA}]")).is_none()
+}
+
 test "holds the price ceiling and the entry count" {
     assert parse(sent(id: "eu", name: "EU", currency: "eur", prices: r#"[{"product_id":"tea","price":100000000}]"#)).is_some()
     assert parse(sent(id: "eu", name: "EU", currency: "eur", prices: r#"[{"product_id":"tea","price":100000001}]"#)).is_none()
@@ -666,15 +690,16 @@ test "offers every name the answer carries and nothing the row does not hold" {
     for path in priced() { assert catalog().contains("prices.${path}") }
     for name in allowed_sorts() {
         let .Some(view) = page_of("order=${name}") else { assert false; return }
-        assert view.sort.starts_with("\"") && view.sort.contains(" ASC")
+        let read = view.sort.sql()
+        assert read.starts_with("\"") && read.contains(" ASC")
     }
-    assert page_of("order=-title").get()?.sort == "\"name\" DESC, \"id\" ASC"
-    assert page_of("order=status").get()?.sort == "\"status\" ASC, \"id\" ASC"
-    assert page_of("order=-type").get()?.sort == "\"price_type\" DESC, \"id\" ASC"
+    assert page_of("order=-title").get()?.sort.sql() == "\"name\" DESC, \"id\" ASC"
+    assert page_of("order=status").get()?.sort.sql() == "\"status\" ASC, \"id\" ASC"
+    assert page_of("order=-type").get()?.sort.sql() == "\"price_type\" DESC, \"id\" ASC"
     assert page_of("order=note").is_none() && page_of("order=prices").is_none()
     assert page_of("order=created_at%20DESC").is_none() && page_of("order=;drop").is_none()
     let .Some(first) = page_of("") else { assert false; return }
-    assert first.sort == "\"created_at\" DESC, \"id\" ASC"
+    assert first.sort.sql() == "\"created_at\" DESC, \"id\" ASC"
     assert first.keys == shown(defaults())
     assert first.names == "[]" && first.search == "" && first.wanted == "[]"
     assert first.states == "[]" && first.limit == PAGE_DEFAULT && first.offset == 0

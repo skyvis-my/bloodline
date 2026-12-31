@@ -9,10 +9,22 @@ for(const server of directories()){
   const {api,adminHeaders}=server
   const checkout=await orderCheckout(server,1)
   const {detail,inventory}=await checkout()
-  const order=await detail()
+  // The admin order read defaults to scalar totals only, so the suite asks for the two relations the
+  // pinned case reads: the shipping method that carries shipping_option_id and the address country
+  // that selects the applicable zones. A starred field keeps the defaults and expands the relation.
+  const order=await detail("fields=*shipping_address,*shipping_methods")
   const admin=async(path,body)=>(await api.post("/admin/"+path,body,adminHeaders)).data
+  // Market only seeds the retail channel in the paired parity profile, and the location channel
+  // attach 404s on an unknown channel, so the suite mints the fixed id it addresses. Every order in
+  // this file shares one database, so a live row is expected.
+  const mint=async(path,body)=>(await api.post("/admin/"+path,body,
+    {...adminHeaders,validateStatus:status=>status<300||status===409})).data
+  await mint("sales-channels",{id:"retail",name:"Shipping retail",kind:"retail",currency:"usd"})
   async function option(name,countries){
-    const {stock_location:location}=await admin("stock-locations",{name})
+    // Market files a fulfillment set against the location country and refuses a country-less one,
+    // so the depot carries its zone's first destination as the address country.
+    const {stock_location:location}=await admin("stock-locations",
+      {name,address:{address_1:"1 "+name+" Street",country_code:countries[0]}})
     const root="stock-locations/"+location.id
     await admin(root+"/sales-channels",{add:["retail"]})
     await admin(root+"/fulfillment-providers",{add:["manual_manual"]})

@@ -67,17 +67,23 @@ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     title text := body->>'title';
     message text := body->>'message';
+    -- An omitted "to" addresses the caller. Only the empty string broadens the
+    -- notice to every admin of the tenant; naming anyone else is not addressable.
+    addressee text := coalesce(body->>'to', who);
     notice_id text;
 BEGIN
-    IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body - ARRAY['title','message'] <> '{}'::jsonb
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body - ARRAY['title','message','to'] <> '{}'::jsonb
        OR jsonb_typeof(body->'title') IS DISTINCT FROM 'string'
        OR jsonb_typeof(body->'message') IS DISTINCT FROM 'string'
+       OR (body ? 'to' AND jsonb_typeof(body->'to') IS DISTINCT FROM 'string')
        OR NOT shop.notification_token(title, 256, false) OR btrim(title) = ''
-       OR NOT shop.notification_token(message, 1024, false) OR btrim(message) = '' THEN
+       OR NOT shop.notification_token(message, 1024, false) OR btrim(message) = ''
+       OR NOT shop.notification_token(addressee, 190, true)
+       OR (addressee <> who AND addressee <> '') THEN
         PERFORM shop.reject(400);
     END IF;
     INSERT INTO public.notification (id, "to", channel, template, data, resource_id, resource_type, status)
-    VALUES (shop.uid('notif_'), who, 'feed', 'admin-ui',
+    VALUES (shop.uid('notif_'), addressee, 'feed', 'admin-ui',
         jsonb_build_object('title', btrim(title), 'message', btrim(message)), t,
         'shop.admin.notification', 'success')
     RETURNING id INTO notice_id;

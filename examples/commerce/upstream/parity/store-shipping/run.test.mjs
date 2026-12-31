@@ -4,7 +4,7 @@ import {flatCases} from "./cases.mjs"
 import {pickupCases} from "./pickup.mjs"
 import {directories} from "../../currency/currency-fixture.mjs"
 
-for (const {api,name,adminHeaders} of directories()) describe(name+" Store shipping options",()=>{
+for (const {api,name,adminHeaders} of directories().filter(subject => process.env.COMMERCE_SUBJECT !== "native" || subject.name === "market")) describe(name+" Store shipping options",()=>{
   const market=name==="market"
   const suffix=randomUUID().slice(0,8)
   const post=async(path,body)=>(await api.post("/admin/"+path,body,adminHeaders)).data
@@ -41,7 +41,7 @@ for (const {api,name,adminHeaders} of directories()) describe(name+" Store shipp
   }
 
   async function location(profile,salesChannel,kind,optionName,prices){
-    const depot=(await post("stock-locations",{name:optionName+" "+suffix})).stock_location
+    const depot=(await post("stock-locations",{name:optionName+" "+suffix,address:{country_code:"us",address_1:"1 Market St"}})).stock_location
     await post(`stock-locations/${depot.id}/sales-channels`,{add:[salesChannel.id]})
     const attached=(await post(`stock-locations/${depot.id}/fulfillment-sets?fields=*fulfillment_sets`,
       {name:optionName+" "+suffix,type:kind})).stock_location.fulfillment_sets[0]

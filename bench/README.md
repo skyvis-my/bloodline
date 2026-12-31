@@ -59,3 +59,5 @@ Run each experiment serially. Append `--check` to a run command to perform its c
 For the archived initial comparison use `sh bench/report.sh core bench/results` or check out tag `v0.1.0` separately to run its original source.
 
 The current driver includes curl process startup in its first-response measurements. Compare startup measurements across runs made with the same driver.
+
+See the [Critical receipt-status benchmark](critical/README.md) for six stages from core routing to the full PostgreSQL-backed server.

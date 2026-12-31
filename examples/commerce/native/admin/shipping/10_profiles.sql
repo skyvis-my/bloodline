@@ -16,15 +16,21 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
     SELECT chr(31) || length(t)::text || ':' || t || ':';
 $$;
 
+CREATE FUNCTION shop.shipping_profile_label(t text, storage_name text) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+    SELECT CASE WHEN starts_with(storage_name, shop.shipping_profile_name_prefix(t))
+        THEN substr(storage_name, length(shop.shipping_profile_name_prefix(t)) + 1)
+        ELSE storage_name END;
+$$;
+
 CREATE FUNCTION shop.shipping_profile_document(t text, profile public.shipping_profile) RETURNS jsonb
 LANGUAGE sql STABLE STRICT SET search_path = pg_catalog AS $$
     SELECT jsonb_build_object(
         'id', shop.shipping_registry_id(t, profile.id),
-        'name', CASE WHEN starts_with(profile.name, shop.shipping_profile_name_prefix(t))
-            THEN substr(profile.name, length(shop.shipping_profile_name_prefix(t)) + 1)
-            ELSE profile.name END,
+        'name', shop.shipping_profile_label(t, profile.name),
         'type', profile.type, 'metadata', profile.metadata,
-        'created_at', profile.created_at, 'updated_at', profile.updated_at);
+        'created_at', profile.created_at, 'updated_at', profile.updated_at,
+        'deleted_at', profile.deleted_at);
 $$;
 
 CREATE FUNCTION shop.shipping_type_document(t text, option_type public.shipping_option_type) RETURNS jsonb
@@ -32,23 +38,60 @@ LANGUAGE sql STABLE STRICT SET search_path = pg_catalog AS $$
     SELECT jsonb_build_object(
         'id', shop.shipping_registry_id(t, option_type.id),
         'label', option_type.label, 'code', option_type.code, 'description', option_type.description,
-        'created_at', option_type.created_at, 'updated_at', option_type.updated_at);
+        'created_at', option_type.created_at, 'updated_at', option_type.updated_at,
+        'deleted_at', option_type.deleted_at);
 $$;
 
 CREATE FUNCTION shop.api_profiles_list(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    WITH owned AS (
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
+DECLARE
+    term text := lower(body->>'q');
+    wanted_name text := body->>'name';
+    wanted_type text := body->>'type';
+    wanted_id text := body->>'id';
+    requested_limit text := body->>'limit';
+    requested_offset text := body->>'offset';
+    page_limit integer;
+    page_offset integer;
+    result jsonb;
+BEGIN
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object'
+        OR body - ARRAY['q','name','type','id','limit','offset'] <> '{}'::jsonb THEN
+        PERFORM shop.reject(400);
+    END IF;
+    IF EXISTS (SELECT FROM jsonb_each(body) entry WHERE jsonb_typeof(entry.value) <> 'string')
+        OR (requested_limit IS NOT NULL AND requested_limit !~ '^[0-9]{1,7}$')
+        OR (requested_offset IS NOT NULL AND requested_offset !~ '^[0-9]{1,7}$')
+        OR EXISTS (
+            SELECT FROM unnest(ARRAY[body->>'q', wanted_name, wanted_type, wanted_id]) input(value)
+            WHERE octet_length(input.value) NOT BETWEEN 1 AND 256
+        ) THEN
+        PERFORM shop.reject(400);
+    END IF;
+    page_limit := coalesce(requested_limit::integer, 20);
+    page_offset := coalesce(requested_offset::integer, 0);
+    IF page_limit NOT BETWEEN 1 AND 100 OR page_offset NOT BETWEEN 0 AND 1000000 THEN
+        PERFORM shop.reject(400);
+    END IF;
+
+    WITH matched AS (
         SELECT p.* FROM public.shipping_profile p
         WHERE shop.shipping_registry_tenant(p.id) = t AND p.deleted_at IS NULL
+          AND (wanted_id IS NULL OR p.id = shop.pid(t, wanted_id))
+          AND (wanted_name IS NULL OR shop.shipping_profile_label(t, p.name) = wanted_name)
+          AND (wanted_type IS NULL OR p.type = wanted_type)
+          AND (term IS NULL OR strpos(lower(shop.shipping_profile_label(t, p.name)), term) > 0
+            OR strpos(lower(coalesce(p.type, '')), term) > 0)
     ), page AS (
-        SELECT p.* FROM owned p ORDER BY p.created_at, p.id LIMIT 20
+        SELECT p.* FROM matched p ORDER BY p.created_at, p.id LIMIT page_limit OFFSET page_offset
     )
     SELECT jsonb_build_object(
         'shipping_profiles', coalesce(jsonb_agg(shop.shipping_profile_document(t, p)
             ORDER BY p.created_at, p.id), '[]'::jsonb),
-        'count', (SELECT count(*) FROM owned), 'limit', 20, 'offset', 0)
-    FROM page p;
-$$;
+        'count', (SELECT count(*) FROM matched), 'limit', page_limit, 'offset', page_offset)
+    INTO result FROM page p;
+    RETURN result;
+END $$;
 
 CREATE FUNCTION shop.api_profiles_get(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
@@ -155,7 +198,7 @@ BEGIN
         ) THEN
         PERFORM shop.reject(400);
     END IF;
-    page_limit := coalesce(requested_limit::integer, 10);
+    page_limit := coalesce(requested_limit::integer, 20);
     page_offset := coalesce(requested_offset::integer, 0);
     IF page_limit NOT BETWEEN 1 AND 100 OR page_offset NOT BETWEEN 0 AND 1000000 THEN
         PERFORM shop.reject(400);

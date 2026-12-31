@@ -1,0 +1,95 @@
+-- Lane p20_catalog, Admin scope: declaration ledger for slice 27.
+--
+-- Audit only, and a deliberate no-op: this file carries comments and nothing else. It lives in
+-- native/admin/lane-*/, which install.sh loads, so psql parses and applies it on every
+-- install_commerce_schema. Write paths stay in native/sql and the migrations they install, and
+-- tenant-scoped state stays in public. Do not move lane SQL into native/admin/p[0-9][0-9]_*:
+-- install.sh skips every one of those directories, so a handler defined there is never installed.
+-- Counts are against Medusa 2.25.6 (commit 099ee0fc6e36300f7b5d654fbfd157ab573014e9) as recorded
+-- by ../sources.json, and every pin was re-read with
+--   node examples/commerce/upstream/native/catalog-lane-admin/source-check.mjs /tmp/medusa-ref
+--
+-- ============================================================================
+-- Declarations in scope: 6 specs, 39 it() declarations
+-- ============================================================================
+-- collection/admin/collection.spec.ts              10  pinned 85-108,110-149,151-173,175-197,
+--                                                        202-226,228-240,242-257,260-285,
+--                                                        287-333,335-365
+-- product-tag/admin/product-tag.spec.ts             3  pinned 44-59,61-69,71-87
+-- product-type/admin/product-type.spec.ts           4  pinned 44-68,70-86,88-104,110-125
+-- product/admin/product-export.spec.ts              6  pinned 225-459,461-618,620-744,746-840,
+--                                                        842-912,914-975
+-- product/admin/product-import.spec.ts              8  pinned 186-474,477-533,535-564,566-592,
+--                                                        671-717,719-760,812-835
+-- product/admin/product-imports.spec.ts             8  pinned 487-555,557-625,627-709,711-740,
+--                                                        742-779,781-815,817-831
+--
+-- Two declarations carried no pin before this slice:
+--
+-- product-imports.spec.ts 189-484  "should import a previously exported products CSV file <row>"
+--   Now pinned verbatim by ../catalog-lane-admin/imports-roundtrip-cases.mts with
+--   imports-roundtrip.ranges.json, and run natively by imports-roundtrip.test.mjs. It differs from
+--   the already-pinned product-import.spec.ts 186-474 only in its upload step and its endpoints: the
+--   plural /admin/products/imports and /admin/products/imports/:transaction_id/confirm routes, and
+--   fileModule.createFiles before the multipart helper. The runner files that upload through
+--   POST /admin/uploads and hands the returned handle to the pinned body, so the import endpoints
+--   under test are unchanged. The two delimiter fixtures resolve through
+--   ../catalog-admin/__fixtures__/products-comma.csv and products-semicolon.csv.
+--
+-- product-import.spec.ts 762-810  "rejects creating a duplicate global option title during import
+--   processing". Still unpinned, on purpose. Its body calls
+--   batchProductsWorkflow(getContainer()).run({input:{create:[...]} , throwOnError:false}) from
+--   @medusajs/core-flows and asserts on the returned errors array; that is an in-process workflow,
+--   not an HTTP call, and no Admin route reproduces it. Re-writing the call to go through
+--   POST /admin/products/batch would replace the call under test, which is the one thing a pinned
+--   body may not do. The invariant the declaration protects is instead probed, without a ranges file
+--   so it cannot be mistaken for upstream coverage, by
+--   ../catalog-lane-admin/option-dedup.test.mjs. The rule it probes is already in force, so the probe
+--   is a regression check rather than a failing gap: see the next section.
+--
+-- ============================================================================
+-- Global option title collisions
+-- ============================================================================
+-- Verified against installed paths only. native/install.sh loads native/sql/*.sql, then
+-- native/admin/*/*.sql with native/admin/p[0-9][0-9]_* skipped (except p13_inventory and
+-- p19_workflow), so every file below is a file a run.sh native cluster actually executes; nothing in
+-- native/admin/p20_catalog is loaded and no claim here depends on it.
+--
+-- shop.catalog_option_create (native/admin/catalog/options.sql:223) raises
+-- 'Product option "%" already exists.' with ERRCODE 'BC426' when a non-exclusive create collides on
+-- title with an existing non-exclusive definition (243-247), taking a per-tenant advisory
+-- transaction lock first (242). The route chain is: admin/admin/adminroutes.blood:359
+-- OPTIONBATCH_CREATE = 980 -> admin/operations.blood:346 POST /admin/product-options ->
+-- admin/products/optionbatch.blood:357 -> native/sql/91_admin.sql:95 shop.api_optionbatch_create ->
+-- native/admin/catalog/options.sql:267 shop.catalog_option_create. native/sql/91_admin.sql:528 maps
+-- BC426 on route 980 to 'option-invalid:' || SQLERRM, so the wording the pinned body matches on
+-- survives the HTTP boundary. The CSV import path reaches the same function at
+-- native/admin/catalog/imports.sql:111.
+--
+-- No write path change is therefore needed for this invariant, and none is proposed. Do not relax the
+-- per-product exclusive-option behavior 812-835 pins, and do not widen the BC426 rule to exclusive
+-- options: 671-717 and 719-760 link and create global options by id on purpose.
+--
+-- ============================================================================
+-- Cancellation credit lines and catalog rows
+-- ============================================================================
+-- The cancellation path already balances the order ledger: native/sql/50_fulfill.sql posts one
+-- public.order_credit_line per succeeded refund, and native/sql/35_settle.sql derives the credited
+-- and refunded totals of shop.summary from those rows and public.order_transaction. The storefront
+-- grant balance had no matching half, and a grant rebuilt public.customer.metadata->'credit' from
+-- scratch, dropping any redemption history. native/sql/71_credit.sql now keeps the account members
+-- merged instead of replaced and adds shop.credit_redeem, shop.credit_release and
+-- shop.credit_reconcile:
+--
+--   credit_redeem   spends the balance against one order of the same tenant and customer, records
+--                   the charge in the account ledger and returns the stored account on a replay of
+--                   the same order and amount.
+--   credit_release  returns credit for a canceled order only when that order carries refund credit
+--                   lines, never past what the order redeemed and never past the refunds covering
+--                   it, so the balance cannot exceed what came back.
+--   credit_reconcile reads the account back and refuses it unless balance = granted - redeemed +
+--                   released and the per-order ledger sums to the same figure.
+--
+-- All three keep their state in public.customer.metadata, add no table and nothing in the shop or
+-- market namespaces, and stay tenant-scoped through metadata->>'tenant'. The three dispatch arms in
+-- native/sql/90_request.sql are not part of this file; that patch is in handoff.md.

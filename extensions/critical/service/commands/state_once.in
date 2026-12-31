@@ -1,0 +1,47 @@
+namespace critical
+
+priv const STATE_ONCE: str = r#"SELECT hp.state_once_v1($1,$2,$3,$4,$5,$6,$7,$8,$9)"#
+
+pub fn require_state_once() needs { bf_transactions.TxState, sql.Db } fails { bf_transactions.Error, sql.Error } {
+    let probe = bf_transactions.Sql.literal("SELECT NOT p.prosecdef AND p.provolatile='v' AND has_function_privilege(p.oid,'EXECUTE') AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(coalesce(p.proacl,pg_catalog.acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') FROM pg_catalog.pg_proc p WHERE p.oid='hp.state_once_v1(text,text,text,text,bigint,boolean,text,text,bigint)'::regprocedure")
+    if !bf_transactions.Scope.conn().scalar<bool>(move probe)? { fail sql.Error.Usage }
+}
+
+priv fn state_once(cmd: Command, budget: bloodline.Budget)
+    -> Decision needs { Window, std.sys.Clock, std.sys.Random, bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
+    fails { bf_transactions.Error, sql.Error } {
+    let .Some(bound) = bound_route(cmd.operation, true) else { return .Denied }
+    if !bound.row.live_acl { return .Denied }
+    if MODEL_NAME != "projects" || MODEL_FLAG != "archived" || REQUIRE_PARENT || LOCK_WRITES ||
+        bound.row.grant != "project.state.write" || !(bound.row.evidence is .Metadata) ||
+        cmd.operation != "project.state" || sql.Db.dialect() != .Postgres {
+        return submit_command(cmd)?
+    }
+    let project = scoped_project(cmd, bound)?
+    let raw = std.sys.Random.bytes(16) ?? fail sql.Error.Internal
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let remaining = dependency_timeout(budget, 60000) ?? return .Unavailable
+    if now <= 0 || remaining <= 1 { return .Unavailable }
+    let deadline = now + remaining.to_i64() - 1
+    // Fixed SQL with positional binds. The Borm session handles statement caching.
+    let params: Vec<sql.Val> = [
+        sql.text(cmd.tenant), sql.text(cmd.subject), sql.text(cmd.resource), sql.text(cmd.key),
+        sql.int(cmd.expected), sql.bool(project.archive), sql.text(cmd.business_id),
+        sql.text(std.enc.hex_str(raw.view_of())), sql.int(deadline),
+    ]
+    if Window.expired() { return .Unavailable }
+    let result = sql.Db.run(.Auto, .Query, STATE_ONCE, params, 0) catch {
+        sql.Error.Connection | sql.Error.Timeout | sql.Error.Transaction | sql.Error.Decode | sql.Error.Internal =>
+            return replayed(receipt_status(cmd, true)),
+        sql.Error.Busy => return .Unavailable,
+        _ => ?,
+    }
+    let .Rows { rows } = result else { return .Unknown }
+    if rows.len() != 1 || rows.items[0].len() != 1 { return .Unknown }
+    let label = rows.items[0].vals[0].as_str() ?? return .Unknown
+    match label {
+        "applied" => .Applied, "replayed" => .Replayed, "denied" => .Denied,
+        "conflict" => .Conflict, "stale" => .Stale, "expired" => .Unavailable,
+        _ => .Unknown,
+    }
+}

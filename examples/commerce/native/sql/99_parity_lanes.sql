@@ -147,16 +147,6 @@ CREATE TABLE IF NOT EXISTS public.promotion_campaign (
 -- p07_promotion: Add metadata to promotion_campaign if table already exists
 ALTER TABLE public.promotion_campaign ADD COLUMN IF NOT EXISTS metadata jsonb DEFAULT '{}'::jsonb;
 
--- p12_draft: Draft order table
-CREATE TABLE IF NOT EXISTS public.draft_order (
-    id text PRIMARY KEY,
-    name text,
-    status text,
-    items jsonb DEFAULT '{}'::jsonb,
-    total numeric,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
-
 -- p17_workspace: Workspace view table
 CREATE TABLE IF NOT EXISTS public.workspace_view (
     id text PRIMARY KEY,
@@ -242,18 +232,6 @@ BEGIN
 END;
 $$;
 
--- p12_draft: draft_display
-CREATE OR REPLACE FUNCTION shop.draft_display(
-    p_placed public."order",
-    p_item jsonb,
-    p_is_method boolean
-) RETURNS jsonb
-LANGUAGE sql
-STABLE
-AS $$
-    SELECT p_item;
-$$;
-
 -- p17_workspace: native_view_models (early definition for parity lanes)
 DROP FUNCTION IF EXISTS shop.native_view_models();
 CREATE FUNCTION shop.native_view_models()
@@ -281,6 +259,39 @@ STABLE
 AS $$
     SELECT p_campaign->>'handle';
 $$;
+
+-- ============================================================
+-- p01_rbac: authorization tables for the Admin gate (lane admin)
+-- ============================================================
+
+-- Which grants one operation number needs. `when_key` names a request-body array that makes
+-- an extra grant necessary, the shape an upstream `authorizeIfNecessary` guard takes.
+CREATE TABLE IF NOT EXISTS public.rbac_route_policy (
+    route integer NOT NULL,
+    grant_resource text NOT NULL,
+    grant_action text NOT NULL,
+    when_key text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (route, grant_resource, grant_action, when_key)
+);
+
+-- Seats bind a role to one trusted request subject inside one tenant. The pair comes from the
+-- authenticated actor, never from request input.
+CREATE TABLE IF NOT EXISTS public.rbac_actor_role (
+    tenant text NOT NULL,
+    subject text NOT NULL,
+    role_id text NOT NULL REFERENCES public.rbac_role(id),
+    deleted_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant, subject, role_id)
+);
+
+CREATE INDEX IF NOT EXISTS rbac_actor_role_tenant_subject
+    ON public.rbac_actor_role (tenant, subject) WHERE deleted_at IS NULL;
+
+-- The application's runtime role reads the catalog to decide and never writes it.
+GRANT SELECT ON public.rbac_role, public.rbac_permission,
+    public.rbac_route_policy, public.rbac_actor_role TO shop;
 
 -- p17_workspace: native_view_columns
 CREATE OR REPLACE FUNCTION shop.native_view_columns(

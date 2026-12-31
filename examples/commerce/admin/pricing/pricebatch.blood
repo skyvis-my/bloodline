@@ -76,7 +76,6 @@ priv fn batched(doc: std.json.Value) -> Option<str> {
         let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
         let price = bloodline.json_uint(entry, "price") ?? return .None
         if !admin.pricelists.valid_product(product_id) || price > admin.pricelists.MAX_PRICE { return .None }
-        if named.contains(product_id) { return .None }
         named.push(product_id.clone())
         added.push(Entry { product_id, price })
     }
@@ -86,17 +85,19 @@ priv fn batched(doc: std.json.Value) -> Option<str> {
         let product_id = bloodline.json_member_text(entry, "product_id") ?? return .None
         let price = bloodline.json_uint(entry, "price") ?? return .None
         if !admin.pricelists.valid_product(product_id) || price > admin.pricelists.MAX_PRICE { return .None }
-        if named.contains(product_id) { return .None }
         named.push(product_id.clone())
         moved.push(Entry { product_id, price })
     }
     for at in 0..lanes.delete.len() {
         let product_id = (lanes.delete.at(at) ?? return .None).as_str() ?? return .None
         if !admin.pricelists.valid_product(product_id) { return .None }
-        if named.contains(product_id) { return .None }
         named.push(product_id.clone())
         gone.push(product_id)
     }
+    // A product the body names twice anywhere in the ask drops the whole ask. The names are weighed
+    // once the lanes are read, so the position the repeat answers with stays the second sending in
+    // the order the caller wrote it rather than an index into a sorted copy.
+    if bloodline.duplicate_index(named).is_some() { return .None }
     return .Some(spelled(added, moved, gone))
 }
 
@@ -114,15 +115,28 @@ priv fn spelled(added: Vec<Entry>, moved: Vec<Entry>, gone: Vec<str>) -> str {
     ("{\"create\":${entering},\"update\":${resting},\"delete\":[${leaving}]}")
 }
 
+@derive(std.Json)
+priv struct Withdrawal {
+    remove: Vec<str>
+}
+
+// A withdrawal names one lane and nothing else: the products whose numbers the list drops. The
+// array bound is the lane cap, and a listed handle is checked against the issuing alphabet and the
+// column width by the reader below, which is where a product taken twice is refused too.
+priv fn withdrawal_shape() -> bloodline.Shape {
+    bloodline.Shape.new()
+        .scalars("remove", bloodline.Scalar.Text { minimum: 1, maximum: admin.pricelists.ID_LIMIT },
+            1, BATCH_LIMIT)
+}
+
 priv fn removed(body: [u8]) -> Option<str> {
-    let doc = bloodline.exact_object(body, 1) ?? return .None
-    let listed = bloodline.bounded_array(doc, "remove", BATCH_LIMIT) ?? return .None
-    if listed.len() < 1 { return .None }
+    let .Ok(asked) = bloodline.decode<Withdrawal>(body, withdrawal_shape()) else { return .None }
+    // The one lane is the whole ask, so its own order is the order a repeat is reported in.
+    if bloodline.duplicate_index(asked.remove).is_some() { return .None }
     let gone: Vec<str> = []
-    for at in 0..listed.len() {
-        let product_id = (listed.at(at) ?? return .None).as_str() ?? return .None
-        if !admin.pricelists.valid_product(product_id) || gone.contains(product_id) { return .None }
-        gone.push(product_id)
+    for at in 0..asked.remove.len() {
+        if !admin.pricelists.valid_product(asked.remove[at]) { return .None }
+        gone.push(asked.remove[at].clone())
     }
     let added: Vec<Entry> = []
     let moved: Vec<Entry> = []
@@ -419,14 +433,12 @@ priv fn asked(doc: std.json.Value) -> Option<Ask> {
         let node = lanes.create.at(at) ?? return .None
         let row = added(node) ?? return .None
         let key = filed_key(row)
-        if named.contains(key.clone()) { return .None }
         named.push(key)
         fresh.push(row)
     }
     for at in 0..lanes.update.len() {
         let node = lanes.update.at(at) ?? return .None
         let fix = moved(node) ?? return .None
-        if named.contains(fix.handle.clone()) { return .None }
         named.push(fix.handle.clone())
         amend.push(fix)
     }
@@ -434,10 +446,13 @@ priv fn asked(doc: std.json.Value) -> Option<Ask> {
         let node = lanes.delete.at(at) ?? return .None
         let raw = node.as_str() ?? return .None
         let target = split_handle(raw) ?? return .None
-        if keyed(target) != raw || named.contains(raw.clone()) { return .None }
+        if keyed(target) != raw { return .None }
         named.push(raw.clone())
         drop.push(raw)
     }
+    // One tier named twice across the lanes it was written in drops the whole ask, and the position
+    // the repeat answers with is the second sending in the body's own order.
+    if bloodline.duplicate_index(named).is_some() { return .None }
     .Some(Ask { fresh, amend, drop })
 }
 
@@ -887,6 +902,48 @@ test "a batch fills the three lanes to the cap and refuses one lane over it" {
     }
 }
 
+// A lane of `count` distinct entries that sends `repeat` once more at the end. Counting past the
+// small-list window keeps the second sending on the far side of the scan the names are weighed with.
+priv fn repeated_prices(count: u64, repeat: str) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"product_id\":\"c${at}\",\"price\":1}") }
+    parts.push("{\"product_id\":\"$repeat\",\"price\":1}")
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn repeated_rows(count: u64, repeat: str) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("{\"variant_id\":\"tier${at}\",\"amount\":1}") }
+    parts.push("{\"variant_id\":\"$repeat\",\"amount\":1}")
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn repeated_products(count: u64, repeat: str) -> str {
+    let parts: Vec<str> = []
+    for at in 0..count { parts.push("\"p${at}\"") }
+    parts.push("\"$repeat\"")
+    "[${std.text.join(parts, ",")}]"
+}
+
+test "a repeated name is weighed over the whole ask rather than lane by lane" {
+    let wide = lane_prices("c", 40)
+    assert batch(sides(wide, "[]", lane_products("d", 20))).is_some()
+    assert batch(sides(repeated_prices(40, "c17"), "[]", "[]")).is_none()
+    assert batch(sides(wide, r#"[{"product_id":"c17","price":2}]"#, "[]")).is_none()
+    assert batch(sides(wide, "[]", r#"["c17"]"#)).is_none()
+    // A name the ask already carries is refused whichever way the lane spells it, and an entry that
+    // cannot be read at all still refuses the ask from behind the repeat.
+    assert batch(sides(wide, "[]", repeated_products(1, "c17"))).is_none()
+    assert batch(sides("[{\"product_id\":\"tea\",\"price\":1},{\"product_id\":\"tea\",\"price\":1},{\"product_id\":\"tea/\",\"price\":1}]",
+        "[]", "[]")).is_none()
+    assert removed("{\"remove\":${lane_products("p", 40)}}").is_some()
+    assert removed("{\"remove\":${repeated_products(40, "p17")}}").is_none()
+    let rows = lane_rows(40)
+    assert tiers("{\"create\":${rows},\"delete\":[\"tp_other.-.1\"]}").is_some()
+    assert tiers("{\"create\":${repeated_rows(40, "tier17")}}").is_none()
+    assert tiers("{\"create\":${rows},\"update\":[{\"id\":\"tp_tier3.-.1\",\"amount\":2}]}").is_none()
+}
+
 test "a removal names the products whose numbers the list withdraws" {
     assert removed(r#"{"remove":["tea","mug"]}"#).get()? == r#"{"create":[],"update":[],"delete":["tea","mug"]}"#
     assert removed(r#"{"remove":["0"]}"#).is_some()
@@ -908,6 +965,20 @@ test "a removal keeps the withdrawn products inside the one lane it names" {
     assert removed("{\"remove\":$full}").is_some()
     assert removed("{\"remove\":$past}").is_none()
     assert removed("{\"remove\":$total}").is_none()
+}
+
+test "the declared lane keeps the product alphabet and refuses a second lane" {
+    assert removed(r#"{"remove":["tea","mint"]}"#).get()? ==
+        r#"{"create":[],"update":[],"delete":["tea","mint"]}"#
+    let full = std.text.repeat("t", admin.pricelists.ID_LIMIT)
+    assert removed("{\"remove\":[\"$full\"]}").is_some()
+    let unissued = std.text.repeat("é", admin.pricelists.ID_LIMIT / 2)
+    assert removed("{\"remove\":[\"$unissued\"]}").is_none()
+    for body in [r#"{"remove":["tea"],"Remove":["mint"]}"#, r#"{"Remove":["tea"]}"#,
+        r#"{"remove":[1e1]}"#, r#"{"remove":[["tea"]]}"#, r#"{"remove":[{"product_id":"tea"}]}"#,
+        r#"{"remove":["tea"]}{}"#] {
+        assert removed(body).is_none()
+    }
 }
 
 test "a path handle is one segment in the spelling the registry files" {

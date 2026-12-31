@@ -1,0 +1,604 @@
+namespace admin
+
+// The receipt plan reads these five headers and no others (admin.receipts.prepare).
+priv const KEY_HEADER: str = "Idempotency-Key"
+priv const MATCH_HEADER: str = "If-Match"
+priv const METHOD_HEADER: str = "Command-Method"
+priv const PATH_HEADER: str = "Command-Path"
+priv const PREFER_HEADER: str = "Prefer"
+
+// Each header is typed with the constraint its reader applies, so the export cannot advertise a
+// wider value than admin.receipts.prepare and critical accept.
+priv fn header_schema(name: str, probe: bool) -> str {
+    if name == KEY_HEADER { return r#"{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$"}"# }
+    if name == MATCH_HEADER {
+        // A probe may name version zero; any other versioned route needs a strong quoted revision.
+        // The bigint ceiling stays a reader rule, so the class matches the reviewed contract only.
+        if probe { return r#"{"type":"string","minLength":3,"maxLength":21,"pattern":"^\"(0|[1-9][0-9]{0,18})\"$"}"# }
+        return r#"{"type":"string","minLength":3,"maxLength":21,"pattern":"^\"[1-9][0-9]{0,18}\"$"}"#
+    }
+    if name == METHOD_HEADER { return r#"{"type":"string","enum":["POST","DELETE"]}"# }
+    if name == PATH_HEADER { return r#"{"type":"string","pattern":"^/(admin|store)/[^?#]*$"}"# }
+    r#"{"type":"string","enum":["return=representation"]}"#
+}
+
+priv fn header_parameter(name: str, required: bool, bound: admin.routes.Binding) -> str {
+    let probe = bound.version == .Probe
+    "{\"in\":\"header\",\"name\":\"$name\",\"required\":$required,\"schema\":${header_schema(name,probe)}}"
+}
+
+// The same classes the reviewed Critical contract advertises, restated here so the export is
+// compared against a reviewed answer instead against itself.
+priv const KEY_PATTERN: str = "^[A-Za-z0-9._-]+$"
+priv const VERSION_PATTERN: str = "^\"[1-9][0-9]{0,18}\"$"
+priv const VERSION_PROBE_PATTERN: str = "^\"(0|[1-9][0-9]{0,18})\"$"
+priv const COMMAND_PATTERN: str = "^/(admin|store)/[^?#]*$"
+
+priv struct Bounds { priv low: u64, priv high: u64 }
+
+// Narrowest and widest replay key critical.key_valid still accepts, measured from the reader.
+priv fn key_bounds() -> Bounds {
+    let low: u64 = 0
+    let high: u64 = 0
+    let width: u64 = 0
+    while width <= 140 {
+        if critical.key_valid(std.text.repeat("a",width)) {
+            if low == 0 { low = width }
+            high = width
+        }
+        width += 1
+    }
+    Bounds { low, high }
+}
+
+// Narrowest and widest quoted revision critical.parse_version accepts, measured from the reader.
+priv fn version_bounds() -> Bounds {
+    let low: u64 = 0
+    let high: u64 = 0
+    let digits: u64 = 1
+    while digits <= 24 {
+        let tag = "\""
+        tag.push("1")
+        tag.push(std.text.repeat("0",digits - 1))
+        tag.push("\"")
+        if critical.parse_version(tag).is_some() {
+            if low == 0 { low = tag.len() }
+            high = tag.len()
+        }
+        digits += 1
+    }
+    Bounds { low, high }
+}
+
+// One documented parameter, read field by field so position, requiredness and the advertised type
+// are visible to the route checks instead of a substring of the encoded list. `keys` and `type_keys`
+// count the members of the parameter object and of its schema.
+priv struct Parameter {
+    priv name: str,
+    priv position: str,
+    priv required: Option<bool>,
+    priv keys: u64,
+    priv kind: str,
+    priv type_keys: u64,
+    priv low: Option<u64>,
+    priv wide: Option<u64>,
+    priv pattern: str,
+    priv choices: Vec<str>
+}
+
+priv fn text_of(node: std.json.Value) -> str { node.as_str() ?? "" }
+
+priv fn field_text(node: std.json.Value, key: str) -> str {
+    match node.get_view(key) { .Some(found) => text_of(found), _ => "" }
+}
+
+priv fn field_number(node: std.json.Value, key: str) -> Option<u64> {
+    match node.get_view(key) { .Some(found) => found.as_u64(), _ => .None }
+}
+
+priv fn documented(op: std.json.Value) -> Option<Vec<Parameter>> {
+    let list = op.get_view("parameters") ?? return .None
+    let rows: Vec<Parameter> = []
+    match list {
+        .List { items } => for i in 0..items.len() {
+            let row = items[i]
+            let schema = row.get_view("schema") ?? return .None
+            let required: Option<bool> = match row.get_view("required") { .Some(found) => found.as_bool(), _ => .None }
+            let choices: Vec<str> = []
+            match schema.get_view("enum") {
+                .Some(members) => match members {
+                    .List { items: values } => for j in 0..values.len() { choices.push(text_of(values[j])) },
+                    _ => return .None
+                },
+                _ => {}
+            }
+            rows.push(Parameter {
+                name: field_text(row,"name"),
+                position: field_text(row,"in"),
+                required: required,
+                keys: row.len(),
+                kind: field_text(schema,"type"),
+                type_keys: schema.len(),
+                low: field_number(schema,"minLength"),
+                wide: field_number(schema,"maxLength"),
+                pattern: field_text(schema,"pattern"),
+                choices: move choices
+            })
+        },
+        _ => return .None
+    }
+    .Some(rows)
+}
+
+// Whether a route advertises a header at all, and with which requiredness, from what the receipt
+// plan reads: a key only on a keyed write or a required key, a revision on any versioned route, the
+// command pair only on a generic probe and the replay preference only where a receipt is kept.
+priv fn advertised(bound: admin.routes.Binding, name: str) -> Option<bool> {
+    let policy = bound.policy
+    if name == KEY_HEADER {
+        if policy.key_required { return .Some(true) }
+        let optional = policy.mode == .Write && bound.id != admin.routes.INVITE_ACCEPT &&
+            bound.id != admin.routes.FILE_UPLOAD
+        return if optional { .Some(false) } else { .None }
+    }
+    if name == MATCH_HEADER {
+        return if bound.version == .Ignored { .None } else { .Some(bound.version == .Required) }
+    }
+    if name == METHOD_HEADER || name == PATH_HEADER {
+        return if bound.version == .Probe { .Some(true) } else { .None }
+    }
+    if name == PREFER_HEADER {
+        return if bound.replay_seconds > 0 { .Some(false) } else { .None }
+    }
+    .None
+}
+
+// A path parameter has to name one brace segment of the route that documents it.
+priv fn braced(path: str, name: str) -> bool {
+    let needle = "{"
+    needle.push(name)
+    needle.push("}")
+    path.contains(needle)
+}
+
+priv fn input_schema(id: u32, model: std.json.Value) -> Option<str> {
+    if id == admin.routes.COMPLETE { return .Some(r#"{"type":"object","maxProperties":0}"#) }
+    if id == admin.routes.TRANSFERS_REQUEST {
+        return .Some(r#"{"type":"object","additionalProperties":false,"required":["to_subject"],"properties":{"to_subject":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}}}"#)
+    }
+    if id == admin.routes.STOCK {
+        return .Some("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"quantity\"],\"properties\":{\"quantity\":{\"type\":\"integer\",\"minimum\":${admin.inventory.MIN_QUANTITY},\"maximum\":${admin.inventory.MAX_QUANTITY}}}}")
+    }
+    if id == admin.routes.FULFILL {
+        return .Some(r#"{"type":"object","additionalProperties":false,"required":["status"],"properties":{"status":{"enum":["shipped","delivered","cancelled"]}}}"#)
+    }
+    if id == admin.routes.CREDIT_ISSUE {
+        let amount = "{\"type\":\"integer\",\"minimum\":${admin.credit.MIN_ISSUE},\"maximum\":${admin.credit.MAX_ISSUE}}"
+        return .Some("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"subject\",\"currency\",\"amount\"],\"properties\":{\"subject\":{\"type\":\"string\"},\"currency\":{\"type\":\"string\",\"pattern\":\"^[a-z]{3}$\"},\"amount\":$amount,\"note\":{\"type\":\"string\",\"maxLength\":256}}}")
+    }
+    if id == admin.routes.POST_PAYMENTS_ID_REFUND {
+        return .Some("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reason\"],\"properties\":{\"reason\":{\"type\":\"string\",\"maxLength\":${admin.refunds.REASON_LIMIT}},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":${admin.refunds.AMOUNT_LIMIT}}}}")
+    }
+    if id == admin.routes.POST_PAYMENTS_ONE_CAPTURE {
+        return .Some("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":${admin.refunds.AMOUNT_LIMIT}}}}")
+    }
+    let schema = model.get_view("request") ?? return .None
+    if !field_contract(schema,true) { return .None }
+    .Some(schema.encode())
+}
+
+// A body cap alone says nothing about the names or types accepted by the service.
+priv fn field_contract(schema: std.json.Value, allow_empty: bool) -> bool {
+    if (schema.get_view("type") ?? return false).as_str() != .Some("object") { return false }
+    if allow_empty && schema.get_view("maxProperties") is .Some(limit) {
+        return limit.as_u64() == .Some(0)
+    }
+    let props = schema.get_view("properties") ?? return false
+    match props {
+        .Object { keys, values } => {
+            if keys.len() == 0 { return false }
+            for i in 0..keys.len() {
+                if keys[i].is_empty() || (values[i].get_view("type").is_none() &&
+                    values[i].get_view("enum").is_none()) { return false }
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+test "generic service objects cannot silently replace field contracts" {
+    for raw in [r#"{"type":"object"}"#, r#"{"type":"object","properties":{}}"#,
+        r#"{"type":"object","properties":{"quantity":{}}}"#] {
+        assert !field_contract(std.json.Value.parse(raw)?,true)
+    }
+    let empty = std.json.Value.parse(r#"{"type":"object","maxProperties":0}"#)?
+    assert field_contract(empty,true)
+    assert !field_contract(empty,false)
+}
+
+// A route declares its reply as a document tree, so every node the export publishes has to be one the
+// outbound matcher could police. The ceilings are the framework's own (bloodline/contracts/shape.blood:5:
+// members, nodes, depth and member-name length): a tree past them advertises a reply no contract can
+// check, and the deepest reviewed reply already sits exactly on the depth limit
+// (POST /admin/orders/{id}/fulfillments).
+priv const NEST_DEPTH: u64 = 8
+priv const NEST_NODES: u64 = 512
+priv const NEST_MEMBERS: u64 = 64
+priv const NEST_NAME: u64 = 128
+
+priv const JSON_KINDS: [str; 7] = ["object","array","string","integer","number","boolean","null"]
+
+priv fn json_kind(name: str) -> bool {
+    for kind in JSON_KINDS { if kind == name { return true } }
+    false
+}
+
+// Whether a node serves the named JSON type, in either the single or the union spelling.
+priv fn type_is(node: std.json.Value, wanted: str) -> bool {
+    match node.get_view("type") {
+        .Some(entries) => match entries {
+            .List { items } => {
+                for i in 0..items.len() { if items[i].as_str() == .Some(wanted.clone()) { return true } }
+                false
+            },
+            _ => entries.as_str() == .Some(wanted.clone())
+        },
+        .None => false
+    }
+}
+
+priv fn container(node: std.json.Value) -> bool { type_is(node,"object") || type_is(node,"array") }
+
+// A usable type declaration: known JSON types only, and null never on its own. A closed value list
+// is a type of its own, the spelling field_contract already accepts for the reviewed body schemas.
+priv fn declares_type(node: std.json.Value) -> bool {
+    match node.get_view("type") {
+        .None => match node.get_view("enum") {
+            .Some(list) => match list { .List { items } => items.len() > 0, _ => false },
+            .None => false
+        },
+        .Some(entries) => match entries {
+            .List { items } => {
+                let solid: u64 = 0
+                if items.len() == 0 { return false }
+                for i in 0..items.len() {
+                    let name = items[i].as_str() ?? return false
+                    if !json_kind(name) { return false }
+                    if name != "null" { solid += 1 }
+                }
+                solid > 0
+            },
+            _ => {
+                let name = entries.as_str() ?? return false
+                json_kind(name) && name != "null"
+            }
+        }
+    }
+}
+
+// Whether the node says what it holds. An object that names no members, a list that names no element
+// type and a value declared as both an object and a list are all open: honest about being arbitrary,
+// and unpoliceable below the level that declares them.
+priv fn open_container(node: std.json.Value) -> bool {
+    let object = type_is(node,"object")
+    let array = type_is(node,"array")
+    if !object && !array { return false }
+    let typed_object = node.get_view("properties").is_some() ||
+        node.get_view("maxProperties").is_some() || node.get_view("additionalProperties").is_some()
+    let typed_array = node.get_view("items").is_some() || node.get_view("maxItems").is_some()
+    if object && array { return !typed_object && !typed_array }
+    if object { return !typed_object }
+    !typed_array
+}
+
+// One declared tree, judged all the way down, returning how many nodes it declares. Only a container
+// past the eighth declared level is refused, which is how the Shape matcher charges a member.
+priv fn nested(node: std.json.Value, depth: u64) -> Option<u64> {
+    let nested_here = container(node)
+    if nested_here && depth > NEST_DEPTH { return .None }
+    if !declares_type(node) { return .None }
+    let nodes: u64 = 1
+    match node.get_view("properties") {
+        .Some(members) => {
+            let .Object { keys, values } = members else { return .None }
+            if !type_is(node,"object") || keys.len() == 0 || keys.len() > NEST_MEMBERS { return .None }
+            for i in 0..keys.len() {
+                if keys[i].is_empty() || keys[i].len() > NEST_NAME { return .None }
+                let child = nested(values[i], depth + 1) ?? return .None
+                nodes += child
+            }
+            match node.get_view("required") {
+                .Some(list) => match list {
+                    .List { items } => for j in 0..items.len() {
+                        // A required member the tree never declares advertises a document that cannot parse.
+                        let name = items[j].as_str() ?? return .None
+                        let held = false
+                        for k in 0..keys.len() { if keys[k] == name { held = true } }
+                        if !held { return .None }
+                    },
+                    _ => return .None
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    match node.get_view("items") {
+        .Some(element) => {
+            if !type_is(node,"array") { return .None }
+            nodes += nested(element, depth + 1) ?? return .None
+        },
+        .None => {}
+    }
+    match node.get_view("additionalProperties") {
+        // The open-map idiom spells this true or false; only a schema form is a nested declaration.
+        .Some(bound) => match bound {
+            .Object { .. } => { nodes += nested(bound, depth) ?? return .None },
+            _ => { if bound.as_bool().is_none() { return .None } }
+        },
+        .None => {}
+    }
+    if nodes > NEST_NODES { return .None }
+    .Some(nodes)
+}
+
+// The level the mount polices has to say what it serves, so a top-level reply member cannot be an
+// unnamed container the route fills in from wherever it likes. Members below that level may stay open:
+// nullable unions and open maps are records the reviewed corpus already ships, and the export is honest
+// about describing them without the mount naming their members.
+priv fn reply_contract(node: std.json.Value) -> Option<u64> {
+    let nodes = nested(node,1) ?? return .None
+    let members = node.get_view("properties") ?? return .Some(nodes)
+    let .Object { keys: _, values } = members else { return .None }
+    for i in 0..values.len() { if open_container(values[i]) { return .None } }
+    .Some(nodes)
+}
+
+// A chain of single-member objects over a string leaf, `levels` containers deep. One level opens the
+// object and its member map, so both closers go on together and the tree stays balanced by construction
+// instead of by counting braces here.
+priv fn nested_tree(levels: u64) -> str {
+    let head = ""
+    let tail = ""
+    for _ in 0..levels {
+        head.push("{\"type\":\"object\",\"properties\":{\"n\":")
+        tail.push("}}")
+    }
+    head.push("{\"type\":\"string\"}")
+    "${head}${tail}"
+}
+
+test "declared trees stay typed, bounded and inside the matcher ceilings" {
+    for raw in [r#"{"type":"object","properties":{"items":{"type":"array"}}}"#,
+        r#"{"type":"object","properties":{"data":{"type":"object","properties":{}}}}"#,
+        r#"{"type":"object","properties":{"kind":{"type":["null"]}}}"#,
+        r#"{"type":"object","properties":{"code":{"type":"string","enum":["a"]}},"required":["name"]}"#] {
+        assert reply_contract(std.json.Value.parse(raw)?).is_none()
+    }
+    // The ceiling is the matcher's own, so the boundary is worth building rather than estimating: eight
+    // levels is exactly the deepest reviewed reply (POST /admin/orders/{id}/fulfillments), and a ninth
+    // publishes a reply no outbound contract could check.
+    assert reply_contract(std.json.Value.parse(nested_tree(8))?).is_some()
+    assert reply_contract(std.json.Value.parse(nested_tree(9))?).is_none()
+    // A nullable union, an open map and a list of arbitrary objects below the advertised level all
+    // stay advertiseable; only the policed level has to name what it holds.
+    let open = std.json.Value.parse(r#"{"type":"object","properties":{"note":{"type":["string","null"]},
+        "meta":{"type":"object","additionalProperties":{"type":"string"}},
+        "rows":{"type":"array","items":{"type":"object"}}}}"#)?
+    assert reply_contract(open).is_some()
+    let deep = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"array","items":
+        {"type":"object","properties":{"b":{"type":"string"}}}}}}"#)?
+    assert reply_contract(deep).get()? == 4
+}
+
+priv fn response_contract(bound: admin.routes.Binding, model: std.json.Value) -> Option<str> {
+    let success = if admin.executions.feed(bound.id) {
+        r#"{"text/event-stream":{"schema":{"type":"string"}}}"#
+    } else {
+        let schema = model.get_view("response") ?? return .None
+        if !field_contract(schema,false) || reply_contract(schema).is_none() { return .None }
+        let csv = if admin.TRADE_ENGINE && bound.id == admin.routes.GET_UPLOADS_ONE {
+            r#","text/csv":{"schema":{"type":"string","format":"binary"}}"#
+        } else { "" }
+        "{\"application/json\":{\"schema\":${schema.encode()}}$csv}"
+    }
+    let result = "{\"2XX\":{\"description\":\"Success\",\"content\":$success}"
+    let errors = [("400","Invalid request"),("401","Authentication required"),("403","Denied"),
+        ("404","Missing"),("405","Method not allowed"),("409","Command or state conflict"),
+        ("412","Stale revision"),("413","Too large"),("422","Invalid input"),
+        ("500","Internal error"),("503","Unavailable or outcome unknown")]
+    for (code, description) in errors {
+        let content = r#"{"application/json":{"schema":{"type":"object","properties":{"type":{"type":"string"},"message":{"type":"string"},"error":{"type":"string"},"decision":{"type":"string"}}}},"text/plain":{"schema":{"type":"string"}}}"#
+        result.push(",\"$code\":{\"description\":\"$description\",\"content\":$content}")
+    }
+    result.push("}")
+    .Some(move result)
+}
+
+priv fn contract_operation(op: std.json.Value, bound: admin.routes.Binding, model: std.json.Value) -> Option<str> {
+    let fields: Vec<str> = []
+    let params: Vec<str> = []
+    match op {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if keys[i] == "responses" { continue }
+            if keys[i] == "parameters" {
+                match values[i] {
+                    .List { items } => for j in 0..items.len() { params.push(items[j].encode()) },
+                    _ => return .None
+                }
+            } else {
+                fields.push("${std.json.encode(keys[i])}:${values[i].encode()}")
+            }
+        },
+        _ => return .None
+    }
+    let id = bound.id
+    let policy = bound.policy
+    let responses = response_contract(bound,model) ?? return .None
+    fields.push("\"responses\":$responses")
+    if id == admin.routes.FILE_UPLOAD {
+        fields.push(r#""requestBody":{"required":true,"content":{"*/*":{"schema":{"type":"string","format":"binary"}}}}"#)
+    } else if policy.body {
+        let input = input_schema(id,model) ?? return .None
+        let required = id == admin.routes.STOCK || id == admin.routes.FULFILL || id == admin.routes.CREDIT_ISSUE ||
+            id == admin.routes.POST_PAYMENTS_ID_REFUND || id == admin.routes.TRANSFERS_REQUEST || id == admin.routes.COMMAND_VERIFY
+        let multipart = if id == admin.routes.PRODUCTIMPORT_LEGACY_STAGE {
+            r#","multipart/form-data":{"schema":{"type":"object","required":["file"],"additionalProperties":false,"properties":{"file":{"type":"string","format":"binary","description":"Product CSV, up to 65536 bytes"}}}}"#
+        } else { "" }
+        fields.push("\"requestBody\":{\"required\":$required,\"content\":{\"application/json\":{\"schema\":$input}$multipart}}")
+    }
+    let mode = match policy.mode { .Read => "read", .Probe => "probe", .Write => "write", .Refresh => "refresh" }
+    let version = match bound.version { .Ignored => "ignored", .Optional => "optional", .Required => "required", .Probe => "probe" }
+    fields.push("\"operationId\":\"commerce_$id\"")
+    fields.push("\"x-critical\":{\"mode\":\"$mode\",\"admin\":${policy.admin},\"keyRequired\":${policy.key_required},\"version\":\"$version\",\"replaySeconds\":${bound.replay_seconds}}")
+    if id == admin.routes.FILE_UPLOAD {
+        fields.push(r#""security":[{"uploadGrant":[]}]"#)
+    } else if id == admin.routes.FEATUREINFO_FLAGS {
+        fields.push(r#""security":[{},{"bearer":[]}]"#)
+    }
+    if policy.key_required || (policy.mode == .Write && id != admin.routes.INVITE_ACCEPT && id != admin.routes.FILE_UPLOAD) {
+        params.push(header_parameter(KEY_HEADER,policy.key_required,bound))
+    }
+    if bound.version != .Ignored { params.push(header_parameter(MATCH_HEADER,bound.version == .Required,bound)) }
+    if bound.version == .Probe {
+        params.push(header_parameter(METHOD_HEADER,true,bound))
+        params.push(header_parameter(PATH_HEADER,true,bound))
+    }
+    if bound.replay_seconds > 0 { params.push(header_parameter(PREFER_HEADER,false,bound)) }
+    let args = std.text.join(params,",")
+    fields.push("\"parameters\":[$args]")
+    let body = std.text.join(fields,",")
+    .Some("{$body}")
+}
+
+pub fn commerce_contract(source: str) -> Option<str> {
+    let registry = std.json.Value.parse(source) ?? return .None
+    let host = site()
+    let rows = host.app.route_inventory()
+    let doc = std.json.Value.parse(host.app.openapi()) ?? return .None
+    let paths = doc.get_view("paths") ?? return .None
+    let resources: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        if !seen.insert(row.path.clone()) { continue }
+        let resource = paths.get_view(row.path) ?? return .None
+        let methods: Vec<str> = []
+        for i in 0..rows.len() {
+            if rows[i].path != row.path { continue }
+            let bound = host.mounted.at(i) ?? return .None
+            if rows[i].operation != .Some(bound.id) { return .None }
+            let method = std.text.lower(http.method_name(rows[i].method))
+            let op = resource.get_view(method) ?? return .None
+            let key = "${http.method_name(rows[i].method)} ${row.path}"
+            let model = if admin.executions.feed(bound.id) { op } else { registry.get_view(key) ?? return .None }
+            let data = contract_operation(op,bound,model) ?? return .None
+            methods.push("\"$method\":$data")
+        }
+        let group = std.text.join(methods,",")
+        resources.push("${std.json.encode(row.path)}:{$group}")
+    }
+    let entries = std.text.join(resources,",")
+    let root = r#"{"openapi":"3.1.0","info":{"title":"Native commerce","version":"1"},"security":[{"bearer":[]}],"components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"},"uploadGrant":{"type":"apiKey","in":"query","name":"token"}}},"paths":"#
+    .Some("$root{$entries}}")
+}
+
+test "export keeps mounted verbs, body caps and Critical headers together" {
+    let source = provide { std.sys.Host } { std.sys.Fs.read_text("fields.json")? }
+    let doc = std.json.Value.parse(commerce_contract(source).get()?)?
+    let paths = doc.get_view("paths").get()?
+    let host = site()
+    let rows = host.app.route_inventory()
+    let ids: Set<str> = Set.new()
+    let keys = key_bounds()
+    let versions = version_bounds()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let bound = host.mounted.at(i).get()?
+        let resource = paths.get_view(row.path).get()?
+        let op = resource.get_view(std.text.lower(http.method_name(row.method))).get()?
+        let name = op.get_view("operationId").get()?.as_str().get()?
+        assert ids.insert(name.clone())
+        assert name == "commerce_${bound.id}"
+        assert op.get_view("x-bloodline-max-body").get()?.as_u64().get()? == row.max_body
+        let policy = op.get_view("x-critical").get()?
+        assert policy.get_view("replaySeconds").get()?.as_u64().get()? == bound.replay_seconds
+        assert op.get_view("requestBody").is_some() == bound.policy.body
+        if bound.policy.body {
+            let body = op.get_view("requestBody").get()?
+            if bound.id == admin.routes.PRODUCTIMPORT_LEGACY_STAGE {
+                let upload = body.get_view("content").get()?.get_view("multipart/form-data").get()?
+                let file = upload.get_view("schema").get()?.get_view("properties").get()?.get_view("file").get()?
+                assert file.get_view("format").get()?.as_str() == .Some("binary")
+            }
+            let media = if bound.id == admin.routes.FILE_UPLOAD { "*/*" } else { "application/json" }
+            let content = body.get_view("content").get()?.get_view(media).get()?
+            let schema = content.get_view("schema").get()?
+            if bound.id != admin.routes.FILE_UPLOAD { assert field_contract(schema,true) }
+        }
+        let responses = op.get_view("responses").get()?
+        for code in ["2XX","400","401","403","404","405","409","412","413","422","500","503"] {
+            let content = responses.get_view(code).get()?.get_view("content").get()?
+            let media = if code == "2XX" && admin.executions.feed(bound.id) { "text/event-stream" } else { "application/json" }
+            assert content.get_view(media).get()?.get_view("schema").is_some()
+            assert content.get_view("text/csv").is_some() ==
+                (admin.TRADE_ENGINE && code == "2XX" && bound.id == admin.routes.GET_UPLOADS_ONE)
+        }
+        let listed = documented(op).get()?
+        let heads: Set<str> = Set.new()
+        for j in 0..listed.len() {
+            let at = listed[j]
+            // Only position, name, requiredness and schema are documented, and always a bare string.
+            assert !at.name.is_empty() && at.keys == 4 && at.kind == "string"
+            if at.position == "path" {
+                // A path parameter stays required, stays unnamed among the headers and stays inside
+                // the route pattern it documents, with no type constraints of its own.
+                assert braced(row.path,at.name) && advertised(bound,at.name).is_none()
+                assert at.required == .Some(true) && !heads.contains(at.name)
+                assert at.type_keys == 1 && at.low.is_none() && at.wide.is_none() &&
+                    at.pattern.is_empty() && at.choices.is_empty()
+                continue
+            }
+            assert at.position == "header"
+            assert heads.insert(at.name.clone())
+            assert at.required == advertised(bound,at.name)
+            if at.name == KEY_HEADER {
+                assert at.type_keys == 4 && at.choices.is_empty() && at.pattern == KEY_PATTERN
+                assert at.low == .Some(keys.low) && at.wide == .Some(keys.high)
+            } else if at.name == MATCH_HEADER {
+                let wanted = if bound.version == .Probe { VERSION_PROBE_PATTERN } else { VERSION_PATTERN }
+                assert at.type_keys == 4 && at.choices.is_empty() && at.pattern == wanted
+                assert at.low == .Some(versions.low) && at.wide == .Some(versions.high)
+            } else if at.name == METHOD_HEADER {
+                assert at.type_keys == 2 && at.low.is_none() && at.wide.is_none() && at.pattern.is_empty()
+                assert at.choices.len() == 2
+                assert at.choices[0] == "POST" && at.choices[1] == "DELETE"
+            } else if at.name == PATH_HEADER {
+                assert at.type_keys == 2 && at.low.is_none() && at.wide.is_none() && at.choices.is_empty()
+                assert at.pattern == COMMAND_PATTERN
+            } else {
+                assert at.name == PREFER_HEADER
+                assert at.type_keys == 2 && at.low.is_none() && at.wide.is_none() && at.pattern.is_empty()
+                assert at.choices.len() == 1 && at.choices[0] == "return=representation"
+            }
+        }
+        // Each header stands or falls on the binding alone, so none can be missing or added quietly.
+        for head in [KEY_HEADER,MATCH_HEADER,METHOD_HEADER,PATH_HEADER,PREFER_HEADER] {
+            assert heads.contains(head) == advertised(bound,head).is_some()
+        }
+        if bound.id == admin.routes.FILE_UPLOAD { assert op.encode().contains("uploadGrant") }
+    }
+}
+
+// The advertised replay types are only as wide as the readers that accept them, so widening either
+// one has to fail here rather than quietly leave the export describing a header the server refuses.
+test "advertised header widths stay on the Critical readers" {
+    let keys = key_bounds()
+    assert keys.low == 1 && keys.high == 128
+    assert !critical.key_valid("") && !critical.key_valid("a/b")
+    let versions = version_bounds()
+    assert versions.low == 3 && versions.high == 21
+    // A leading zero cannot advance, and a tag at the bigint ceiling has no room left to grow.
+    assert critical.parse_version("\"1\"").is_some() && critical.parse_version("\"0\"").is_none()
+    assert critical.parse_version("\"9223372036854775807\"").is_none()
+}

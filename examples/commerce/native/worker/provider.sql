@@ -7,7 +7,8 @@ CREATE TABLE critical.notification_delivery (
     token uuid,
     first_attempt_at timestamptz,
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 8),
-    last_http_status integer CHECK (last_http_status = 0 OR last_http_status BETWEEN 100 AND 599),
+    last_http_status integer CHECK (last_http_status IS NULL OR last_http_status BETWEEN 100 AND 599),
+    last_outcome text CHECK (last_outcome IN ('response','unreadable','unanswered','unsent')),
     CHECK (available_at IS NOT NULL OR token IS NULL)
 );
 CREATE INDEX notification_delivery_due ON critical.notification_delivery(channel, available_at, notice_id)
@@ -63,6 +64,24 @@ RETURNS SETOF integer LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog
     SELECT 1 FROM delivered
 $$;
 
+-- Only a current guest transfer can enqueue a message to the locked order's original address.
+CREATE FUNCTION critical.queue_guest_approval(t text, rid text, code text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+    notice text := shop.uid('noti_');
+BEGIN
+    INSERT INTO public.notification (id,"to",channel,template,trigger_type,resource_id,resource_type,idempotency_key,data)
+    SELECT notice,o.email,'email','guest-approval','order.transfer_requested',rid,'order',
+        'dispatch:' || notice,jsonb_build_object('token',code,'change_id',o.metadata->>'transfer_change_id')
+    FROM public."order" o WHERE o.id = rid AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL
+        AND o.metadata#>>'{transfer,status}' = 'pending'
+        AND o.metadata->>'guest_approval' = encode(sha256(convert_to(code,'UTF8')),'hex');
+    IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
+    INSERT INTO critical.notification_delivery(notice_id,channel) VALUES (notice,'email');
+END $$;
+REVOKE ALL ON FUNCTION critical.queue_guest_approval(text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION critical.queue_guest_approval(text,text,text) TO shop;
+
 -- Claim only the selected channel. A deadline recovers a lost worker without a new provider key.
 CREATE FUNCTION critical.claim_notification_delivery(wanted_channel text)
 RETURNS TABLE(notice_id text, lease uuid, provider_key text, payload text, within_retry_window boolean)
@@ -74,6 +93,11 @@ BEGIN
     JOIN public.notification n ON n.id=d.notice_id
     WHERE d.channel=wanted_channel AND d.available_at<=statement_timestamp()
         AND n.status='pending' AND n.deleted_at IS NULL
+        AND (n.template IS DISTINCT FROM 'guest-approval' OR EXISTS (
+            SELECT FROM public."order" o WHERE o.id = n.resource_id AND o.deleted_at IS NULL
+              AND o.metadata->>'transfer_change_id' = n.data->>'change_id'
+              AND o.metadata ? 'guest_approval' AND o.email = n."to"
+              AND n.created_at > clock_timestamp() - interval '24 hours'))
     ORDER BY d.available_at, d.notice_id LIMIT 1
     FOR UPDATE OF d SKIP LOCKED;
     IF NOT FOUND THEN RETURN; END IF;
@@ -101,19 +125,26 @@ BEGIN
     FROM public.notification n WHERE n.id=queued.notice_id;
 END $$;
 
--- Keep only the status code. An ambiguous result uses the same key on the next attempt.
-CREATE FUNCTION critical.finish_notification_delivery(delivered_id text, lease uuid, response_status integer)
+-- Keep the cause class and the status the worker actually saw. A zero status means no
+-- status reached us, so it is stored as a gap rather than as a provider decision, and
+-- only a provider 2xx confirms delivery.
+CREATE FUNCTION critical.finish_notification_delivery(delivered_id text, lease uuid, response_status integer, outcome text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
-    success boolean := response_status BETWEEN 200 AND 299;
-    retryable boolean := response_status IN (0, 408, 429) OR response_status BETWEEN 500 AND 599;
+    success boolean := outcome = 'response' AND response_status BETWEEN 200 AND 299;
+    retryable boolean := outcome = 'unanswered'
+        OR (outcome = 'response' AND (response_status IN (408, 429) OR response_status BETWEEN 500 AND 599));
     remaining integer;
 BEGIN
-    IF response_status IS NULL OR (response_status<>0 AND response_status NOT BETWEEN 100 AND 599) THEN
+    IF outcome IS NULL OR outcome NOT IN ('response','unreadable','unanswered','unsent')
+        OR response_status IS NULL
+        OR response_status <> 0 AND response_status NOT BETWEEN 100 AND 599
+        OR outcome IN ('response','unreadable') AND response_status = 0
+        OR outcome = 'unanswered' AND response_status <> 0 THEN
         RETURN false;
     END IF;
     UPDATE critical.notification_delivery d
-        SET last_http_status=response_status, token=NULL,
+        SET last_http_status=NULLIF(response_status,0), last_outcome=outcome, token=NULL,
             available_at=CASE WHEN retryable AND d.attempts<8
                 THEN clock_timestamp()+make_interval(secs => 1 << (d.attempts-1)) END
         WHERE d.notice_id=delivered_id AND d.token=lease AND d.available_at>clock_timestamp()
@@ -122,15 +153,16 @@ BEGIN
 
     IF success OR NOT retryable OR remaining=0 THEN
         UPDATE public.notification n
-        SET status=CASE WHEN success THEN 'success' ELSE 'failure' END, updated_at=clock_timestamp()
+        SET status=CASE WHEN success THEN 'success' ELSE 'failure' END, updated_at=clock_timestamp(),
+            data=CASE WHEN n.template='guest-approval' THEN n.data - 'token' ELSE n.data END
         WHERE n.id=delivered_id;
     END IF;
     RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION critical.dispatch_notification(text,uuid,uuid),
     critical.claim_notification_delivery(text),
-    critical.finish_notification_delivery(text,uuid,integer) FROM PUBLIC;
+    critical.finish_notification_delivery(text,uuid,integer,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION critical.dispatch_notification(text,uuid,uuid),
     critical.claim_notification_delivery(text),
-    critical.finish_notification_delivery(text,uuid,integer) TO shop_worker;
+    critical.finish_notification_delivery(text,uuid,integer,text) TO shop_worker;
 COMMIT;

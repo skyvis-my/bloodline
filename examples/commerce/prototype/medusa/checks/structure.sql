@@ -10,13 +10,13 @@ BEGIN
             SELECT oid FROM pg_class
             WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
         )
-        SELECT 'tables' AS object_kind, count(*) AS actual, 161 AS expected
+        SELECT 'tables' AS object_kind, count(*) AS actual, 167 AS expected
         FROM public_tables
         UNION ALL
-        SELECT 'columns', count(*), 1570 FROM pg_attribute
+        SELECT 'columns', count(*), 1631 FROM pg_attribute
         WHERE attrelid IN (SELECT oid FROM public_tables) AND attnum > 0 AND NOT attisdropped
         UNION ALL
-        SELECT 'indexes', count(*), 625 FROM pg_index
+        SELECT 'indexes', count(*), 641 FROM pg_index
         WHERE indrelid IN (SELECT oid FROM public_tables)
         UNION ALL
         SELECT 'enum types', count(*), 4 FROM pg_type

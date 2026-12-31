@@ -1,11 +1,19 @@
 namespace bloodline
 
-@derive(Copy, Eq)
-pub enum DownloadType { Ndjson, Csv }
+@derive(Eq, Show)
+pub enum DownloadType {
+    Ndjson,
+    Csv,
+    // Presentation only. The name is checked before it reaches the wire and is
+    // never resolved or opened, so a handler cannot leak a path through it.
+    Attachment { filename: str, media: str },
+}
 
 priv const CHUNK_PREFIX: u64 = 6
 priv const DOWNLOAD_CHUNK_BYTES: u64 = 16384
 priv const CHUNK_END: u64 = CHUNK_PREFIX + DOWNLOAD_CHUNK_BYTES
+priv const ATTACHMENT_NAME_MAX: u64 = 200
+priv const ATTACHMENT_MEDIA_MAX: u64 = 128
 
 pub struct Download {
     priv started: bool = false,
@@ -40,17 +48,60 @@ priv fn send_download(fd: std.os.Fd, budget: Budget, buf: std.bytes.Bytes)
     .Ok(())
 }
 
-priv fn download_headers(mut d: Download, kind: DownloadType) {
-    d.started = true
-    d.kind = kind
-    let mime = match kind { .Ndjson => "application/x-ndjson", .Csv => "text/csv; charset=utf-8" }
-    d.wire.clear()
+priv fn blocked_name_byte(b: u8) -> bool {
+    b == '"' || b == '\\' || b == '/' || b == ':' || b == ';' || b == '?' ||
+    b == '*' || b == '<' || b == '>' || b == '|'
+}
+
+priv fn printable_only(value: view str, blocked: bool) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        // CR, LF and NUL would split the header and non-ASCII needs RFC 5987
+        // encoding, so only printable ASCII reaches the wire.
+        if b < 0x20u8 || b >= 0x7Fu8 { return false }
+        if blocked && blocked_name_byte(b) { return false }
+    }
+    true
+}
+
+priv fn check_attachment(filename: view str, media: view str) -> Result<(), Fault> {
+    if filename.is_empty() || filename.len() > ATTACHMENT_NAME_MAX { return .Err(.Invalid) }
+    if filename == "." || filename == ".." { return .Err(.Invalid) }
+    if filename.starts_with(" ") || filename.ends_with(" ") { return .Err(.Invalid) }
+    if !printable_only(filename, true) { return .Err(.Invalid) }
+    if media.is_empty() || media.len() > ATTACHMENT_MEDIA_MAX { return .Err(.Invalid) }
+    if !printable_only(media, false) || !concrete_media(media) { return .Err(.Invalid) }
+    .Ok(())
+}
+
+priv fn download_headers(mut d: Download, kind: DownloadType) -> Result<(), Fault> {
     let prefix = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "
-    let suffix = "\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
-    d.wire.reserve(prefix.len() + mime.len() + suffix.len() + CHUNK_PREFIX + 2)
+    let framing = "\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+    let lead = "\r\nContent-Disposition: attachment; filename=\""
+    let quote = "\""
+    let mime = match kind {
+        .Ndjson => "application/x-ndjson",
+        .Csv => "text/csv; charset=utf-8",
+        .Attachment { media, .. } => media,
+    }
+    let name = match kind {
+        .Attachment { filename, media } => { check_attachment(filename, media)?; filename }
+        _ => ""
+    }
+    d.started = true
+    d.kind = kind.clone()
+    d.wire.clear()
+    let extra = if name.is_empty() { 0 } else { lead.len() + name.len() + quote.len() }
+    d.wire.reserve(prefix.len() + mime.len() + extra + framing.len() + CHUNK_PREFIX + 2)
     d.wire.push_str(prefix)
     d.wire.push_str(mime)
-    d.wire.push_str(suffix)
+    if !name.is_empty() {
+        d.wire.push_str(lead)
+        d.wire.push_str(name)
+        d.wire.push_str(quote)
+    }
+    d.wire.push_str(framing)
+    .Ok(())
 }
 
 priv fn frame_download_chunk(mut wire: std.bytes.Bytes, n: u64) {
@@ -83,7 +134,7 @@ pub fn Download.write(mut d: Download, fd: std.os.Fd, budget: Budget, kind: Down
     let offset: u64 = 0
     if !d.started {
         // Send the first payload immediately, in the same write as the headers.
-        download_headers(mut d, kind)
+        download_headers(mut d, kind)?
         offset = std.num.min(data.len, DOWNLOAD_CHUNK_BYTES)
         d.wire.push_str("0000\r\n")
         d.wire.push_bytes(data[..offset])
@@ -108,7 +159,7 @@ pub fn Download.write(mut d: Download, fd: std.os.Fd, budget: Budget, kind: Down
 
 priv fn finish_download(mut out: Download, kind: DownloadType) -> Result<(), Fault> {
     if !out.started {
-        download_headers(mut out, kind)
+        download_headers(mut out, kind)?
     } else if out.kind != kind {
         return .Err(.Internal)
     } else if out.wire.len() > CHUNK_PREFIX {
@@ -173,6 +224,20 @@ pub fn download_exchange(fd: std.os.Fd, budget: Budget) -> Result<u64, Fault>
             }
             .Err(e)
         }
+    }
+}
+
+pub fn serve_downloads(port: u16, deadline_ms: u64)
+    needs { std.sys.Net, std.sys.Clock, DownloadHandler } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        let budget = Budget.start(deadline_ms)
+        let _ = download_exchange(fd, budget)
+        Budget.release(move budget)
     }
 }
 

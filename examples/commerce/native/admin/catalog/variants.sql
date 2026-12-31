@@ -31,6 +31,7 @@ CREATE FUNCTION shop.catalog_variant_document(v public.product_variant, external
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT jsonb_build_object(
         'id', coalesce(v.metadata->>'external_id', v.id),
+        'barcode', v.barcode, 'ean', v.ean, 'upc', v.upc,
         'product_id', external_product, 'sku', coalesce(v.metadata->>'sku', v.sku),
         'title', v.title, 'unit_price', (SELECT trim_scale(p.amount * 100)
             FROM public.product_variant_price_set vp
@@ -64,11 +65,10 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
         'prices', coalesce((
             SELECT jsonb_agg(jsonb_build_object(
                 'currency_code', p.currency_code, 'variant_id', coalesce(v.metadata->>'external_id', v.id),
-                'amount', trim_scale(p.amount * CASE WHEN p.currency_code = 'usd'
-                    AND NOT starts_with(p.id, 'price_vbatch_') THEN 1 ELSE 100 END))
+                'id',p.id,'updated_at',p.updated_at,'created_at',p.created_at,'amount',trim_scale(p.amount * 100))
                 || CASE WHEN p.min_quantity IS NULL AND p.max_quantity IS NULL THEN '{}'::jsonb
                     ELSE jsonb_build_object('min_quantity', p.min_quantity, 'max_quantity', p.max_quantity) END
-                || CASE WHEN r.id IS NULL THEN '{}'::jsonb
+                || CASE WHEN r.id IS NULL THEN '{"rules":{}}'::jsonb
                     ELSE jsonb_build_object('rules', jsonb_build_object('region_id', r.value)) END
                 ORDER BY p.currency_code, p.min_quantity, p.id)
             FROM public.product_variant_price_set vp
@@ -86,7 +86,7 @@ LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
 DECLARE
     known CONSTANT text[] := ARRAY['id','product_id','sku','title','unit_price','options',
         'allow_backorder','manage_inventory','inventory_items','prices','created_at','updated_at',
-        'status','variants','shipping_profile_id','requires_shipping'];
+        'status','variants','shipping_profile_id','requires_shipping','images'];
     entry text;
     head text;
     seen text[] := '{}';
@@ -95,6 +95,7 @@ BEGIN
     IF fields IS NULL THEN RETURN allowed; END IF;
     IF fields = '' THEN PERFORM shop.reject(400); END IF;
     FOREACH entry IN ARRAY string_to_array(fields, ',') LOOP
+        IF entry = '*images' THEN entry := 'images'; END IF;
         IF entry = ANY(seen) OR entry COLLATE "C" !~ '^\+?[a-z0-9_]{1,32}(\.[a-z0-9_]{1,32}){0,2}(\.\*)?$' THEN
             PERFORM shop.reject(400);
         END IF;
@@ -130,6 +131,20 @@ BEGIN
 END;
 $$;
 
+-- An image without a live assignment is shared by every variant of the product.
+CREATE FUNCTION shop.catalog_variant_images(v public.product_variant)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',i.id,'url',i.url,'rank',i.rank,
+        'created_at',i.created_at,'updated_at',i.updated_at) ORDER BY i.rank,i.id),'[]'::jsonb)
+    FROM public.image i
+    WHERE i.product_id=v.product_id AND i.deleted_at IS NULL AND coalesce((
+        SELECT bool_or(l.variant_id=v.id) FROM public.product_variant_product_image l
+        JOIN public.product_variant other ON other.id=l.variant_id AND other.product_id=i.product_id
+            AND other.deleted_at IS NULL
+        WHERE l.image_id=i.id AND l.deleted_at IS NULL
+    ),true);
+$$;
+
 CREATE FUNCTION shop.catalog_variant_select(t text, product_key text, variant_key text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
@@ -143,10 +158,19 @@ DECLARE
     page_offset integer;
     kept text[];
 BEGIN
-    PERFORM shop.catalog_variant_check_query(body);
+    IF variant_key IS NULL THEN
+        IF (body ? 'sku' AND (jsonb_typeof(body->'sku') <> 'string' OR octet_length(body->>'sku') NOT BETWEEN 1 AND 255))
+           OR (body ? 'manage_inventory' AND body->>'manage_inventory' NOT IN ('true','false')) THEN
+            PERFORM shop.reject(400);
+        END IF;
+        PERFORM shop.catalog_variant_check_query(body - ARRAY['sku','manage_inventory']);
+    ELSE
+        PERFORM shop.catalog_variant_check_query(body);
+    END IF;
     page_limit := coalesce((body->>'limit')::integer, 50);
     page_offset := coalesce((body->>'offset')::integer, 0);
-    kept := shop.catalog_variant_fields(body->>'fields', allowed) || ARRAY['id'];
+    kept := shop.catalog_variant_fields(body->>'fields', allowed || ARRAY['images']) || ARRAY['id'];
+    IF body->>'fields' IS NULL THEN kept := allowed; END IF;
     IF product_key IS NOT NULL THEN
         SELECT p.id INTO owned_id FROM public.product p
         WHERE p.id = shop.pid(t, product_key) AND p.metadata->>'tenant' = t
@@ -158,7 +182,8 @@ BEGIN
         IF NOT shop.catalog_variant_key(variant_key) THEN PERFORM shop.reject(400); END IF;
         SELECT jsonb_build_object('variant',
             (SELECT jsonb_object_agg(f.key, f.value)
-             FROM jsonb_each(shop.catalog_variant_document(v, product_key)) f WHERE f.key = ANY(kept)))
+             FROM jsonb_each(shop.catalog_variant_document(v, product_key)) f WHERE f.key = ANY(kept))
+             || CASE WHEN 'images'=ANY(kept) THEN jsonb_build_object('images',shop.catalog_variant_images(v)) ELSE '{}'::jsonb END)
         INTO result FROM public.product_variant v
         WHERE v.product_id = owned_id AND v.metadata->>'external_id' = variant_key AND v.deleted_at IS NULL;
         IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
@@ -174,6 +199,8 @@ BEGIN
         LEFT JOIN public.price base ON base.id = 'price_' || v.id AND base.deleted_at IS NULL
         WHERE p.metadata->>'tenant' = t AND p.deleted_at IS NULL
           AND (owned_id IS NULL OR p.id = owned_id)
+          AND (NOT body ? 'sku' OR coalesce(v.metadata->>'sku',v.sku) = body->>'sku')
+          AND (NOT body ? 'manage_inventory' OR v.manage_inventory::text = body->>'manage_inventory')
           AND v.metadata ? 'external_id'
           AND (term IS NULL OR strpos(lower(v.metadata->>'sku'), lower(term)) > 0
                             OR strpos(lower(v.title), lower(term)) > 0)
@@ -194,7 +221,9 @@ BEGIN
         'offset', page_offset, 'variants', coalesce(jsonb_agg(
             (SELECT jsonb_object_agg(f.key, f.value)
              FROM jsonb_each(shop.catalog_variant_document(page.variant, page.external_product)) f
-             WHERE f.key = ANY(kept)) ORDER BY page.position), '[]'::jsonb)) INTO result FROM page;
+             WHERE f.key = ANY(kept))
+             || CASE WHEN 'images'=ANY(kept) THEN jsonb_build_object('images',shop.catalog_variant_images(page.variant)) ELSE '{}'::jsonb END
+             ORDER BY page.position), '[]'::jsonb)) INTO result FROM page;
     RETURN result;
 END;
 $$;
@@ -214,7 +243,8 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
     SELECT shop.catalog_variant_select(t, NULL, NULL, body);
 $$;
 
-CREATE FUNCTION shop.catalog_variant_validate(body jsonb, entire boolean, batch boolean) RETURNS void
+CREATE FUNCTION shop.catalog_variant_validate(body jsonb, entire boolean, batch boolean,
+    generated_id boolean DEFAULT false) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     allowed text[] := ARRAY['title','sku','unit_price','options','allow_backorder','manage_inventory','prices'];
@@ -223,17 +253,28 @@ BEGIN
     IF entire THEN
         IF batch THEN required := required || ARRAY['prices']; END IF;
         allowed := required;
+        IF generated_id THEN
+            -- A nested create mints the variant handle itself, so the handle is accepted
+            -- but never demanded. Its shape is still checked whenever it is present.
+            required := array_remove(array_remove(required,'id'),'options');
+        END IF;
     END IF;
-    IF jsonb_typeof(body) IS DISTINCT FROM 'object' OR body = '{}'::jsonb OR
+    allowed := allowed || ARRAY['barcode','ean','upc'];
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
+    IF EXISTS (SELECT FROM jsonb_each(body) f WHERE f.key IN ('barcode','ean','upc')
+       AND f.value <> 'null'::jsonb AND (jsonb_typeof(f.value) <> 'string'
+       OR (f.value #>> '{}') COLLATE "C" !~ '^[!-~]{1,128}$')) THEN PERFORM shop.reject(400); END IF;
+    IF body = '{}'::jsonb OR
        body - allowed <> '{}'::jsonb OR (entire AND NOT body ?& required) OR
-       (entire AND (jsonb_typeof(body->'id') IS DISTINCT FROM 'string'
+       (entire AND NOT generated_id AND NOT body ? 'id') OR
+       (entire AND body ? 'id' AND (jsonb_typeof(body->'id') IS DISTINCT FROM 'string'
                   OR NOT shop.catalog_variant_key(body->>'id'))) OR
        (body ? 'title' AND (jsonb_typeof(body->'title') IS DISTINCT FROM 'string'
                   OR body->>'title' !~ '[^[:space:]]' OR octet_length(body->>'title') > 512)) OR
        (body ? 'sku' AND (jsonb_typeof(body->'sku') IS DISTINCT FROM 'string'
                   OR body->>'sku' COLLATE "C" !~ '^[ -~]{1,64}$' OR btrim(body->>'sku') = '')) OR
        (body ? 'unit_price' AND (jsonb_typeof(body->'unit_price') IS DISTINCT FROM 'number'
-                  OR body->>'unit_price' !~ '^[0-9]{1,9}$')) OR
+                  OR body->>'unit_price' !~ '^[0-9]{1,9}([.][0-9]{1,2})?$')) OR
        (body ? 'allow_backorder' AND jsonb_typeof(body->'allow_backorder') IS DISTINCT FROM 'boolean') OR
        (body ? 'manage_inventory' AND jsonb_typeof(body->'manage_inventory') IS DISTINCT FROM 'boolean') THEN
         PERFORM shop.reject(400);
@@ -251,6 +292,43 @@ BEGIN
         IF (SELECT count(*) FROM jsonb_object_keys(body->'options')) > 16 THEN
             PERFORM shop.reject(400);
         END IF;
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION shop.catalog_variant_options(parent public.product, offered jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    declared jsonb;
+BEGIN
+    IF jsonb_typeof(offered) IS DISTINCT FROM 'object' OR offered = '{}'::jsonb THEN
+        PERFORM shop.reject(400);
+    END IF;
+    -- Same map the nested product create builds for itself: the public option title as the key
+    -- and the option's live values as the accepted choices. A product published without options
+    -- declares nothing, so its variant metadata keeps the free-form shape the examples use.
+    SELECT coalesce(jsonb_object_agg(entry.key, entry.choices), '{}'::jsonb) INTO declared
+    FROM (
+        SELECT coalesce(o.metadata->>'external_id', o.title) AS key, jsonb_agg(v.value) AS choices
+        FROM public.product_product_option l
+        JOIN public.product_option o ON o.id = l.product_option_id AND o.deleted_at IS NULL
+        JOIN public.product_option_value v ON v.option_id = o.id AND v.deleted_at IS NULL
+        WHERE l.product_id = parent.id AND l.deleted_at IS NULL
+        GROUP BY coalesce(o.metadata->>'external_id', o.title)
+    ) entry;
+    IF declared = '{}'::jsonb THEN RETURN; END IF;
+    -- The standalone variant routes predate the option table and several fixtures keep free-form
+    -- variant metadata that never names a declared option (tea records {"size":"large"} although
+    -- its product declares "Pack"). Only a payload that addresses the declared set is held to it,
+    -- so a mistyped choice or a half-declared tuple is invalid data while legacy metadata survives.
+    IF NOT (declared ?| ARRAY(SELECT jsonb_object_keys(offered))) THEN RETURN; END IF;
+    IF (SELECT count(*) FROM jsonb_object_keys(offered)) <>
+        (SELECT count(*) FROM jsonb_object_keys(declared)) OR EXISTS (
+        SELECT FROM jsonb_each(offered) choice
+        WHERE jsonb_typeof(choice.value) IS DISTINCT FROM 'string'
+           OR NOT declared ? choice.key OR NOT (declared->choice.key) ? (choice.value #>> '{}')
+    ) THEN
+        PERFORM shop.reject(400);
     END IF;
 END;
 $$;
@@ -281,20 +359,23 @@ BEGIN
         code := entry->>'currency_code';
         IF jsonb_typeof(entry) IS DISTINCT FROM 'object' OR entry - allowed <> '{}'::jsonb OR
            jsonb_typeof(entry->'currency_code') IS DISTINCT FROM 'string' OR
-           code COLLATE "C" !~ '^[a-z]{3}$' OR code = ANY(currencies) OR
+           code COLLATE "C" !~ '^[a-z]{3}$' OR (code = ANY(currencies) AND (batch OR NOT entry ?| ARRAY['min_quantity','max_quantity','rules'])) OR
            jsonb_typeof(entry->'amount') IS DISTINCT FROM 'number' OR
-           entry->>'amount' !~ '^[0-9]{1,9}$' OR
+           entry->>'amount' !~ '^[0-9]{1,9}([.][0-9]{1,2})?$' OR
            (entry ? 'id' AND (jsonb_typeof(entry->'id') IS DISTINCT FROM 'string'
                OR NOT shop.catalog_variant_key(entry->>'id'))) OR
-           (code <> 'usd' AND entry ?| ARRAY['min_quantity','max_quantity','rules']) THEN
+           (code <> 'usd' AND entry ?| ARRAY['min_quantity','max_quantity']) THEN
             PERFORM shop.reject(400);
         END IF;
         currencies := array_append(currencies, code);
         amount := (entry->>'amount')::numeric;
-        IF amount > (CASE WHEN code = 'usd' AND NOT batch THEN 1000000 ELSE 100000000 END) THEN
+        -- Every currency arrives in minor units and is stored in major units, the same scale
+        -- shop.publish, the price-list tiers and shop.variant_base_price use. Keeping usd on the
+        -- batch rule stops the default price row from holding cents in a dollars column.
+        IF amount > 100000000 THEN
             PERFORM shop.reject(400);
         END IF;
-        IF batch OR code <> 'usd' THEN amount := trim_scale(amount / 100); END IF;
+        amount := trim_scale(amount / 100);
 
         IF (entry ? 'min_quantity' AND (jsonb_typeof(entry->'min_quantity') IS DISTINCT FROM 'number'
                  OR entry->>'min_quantity' !~ '^[0-9]{1,10}$')) OR
@@ -373,29 +454,25 @@ END;
 $$;
 
 CREATE FUNCTION shop.catalog_variant_write(t text, parent public.product, variant_key text, body jsonb,
-    creating boolean, batch boolean) RETURNS public.product_variant
+    creating boolean, batch boolean, generated_id boolean DEFAULT false) RETURNS public.product_variant
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     v public.product_variant;
     physical_id text;
     price_set_key text;
-    external_sku text := body->>'sku';
-    external_title text := body->>'title';
+    external_sku text := btrim(body->>'sku');
+    external_title text := regexp_replace(body->>'title', '^[[:space:]]+|[[:space:]]+$', '', 'g');
     new_amount numeric := (body->>'unit_price')::numeric / 100;
     override_amount numeric;
 BEGIN
-    IF NOT shop.catalog_variant_key(variant_key) THEN PERFORM shop.reject(400); END IF;
-    IF NOT creating AND NOT batch THEN
-        external_sku := btrim(external_sku);
-        external_title := regexp_replace(external_title, '^[[:space:]]+|[[:space:]]+$', '', 'g');
-    END IF;
+    IF NOT generated_id AND NOT shop.catalog_variant_key(variant_key) THEN PERFORM shop.reject(400); END IF;
     IF creating THEN
-        IF EXISTS (SELECT FROM public.product_variant s JOIN public.product p ON p.id = s.product_id
+        IF NOT generated_id AND EXISTS (SELECT FROM public.product_variant s JOIN public.product p ON p.id = s.product_id
             WHERE p.metadata->>'tenant' = t AND s.metadata->>'external_id' = variant_key
               AND p.deleted_at IS NULL AND s.deleted_at IS NULL) THEN
             PERFORM shop.reject(409);
         END IF;
-        physical_id := shop.uid('variant_admin_');
+        physical_id := CASE WHEN generated_id THEN variant_key ELSE shop.uid('variant_admin_') END;
     ELSE
         SELECT * INTO v FROM public.product_variant s
         WHERE s.product_id = parent.id AND s.metadata->>'external_id' = variant_key AND s.deleted_at IS NULL
@@ -403,16 +480,21 @@ BEGIN
         IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
         physical_id := v.id;
     END IF;
-    IF body ? 'options' AND EXISTS (SELECT FROM public.product_variant s
-        WHERE s.product_id = parent.id AND s.id <> physical_id AND s.deleted_at IS NULL
-          AND s.metadata->'options' = body->'options') THEN
-        PERFORM shop.reject(409);
+    IF body ? 'options' THEN
+        PERFORM shop.catalog_variant_options(parent, body->'options');
+        -- A repeated option tuple is invalid data on every path, matching the batch pre-check.
+        IF EXISTS (SELECT FROM public.product_variant s
+            WHERE s.product_id = parent.id AND s.id <> physical_id AND s.deleted_at IS NULL
+              AND s.metadata->'options' = body->'options') THEN
+            PERFORM shop.reject(400);
+        END IF;
     END IF;
     price_set_key := 'pset_' || physical_id;
     IF creating THEN
-        INSERT INTO public.product_variant (id, product_id, title, sku, manage_inventory, metadata)
+        INSERT INTO public.product_variant (id, product_id, title, sku, barcode, ean, upc, manage_inventory, metadata)
         VALUES (physical_id, parent.id, external_title, 'admin:' || length(t) || ':' || t || ':' || external_sku,
-            false, jsonb_build_object('external_id', variant_key, 'sku', external_sku, 'options', body->'options'))
+            body->>'barcode', body->>'ean', body->>'upc',
+            false, jsonb_build_object('external_id', variant_key, 'sku', external_sku, 'options', coalesce(body->'options', '{}'::jsonb)))
         RETURNING * INTO v;
         INSERT INTO public.price_set (id) VALUES (price_set_key);
         INSERT INTO public.product_variant_price_set (id, variant_id, price_set_id)
@@ -422,6 +504,9 @@ BEGIN
     ELSE
         UPDATE public.product_variant s
         SET title = coalesce(external_title, s.title),
+            barcode = CASE WHEN body ? 'barcode' THEN body->>'barcode' ELSE s.barcode END,
+            ean = CASE WHEN body ? 'ean' THEN body->>'ean' ELSE s.ean END,
+            upc = CASE WHEN body ? 'upc' THEN body->>'upc' ELSE s.upc END,
             sku = coalesce('admin:' || length(t) || ':' || t || ':' || external_sku, s.sku),
             allow_backorder = coalesce((body->>'allow_backorder')::boolean, s.allow_backorder),
             manage_inventory = coalesce((body->>'manage_inventory')::boolean, s.manage_inventory),
@@ -431,7 +516,7 @@ BEGIN
         WHERE s.id = physical_id RETURNING * INTO v;
     END IF;
     IF body ? 'prices' THEN
-        override_amount := shop.catalog_variant_prices(t, price_set_key, physical_id, body->'prices', batch);
+        override_amount := shop.catalog_variant_prices(t, price_set_key, physical_id, body->'prices', batch AND NOT generated_id);
     END IF;
     new_amount := coalesce(override_amount, new_amount);
     IF new_amount IS NOT NULL AND (NOT creating OR override_amount IS NOT NULL) THEN
@@ -450,6 +535,7 @@ CREATE FUNCTION shop.catalog_variant_delete(t text, parent public.product, varia
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     physical_id text;
+    item_id text;
 BEGIN
     IF NOT shop.catalog_variant_key(variant_key) THEN PERFORM shop.reject(400); END IF;
     SELECT v.id INTO physical_id FROM public.product_variant v
@@ -466,14 +552,82 @@ BEGIN
     END IF;
     UPDATE public.product_variant SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
     WHERE id = physical_id;
+    -- Retire the variant's own price rows and price-set link. shop.variant_base_price follows
+    -- live links, so a live link would keep selling the deleted variant's price. Price-list
+    -- rows belong to the list, not the variant, and stay untouched.
+    UPDATE public.price SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+    WHERE deleted_at IS NULL AND price_list_id IS NULL AND price_set_id IN (
+        SELECT l.price_set_id FROM public.product_variant_price_set l
+        WHERE l.variant_id = physical_id AND l.deleted_at IS NULL);
+    UPDATE public.product_variant_price_set SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+    WHERE variant_id = physical_id AND deleted_at IS NULL;
+    -- The set is located through the variant rather than by handle, because the links above are
+    -- already retired and shop.publish names its set after the product. It is retired only when no
+    -- live link and no live price row is left behind.
+    UPDATE public.price_set SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+    WHERE deleted_at IS NULL AND id IN (
+        SELECT l.price_set_id FROM public.product_variant_price_set l WHERE l.variant_id = physical_id)
+      AND NOT EXISTS (SELECT FROM public.product_variant_price_set l
+          WHERE l.price_set_id = price_set.id AND l.deleted_at IS NULL)
+      AND NOT EXISTS (SELECT FROM public.price p
+          WHERE p.price_set_id = price_set.id AND p.deleted_at IS NULL);
+    -- Detach the inventory links, then remove the item this route auto-created for the variant
+    -- alone. An item another live variant still uses, or one holding reserved stock for a placed
+    -- order, is left in place: the guard style above is about live references, and inventory
+    -- history outlives the catalog row that borrowed it.
+    UPDATE public.product_variant_inventory_item SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+    WHERE variant_id = physical_id AND deleted_at IS NULL;
+    SELECT i.id INTO item_id FROM public.inventory_item i
+    WHERE i.deleted_at IS NULL AND i.id = 'iitem_' || shop.pid(t, 'inv_' || physical_id)
+      AND i.metadata->'bloodline'->>'tenant' = t AND i.metadata->>'variant' = physical_id
+      AND NOT EXISTS (SELECT FROM public.product_variant_inventory_item l
+          JOIN public.product_variant s ON s.id = l.variant_id AND s.deleted_at IS NULL
+          WHERE l.inventory_item_id = i.id AND l.deleted_at IS NULL)
+      AND NOT EXISTS (SELECT FROM public.reservation_item r
+          WHERE r.inventory_item_id = i.id AND r.deleted_at IS NULL)
+      AND NOT EXISTS (SELECT FROM public.inventory_level l
+          WHERE l.inventory_item_id = i.id AND l.deleted_at IS NULL
+            AND coalesce(l.reserved_quantity, 0) > 0);
+    IF FOUND THEN
+        UPDATE public.inventory_level SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+        WHERE inventory_item_id = item_id AND deleted_at IS NULL;
+        UPDATE public.inventory_item SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()
+        WHERE id = item_id;
+    END IF;
 END;
 $$;
+
+CREATE FUNCTION shop.catalog_variant_append(t text, parent public.product, body jsonb)
+RETURNS public.product_variant LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    key text := shop.uid('variant_');
+    amount jsonb;
+    written public.product_variant;
+BEGIN
+    IF jsonb_typeof(body) <> 'object' OR body ?| ARRAY['id','unit_price']
+       OR jsonb_typeof(body->'prices') IS DISTINCT FROM 'array' THEN PERFORM shop.reject(400); END IF;
+    SELECT p->'amount' INTO amount FROM jsonb_array_elements(body->'prices') p
+    WHERE p->>'currency_code'='usd' AND NOT p ? 'rules' LIMIT 1;
+    body := jsonb_build_object('id',key,'sku',key,'unit_price',coalesce(amount,'0'::jsonb)) || body;
+    PERFORM shop.catalog_variant_validate(body,true,true,true);
+    written := shop.catalog_variant_write(t,parent,key,body,true,true,true);
+    UPDATE public.product_variant SET manage_inventory=true,
+        metadata=metadata || '{"price_list_minor_units":true}'::jsonb
+    WHERE id=key RETURNING * INTO written;
+    PERFORM shop.catalog_variant_inventory(t,written);
+    RETURN written;
+END $$;
 
 CREATE FUNCTION shop.api_variants_create(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
     parent public.product;
 BEGIN
+    IF NOT body ? 'id' AND body ? 'prices' THEN
+        parent := shop.catalog_variant_parent(t,rid,true);
+        PERFORM shop.catalog_variant_append(t,parent,body);
+        RETURN shop.catalog_product_detail(t,rid,'{}');
+    END IF;
     PERFORM shop.catalog_variant_validate(body, true, false);
     parent := shop.catalog_variant_parent(t, rid, true);
     PERFORM shop.catalog_variant_write(t, parent, body->>'id', body, true, false);
@@ -555,7 +709,14 @@ BEGIN
                     PERFORM shop.reject(400);
                 END IF;
             ELSE
-                PERFORM shop.catalog_variant_validate(entry, true, true);
+                IF jsonb_typeof(entry) <> 'object' THEN PERFORM shop.reject(400); END IF;
+                IF lane = 'update' THEN
+                    IF jsonb_typeof(entry->'id') IS DISTINCT FROM 'string' OR NOT shop.catalog_variant_key(entry->>'id')
+                        THEN PERFORM shop.reject(400); END IF;
+                    PERFORM shop.catalog_variant_validate(entry-'id',false,false);
+                ELSIF entry ? 'id' THEN
+                    PERFORM shop.catalog_variant_validate(entry,true,true);
+                END IF;
                 variant_key := entry->>'id';
                 IF entry->>'sku' = ANY(skus) OR entry->'options' = ANY(options) THEN
                     PERFORM shop.reject(400);
@@ -575,7 +736,13 @@ BEGIN
                 PERFORM shop.catalog_variant_delete(t, parent, entry #>> '{}');
                 doc := entry;
             ELSE
-                v := shop.catalog_variant_write(t, parent, entry->>'id', entry, lane = 'create', true);
+                IF lane = 'update' THEN
+                    v := shop.catalog_variant_write(t,parent,entry->>'id',entry-'id',false,false);
+                ELSIF NOT entry ? 'id' THEN
+                    v := shop.catalog_variant_append(t,parent,entry);
+                ELSE
+                    v := shop.catalog_variant_write(t,parent,entry->>'id',entry,true,true);
+                END IF;
                 doc := shop.catalog_variant_document(v, rid)
                     - ARRAY['allow_backorder','manage_inventory','inventory_items','created_at','updated_at'];
                 doc := jsonb_set(doc, '{prices}', coalesce((
@@ -591,9 +758,13 @@ END;
 $$;
 
 GRANT UPDATE (updated_at) ON public.product TO shop;
-GRANT UPDATE (title, sku, metadata, allow_backorder, manage_inventory, updated_at, deleted_at)
+GRANT UPDATE (title, sku, barcode, ean, upc, metadata, allow_backorder, manage_inventory, updated_at, deleted_at)
     ON public.product_variant TO shop;
 GRANT UPDATE (deleted_at, updated_at) ON public.product_variant_inventory_item TO shop;
 GRANT UPDATE (deleted_at) ON public.price TO shop;
+GRANT UPDATE (deleted_at, updated_at) ON public.product_variant_price_set, public.price_set TO shop;
+GRANT UPDATE (deleted_at, updated_at) ON public.inventory_item, public.inventory_level TO shop;
 GRANT SELECT ON public.product_shipping_profile, public.price_rule TO shop;
+GRANT SELECT ON public.product_option, public.product_option_value, public.product_product_option,
+    public.reservation_item TO shop;
 GRANT INSERT ON public.price_rule TO shop;

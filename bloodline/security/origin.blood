@@ -23,6 +23,8 @@ pub enum OriginFault {
 
 pub struct Cors {
     priv origins: Vec<str>,
+    priv methods: Vec<http.Method>,
+    priv headers: Vec<str>,
     priv preflight_tail: str,
     priv denied_headers: str,
     priv credentials: bool,
@@ -55,7 +57,7 @@ pub fn Cors.new(move policy: Allowlist) -> Result<Cors, OriginFault> {
     if policy.headers.len() > MAX_HEADERS { return .Err(.TooLarge) }
     let allowed = ""
     for name in policy.headers {
-        if !field_ok(name) { return .Err(.Header { name: name.clone() }) }
+        if name == "*" || !field_ok(name) { return .Err(.Header { name: name.clone() }) }
         if !allowed.is_empty() { allowed.push(COMMA) }
         allowed.push(name)
         if allowed.len() > MAX_GRANT_BYTES { return .Err(.TooLarge) }
@@ -73,7 +75,8 @@ pub fn Cors.new(move policy: Allowlist) -> Result<Cors, OriginFault> {
     }
     let tail = protect(http.Response.no_content().with_headers(move fields), true)
     let denied = protect(http.Response.no_content().with_header("Vary", "Origin"), true)
-    .Ok(Cors { origins: move named, preflight_tail: tail.headers.clone(),
+    .Ok(Cors { origins: move named, methods: policy.methods.clone(), headers: policy.headers.clone(),
+        preflight_tail: tail.headers.clone(),
         denied_headers: denied.headers.clone(), credentials: policy.credentials })
 }
 
@@ -86,16 +89,26 @@ pub fn Cors.grant(c: Cors, origin: str) -> Option<str> {
 }
 
 pub fn request_origin(req: http.Request) -> Option<str> {
-    unique_header(req, "Origin")
+    cors_field(req, "Origin", MAX_ORIGIN_BYTES)
+}
+
+priv fn cors_field(req: http.Request, name: str, limit: u64) -> Option<str> {
+    let .Some(raw) = unique_wire_bytes(req.head, req.rx.view_of(), name) else { return .None }
+    if raw.len > limit { return .None }
+    let value = http.text(raw, 0, raw.len) ?? return .None
+    .Some(move value)
 }
 
 pub fn Cors.preflight(c: Cors, req: http.Request) -> Option<http.Response> {
     if req.method() != .Options { return .None }
-    let .Some(origin) = request_origin(req) else { return .None }
-    if !marked(req) { return .None }
+    let rx = req.rx.view_of()
+    let fields = req.head.headers
+    let asks_headers = has_wire_field(rx, fields, "Access-Control-Request-Headers")
+    if !asks_headers && !has_wire_field(rx, fields, "Access-Control-Request-Method") { return .None }
+    // A malformed preflight is still a preflight. Never dispatch it to an OPTIONS handler.
     let answer = http.Response.no_content()
-    if c.grant(origin) is .Some(granted) {
-        // The grant comes from the validated allowlist, never from the raw request.
+    let origin = request_origin(req) ?? ""
+    if c.grant(origin) is .Some(granted) && c.accepts_preflight(req, asks_headers) {
         answer.headers = "Vary: Origin\r\nAccess-Control-Allow-Origin: $granted\r\n${c.preflight_tail}"
     } else {
         answer.headers = c.denied_headers.clone()
@@ -103,13 +116,37 @@ pub fn Cors.preflight(c: Cors, req: http.Request) -> Option<http.Response> {
     .Some(move answer)
 }
 
+priv fn Cors.accepts_preflight(c: Cors, req: http.Request, asks_headers: bool) -> bool {
+    let .Some(method) = cors_field(req, "Access-Control-Request-Method", MAX_NAME_BYTES) else { return false }
+    let permitted = false
+    for allowed in c.methods {
+        if method == http.method_name(allowed) { permitted = true; break }
+    }
+    if !permitted || !asks_headers { return permitted }
+    let .Some(value) = cors_field(req, "Access-Control-Request-Headers", MAX_GRANT_BYTES) else { return false }
+    let at: u64 = 0
+    for _ in 0..MAX_HEADERS {
+        let end = value.find_from(",", at) ?? value.len()
+        let name = value[at..end].trim_view()
+        if name.is_empty() { return false }
+        let listed = false
+        for allowed in c.headers {
+            if name.eq_ignore_ascii_case(allowed) { listed = true; break }
+        }
+        if !listed { return false }
+        if end == value.len() { return true }
+        at = end + 1
+    }
+    false
+}
+
 pub fn Cors.apply(c: Cors, req: http.Request, mut res: http.Response) {
-    let existing = cors_headers(res.headers)
+    let granted = c.grant(request_origin(req) ?? "") ?? ""
+    let existing = take_cors_grants(mut res.headers, granted)
     if !existing.vary { res.headers.push("Vary: Origin\r\n") }
-    let .Some(origin) = request_origin(req) else { return }
-    let .Some(granted) = c.grant(origin) else { return }
-    if !existing.origin { add_header(mut res, "Access-Control-Allow-Origin", granted) }
-    if c.credentials && !existing.credentials { res.headers.push("Access-Control-Allow-Credentials: true\r\n") }
+    if granted.is_empty() || existing.conflict { return }
+    add_header(mut res, "Access-Control-Allow-Origin", granted)
+    if c.credentials && existing.credentials { res.headers.push("Access-Control-Allow-Credentials: true\r\n") }
 }
 
 pub layer Allowed(site: Cors): http.App needs { http.App } {
@@ -125,16 +162,6 @@ pub layer Allowed(site: Cors): http.App needs { http.App } {
     }
 }
 
-priv fn marked(req: http.Request) -> bool {
-    if asked(req, "Access-Control-Request-Method") { return true }
-    asked(req, "Access-Control-Request-Headers")
-}
-
-priv fn asked(req: http.Request, name: str) -> bool {
-    let .Some(value) = unique_header(req, name) else { return false }
-    value != ""
-}
-
 priv fn entry_ok(origin: str) -> bool {
     if origin.is_empty() || origin.len() > MAX_ORIGIN_BYTES { return false }
     let rest = if origin.starts_with("https://") { origin[8..] } else {
@@ -144,24 +171,17 @@ priv fn entry_ok(origin: str) -> bool {
     for i in 0..rest.len() {
         let b = rest.byte(i)
         let word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-        let spare = b == '.' || b == '-' || b == '_' || b == '~' || b == '%' || b == ':'
+        let spare = b == '.' || b == '-' || b == '_' || b == '~' || b == ':'
         let bracket = b == '[' || b == ']'
         if !word && !spare && !bracket { return false }
     }
+    if rest.ends_with(":") { return false }
+    let _ = http.parse_url(origin) ?? return false
     true
 }
 
 priv fn field_ok(name: str) -> bool {
-    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        let spare = b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
-        let spare = spare || b == '*' || b == '+' || b == '-' || b == '.' || b == '^'
-        let spare = spare || b == '_' || b == '`' || b == '|' || b == '~'
-        if !word && !spare { return false }
-    }
-    true
+    name.len() <= MAX_NAME_BYTES && http_token(name)
 }
 
 priv fn grant_methods(methods: [http.Method]) -> Result<str, OriginFault> {
@@ -175,30 +195,43 @@ priv fn grant_methods(methods: [http.Method]) -> Result<str, OriginFault> {
 }
 
 @derive(Copy)
-priv struct CorsHeaders { vary: bool, origin: bool, credentials: bool }
+priv struct CorsHeaders { vary: bool, conflict: bool, credentials: bool }
 
-priv fn cors_headers(lines: str) -> CorsHeaders {
-    let found = CorsHeaders { vary: false, origin: false, credentials: false }
+// Inner grants may narrow the configured policy. Remove their wire values and
+// emit at most one grant from the allowlist, preserving other fields in order.
+priv fn take_cors_grants(mut lines: str, granted: str) -> CorsHeaders {
+    let found = CorsHeaders { vary: false, conflict: false, credentials: true }
+    let kept = ""
+    let from: u64 = 0
     let at: u64 = 0
+    let saw_origin = false
+    let saw_credentials = false
     while at < lines.len() {
+        let start = at
         let end = lines.find_from("\n", at) ?? lines.len()
-        let line = lines[at..end]
-        at = end + 1
-        if line.is_empty() { continue }
-        let first = line.byte(0)
-        if first != 'V' && first != 'v' && first != 'A' && first != 'a' && first > ' ' { continue }
-        let colon = line.find(":") ?? line.len()
-        if colon < line.len() {
-            let name = line[..colon].trim()
-            if name.eq_ignore_ascii_case("Vary") {
-                if names_origin_token(line[colon + 1..]) { found.vary = true }
-            } else if name.eq_ignore_ascii_case("Access-Control-Allow-Origin") {
-                found.origin = true
-            } else if name.eq_ignore_ascii_case("Access-Control-Allow-Credentials") {
-                found.credentials = true
-            }
+        at = if end < lines.len() { end + 1 } else { end }
+        let line = lines[start..end]
+        let colon = line.find(":") ?? continue
+        let name = line[..colon].trim_view()
+        if name.eq_ignore_ascii_case("Vary") {
+            if names_origin_token(line[colon + 1..]) { found.vary = true }
+            continue
         }
+        if name.eq_ignore_ascii_case("Access-Control-Allow-Origin") {
+            if saw_origin || line[colon + 1..].trim_view() != granted { found.conflict = true }
+            saw_origin = true
+        } else if name.eq_ignore_ascii_case("Access-Control-Allow-Credentials") {
+            if saw_credentials || line[colon + 1..].trim_view() != "true" { found.credentials = false }
+            saw_credentials = true
+        } else { continue }
+        kept.push(lines[from..start])
+        from = at
     }
+    if from > 0 {
+        kept.push(lines[from..])
+        lines = move kept
+    }
+    if saw_origin && !saw_credentials { found.credentials = false }
     found
 }
 

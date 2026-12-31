@@ -37,12 +37,34 @@ async function prepare({name,api,adminHeaders,shippingOption}) {
     {supported_locales:locales.map(locale_code => ({locale_code}))},adminHeaders)
 
   // Upstream mints a publishable key with no sales channel, which Medusa's scope middleware
-  // leaves unrestricted. Admin serves the Store API to a tenant bearer on its retail channel.
+  // leaves unrestricted. Market files no channel of its own and its channel attach 404s on an
+  // unknown channel, while its store cart only names a channel through a key scoped to that
+  // channel, so the retail channel is registered under a fixed id and attached to a fresh key.
+  const mint = async (path,body) => (await api.post("/admin/"+path,body,
+    {...adminHeaders,validateStatus:status=>status<300||status===409})).data
+  const channel = market ? {id:"retail"} :
+    (await admin("sales-channels",{name:"Webshop",description:"channel"})).sales_channel
   const storeHeaders = market ? {headers:{Authorization:"Bearer alice"}} :
     {headers:{"x-publishable-api-key":
       (await admin("api-keys",{title:"test publishable key",type:"publishable"})).api_key.token}}
-  const channel = market ? {id:"retail"} :
-    (await admin("sales-channels",{name:"Webshop",description:"channel"})).sales_channel
+  if (market) {
+    await mint("sales-channels",{id:channel.id,name:"Order retail",kind:"retail",currency:"usd"})
+    const {api_key} = await mint("api-keys",{title:"Order translations",type:"publishable"})
+    await mint("api-keys/"+api_key.id+"/sales-channels",{add:[channel.id]})
+    storeHeaders.headers["x-publishable-api-key"] = api_key.id
+  }
+
+  // An admin order command is guarded: it answers 400 with no idempotency key and replays a
+  // repeated one. The pinned cases carry neither, so every order command leaves this file with a
+  // key of its own while the plain admin reads stay untouched.
+  api.interceptors.request.use((config) => {
+    const command = (config.method ?? "").toLowerCase() === "post" &&
+      (config.url ?? "").startsWith("/admin/orders/")
+    if (command && !config.headers.get("Idempotency-Key")) {
+      config.headers.set("Idempotency-Key", randomUUID())
+    }
+    return config
+  })
 
   const region = (await admin("regions",{
     payment_providers: ["pp_system_default"],
@@ -62,13 +84,19 @@ async function prepare({name,api,adminHeaders,shippingOption}) {
     {location_id:stockLocation.id,stocked_quantity:100})
   await admin("stock-locations/"+stockLocation.id+"/sales-channels",
     market ? {add:[channel.id],remove:[]} : {add:[channel.id]})
+  // Market only delivers from a location that carries the provider its option selects, and
+  // the disposable database seeds exactly manual_manual.
+  if (market) await admin("stock-locations/"+stockLocation.id+"/fulfillment-providers",
+    {add:["manual_manual"]})
 
-  // The product document Admin keeps has no description, handle or shipping profile member,
-  // and one inventory policy spans every variant of a product. The original Small variant
-  // tracks the item above while Medium does not, so Admin gets the untracked pair and the
-  // location level only feeds the Medusa cart.
+  // Market keeps the description and handle the pinned cases translate from once the body also
+  // carries its variants, and one inventory policy spans every variant of a product. The
+  // original Small variant tracks the item above while Medium does not, so Market gets the
+  // untracked pair and the location level only feeds the Medusa cart.
   const product = (await admin("products",market ? {
     title: "Medusa T-Shirt",
+    description: "A comfortable cotton t-shirt",
+    handle: "t-shirt",
     status: "published",
     sales_channels: [{id:channel.id}],
     options: [{title:"Size",values:["S","M"]}],
@@ -135,20 +163,33 @@ async function prepare({name,api,adminHeaders,shippingOption}) {
     })).shipping_option)
   }
 
+  // A translation only reaches the order when it is filed under the id the order itself carries,
+  // so an option or a rate that answers without one fails here instead of silently seeding wording
+  // no read can look up.
+  if (!shippingOption.id) throw new Error("shipping option seeded without an id to translate against")
+
   // The tax module structure collapses to the California default rate the order lines carry.
-  // Admin's tax region has no default rate member and its rates are filed by country, so the
-  // CADEFAULT row is created on its own instead of read back from a region filter.
-  const us = (await admin("tax-regions",{country_code:"us",provider_id:"tp_system"})).tax_region
-  const taxRate = market ?
-    (await admin("tax-rates",{id:"parity-cadefault",name:"CA Default Rate",
-      code:"CADEFAULT",country:"us",rate:5})).taxrate :
-    (await api.get(`/admin/tax-rates?tax_region_id=${(await admin("tax-regions",{
+  // Market keeps one flat rate registry whose country-only create files its own region, holds
+  // the rate column in basis points and reaches a line only through a default rate, so CADEFAULT
+  // is filed at 500 bps and read back from the unfiltered list. Medusa seeds it as the province
+  // default and is read through the region filter it returns.
+  let taxRate
+  if (market) {
+    await admin("tax-rates",{id:"parity-cadefault",name:"CA Default Rate",
+      code:"CADEFAULT",country:"us",rate:500,is_default:true})
+    taxRate = ((await api.get("/admin/tax-rates",adminHeaders)).data.taxrates ?? [])
+      .find((rate) => rate.code === "CADEFAULT")
+  } else {
+    const us = (await admin("tax-regions",{country_code:"us",provider_id:"tp_system"})).tax_region
+    taxRate = (await api.get(`/admin/tax-rates?tax_region_id=${(await admin("tax-regions",{
       country_code: "us",
       province_code: "ca",
       parent_id: us.id,
       default_tax_rate: {rate:5,name:"CA Default Rate",code:"CADEFAULT"},
     })).tax_region.id}`,adminHeaders)).data.tax_rates
       .find((rate) => rate.is_default && rate.code === "CADEFAULT")
+  }
+  if (!taxRate?.id) throw new Error("CADEFAULT tax rate not readable, so its wording cannot be linked")
 
   await admin("translations/batch",{
     create: [
@@ -229,11 +270,11 @@ async function prepare({name,api,adminHeaders,shippingOption}) {
     ],
   })
 
-  // The original helper returns the Admin view of the completed order. Admin's cart create
-  // takes email, region, channel, items, currency and a shipping address only, so the locale
-  // and billing address the body carries have no member there, and its checkout prices the
-  // cart through the quote call and completes it under the returned version and a fresh
-  // idempotency key. No shipping method or payment session step exists on that path.
+  // The original helper returns the Admin view of the completed order. Both servers take the
+  // pinned body, so the locale a case asks for reaches the cart and is copied onto the order at
+  // completion. Market prices the cart through its quote call, selects the shipping option the
+  // order carries there, and completes under the returned version, a fresh idempotency key and a
+  // representation preference, once a system session backs the payment collection.
   return async (locale) => {
     const body = {
       currency_code: "usd",
@@ -245,15 +286,20 @@ async function prepare({name,api,adminHeaders,shippingOption}) {
       billing_address: shippingAddressData,
       items: [{ variant_id: product.variants[0].id, quantity: 1 }],
     }
-    const cart = (await api.post("/store/carts",
-      market ? {...body,locale:undefined,billing_address:undefined} : body,storeHeaders)).data.cart
+    const cart = (await api.post("/store/carts",body,storeHeaders)).data.cart
     let order
     if (market) {
       const quote = (await api.post("/store/carts/"+cart.id+"/quote",
-        {email:body.email,country:"us",address:shippingAddressData.address_1,coupon:""},
-        storeHeaders)).data.cart
+        {email:body.email,country:"us",address:shippingAddressData.address_1,coupon:"",
+          option_id:shippingOption.id},storeHeaders)).data.cart
+      // Completion refuses a cart whose collection holds no authorized session.
+      const paymentCollection = (await api.post("/store/payment-collections",
+        {cart_id:cart.id},storeHeaders)).data.payment_collection
+      await api.post(`/store/payment-collections/${paymentCollection.id}/payment-sessions`,
+        {provider_id:"pp_system_default"},storeHeaders)
       order = (await api.post(`/store/carts/${cart.id}/complete`,{},{headers:{
-        ...storeHeaders.headers,"If-Match":'"'+quote.version+'"',"Idempotency-Key":randomUUID()}})).data.order
+        ...storeHeaders.headers,"If-Match":'"'+quote.version+'"',"Idempotency-Key":randomUUID(),
+        Prefer:"return=representation"}})).data.order
     } else {
       await api.post(`/store/carts/${cart.id}/shipping-methods`,
         {option_id:shippingOption.id},storeHeaders)

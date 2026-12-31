@@ -68,7 +68,9 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         'amount', trim_scale(collected.amount * 100), 'created_at', collected.created_at,
         'captured_amount', trim_scale(net.amount * 100),
         'status', CASE WHEN net.amount = 0 THEN 'pending'
-                       WHEN net.amount = collected.amount THEN 'completed' ELSE 'partially_refunded' END,
+                       WHEN net.amount = collected.amount THEN 'completed'
+                       WHEN coalesce(collected.refunded_amount, 0) > 0 THEN 'partially_refunded'
+                       ELSE 'partially_captured' END,
         'payment_sessions', sessions.entries, 'payments', captures.entries, 'reversals', reversals.entries))
     FROM (SELECT coalesce(collected.captured_amount, 0) - coalesce(collected.refunded_amount, 0)) net(amount)
     LEFT JOIN LATERAL (

@@ -39,17 +39,68 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         AND parent.metadata->>'tenant' = region.metadata->>'tenant';
 $$;
 
+-- Medusa filters and pages the editable tax-region registry. The priced-destination
+-- rows stay hidden here, and a page reports the whole match count.
 CREATE FUNCTION shop.api_zones_list(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object('zones', rows, 'tax_regions', rows, 'count', count)
-    FROM (
-        SELECT coalesce(jsonb_agg(shop.pricing_zones_doc(r)
-            ORDER BY coalesce(r.metadata->>'country', r.country_code),
-                CASE WHEN r.metadata->>'kind' <> 'priced' THEN r.province_code END, r.metadata->>'external_id'), '[]'::jsonb) AS rows,
-            count(*) AS count
+LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    needle text := lower(coalesce(body->>'q', ''));
+    page_limit integer;
+    page_offset integer;
+    result jsonb;
+BEGIN
+    IF (jsonb_typeof(body) = 'object'
+        AND body - ARRAY['q', 'id', 'country_code', 'province_code', 'parent_id', 'created_by',
+            'limit', 'offset'] = '{}'
+        AND (NOT body ? 'q' OR (jsonb_typeof(body->'q') = 'string' AND octet_length(body->>'q') BETWEEN 1 AND 64))
+        AND (NOT body ? 'id' OR (jsonb_typeof(body->'id') = 'string'
+            AND (body->>'id') COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,63}$'))
+        AND (NOT body ? 'country_code' OR (jsonb_typeof(body->'country_code') = 'string'
+            AND (body->>'country_code') COLLATE "C" ~ '^[A-Za-z]{2}$'))
+        AND (NOT body ? 'province_code' OR (jsonb_typeof(body->'province_code') = 'string'
+            AND (body->>'province_code') COLLATE "C" ~ '^[A-Za-z][A-Za-z0-9_-]{0,13}$'))
+        AND (NOT body ? 'parent_id' OR (jsonb_typeof(body->'parent_id') = 'string'
+            AND (body->>'parent_id') COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,63}$'))
+        AND (NOT body ? 'created_by' OR (jsonb_typeof(body->'created_by') = 'string'
+            AND octet_length(body->>'created_by') BETWEEN 1 AND 64))
+        AND (NOT body ? 'limit' OR (jsonb_typeof(body->'limit') = 'string' AND (body->>'limit') COLLATE "C" ~ '^[0-9]{1,7}$'))
+        AND (NOT body ? 'offset' OR (jsonb_typeof(body->'offset') = 'string' AND (body->>'offset') COLLATE "C" ~ '^[0-9]{1,7}$'))) IS NOT TRUE
+    THEN PERFORM shop.reject(400); END IF;
+
+    page_limit := coalesce((body->>'limit')::integer, 300);
+    page_offset := coalesce((body->>'offset')::integer, 0);
+    IF page_limit NOT BETWEEN 1 AND 300 OR page_offset > 1000000 THEN PERFORM shop.reject(400); END IF;
+
+    WITH matching AS MATERIALIZED (
+        SELECT coalesce(r.metadata->>'country', r.country_code) AS country_key,
+            CASE WHEN r.metadata->>'kind' <> 'priced' THEN r.province_code END AS province_key,
+            r.metadata->>'external_id' AS external_key, shop.pricing_zones_doc(r) AS doc
         FROM public.tax_region r
+        LEFT JOIN public.tax_region ancestor ON ancestor.id = r.parent_id AND ancestor.deleted_at IS NULL
+            AND ancestor.metadata->>'tenant' = r.metadata->>'tenant'
         WHERE r.metadata->>'tenant' = t AND r.deleted_at IS NULL AND r.metadata->>'kind' <> 'rate_country'
-    ) listed;
+          AND (NOT body ? 'id' OR r.metadata->>'external_id' = body->>'id')
+          AND (NOT body ? 'country_code' OR lower(coalesce(r.metadata->>'country', r.country_code))
+              = lower((body->>'country_code') COLLATE "C"))
+          AND (NOT body ? 'province_code' OR lower(coalesce(r.province_code, ''))
+              = lower((body->>'province_code') COLLATE "C"))
+          AND (NOT body ? 'parent_id' OR coalesce(ancestor.metadata->>'external_id', r.parent_id) = body->>'parent_id')
+          AND (NOT body ? 'created_by' OR r.created_by = body->>'created_by')
+          AND (needle = '' OR strpos(lower(coalesce(r.metadata->>'name', '')), needle) > 0
+              OR strpos(lower(coalesce(r.metadata->>'country', r.country_code)), needle) > 0
+              OR strpos(lower(coalesce(r.province_code, '')), needle) > 0)
+    ), ranked AS (
+        SELECT doc, row_number() OVER (ORDER BY country_key, province_key, external_key) AS position
+        FROM matching
+    ), page AS (
+        SELECT doc, position FROM ranked WHERE position > page_offset AND position <= page_offset + page_limit
+    )
+    SELECT jsonb_build_object('zones', coalesce(jsonb_agg(doc ORDER BY position), '[]'::jsonb),
+        'tax_regions', coalesce(jsonb_agg(doc ORDER BY position), '[]'::jsonb),
+        'count', (SELECT count(*) FROM matching), 'limit', page_limit, 'offset', page_offset)
+    INTO result FROM page;
+    RETURN result;
+END;
 $$;
 
 CREATE FUNCTION shop.api_zones_get(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb

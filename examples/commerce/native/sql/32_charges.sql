@@ -120,6 +120,8 @@ BEGIN
             line_taxes->line.cart_line_id, offers, line.cart_line_id, promotion_code, legacy_rate);
     END LOOP;
 
+    -- A merchandise-only collection has no delivery selection to snapshot.
+    IF quote->>'delivery' IS NULL AND shipping = 0 AND shipping_discount = 0 THEN RETURN; END IF;
     INSERT INTO public.order_shipping_method (id, name, amount, raw_amount, shipping_option_id)
     VALUES ('ship_' || rid, coalesce(quote->>'delivery_name', quote->>'delivery'), shipping, shop.raw(shipping),
         CASE WHEN quote ? 'delivery_name' THEN shop.pid(snapshot.metadata->>'tenant', quote->>'delivery') END);

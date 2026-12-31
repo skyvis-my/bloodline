@@ -8,20 +8,101 @@ priv fn execute_command(handler: admin.routes.Handler, mut db: borm_db.Session, 
         _ => return .Completed(execute(handler,mut db,store,actor,req)?),
     }
     if !actor.admin { fail .Denied }
-    let stmt = critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
-        body: bf_pg_tx.Body {
-            operation: .Select("document, pending"),
-            clauses: [.From("shop.request_result($1,$2,$3,$4,$5,'',false)")]
-        }
-    }, [borm_db.Value.text(actor.subject),borm_db.Value.text(req.param(0) ?? fail .Missing),
-        borm_db.Value.text(action),borm_db.Value.text(payload(req)?)]) ?? fail .Unavailable
+    if !req.query().is_empty() { fail .Invalid }
+    let payment = req.param(0) ?? fail .Missing
+    let stmt = if action == "refund" {
+        let refund = refund_input(req.body_bytes()) ?? fail .Invalid
+        refund_statement(actor, payment, refund) ?? fail .Unavailable
+    } else {
+        let cents = capture_cents(req.body_bytes()) ?? fail .Invalid
+        capture_statement(actor, payment, cents) ?? fail .Unavailable
+    }
     let result = admin.db.query(mut db,stmt)?
-    let body = checked_result(admin.db.row(result)?)?
-    match borm_db.cell(result,0,1) ?? fail .Unavailable {
+    let body = checked_result(admin.db.only(result) ?? fail .Missing)?
+    match admin.db.only_at(result,1) ?? fail .Unavailable {
         "t" => .Pending(move body),
         "f" => .Completed(move body),
         _ => fail .Unavailable,
     }
+}
+
+priv struct RefundInput {
+    reason: str,
+    amount: Option<u64>,
+}
+
+priv fn refund_input(body: [u8]) -> Option<RefundInput> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, ["reason","amount"]) { return .None }
+    let reason = bloodline.json_member_text(doc,"reason") ?? return .None
+    let _ = bloodline.bounded_text(reason, admin.refunds.REASON_LIMIT) ?? return .None
+    let amount: Option<u64> = if doc.get_view("amount").is_some() {
+        .Some(bloodline.json_count(doc,"amount",1,admin.refunds.AMOUNT_LIMIT) ?? return .None)
+    } else { .None }
+    .Some(RefundInput { reason, amount })
+}
+
+// An omitted amount means the remaining balance under the payment lock.
+priv fn refund_statement(actor: admin.identity.Actor, payment: str, refund: RefundInput) -> Option<bf_pg_tx.Bound> {
+    let cents = match refund.amount { .Some(value) => "$value", .None => "" }
+    critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("document, pending"),
+            clauses: [.From("shop.request_result($1,$2,$3,'refund',jsonb_strip_nulls(jsonb_build_object('reason',$4::text,'amount',NULLIF($5,'')::bigint))::text,'',false)")]
+        }
+    }, [borm_db.Value.text(actor.subject), borm_db.Value.text(payment),
+        borm_db.Value.text(refund.reason), borm_db.Value.text(cents)])
+}
+
+// A capture may name its amount in minor units; an omitted amount takes the remaining authorization.
+priv fn capture_cents(body: [u8]) -> Option<str> {
+    if body.len == 0 { return .Some("") }
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    if !bloodline.json_keys_only(doc, ["amount"]) { return .None }
+    if doc.get_view("amount").is_none() { return .Some("") }
+    let cents = bloodline.json_count(doc,"amount",1,admin.refunds.AMOUNT_LIMIT) ?? return .None
+    .Some("$cents")
+}
+
+priv fn capture_statement(actor: admin.identity.Actor, payment: str, cents: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("document, pending"),
+            clauses: [.From("shop.request_result($1,$2,$3,'capture',jsonb_strip_nulls(jsonb_build_object('amount',NULLIF($4,'')::bigint))::text,'',false)")]
+        }
+    }, [borm_db.Value.text(actor.subject), borm_db.Value.text(payment), borm_db.Value.text(cents)])
+}
+
+test "native payment capture distinguishes a remainder from an invalid amount" {
+    assert capture_cents("").get()? == ""
+    assert capture_cents(r#"{}"#).get()? == ""
+    assert capture_cents(r#"{"amount":9223372036854775807}"#).get()? == "9223372036854775807"
+    let actor = admin.identity.Actor { tenant:"west", subject:"staff", admin:true }
+    let statement = capture_statement(actor,"payment_982","75").get()?
+    assert statement.params.len() == 4 && !statement.sql.contains("payment_982")
+    assert !statement.sql.contains("75")
+    assert capture_cents(r#"{"amount":0}"#).is_none()
+    assert capture_cents(r#"{"amount":-5}"#).is_none()
+    assert capture_cents(r#"{"amount":1.5}"#).is_none()
+    assert capture_cents(r#"{"amount":"75"}"#).is_none()
+    assert capture_cents(r#"{"amount":9223372036854775808}"#).is_none()
+    assert capture_cents(r#"{"amount":2,"amount":3}"#).is_none()
+    assert capture_cents(r#"{"currency":"usd"}"#).is_none()
+}
+
+test "native payment refund distinguishes a remaining balance from an invalid amount" {
+    let full = refund_input(r#"{"reason":"remaining"}"#).get()?
+    assert full.amount.is_none()
+    let part = refund_input(r#"{"reason":"customer's request","amount":9223372036854775807}"#).get()?
+    assert part.amount == .Some(admin.refunds.AMOUNT_LIMIT)
+    let actor = admin.identity.Actor { tenant:"west", subject:"staff", admin:true }
+    let statement = refund_statement(actor,"payment_982",part).get()?
+    assert statement.params.len() == 5 && !statement.sql.contains("payment_982")
+    assert !statement.sql.contains("customer's request") && !statement.sql.contains("9223372036854775807")
+    assert refund_input(r#"{"reason":"a","amount":null}"#).is_none()
+    assert refund_input(r#"{"reason":"a","amount":0}"#).is_none()
+    assert refund_input(r#"{"reason":"a","amount":9223372036854775808}"#).is_none()
+    assert refund_input(r#"{"reason":"a","amount":2,"amount":3}"#).is_none()
 }
 
 // Only registered routes choose operations. Query names and values stay bound data.
@@ -49,6 +130,7 @@ priv fn native_admin(mut db: borm_db.Session, actor: admin.identity.Actor, req: 
         last = admin.headers.single(req,"Last-Event-ID") ?? fail .Invalid
     }
     let input = std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    if req.route_id == admin.routes.PRODUCTIMPORT_LEGACY_STAGE { input = admin.admission.import_input(req)? }
     admin_call(mut db,actor,req.route_id, id: req.param(0) ?? "", child: req.param(1) ?? "", third: req.param(2) ?? "",
         input: move input, query: admin_query(req)?, version: version, last: move last)?
 }
@@ -65,7 +147,11 @@ priv struct AdminCall {
 
 priv fn admin_call(mut db: borm_db.Session, actor: admin.identity.Actor, route: u32, args: AdminCall) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
-    checked_result(admin.db.query_row(mut db,admin_statement(actor,route,args)?)?)?
+    let result = admin.db.query_row(mut db,admin_statement(actor,route,args)?)?
+    if route == admin.routes.POST_CUSTOMER_GROUPS_ONE_CUSTOMERS && result == "404" {
+        fail .MissingGroup
+    }
+    checked_result(move result)?
 }
 
 priv fn admin_statement(actor: admin.identity.Actor, route: u32, args: AdminCall) -> bf_pg_tx.Bound

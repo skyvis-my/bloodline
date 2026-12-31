@@ -29,7 +29,7 @@ BEGIN
         GROUP BY d.item_id, l.quantity
         HAVING sum(d.required) > coalesce(l.quantity, 0)
     ) THEN
-        PERFORM shop.reject(400);
+        RAISE SQLSTATE 'BC424';
     END IF;
 END;
 $$;
@@ -58,17 +58,19 @@ DECLARE
     held public.cart;
     product text;
     product_label text;
+    discountable boolean;
     label text;
     sku text;
     barcode text;
     selected_options jsonb;
     amount numeric;
     line public.cart_line_item;
+    managed boolean;
     units integer;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
     IF (jsonb_typeof(body->'quantity') = 'number'
-        AND body->>'quantity' ~ '^[0-9]{1,2}$'
+        AND (body->>'quantity' ~ '^[0-9]{1,2}$' OR (variant_key IS NOT NULL AND body->>'quantity' ~ '^[1-9][0-9]{2}$'))
         AND ((jsonb_typeof(body->'product_id') = 'string' AND product_key <> ''
               AND body - ARRAY['product_id','quantity'] = '{}')
           OR (jsonb_typeof(body->'variant_id') = 'string' AND variant_key <> ''
@@ -90,7 +92,7 @@ BEGIN
 
     variant_key := coalesce(variant_key, 'variant_' || shop.pid(t, product_key));
     -- Catalog changes to a variant and its stock links hold the parent lock.
-    SELECT p.id, p.title INTO product, product_label
+    SELECT p.id, p.title, p.discountable INTO product, product_label, discountable
     FROM public.product p
     WHERE p.metadata->>'tenant' = t AND p.status = 'published' AND p.deleted_at IS NULL
       AND shop.channel_allows(p.id, held.sales_channel_id) AND EXISTS (
@@ -99,19 +101,23 @@ BEGIN
     FOR SHARE OF p;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
 
-    SELECT v.title, coalesce(v.metadata->>'sku', v.sku), v.barcode, v.metadata->'options', price.amount
-    INTO label, sku, barcode, selected_options, amount
+    SELECT v.title, coalesce(v.metadata->>'sku', v.sku), v.barcode, v.metadata->'options', price.amount, v.manage_inventory
+    INTO label, sku, barcode, selected_options, amount, managed
     FROM public.product_variant v
-    CROSS JOIN LATERAL shop.variant_base_price(v.id, held.currency_code) price
+    LEFT JOIN LATERAL shop.variant_base_price(v.id, held.currency_code) price ON true
     WHERE v.id = variant_key AND v.product_id = product AND v.deleted_at IS NULL;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
 
+    -- The legacy product shortcut resolves only sellable products in this currency.
+    IF amount IS NULL AND product_key IS NOT NULL THEN PERFORM shop.reject(404); END IF;
+    IF amount IS NULL THEN RAISE SQLSTATE 'BC445' USING MESSAGE=variant_key; END IF;
+    IF units > 99 AND managed IS NOT FALSE THEN PERFORM shop.reject(400); END IF;
     SELECT l.* INTO line FROM public.cart_line_item l
     WHERE l.cart_id = rid AND l.variant_id = variant_key
       AND l.metadata = extra AND l.deleted_at IS NULL;
     IF FOUND THEN
         IF product_key IS NULL THEN units := units + line.quantity; END IF;
-        IF units > 99 THEN PERFORM shop.reject(409); END IF;
+        IF units > (CASE WHEN managed IS FALSE AND product_key IS NULL THEN 999 ELSE 99 END) THEN PERFORM shop.reject(409); END IF;
         UPDATE public.cart_line_item
         SET quantity = units, unit_price = amount, raw_unit_price = shop.raw(amount),
             updated_at = statement_timestamp()
@@ -119,10 +125,10 @@ BEGIN
     ELSE
         INSERT INTO public.cart_line_item (
             id, cart_id, title, product_id, product_title, variant_id, variant_title,
-            variant_sku, variant_barcode, variant_option_values, quantity, unit_price, raw_unit_price, metadata
+            variant_sku, variant_barcode, variant_option_values, quantity, unit_price, raw_unit_price, metadata, is_discountable
         ) VALUES (
             shop.uid('cali_'), rid, label, product, product_label, variant_key, label,
-            sku, barcode, nullif(selected_options, 'null'), units, amount, shop.raw(amount), extra
+            sku, barcode, nullif(selected_options, 'null'), units, amount, shop.raw(amount), extra, discountable
         );
     END IF;
     PERFORM shop.check_line_stock(t, rid, variant_key);

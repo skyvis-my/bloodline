@@ -1,0 +1,88 @@
+namespace bloodline
+
+test "JSON routes validate the full declaration before calling the handler" {
+    let routes = public_group("media", "")
+    routes.post_uint("/", UIntField { name: "n", minimum: 2, maximum: 9 }, quantity)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let post = http.TestReq.post("/").body_text(r#"{"n":2}"#)
+        for value in ["application/json", "Application/JSON ; Charset=\"UTF-8\"",
+                      "application/json; profile=\"https://example.org/a;b,c\"; charset=utf-8"] {
+            let ok = http.call_req(post.clone().header("Content-Type", value))
+            assert ok.status == 201 && ok.body_text()? == "2"
+        }
+        for value in ["application/json; charset=latin1", "application/json; charset=utf-8; CHARSET=utf-8",
+                      "application/json; x=1; X=2", "application/json; profile=", "application/json;",
+                      "application/json; profile=\"open", "application/json; a=b, text/plain",
+                      "application/json; a=\"b\"extra", "application/json\tother", "text/plain; type=application/json"] {
+            let bad = http.call_req(post.clone().header("Content-Type", value))
+            std.test.assert_msg(bad.status == 422, "accepted $value")
+            assert bad.body_text()? == r#"{"error":"invalid"}"#
+        }
+    }
+}
+
+test "JSON parameter limits reject the entire field without losing the last constraint" {
+    let names = "application/json"
+    for i in 0..8 { names.push("; p$i=v") }
+    let full = "application/json; profile="
+    while full.len() < 1024 { full.push("a") }
+    for value in [names, full] {
+        let ok = wired("/", ["Content-Type: $value"], "{}").get()?
+        assert json_bytes(ok).is_ok()
+        let too_many = wired("/", ["Content-Type: $value; next=x"], "{}").get()?
+        assert json_bytes(too_many) is .Err(.Invalid)
+    }
+}
+
+test "only identity bodies reach JSON, form and buffered or streaming upload decoders" {
+    for coding in ["identity", "gzip", "identity, identity"] {
+        let encoded = "Content-Encoding: $coding"
+        let json_req = wired("/", ["Content-Type: application/json", encoded.clone()], "{}").get()?
+        let form_req = wired("/", ["Content-Type: application/x-www-form-urlencoded", encoded.clone()], "a=1").get()?
+        let files = wired("/", ["Content-Type: multipart/form-data; boundary=B", encoded.clone()], "--B--\r\n").get()?
+        let ok = coding == "identity"
+        assert json_bytes(json_req).is_ok() == ok
+        assert url_form(form_req).is_ok() == ok
+        assert multipart(files, MultipartLimits {}).is_ok() == ok
+        assert decoder(files.head, files.rx.view_of(), "doc", "text/plain", 5).is_ok() == ok
+    }
+    let twice = wired("/", ["Content-Type: application/json", "Content-Encoding: identity",
+        "content-encoding: identity"], "{}").get()?
+    assert json_bytes(twice) is .Err(.Invalid)
+}
+
+test "file media must name one concrete representation before upload or download" {
+    let prefix = "Content-Disposition: form-data; name=\"doc\"; filename=\"report.csv\"\r\nContent-Type: "
+    for media in ["text/csv", "text/csv; charset=utf-8", "text/csv; profile=\"a;b\""] {
+        let line = "$prefix$media"
+        assert part_headers(line).is_ok()
+        let out = Download { wire: std.bytes.Bytes.new() }
+        assert download_headers(mut out, .Attachment { filename: "a.csv", media: media.clone() }).is_ok()
+    }
+    for media in ["text/*", "text/", "text/csv, text/plain", "text/csv; a=1; A=2", "text/csv; broken",
+                  "text/csv; a=\"b\r\n c\""] {
+        let line = "$prefix$media"
+        assert part_headers(line) is .Err(.Invalid)
+        let out = Download { wire: std.bytes.Bytes.new() }
+        assert download_headers(mut out, .Attachment { filename: "a.csv", media: media.clone() }) is .Err(.Invalid)
+        assert !out.started && out.wire.is_empty()
+    }
+}
+
+test "both upload paths require one exact boundary parameter" {
+    for params in ["boundary=B", "xboundary=B", "boundary=B; boundary=B", "note=\"boundary=B\""] {
+        let req = wired("/", ["Content-Type: multipart/form-data; $params"], "--B--\r\n").get()?
+        let accepted = params == "boundary=B"
+        assert multipart(req, MultipartLimits {}).is_ok() == accepted
+        assert decoder(req.head, req.rx.view_of(), "doc", "text/plain", 5).is_ok() == accepted
+    }
+}
+
+test "the multipart header budget stops before reading a part value" {
+    let header = "Content-Disposition: form-data; name=\"title\""
+    let body = "--B\r\n$header\r\n\r\nhello\r\n--B--\r\n"
+    let req = wired("/", ["Content-Type: multipart/form-data; boundary=B"], body).get()?
+    let form = multipart(req, MultipartLimits { max_part_headers: header.len() })?
+    assert form.text("title")? == "hello"
+    assert multipart(req, MultipartLimits { max_part_headers: header.len() - 1 }) is .Err(.TooLarge)
+}

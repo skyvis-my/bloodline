@@ -168,6 +168,7 @@ test "every cookie name on a reply keeps its own Set-Cookie line" {
         assert res.content_type() == .Some("text/plain")
         let lines = res.headers_all("Set-Cookie")
         assert lines.len() == 2
+        assert res.header("Cache-Control") == .Some("no-store")
         assert lines[0] == "sid=1; Path=/; SameSite=Lax; Secure; HttpOnly"
         assert lines[1] == "cart=2; Path=/; SameSite=Lax; Secure; HttpOnly"
         let bad = http.call_req(http.TestReq.get("/twice"))
@@ -220,4 +221,95 @@ test "a matching cookie still requires valid UTF-8 in unrelated pairs" {
     raw.push_bytes("theme=dark; other=")
     raw.push_byte(255)
     assert unique_cookie(raw.view_of(), "theme").is_none()
+}
+
+priv fn cache_public_writer(req: http.Request, ctx: Public, mut out: http.Response) -> Result<(), Fault> {
+    out = http.Response.ok("catalog").with_header("Cache-Control", "public, max-age=60")
+    .Ok(())
+}
+
+priv fn refresh_cookie(mut res: http.Response) {
+    add_header(mut res, "cAcHe-CoNtRoL", "public, max-age=300")
+    add_header(mut res, "Cache-Control", "s-maxage=60")
+    add_header(mut res, "sEt-CoOkIe", "theme=dark; Secure")
+}
+
+test "a final cookie with no conflicting headers needs at most one security header allocation" {
+    let reply = http.Response.ok("done").with_header("X-Note", "X-Frame-Options: DENY")
+        .with_added_header("sEt-CoOkIe", "theme=dark; Secure")
+    let start = std.perf.heap_allocs()
+    let secured = protect(move reply, false)
+    let spent = std.perf.heap_allocs() - start
+    assert spent <= 1
+    assert secured.header("Cache-Control") == .Some("no-store")
+    assert secured.header("X-Frame-Options") == .Some("SAMEORIGIN")
+    assert secured.header("X-Content-Type-Options") == .Some("nosniff")
+    assert secured.header("Set-Cookie") == .Some("theme=dark; Secure")
+}
+
+test "policy reconciliation keeps unrelated fields in order with one allocation" {
+    let reply = http.Response.ok("done").with_header("X-Note", "before")
+        .with_added_header("x-content-type-options", "other")
+        .with_added_header("x-frame-options", "DENY")
+        .with_added_header("Cache-Control", "public")
+        .with_added_header("X-Note", "after")
+        .with_added_header("X-Content-Type-Options", "other")
+        .with_added_header("Set-Cookie", "theme=dark; Secure")
+    let start = std.perf.heap_allocs()
+    let secured = protect(move reply, false)
+    let spent = std.perf.heap_allocs() - start
+    assert spent <= 1
+    let kept = "X-Note: before\r\nx-frame-options: DENY\r\nX-Note: after\r\nSet-Cookie: theme=dark; Secure\r\n"
+    assert secured.headers == "${kept}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
+}
+
+test "public handlers cannot advertise credentialed responses even on the direct writer path" {
+    let routes = public_group("catalog", "").get("/direct").write(cache_public_writer)
+        .get("/read").handle(read_sid)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let plain = http.call_req(http.TestReq.get("/direct").header("X-Note", "Cookie: sample")
+            .header("Cookie-Mode", "test").header("Authorization-Info", "test"))
+        assert plain.header("Cache-Control") == .Some("public, max-age=60")
+        for padding in [1u64, 12u64] {
+            for key in ["coOkIE", "aUtHoRiZaTiOn", "pRoXy-Authorization"] {
+                let req = http.TestReq.get("/direct")
+                for i in 0..padding { req = (move req).header("X-Field-$i", "sample") }
+                let res = http.call_req(req.header(key, ""))
+                assert res.status == 200 && res.header("Cache-Control") == .Some("no-store")
+            }
+        }
+        let repeated = http.call_req(http.TestReq.get("/direct").header("Cookie", "a=1").header("cookie", "b=2"))
+        assert repeated.header("Cache-Control") == .Some("no-store")
+        let read = http.call_req(http.TestReq.get("/read").header("Cookie", "sid=abc"))
+        assert read.body_text()? == "abc"
+        assert read.header("Cache-Control") == .Some("no-store")
+    }
+}
+
+test "large requests detect credentials at every scan alignment and ignore similar fields" {
+    // Slide the LF before the credential through all 64 lanes. The preceding
+    // field also matches the prefilter, so the first candidate cannot decide.
+    for pad in 0..64 {
+        for key in ["CoOkIe", "AuTHorization", "PrOxy-Authorization", "Authorization-Info"] {
+            let fixture = RequestFixture.get("/").header("X-Pad", std.text.repeat("x", pad))
+            for i in 0..6 { fixture = (move fixture).header("X-Field-$i", "value") }
+            let req = fixture.header("Cookie-Mode", "Cookie: a").header(key, "")
+                .header("X-Tail", std.text.repeat("x", 64)).build().get()?
+            assert credentialed_request(req) == (key != "Authorization-Info")
+        }
+    }
+    // Supplying Host explicitly puts the credential at byte zero of the block.
+    let first = RequestFixture.get("/").header("Cookie", "").header("Host", "localhost")
+    for i in 0..7 { first = (move first).header("X-Field-$i", "value") }
+    assert credentialed_request(first.build().get()?)
+}
+
+test "a cookie added by a final hook supersedes every shared cache directive" {
+    let routes = public_group("refresh", "").get("/refresh").after(refresh_cookie).handle(ok_reply)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let reply = http.call_req(http.TestReq.get("/refresh"))
+        assert reply.status == 200 && reply.header("Set-Cookie") == .Some("theme=dark; Secure")
+        assert reply.headers_all("Cache-Control").len() == 1
+        assert reply.header("Cache-Control") == .Some("no-store")
+    }
 }

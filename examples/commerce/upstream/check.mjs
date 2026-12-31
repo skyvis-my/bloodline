@@ -1,5 +1,6 @@
 import {countries} from "./currency/country-source.mjs"
 import {currencies} from "./currency/currency-source.mjs"
+import { fileURLToPath } from "node:url"
 import { execFileSync } from "node:child_process"
 import { readFileSync, readdirSync, existsSync } from "node:fs"
 import assert from "node:assert/strict"
@@ -73,6 +74,35 @@ console.log(manifest.adminFulfillmentProviders.length+manifest.adminStockLocatio
 verify("locations/inventory-levels.mjs",manifest.inventoryLevels)
 const allCases = [...manifest.inventoryLevels,...manifest.adminLocations,...manifest.adminFulfillmentProviders,...manifest.adminStockLocationProviders,...manifest.adminRegions,...manifest.adminCurrencies,...manifest.replaceSessions,...manifest.pendingOrders,...manifest.sessionRegions,...manifest.sessionUpdates,...manifest.storeCustomers,...manifest.customers,...manifest.customerGroups,...manifest.groupPrices,...manifest.quantityPrices,...manifest.locales,...manifest.channelErrors,...manifest.productScope,...manifest.cartScope,...manifest.variantDiscovery,...manifest.backorders,...manifest.fractions,...manifest.sharedInventory,...manifest.cartMetadata,...manifest.lineOwnership,...manifest.cartFields,...manifest.regions,...manifest.cases,...manifest.collectionWrites,...Object.values(manifest.visibility).flat()]
 // Candidate suites stay separate from confirmed coverage until both servers pass.
+const nativePins = new Map()
+const nativeRunners = new Map([
+  ["store-coupons","promotions-store/coupons"],
+  ["store-promotion-lifecycle","promotions-store/promotion-lifecycle"],
+  ["store-promotions","promotions-store/promotions"],
+  ["store-cart-customer","account/cart-customer"],
+  ["store-carts","carts-store/carts"],
+  ["store-cart-translation","carts-store/translation"],
+  ["store-lines","carts-store/lines"],
+  ["store-products","catalog-store/products"],
+  ["store-product-inventory","catalog-store/inventory"],
+  ["store-product-taxes","catalog-store/taxes"],
+  ["store-returns","orders-store/returns"],
+  ["store-shipping","shipping-store/options"],
+  ["store-shipping-translation","medusa-contracts/store-shipping-translation"],
+  ["shipping-option","medusa-contracts/shipping-option"],
+  ["columns","medusa-contracts/columns"],
+  ["manage","medusa-contracts/manage"],
+  ["notification","medusa-contracts/notification"],
+  ["order-read","medusa-contracts/order-read"],
+  // Native order suites that pass. The conditional shipping tax translation
+  // cases carry no tax lines, so their pin count reflects upstream source
+  // inventory only and does NOT imply native execution of taxed shipping.
+  ["order-shipping","medusa-contracts/order-shipping"],
+  ["order-update","medusa-contracts/order-update"],
+  ["order-translation","medusa-contracts/order-translation"],
+  ["order-cancel-completed","medusa-contracts/order-cancel-completed"],
+  ["transfer-flow","medusa-contracts/transfer-flow"],
+])
 const names = read("confirmed.txt").trimEnd().split("\n")
 const confirmed = new Set(names)
 assert.equal(confirmed.size, names.length, "Repeated confirmed suite")
@@ -100,6 +130,19 @@ for (const suite of readdirSync(new URL("./parity/", import.meta.url)).sort()) {
   for (const file of [...files.map(([file]) => file),"run.test.mjs"]) {
     execFileSync(process.execPath, ["--check", new URL(dir+file, import.meta.url).pathname])
   }
+  // Native suites import the same verified cases and fixture runner.
+  const nativeRunner = nativeRunners.get(suite)
+  if (nativeRunner) {
+    const runner = read("native/"+nativeRunner+".test.mjs")
+    if (suite === "store-cart-customer") {
+      // The account runner supplies its own identity and fresh cart per case.
+      assert(runner.split("\n").includes('import {cases as cartCustomer} from "../../parity/store-cart-customer/cases.mjs"'))
+      assert.match(runner, /^  cartCustomer\(\{api, cart, customer, storeHeaders, storeHeadersWithCustomer\}\)$/m)
+    } else {
+      assert(runner.split("\n").includes('import "../../parity/'+suite+'/run.test.mjs"'),suite)
+    }
+    for (const [path,line] of ranges) nativePins.set(path+"#"+line,path)
+  }
   if (confirmed.delete(suite)) allCases.push(...ranges)
   else console.log(suite, ranges.length, "candidate bodies verified")
 }
@@ -118,6 +161,21 @@ for (const row of read("universe.tsv").trimEnd().split("\n").slice(1)) {
   universe.set(path, {lane, scope, count: Number(count)})
 }
 const lanes = new Map()
+// Count source-verified native declarations separately from confirmed paired runs.
+// A case can occur in several suites. Its upstream location is the stable identity.
+const nativeDir = new URL("./native/", import.meta.url)
+for (const entry of readdirSync(nativeDir, {withFileTypes:true})) {
+  if (!entry.isDirectory()) continue
+  const dir = new URL(entry.name + "/", nativeDir)
+  const ranges = readdirSync(dir).filter(name => name.endsWith(".ranges.json"))
+  if (!ranges.length) continue
+  execFileSync(process.execPath, [fileURLToPath(new URL("source-check.mjs", dir)), process.argv[2]])
+  for (const name of ranges) {
+    for (const [path, line] of JSON.parse(readFileSync(new URL(name, dir), "utf8"))) {
+      nativePins.set(path+"#"+line, path)
+    }
+  }
+}
 const represented = new Set(allCases.map(([path]) => path))
 for (const scope of ["store","admin"]) {
   const specs = files.filter(path => path.split("/")[4] === scope && path.endsWith(".spec.ts"))
@@ -131,6 +189,17 @@ for (const scope of ["store","admin"]) {
     return path+"#"+n
   }))
   const selected = allCases.filter(([path]) => specs.includes(path))
+  const paired = new Set(selected.map(([path,line]) => path+"#"+line))
+  const native = [...nativePins].filter(([,path]) => specs.includes(path)).map(([key]) => key)
+  for (const key of native) assert(declarations.has(key), "Unknown native declaration "+key)
+  const union = new Set([...paired, ...native])
+  if (process.argv.includes("--gaps")) {
+    for (const key of declarations) {
+      if (!union.has(key)) console.log("gap",key)
+    }
+  }
+  console.log(scope, native.length, "distinct native pins,", union.size, "of", declarations.size,
+    "unique declarations across paired and native sources (execution not implied)")
   for (const [path,n] of selected) assert(declarations.has(path+"#"+n),path+"#"+n)
   for (const path of specs) {
     const entry = universe.get(path)
@@ -138,6 +207,11 @@ for (const scope of ["store","admin"]) {
     assert.equal(entry.scope, scope, path)
     const count = [...declarations].filter(key => key.startsWith(path+"#")).length
     assert.equal(entry.count, count, path)
+    if (path.endsWith("/cart/store/cart-translation.spec.ts") || path.endsWith("/product/store/product.spec.ts") || path.endsWith("/order/store/returns.spec.ts")) {
+      const missing = [...declarations].filter(key => key.startsWith(path+"#") && !union.has(key))
+      assert.deepEqual(missing, [], "Missing Store source cases in "+path)
+      console.log(path,count,"declarations represented across both selections")
+    }
     const totals = lanes.get(entry.lane) ?? {selected: 0, count: 0}
     totals.count += count
     totals.selected += selected.filter(([file]) => file === path).length

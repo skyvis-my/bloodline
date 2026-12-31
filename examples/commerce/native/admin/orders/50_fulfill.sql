@@ -58,6 +58,7 @@ CREATE FUNCTION shop.fulfilladmin_create(t text, who text, order_path text, body
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     oid text := coalesce(nullif(order_path, ''), body->>'order_id');
+    option_key text := body->>'shipping_option_id';
     location_key text := body->>'location_id';
     provider_key text := body->>'provider_id';
     items jsonb := body->'items';
@@ -70,8 +71,27 @@ DECLARE
     known boolean;
     requested numeric;
     assigned numeric;
-    result jsonb;
 BEGIN
+    IF order_path <> '' AND body ? 'shipping_option_id' THEN
+        IF body ? 'provider_id' OR jsonb_typeof(body->'shipping_option_id') <> 'string' THEN
+            PERFORM shop.reject(400);
+        END IF;
+        SELECT opt.provider_id INTO provider_key FROM public.shipping_option opt
+        JOIN public.service_zone z ON z.id=opt.service_zone_id AND z.deleted_at IS NULL
+        JOIN public.location_fulfillment_set link ON link.fulfillment_set_id=z.fulfillment_set_id
+            AND link.deleted_at IS NULL AND link.stock_location_id=shop.catalog_location_key(t,location_key)
+        WHERE opt.id=shop.pid(t,option_key) AND opt.deleted_at IS NULL AND opt.metadata->>'tenant'=t;
+        IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+        body := (body - 'shipping_option_id') || jsonb_build_object('provider_id',provider_key);
+    ELSIF order_path <> '' AND NOT body ? 'provider_id' AND location_key IS NOT NULL THEN
+        -- Infer only when a single enabled provider serves the selected location.
+        SELECT min(p.id) INTO provider_key FROM public.location_fulfillment_provider link
+        JOIN public.fulfillment_provider p ON p.id=link.fulfillment_provider_id
+        WHERE link.stock_location_id=shop.catalog_location_key(t,location_key)
+          AND link.deleted_at IS NULL AND p.deleted_at IS NULL AND p.is_enabled
+        HAVING count(DISTINCT p.id)=1;
+        IF provider_key IS NOT NULL THEN body:=body || jsonb_build_object('provider_id',provider_key); END IF;
+    END IF;
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
        OR body - ARRAY['items', 'location_id', 'provider_id', 'order_id'] <> '{}'::jsonb
        OR (order_path = '' AND jsonb_typeof(body->'order_id') IS DISTINCT FROM 'string')
@@ -132,8 +152,8 @@ BEGIN
         )
     ) THEN PERFORM shop.reject(409); END IF;
 
-    INSERT INTO public.fulfillment (id, location_id, provider_id, created_by, metadata)
-    VALUES (dispatch_id, location.id, carrier.id, who, jsonb_build_object(
+    INSERT INTO public.fulfillment (id, location_id, provider_id, shipping_option_id, created_by, metadata)
+    VALUES (dispatch_id, location.id, carrier.id, CASE WHEN option_key IS NOT NULL THEN shop.pid(t,option_key) END, who, jsonb_build_object(
         'version', 1, 'location_id', location_key, 'provider_id', provider_key,
         'items', (SELECT jsonb_agg(jsonb_build_object('item_id', value->>'id',
                   'quantity', value->'quantity') ORDER BY value->>'id') FROM jsonb_array_elements(items)),
@@ -185,13 +205,7 @@ BEGIN
         RETURN (SELECT jsonb_build_object('fulfillment', shop.fulfilladmin_document(f, oid))
                 FROM public.fulfillment f WHERE f.id = dispatch_id);
     END IF;
-    result := shop.order_get(t, who, oid, '{"admin":true}');
-    RETURN jsonb_build_object('order', (result->'order') || jsonb_build_object('fulfillments', (
-        SELECT coalesce(jsonb_agg(shop.fulfilladmin_document(f, oid) ORDER BY f.created_at, f.id), '[]'::jsonb)
-        FROM public.order_fulfillment link
-        JOIN public.fulfillment f ON f.id = link.fulfillment_id AND f.deleted_at IS NULL
-        WHERE link.order_id = oid AND link.deleted_at IS NULL
-    )));
+    RETURN shop.order_get(t, who, oid, '{"admin":true}');
 END;
 $$;
 

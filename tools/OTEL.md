@@ -85,9 +85,9 @@ Single-line JSON on the forwarder's stderr. Fields are counts, limits and status
 
 | Event | Meaning |
 | --- | --- |
-| `start` | resolved endpoint and active bounds |
+| `start` | collector origin and active bounds |
 | `drop` | aggregated losses, at most one line per second: `invalid`, `oversize`, `queue_full`, `cooldown`, `export_failed`, `shutdown` |
-| `failed` | one attempt that did not succeed: `kind` (`timeout`, `unreachable`, `status404`, ...), `attempt`, `spans`, `detail`, masked endpoint |
+| `failed` | one attempt that did not succeed: `kind` (`timeout`, `unreachable`, `status404`, ...), `attempt`, `spans`, `detail`, collector origin |
 | `cooldown` / `recovered` | the shedding window opened, or a send succeeded after one |
 | `stats` | final totals, plus periodically with `--stats`: `lines`, `spans_read`, `sent_spans`, `requests`, `send_ms`, `timeouts`, every `dropped_*`, `dropped_spans`, `forwarded_spans`, `unusable_lines` |
 
@@ -102,8 +102,9 @@ the same bounded shutdown path as EOF, then exit `2`.
   when a batch fails. `invalid` and `oversize` report counts, never the rejected bytes.
 - The transport discards collector response bodies. Diagnostics record the status number for an
   HTTP failure, even if the Collector echoes the payload.
-- Endpoints are masked to scheme, host, port and path. `--endpoint http://user:pass@host/v1/traces?token=x`
-  is reported as `http://host/v1/traces`.
+- Diagnostics show only the validated scheme, host and optional port. The transport receives the
+  configured path. Queries and fragments are discarded. A rejected endpoint produces a fixed error
+  without echoing the supplied URL. Keep credentials out of endpoint URLs and command arguments.
 - A non-loopback endpoint is refused with exit `1` and the reader disables redirects and environment proxies. Only
   `127.0.0.0/8`, `::1` and `localhost` names count as loopback, and no DNS lookup is performed.
 - Spans carry what [`bloodline/observability/observe.blood`](../bloodline/observability/observe.blood) put in them: method, matched
@@ -116,6 +117,8 @@ the same bounded shutdown path as EOF, then exit `2`.
 blood build sample.traced.main -o bin/traced
 blood run tests/contracts/otlp_test.blood
 ```
+
+Run `blood run tests/contracts/otlp_test.blood -- --privacy` for the security gate's loopback checks of endpoint precedence, log redaction, refused destinations and redirects. This subset uses ephemeral ports and needs no sample binary.
 
 The native harness uses a fake Collector bound to an ephemeral `127.0.0.1` port. It covers batch-size and
 byte bounds, EOF flush latency, resource/scope coalescing, invalid and oversized framing, malformed

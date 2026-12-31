@@ -81,6 +81,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         'id', entry.id, 'order_id', entry.order_id, 'status', shop.admin_return_status(entry),
         'reason', entry.metadata->>'reason', 'version', coalesce((entry.metadata->>'admin_version')::integer, 1),
         'created_at', entry.created_at, 'approved_at', entry.metadata->'approved_at',
+        'requested_at', entry.requested_at, 'created_by', entry.created_by,
         'received_at', entry.received_at, 'location_id', entry.location_id,
         'metadata', entry.metadata->'details'->'metadata',
         'details', coalesce(entry.metadata->'details', '{}'::jsonb)
@@ -97,7 +98,17 @@ DECLARE
 BEGIN
     SELECT jsonb_build_object('return', doc.entry, 'order_preview',
         jsonb_build_object('id', o.id, 'actions', doc.entry->'actions',
-            'items', shop.order_document(o, true)->'items'))
+            'items', shop.order_document(o, true)->'items',
+            'shipping_methods', (
+                SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'id', a.id, 'name', opt.name, 'shipping_option_id', a.details->'shipping_option_id',
+                    'amount', a.details->'amount', 'subtotal', a.details->'amount', 'total', a.details->'amount'
+                ) ORDER BY a.ordering, a.id), '[]'::jsonb)
+                FROM public.order_change_action a
+                LEFT JOIN public.shipping_option opt ON opt.id = a.reference_id AND opt.metadata->>'tenant' = t
+                WHERE a.return_id = r.id AND a.order_id = o.id AND a.action = 'shipping-method'
+                  AND a.deleted_at IS NULL
+            )))
     INTO result FROM public.return r
     JOIN public."order" o ON o.id = r.order_id AND o.metadata->>'tenant' = t
         AND o.deleted_at IS NULL AND NOT o.is_draft_order
@@ -157,7 +168,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.api_return_begin(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+CREATE FUNCTION shop.return_begin(t text, who text, body jsonb, storefront boolean)
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     placed public."order";
@@ -167,23 +178,25 @@ BEGIN
     SELECT o.* INTO placed FROM public."order" o
     WHERE o.id = body->>'order_id' AND o.metadata->>'tenant' = t
       AND o.deleted_at IS NULL AND NOT o.is_draft_order
+      AND (NOT storefront OR o.metadata->>'subject'=who)
     FOR UPDATE OF o;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
-    IF coalesce(placed.metadata->>'fulfillment_status', placed.metadata->>'status') IS DISTINCT FROM 'delivered' OR placed.canceled_at IS NOT NULL
+    IF (NOT storefront AND coalesce(placed.metadata->>'fulfillment_status', placed.metadata->>'status') IS DISTINCT FROM 'delivered')
+        OR placed.canceled_at IS NOT NULL
         OR EXISTS (
             SELECT FROM public.return r WHERE r.order_id = placed.id AND r.deleted_at IS NULL
               AND r.status NOT IN ('canceled', 'received')
         ) OR NOT EXISTS (
             SELECT FROM public.order_item i
             WHERE i.order_id = placed.id AND i.version = placed.version AND i.deleted_at IS NULL
-              AND least(i.quantity, i.delivered_quantity) > i.return_requested_quantity
+              AND least(i.quantity, CASE WHEN storefront THEN i.fulfilled_quantity ELSE i.delivered_quantity END) > i.return_requested_quantity
                 + i.return_received_quantity + i.return_dismissed_quantity + i.written_off_quantity
         ) THEN PERFORM shop.reject(409); END IF;
 
     INSERT INTO public.return (id, order_id, order_version, status, created_by, location_id, no_notification, metadata)
     VALUES (return_id, placed.id, placed.version, 'open', who, body->>'location_id',
         (body->>'no_notification')::boolean, jsonb_build_object(
-            'tenant', t, 'reason', 'admin', 'admin_version', 1, 'details', body - 'order_id'));
+            'tenant', t, 'reason', CASE WHEN storefront THEN 'store' ELSE 'admin' END, 'store_request', storefront, 'admin_version', 1, 'details', body - 'order_id'));
     INSERT INTO public.order_change (
         id, order_id, version, return_id, change_type, created_by, description, internal_note, no_notification, metadata
     ) VALUES (
@@ -193,6 +206,11 @@ BEGIN
     );
     RETURN shop.admin_return_get(t, return_id);
 END;
+$$;
+
+CREATE FUNCTION shop.api_return_begin(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT shop.return_begin(t,who,body,false)
 $$;
 
 CREATE FUNCTION shop.admin_return_request_items(entry public.return) RETURNS void
@@ -213,7 +231,8 @@ BEGIN
         WHERE i.order_id = entry.order_id AND i.version = entry.order_version AND i.item_id = item.item_id
           AND i.deleted_at IS NULL AND item.quantity > 0
           AND item.quantity + i.return_requested_quantity + i.return_received_quantity
-              + i.return_dismissed_quantity + i.written_off_quantity <= least(i.quantity, i.delivered_quantity);
+              + i.return_dismissed_quantity + i.written_off_quantity <= least(i.quantity,
+                  CASE WHEN entry.metadata->>'store_request'='true' THEN i.fulfilled_quantity ELSE i.delivered_quantity END);
         IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
     END LOOP;
     IF NOT FOUND THEN PERFORM shop.reject(409); END IF;

@@ -150,7 +150,7 @@ BEGIN
         'tags', coalesce((
             SELECT jsonb_agg(jsonb_build_object('id', g.id, 'tenant', t, 'kind', 'tag',
                 'name', g.value, 'description', null, 'parent_id', null, 'rank', 0,
-                'is_active', true, 'created_at', g.created_at) ORDER BY g.id)
+                'is_active', true, 'created_at', g.created_at, 'updated_at', g.updated_at, 'value', g.value) ORDER BY g.created_at,g.id)
             FROM public.product_tags link
             JOIN public.product_tag g ON g.id = link.product_tag_id
                 AND g.metadata->>'tenant' = t AND g.deleted_at IS NULL
@@ -159,7 +159,7 @@ BEGIN
         'types', coalesce((
             SELECT jsonb_agg(jsonb_build_object('id', y.id, 'tenant', t, 'kind', 'type',
                 'name', y.value, 'description', y.metadata->>'description', 'parent_id', null,
-                'rank', 0, 'is_active', true, 'created_at', y.created_at))
+                'rank', 0, 'is_active', true, 'created_at', y.created_at, 'updated_at', y.updated_at, 'value', y.value))
             FROM public.product_type y
             WHERE y.id = p.type_id AND y.metadata->>'tenant' = t AND y.deleted_at IS NULL
         ), '[]'::jsonb)

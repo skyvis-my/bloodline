@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p bin
 export BLOODLINE_ROOT="$PWD"
+blood run tools/security_regression.blood -- --self-test
 catalog=$(mktemp)
 trap 'rm -f "$catalog"' 0
 blood run tools/skills/bloodline/scripts/extensions.blood -- catalog > "$catalog"
@@ -16,6 +17,7 @@ for suite in policy contract_cases cli add slice inspect_slices openapi_diff siz
 done
 blood run tests/assurance/modules.blood
 blood run tests/assurance/map_scope.blood
+blood run tools/skill_effectiveness.blood -- --self-test
 sh tests/assurance/recovery.sh
 sh tests/dx/feature_layout.sh
 sh tests/runtime/slice_cli.sh

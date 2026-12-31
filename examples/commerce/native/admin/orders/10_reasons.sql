@@ -29,9 +29,10 @@ DECLARE
     reason_id text := shop.uid('reason_');
     reason_value text := body->>'value';
 BEGIN
+    body := '{"description":""}'::jsonb || body;
     PERFORM shop.validate_reason_wording(body, ARRAY['value']);
     IF jsonb_typeof(body->'value') IS DISTINCT FROM 'string'
-        OR reason_value COLLATE "C" !~ '^[a-z0-9_]{1,64}$' THEN
+        OR reason_value COLLATE "C" !~ '^[a-z0-9_][a-z0-9_-]{0,63}$' THEN
         PERFORM shop.reject(400);
     END IF;
 

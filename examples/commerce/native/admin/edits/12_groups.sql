@@ -58,9 +58,12 @@ CREATE FUNCTION shop.edits_group_fields(body jsonb, searching boolean) RETURNS b
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
-       OR body - (CASE WHEN searching THEN ARRAY['q', 'fields'] ELSE ARRAY['fields'] END) <> '{}'::jsonb
+       OR body - (CASE WHEN searching THEN ARRAY['q', 'fields', 'limit', 'offset']
+            ELSE ARRAY['fields'] END) <> '{}'::jsonb
        OR (body ? 'fields' AND body->'fields' IS DISTINCT FROM '"*customers"'::jsonb)
-       OR (body ? 'q' AND (jsonb_typeof(body->'q') <> 'string' OR body->>'q' = '')) THEN
+       OR (body ? 'q' AND (jsonb_typeof(body->'q') <> 'string' OR body->>'q' = ''))
+       OR (searching AND EXISTS (SELECT FROM jsonb_each(body - ARRAY['q', 'fields'])
+           WHERE jsonb_typeof(value) <> 'string')) THEN
         PERFORM shop.reject(400);
     END IF;
     RETURN body ? 'fields';
@@ -71,15 +74,25 @@ RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     expand boolean := shop.edits_group_fields(body, true);
     query text := COALESCE(body->>'q', '');
+    take integer;
+    skip integer;
     items jsonb;
     total bigint;
 BEGIN
-    SELECT COALESCE(jsonb_agg(shop.edits_group_document(t, g.id, expand) ORDER BY g.id), '[]'::jsonb),
-        count(*) INTO items, total
-    FROM public.customer_group g
-    WHERE g.metadata->>'tenant' = t AND g.deleted_at IS NULL
-      AND strpos(lower(COALESCE(g.metadata->>'label', g.name)), lower(query)) > 0;
-    RETURN jsonb_build_object('customer_groups', items, 'groups', items, 'count', total);
+    take := shop.ops_page(body->>'limit', 50, 100);
+    skip := shop.ops_page(body->>'offset', 0, 1000000);
+    WITH matched AS (
+        SELECT g.id FROM public.customer_group g
+        WHERE g.metadata->>'tenant' = t AND g.deleted_at IS NULL
+          AND (query = '' OR strpos(lower(COALESCE(g.metadata->>'label', g.name)), lower(query)) > 0)
+    ), picked AS (
+        SELECT id FROM matched ORDER BY id LIMIT take OFFSET skip
+    )
+    SELECT COALESCE(jsonb_agg(shop.edits_group_document(t, p.id, expand) ORDER BY p.id), '[]'::jsonb),
+        (SELECT count(*) FROM matched)
+    INTO items, total FROM picked p;
+    RETURN jsonb_build_object('customer_groups', items, 'groups', items, 'count', total,
+        'limit', take, 'offset', skip);
 END $$;
 
 CREATE FUNCTION shop.api_groups_get(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -191,7 +204,7 @@ BEGIN
            jsonb_typeof(body->'name') IS DISTINCT FROM 'string'
            OR label !~ '[^[:space:]]' OR octet_length(label) > 200
        ))
-       OR (requested_members AND (body ? 'metadata' OR body->'members' = '[]'::jsonb)) THEN
+       OR (requested_members AND ((NOT creating AND body ? 'metadata') OR body->'members' = '[]'::jsonb)) THEN
         PERFORM shop.reject(400);
     END IF;
 
@@ -216,7 +229,7 @@ BEGIN
     END IF;
     RETURN shop.edits_group_one(t, gid, expand);
 EXCEPTION WHEN unique_violation THEN
-    PERFORM shop.reject(400);
+    PERFORM shop.reject(409);
 END $$;
 
 CREATE FUNCTION shop.api_groups_create(t text, who text, rid text, sub_id text, third_id text, body jsonb)

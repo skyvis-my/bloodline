@@ -95,7 +95,7 @@ DECLARE
     names text[];
     subscribers text[];
     bounds timestamptz[];
-    known integer;
+    existing text[];
     picked jsonb;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
@@ -118,14 +118,15 @@ BEGIN
         IF filters ? 'failed_at' THEN bounds := shop.event_write_bounds(filters -> 'failed_at'); END IF;
     END IF;
 
+    -- An id this tenant has no event for is not a failure of the request: the batch simply
+    -- reports the events it found. A missing or suppressed event still fails below.
     IF ids IS NOT NULL THEN
-        SELECT count(DISTINCT n.data->>'seq') INTO known
+        SELECT array_agg(DISTINCT n.data->>'seq') INTO existing
         FROM public.notification n
         WHERE n."to" = t AND n.channel = 'shop.outbox' AND n.resource_type IN ('order','product')
             AND n.deleted_at IS NULL AND n.data->>'seq' = ANY(ids);
-        IF known = 0 OR (mode = 'discard' AND known <> cardinality(ids)) THEN
-            PERFORM shop.reject(404);
-        END IF;
+        IF existing IS NULL THEN PERFORM shop.reject(404); END IF;
+        ids := existing;
     END IF;
 
     IF mode = 'preview' THEN

@@ -1,8 +1,11 @@
 namespace bloodline
 
-priv const HOST_PREFIX: str = "__Host-"
+priv const COOKIE_PATH_BYTES: u64 = 1024
+priv const COOKIE_PAIR_BYTES: u64 = 4096
 
-priv const SECURE_PREFIX: str = "__Secure-"
+priv fn cookie_pair_fits(name: str, value: str) -> bool {
+    name.len() <= COOKIE_PAIR_BYTES && value.len() <= COOKIE_PAIR_BYTES - name.len()
+}
 
 priv const SET_COOKIE: str = "Set-Cookie"
 
@@ -13,9 +16,26 @@ priv fn cookie_name_ok(name: str) -> bool {
     name.len() > 0 && http.token_end(raw, 0, name.len()) == name.len()
 }
 
-priv fn prefix_ok(name: str, opts: http.CookieOptions) -> bool {
-    if name.starts_with(HOST_PREFIX) { return opts.secure && opts.path == "/" }
-    if name.starts_with(SECURE_PREFIX) { return opts.secure }
+// Match reserved prefixes case-insensitively, but never fold the cookie key.
+priv fn cookie_prefix(name: str, prefix: str) -> bool {
+    name.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(name, 0, prefix.len(), prefix)
+}
+
+priv fn cookie_scope_ok(name: str, secure: bool, http_only: bool, host_root: bool) -> bool {
+    let host = cookie_prefix(name, "__Host-")
+    let http_prefix = cookie_prefix(name, "__Http-") || (host && cookie_prefix(name, "__Host-Http-"))
+    if host && !host_root { return false }
+    if http_prefix && !http_only { return false }
+    secure || !(host || http_prefix || cookie_prefix(name, "__Secure-"))
+}
+
+// An ignored or trimmed Path attribute would change which requests carry the cookie.
+priv fn cookie_path_ok(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > COOKIE_PATH_BYTES || path.ends_with(" ") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b >= 127 || b == ';' { return false }
+    }
     true
 }
 
@@ -23,7 +43,7 @@ priv fn line_assigns(lines: str, end: u64, colon: u64, name: str) -> bool {
     let semi: u64 = lines.find_from(";", colon) ?? end
     let stop: u64 = if semi > end { end } else { semi }
     let eq: u64 = lines.find_from("=", colon) ?? end
-    eq < stop && lines[colon + 1..eq].trim() == name
+    eq < stop && std.bytes.eq(cookie_key(lines[colon + 1..eq]), name)
 }
 
 priv fn assigns(lines: str, name: str) -> bool {
@@ -38,16 +58,14 @@ priv fn assigns(lines: str, name: str) -> bool {
     false
 }
 
-priv fn cookie_key_matches(bytes: [u8], name: str) -> bool {
-    let start = space_after(bytes, 0, bytes.len)
-    let end = space_before(bytes, start, bytes.len)
-    if start == end { return false }
-    // Preserve text trimming for unusual whitespace around the key.
-    if bytes[start] <= 32 || bytes[start] >= 127 || bytes[end - 1] <= 32 || bytes[end - 1] >= 127 {
-        let key = http.text(bytes, 0, bytes.len) ?? return false
-        return key.trim_view() == name
-    }
-    std.bytes.eq(bytes[start..end], name)
+// Only HTTP optional whitespace is padding. Avoid Unicode normalization
+// and compare the original case-sensitive bytes on both sides of the wire.
+priv fn cookie_key(bytes: [u8]) -> [u8] from { bytes } {
+    let start: u64 = 0
+    let end = bytes.len
+    while start < end && (bytes[start] == ' ' || bytes[start] == '\t') { start += 1 }
+    while end > start && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t') { end -= 1 }
+    bytes[start..end]
 }
 
 priv fn unique_cookie(bytes: [u8], name: str) -> Option<str> {
@@ -57,7 +75,7 @@ priv fn unique_cookie(bytes: [u8], name: str) -> Option<str> {
     while at < bytes.len {
         let stop = std.bytes.find_byte(bytes, at, bytes.len, ';')
         let eq = std.bytes.find_byte(bytes, at, stop, '=')
-        if eq < stop && cookie_key_matches(bytes[at..eq], name) {
+        if eq < stop && std.bytes.eq(cookie_key(bytes[at..eq]), name) {
             if first != bytes.len { return .None }
             first = at
             end = stop
@@ -73,8 +91,11 @@ priv fn unique_cookie(bytes: [u8], name: str) -> Option<str> {
 }
 
 priv fn append(mut res: http.Response, name: str, value: str, opts: http.CookieOptions) -> Result<(), Fault> {
-    if !cookie_name_ok(name) || !prefix_ok(name, opts) { return .Err(.Field { field: "name" }) }
-    if !opts.path.starts_with("/") { return .Err(.Field { field: "path" }) }
+    if !cookie_name_ok(name) || !cookie_scope_ok(name, opts.secure, opts.http_only, opts.path == "/") {
+        return .Err(.Field { field: "name" })
+    }
+    if !cookie_pair_fits(name, value) { return .Err(.Field { field: "value" }) }
+    if !cookie_path_ok(opts.path) { return .Err(.Field { field: "path" }) }
     if opts.same_site is http.SameSite.None && !opts.secure { return .Err(.Field { field: "same_site" }) }
     if assigns(res.headers, name) { return .Err(.Field { field: "name" }) }
     let .Some(line) = http.Cookie.format(name, value, opts) else { return .Err(.Field { field: "value" }) }
@@ -110,6 +131,8 @@ pub fn signed_cookie(req: http.Request, name: str, secret: [u8]) -> Result<str, 
 pub fn set_signed_cookie(mut res: http.Response, name: str, value: str, secret: [u8],
     opts: http.CookieOptions = http.CookieOptions {}) -> Result<(), Fault> {
     if secret.len < MIN_SIGNING_SECRET { return .Err(.Internal) }
+    // Bound the input before signing. append checks the encoded value as well.
+    if !cookie_pair_fits(name, value) { return .Err(.Field { field: "value" }) }
     let bound = "$name=$value"
     let signed = http.Cookie.sign(secret, bound)
     if signed.len() == 0 { return .Err(.Internal) }

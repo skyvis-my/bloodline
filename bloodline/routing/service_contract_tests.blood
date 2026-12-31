@@ -1,0 +1,76 @@
+namespace bloodline
+
+priv fn wire_key(req: http.Request, ctx: Public) -> Result<str, Fault> { .Ok(req.pattern.clone()) }
+
+priv layer ContractBackend: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        let body = if key == "/leak" { r#"{"ok":true,"private":1}"# } else { r#"{"ok":true}"# }
+        .Ok(http.Response.text(200,body).with_content_type("application/json"))
+    }
+}
+
+test "backend JSON rejects extra input and suppresses undeclared output" {
+    let routes = public_group("wire","")
+    routes.service_operation(.Json { input: .Some(Shape.new().uint("qty",1,5)), output: Shape.new().flag("ok") },
+        .Post,"/buy",42,wire_key)
+    let site = routes.get("/leak").service(.Json { input: .None, output: Shape.new().flag("ok") },wire_key)
+    provide { ContractBackend, Serve(single(move site)) } {
+        assert http.call_req(http.TestReq.post("/buy").body_json(r#"{"qty":2}"#)).status == 200
+        assert http.call_req(http.TestReq.post("/buy").body_json(r#"{"qty":2,"extra":1}"#)).status == 422
+        assert http.call_req(http.TestReq.get("/leak").body_json("{}")).status == 413
+        let bad = http.call_req(http.TestReq.get("/leak"))
+        assert bad.status == 500 && !bad.body_text()?.contains("private")
+    }
+}
+
+test "service registration rejects open nested records and conflicting decoders" {
+    for conflict in [false,true] {
+        let route = public_group("wire","").post("/test")
+        let chain = if conflict { route.contract(Contract { input:.Some(Shape.new()) }) } else { move route }
+        let child = if conflict { Shape.new() } else { Shape.new().allow_unknown() }
+        let site = chain.service(.Json { input:.Some(Shape.new().object("child",child)), output:Shape.new() },wire_key)
+        provide { ContractBackend, Serve(single(move site)) } {
+            let refused = try {
+                let _ = http.compile_app()?
+                false
+            } catch { http.RouteConflict.InvalidPattern { reason, .. } => reason.contains("wire contract"), _ => ? }
+            assert refused
+        }
+    }
+}
+
+priv fn wire_replace(mut response: http.Response) {
+    response = http.Response.text(200,r#"{"ok":true,"undeclared":true}"#).with_content_type("application/json")
+}
+
+test "backend envelope checks the response after hooks, even through an alias" {
+    let board = public_group("service","/v1")
+    board.service_route(.BackendJson { fields:["ok"] },.Get,"/reply",wire_key)
+    board.after(wire_replace)
+    let site = single(board.alias("/v1","/v2"))
+    assert site.app.openapi().contains(r#""x-bloodline-response-fields":["ok"]"#)
+    provide { ContractBackend, Serve(move site) } {
+        assert http.call_req(http.TestReq.get("/v2/reply")).status == 500
+    }
+}
+
+priv layer DecisionBackend: Backend {
+    fn execute(key: str, req: http.Request) -> Result<http.Response, Fault> {
+        .Ok(http.Response.text(200,"applied"))
+    }
+}
+
+priv fn replace_decision(mut response: http.Response) {
+    response = http.Response.text(200,"confirmed")
+}
+
+test "bodyless text decisions reject a valid label from another operation after hooks" {
+    let group = public_group("decision","")
+    group.service_route(.TextDecision { choices:["applied","replayed"] },.Post,"/write",wire_key)
+    group.after(replace_decision)
+    let site = single(move group)
+    assert site.app.openapi().contains(r#""enum":["applied","replayed"]"#)
+    provide { DecisionBackend, Serve(move site) } {
+        assert http.call_req(http.TestReq.post("/write")).status == 500
+    }
+}

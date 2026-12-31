@@ -6,7 +6,7 @@ parallel shop.api_* layer in 12_views.sql which is not wired to HTTP routes.
 
 ## Patch 1: Exclude 'link' from module listing
 
-**File**: `examples/commerce/native/migration/fixture/migrations/60-69/64_featureinfo.sql`
+**File**: `examples/commerce/admin/migrations/60-69/64_featureinfo.sql`
 **Anchor line**: 131-132 (INSERT into market.capabilities for 'link' module)
 **Change**: Remove or comment out the 'link' module registration row:
 
@@ -52,7 +52,7 @@ which is more restrictive than upstream. Declarations #37, #38 are PARTIAL becau
 
 ## Patch 3: Add ownership check to view configuration show
 
-**File**: `examples/commerce/native/migration/fixture/migrations/60-69/60_viewconfig.sql`
+**File**: `examples/commerce/admin/migrations/60-69/60_viewconfig.sql`
 **Anchor line**: 181-193 (market.view_show function)
 **Change**: Add actor parameter and ownership check:
 

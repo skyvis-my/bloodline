@@ -36,7 +36,20 @@ curl -fsS -F 'file=@README.md;type=application/octet-stream' http://127.0.0.1:18
 
 A handler takes `(req: http.Request, ctx: C, form: bloodline.Form)` and returns `Result<http.Response, bloodline.Fault>`. Read `form.files` in order and borrow content with `file.bytes(req.body_bytes())`. Never persist client filenames as paths. Use `form.text("title")?` or `form.uint("count", 1, 10)?` for required unique scalar fields. Inspect `form.fields` for repetitions. Extra text fields are accepted by the route helper. For different file fields call `bloodline.multipart(req, limits)` inside a guarded handler and explicitly check each part.
 
-Enable `image-validation` and call `.max_pixels()` for the default 16 million pixel limit or supply a smaller limit. Without that call, the fluent route refuses PNG and JPEG files.
+Use separate names for text and files, for example `caption` and `photo`. A text part named `photo` alongside a file named `photo` returns 422 even when the text is empty. Repeated files named `photo` are still allowed within `.max_files()`.
+
+The framework checks the fluent upload policy when routes register. Supply a nonempty field name, concrete lowercase media types, a positive byte limit and a file count from 1 to 64. An empty allowlist, wildcard type or overflowing total fails registration. The router applies the smallest of the upload budget, route limit and feature limit. The upload budget includes text, part headers and boundary framing. A request declaring a larger body receives 413 before the server waits for the body.
+
+For image uploads enable `image-validation` and call `.max_pixels()` for the default 16 million pixel limit or supply a smaller positive limit. Registration rejects uninspected images and image formats other than PNG and JPEG. The generic `multipart` and streaming `decoder` APIs refuse declared `image/*` uploads.
+
+For a single buffered image in a service, use the [uploads pack](../examples/extensions/packs/uploads/main.blood). The [quota example](../examples/extensions/mixed/main.blood) uses `image.len()` to charge attempted bytes before inspection. Pass the same request to `checked_bytes`. Only store the returned bytes.
+
+```blood
+let image = bloodline.image_part(req, bloodline.MultipartLimits {
+    max_bytes: 8192, max_file_bytes: 4096, max_files: 1, max_fields: 0,
+}, "avatar", "image/png")?
+let bytes = image.checked_bytes(req, 65536)?
+```
 
 The fluent route requires at least one file, an allowed media type and the declared field name. Defaults are one file, 64 KiB per file, 16 million pixels per image and an empty allowlist. The parser defaults to 64 parts, 56 fields, 8 KiB per text field and 8 KiB of part headers. Framing uses CRLF, quoted names and simple filenames. Boundaries accept up to 70 ASCII letters, digits or `-_.+`. Extended filenames, nested forms, transfer encodings and arbitrary part headers are outside this subset. Invalid input maps to 422 and exceeded limits to 413.
 
@@ -58,7 +71,9 @@ Blood 0.0.28 buffers ordinary application bodies. The separate `serve_uploads` l
 
 The [concurrent example](../examples/sample/transport/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
 
-Authorize the head in `UploadHandler.receive` before starting storage. The decoder retains only incomplete headers or a possible delimiter across feeds. It checks the field and declared type. It does **not** perform buffered image checks. Synchronous writes apply backpressure. The default append limit allows 64 KiB plus delimiter carry. `Storage.receive` commits only after a complete body. A parse, read or write failure aborts the temporary file. A dropped response after commit does not roll back the object.
+Authorize the head in `UploadHandler.receive` before starting storage. Supply a valid field name, concrete lowercase non-image media type and positive byte limit. The decoder retains only incomplete headers or a possible delimiter across feeds. A failed feed clears that call's output and closes the decoder. Call `finish()` exactly once. It closes the decoder on success or failure. Discard earlier chunks on any failure.
+
+Synchronous writes apply backpressure. The default append limit allows 64 KiB plus delimiter carry. `Storage.receive` commits only after a complete body. A parse, read or write failure aborts the temporary file. A dropped response after commit does not roll back the object.
 
 Configure a trusted, private directory outside the web root. Keep its ancestors and contents under the service account's control. Generated keys use 16 random bytes. Writes use exclusive 0600 scratch files, file sync and same-directory rename. Directory sync and cleanup are best effort. Supply disk quotas, orphan cleanup after crashes, retention, content review and access control separately. The storage example writes under its working directory. The test runs it in a private temporary directory.
 
@@ -71,7 +86,13 @@ let theme = bloodline.cookie(req, "theme")
 bloodline.set_cookie(mut reply, "theme", "dark")?
 ```
 
-Default cookies are host-only, Secure, HttpOnly, SameSite=Lax and Path=/. Use HTTPS. Repeated cookie names and duplicate Cookie lines are refused. Expire a root cookie with `delete_cookie`. For integrity use `set_signed_cookie` and `signed_cookie` with a dedicated random secret of at least 32 bytes. Signatures bind the cookie name. Contents remain readable.
+Default cookies are host-only, Secure, HttpOnly, SameSite=Lax and Path=/. Use HTTPS. Names are case-sensitive. Lookup ignores only spaces and tabs around the name and refuses repeated matches or duplicate Cookie lines. Expire a root cookie with `delete_cookie`.
+
+Bloodline checks reserved prefixes in any ASCII letter case. All four require Secure. The `__Host-` prefix also requires a host-only cookie with Path=/. The `__Http-` prefix requires HttpOnly. The combined `__Host-Http-` prefix requires both sets of protections. Use `__Secure-` when you need only the Secure requirement.
+
+The name and final value together can use at most 4,096 bytes. For integrity use `set_signed_cookie` and `signed_cookie` with a dedicated random secret of at least 32 bytes. The signature binds the name and counts toward the limit. Contents remain readable.
+
+Choose a path starting with `/` of at most 1,024 printable ASCII bytes. Semicolons and trailing spaces are invalid. Cookie helpers refuse an invalid write before changing the response. `Sessions.new` rejects an invalid path during setup.
 
 1. Load a separate session key from application configuration. Set `policy.origin` on `CookiePolicy.default()` to the exact browser origin and construct `Sessions.new(move secret, move policy)?`.
 2. After login, call `sessions.issue(actor)?`, then `sessions.attach(mut reply, session, sessions.now_secs())?`. Pass the fresh `session.csrf` to the same-origin client in a private response. Keep tokens, cookie values and credentials out of logs and traces.

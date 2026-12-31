@@ -78,33 +78,145 @@ pub struct JsonPost {
     pub body: str,
 }
 
+// What the transport observed, kept apart from what the provider decided. Only
+// `Responded` carries an authoritative status: `Unanswered` requests may already
+// have had an effect and must reuse the operation key, while `Unreadable` and
+// `Unsent` are faults of ours that repeating cannot change. `Unsent(0)` means no
+// status applies at all, such as a disabled adapter or a rejected header.
+@derive(std.Eq)
+pub enum TransportOutcome {
+    Responded(u16),
+    Unreadable(u16),
+    Unanswered,
+    Unsent(u16),
+}
+
+// Every std client failure is a distinguishable cause; only the ones that leave a
+// real chance the provider acted are worth another attempt with the same key.
+priv fn classified(err: http.ClientError) -> TransportOutcome {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Connect { .. } | http.RequestError.Dns { .. }
+                | http.RequestError.Timeout { .. } | http.RequestError.Transport { .. }
+                | http.RequestError.BodyRead { .. } => .Unanswered,
+            http.RequestError.InvalidUrl { .. } | http.RequestError.InvalidHeader { .. }
+                | http.RequestError.Insecure | http.RequestError.PrivateAddress { .. }
+                | http.RequestError.Downgrade { .. } | http.RequestError.BadRedirect { .. }
+                | http.RequestError.TooManyRedirects { .. } | http.RequestError.Tls { .. }
+                | http.RequestError.Cancelled => .Unsent(0),
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => .Responded(status),
+            http.ResponseError.BodyTooLarge { .. } | http.ResponseError.Decode { .. }
+                | http.ResponseError.Malformed { .. } => .Unreadable(status),
+        },
+    }
+}
+
 // A transport failure is ambiguous. The caller must keep the same operation
 // key for retries. Provider bodies and authorization values stay out of logs.
 pub fn post(args: JsonPost) -> u16 needs { http.Client } {
-    send_json(args,false)
+    match send_json(args,false) {
+        .Responded(status) => status,
+        // The payment outbox has no attempt bound or terminal local state, so an
+        // unreadable answer keeps today's ambiguous answer instead of inventing one.
+        _ => 0,
+    }
 }
 
-priv fn send_json(args: JsonPost, resend: bool) -> u16 needs { http.Client } {
+priv fn send_json(args: JsonPost, resend: bool) -> TransportOutcome needs { http.Client } {
     let JsonPost { url, token, key, body } = args
-    if url.is_empty() || token.is_empty() || key.is_empty() { return 0 }
+    if url.is_empty() || token.is_empty() || key.is_empty() { return .Unsent(0) }
     let req = http.ClientRequest.new(.Post,url)
     req.timeout = http.ClientTimeout { connect_ms:3000, headers_ms:7000, total_ms:10000, idle_ms:5000 }
     req.max_response_bytes = 65536
-    let _ = req.headers.set("Authorization","Bearer $token") ?? return 0
-    let _ = req.headers.set("Idempotency-Key",key) ?? return 0
-    let _ = req.headers.set("Content-Type","application/json") ?? return 0
+    let _ = req.headers.set("Authorization","Bearer $token") ?? return .Unsent(0)
+    let _ = req.headers.set("Idempotency-Key",key) ?? return .Unsent(0)
+    let _ = req.headers.set("Content-Type","application/json") ?? return .Unsent(0)
     req.body = .Json { data:body.clone() }
-    let res = http.Client.execute(req) ?? return 0
+    let res = http.Client.execute(req) catch { err => return classified(err) }
     if resend && res.status == 409 {
-        let conflict = std.json.Value.parse_bytes(res.body) ?? return 409
-        if bloodline.json_member_text(conflict,"name") == .Some("concurrent_idempotent_requests") { return 0 }
+        let conflict = std.json.Value.parse_bytes(res.body) ?? return .Unreadable(res.status)
+        if bloodline.json_member_text(conflict,"name") == .Some("concurrent_idempotent_requests") { return .Unanswered }
     }
     if resend && res.status >= 200 && res.status < 300 {
-        let ack = std.json.Value.parse_bytes(res.body) ?? return 0
-        let id = bloodline.json_member_text(ack,"id") ?? return 0
-        if id.is_empty() { return 0 }
+        let ack = std.json.Value.parse_bytes(res.body) ?? return .Unreadable(res.status)
+        let id = bloodline.json_member_text(ack,"id") ?? return .Unreadable(res.status)
+        if id.is_empty() { return .Unreadable(res.status) }
     }
-    res.status
+    .Responded(res.status)
+}
+
+priv fn stub_job(path: str) -> JsonPost {
+    JsonPost { url: "http://127.0.0.1:18662/$path", token: "fixture-email", key: "dispatch:task-1",
+        body: "{\"channel\":\"email\",\"to\":\"buyer@example.invalid\"}" }
+}
+
+test "a provider post carries the bearer token, the operation key and the reply status" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/payment", 202u16, "queued")
+        assert post(.{ url: "http://127.0.0.1:18662/payment", token: "fixture-payment",
+            key: "capture:order-1", body: "{\"operation\":\"capture\"}" }) == 202
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Post
+        assert sent[0].url == "http://127.0.0.1:18662/payment"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer fixture-payment")
+        assert sent[0].headers.get("Idempotency-Key") == .Some("capture:order-1")
+        assert sent[0].headers.get("Content-Type") == .Some("application/json")
+        match sent[0].body {
+            .Json { data } => assert data == "{\"operation\":\"capture\"}",
+            _ => assert false,
+        }
+        assert sent[0].max_response_bytes == 65536
+        assert sent[0].timeout.connect_ms == 3000 && sent[0].timeout.headers_ms == 7000
+        assert sent[0].timeout.total_ms == 10000 && sent[0].timeout.idle_ms == 5000
+    }
+}
+
+test "a provider status is kept and an unanswered attempt retries with the same key" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/email", 422u16, "declined")
+        assert send_json(stub_job("email"),false) == .Responded(422)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, http.StubMatch.Exact { path: "/email" },
+            http.RequestError.Connect { detail: "connection refused" })
+        assert send_json(stub_job("email"),false) == .Unanswered
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].headers.get("Idempotency-Key") == sent[1].headers.get("Idempotency-Key")
+    }
+}
+
+test "a response the worker cannot read is never reported as a provider decision" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/email", 200u16, std.text.repeat("x",70000))
+        assert send_json(stub_job("email"),false) == .Unreadable(200)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, http.StubMatch.Exact { path: "/email" },
+            http.RequestError.BodyRead { detail: "peer closed mid-body" })
+        assert send_json(stub_job("email"),false) == .Unanswered
+    }
+}
+
+test "a request that never reached the provider ends the attempt locally" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/email", 200u16, "confirmed")
+        assert send_json(JsonPost { url: "", token: "fixture-email", key: "dispatch:task-1", body: "{}" },false) == .Unsent(0)
+        assert send_json(JsonPost { url: "http://127.0.0.1:18662/email", token: "", key: "dispatch:task-1", body: "{}" },false) == .Unsent(0)
+        assert send_json(JsonPost { url: "http://127.0.0.1:18662/email", token: "fixture-email", key: "", body: "{}" },false) == .Unsent(0)
+        assert send_json(JsonPost { url: "http://127.0.0.1:18662/email", token: "bearer\r\ninjected", key: "dispatch:task-1", body: "{}" },false) == .Unsent(0)
+        assert http.ClientStubCtrl.request_count() == 0
+        // The reactor reports its own refusals; the loopback suite proves it applies them.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, http.StubMatch.Exact { path: "/email" },
+            http.RequestError.PrivateAddress { host: "link-local", addr: "169.254.169.254" })
+        assert send_json(stub_job("email"),false) == .Unsent(0)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, http.StubMatch.Exact { path: "/email" },
+            http.RequestError.Tls { kind: http.TlsErrorKind.HostnameMismatch, detail: "wrong leaf" })
+        assert send_json(stub_job("email"),false) == .Unsent(0)
+    }
 }
 
 test "provider configuration separates TLS delivery from isolated loopback tests" {

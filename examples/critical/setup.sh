@@ -20,6 +20,8 @@ sed 's/deps: \[/deps: [ Dep { name: "critical", caps: [.Clock, .Fs, .Net, .Proce
 cp "$example/enforcement.blood" "$dest/hp/"
 cp "$borm/starter/inventory.in" "$dest/hp/inventory.blood"
 cp -R "$example/sql" "$dest/"
+mkdir -p "$dest/maintenance"
+cp "$example/maintenance/state_once.sql" "$dest/maintenance/"
 if [ "$profile" != state ]; then rm -r "$dest/critical"; fi
 blood run "$root/extensions/critical/render_critical.blood" -- "$borm" "$dest" "$profile" "$example"
 trap - EXIT

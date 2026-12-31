@@ -115,6 +115,10 @@ For a JSON operation with no revision precondition, `ReplayStore.once` accepts a
 
 Form, query, path and header values are strings. Convert numeric fields explicitly and check their ranges. Use a closed shape for unknown-field rejection. The ordinary `json<T>` API remains available for existing routes.
 
+Query arguments and `query_fields` accept up to 8,192 raw query bytes and 64 fields. Every field counts, including unrelated names. The HTTP request line may reach its own limit sooner. A route with a query argument now returns 413 by default when either query limit is exceeded. Authorization and earlier contract checks still run first.
+
+`url_form` accepts up to 65,536 body bytes and 64 fields. Both strict readers reject empty fields and duplicate decoded names. Use `QuerySchema.read(req)` for an explicit list of allowed or repeated names. Its defaults match the query limits. A repeated name consumes one field per occurrence. Commas inside a value stay in that value.
+
 Use `app.map_errors(bloodline.business_error)` on a locked site for stable JSON errors. `problem(status, code, message)` supports `.json()`, `.details()` and `.html()`. Use public messages, never raw internal error text. Use `.with_request_id(id)` and `.with_retry_after(seconds)` when appropriate.
 
 ## Optional extensions

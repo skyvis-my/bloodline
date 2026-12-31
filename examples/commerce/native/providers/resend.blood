@@ -12,14 +12,28 @@ priv fn mailbox(value: str) -> bool {
     true
 }
 
-pub fn notify(cfg: Config, key: str, body: str) -> u16 needs { http.Client } {
-    if cfg.kind == "generic" { return post(url: cfg.url.clone(), token: cfg.token.clone(), key: key.clone(), body: body.clone()) }
-    if cfg.kind != "resend" { return 422 }
-    let doc = std.json.Value.parse(body) ?? return 422
-    let recipient = bloodline.json_member_text(doc,"to") ?? return 422
-    let order = bloodline.json_member_text(doc,"resource_id") ?? return 422
-    if !mailbox(recipient) || order.is_empty() || bloodline.json_member_text(doc,"template") != .Some("order-email") ||
-        bloodline.json_member_text(doc,"kind") != .Some("order.placed") { return 422 }
+pub fn notify(cfg: Config, key: str, body: str) -> TransportOutcome needs { http.Client } {
+    if cfg.kind == "generic" { return send_json(.{ url: cfg.url.clone(), token: cfg.token.clone(), key: key.clone(), body: body.clone() },false) }
+    if cfg.kind != "resend" { return .Unsent(422) }
+    let doc = std.json.Value.parse(body) ?? return .Unsent(422)
+    let recipient = bloodline.json_member_text(doc,"to") ?? return .Unsent(422)
+    let order = bloodline.json_member_text(doc,"resource_id") ?? return .Unsent(422)
+    if !mailbox(recipient) || order.is_empty() { return .Unsent(422) }
+    if bloodline.json_member_text(doc,"template") == .Some("guest-approval") &&
+        bloodline.json_member_text(doc,"kind") == .Some("order.transfer_requested") {
+        let detail = doc.get("data") ?? return .Unsent(422)
+        let code = bloodline.json_member_text(detail,"token") ?? return .Unsent(422)
+        if code.len() != 64 { return .Unsent(422) }
+        for i in 0..code.len() {
+            let c = code.byte(i)
+            if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return .Unsent(422) }
+        }
+        let message = std.json.encode("Someone requested ownership of order $order. Use this code to approve or decline the transfer in the store within 24 hours: $code. Do not share this code.")
+        let payload = "{\"from\":${std.json.encode(cfg.sender)},\"to\":[${std.json.encode(recipient)}],\"subject\":\"Order transfer request\",\"text\":$message}"
+        return send_json(.{ url: cfg.url.clone(), token: cfg.token.clone(), key: key.clone(), body: payload.clone() },true)
+    }
+    if bloodline.json_member_text(doc,"template") != .Some("order-email") ||
+        bloodline.json_member_text(doc,"kind") != .Some("order.placed") { return .Unsent(422) }
     let message = std.json.encode("Thank you. We received your order $order.")
     let payload = "{\"from\":${std.json.encode(cfg.sender)},\"to\":[${std.json.encode(recipient)}],\"subject\":\"Order received\",\"text\":$message}"
     send_json(.{ url: cfg.url.clone(), token: cfg.token.clone(), key: key.clone(), body: payload.clone() },true)
@@ -30,4 +44,83 @@ test "order mail is addressed to one mailbox" {
     assert !mailbox("buyer")
     assert !mailbox("buyer@example.invalid,other")
     assert !mailbox("buyer@example.invalid\r\nBcc:other")
+}
+
+priv const ORDER_DOCUMENT: str = "{\"channel\":\"email\",\"to\":\"buyer@example.invalid\",\"template\":\"order-email\",\"kind\":\"order.placed\",\"resource_id\":\"order-1\",\"data\":{}}"
+priv const HANDLE_DOCUMENT: str = "{\"channel\":\"email\",\"to\":\"buyer\",\"template\":\"order-email\",\"kind\":\"order.placed\",\"resource_id\":\"resend-handle\",\"data\":{}}"
+
+priv fn adapter(move kind: str) -> Config {
+    Config { url: "http://127.0.0.1:18662/emails", token: "fixture-resend", local: true, kind,
+        sender: "orders@example.invalid" }
+}
+
+test "the Resend adapter rewrites the notice into one accepted message id" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, "{\"id\":\"message-id\"}")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Responded(200)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "http://127.0.0.1:18662/emails"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer fixture-resend")
+        match sent[0].body {
+            .Json { data } => assert data == "{\"from\":\"orders@example.invalid\",\"to\":[\"buyer@example.invalid\"],\"subject\":\"Order received\",\"text\":\"Thank you. We received your order order-1.\"}",
+            _ => assert false,
+        }
+    }
+}
+
+test "an accepted reply without a readable message id is not delivery" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, "{\"id\":\"\"}")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Unreadable(200)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/emails", 200u16, "accepted")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Unreadable(200)
+    }
+}
+
+test "a Resend concurrency conflict keeps the dispatch key and any other conflict ends it" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 409u16, "{\"name\":\"concurrent_idempotent_requests\"}")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Unanswered
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/emails", 409u16, "{\"name\":\"idempotent_key_in_use\"}")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Responded(409)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/emails", 503u16, "queued")
+        assert notify(adapter("resend"),"dispatch:task-1",ORDER_DOCUMENT) == .Responded(503)
+    }
+}
+
+test "an account handle and a disabled adapter are refused before anything is sent" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, "{\"id\":\"message-id\"}")
+        assert notify(adapter("resend"),"dispatch:task-1",HANDLE_DOCUMENT) == .Unsent(422)
+        assert notify(adapter("stripe"),"dispatch:task-1",ORDER_DOCUMENT) == .Unsent(422)
+        assert notify(adapter("generic"),"dispatch:task-1",ORDER_DOCUMENT) == .Responded(200)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        match sent[0].body {
+            .Json { data } => assert data == ORDER_DOCUMENT,
+            _ => assert false,
+        }
+    }
+}
+
+test "a guest approval is delivered to the original mailbox with the single-use code" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/emails", 200u16, r#"{"id":"mail-one"}"#)
+        let notice = r#"{"to":"guest@example.invalid","template":"guest-approval","kind":"order.transfer_requested","resource_id":"order_test","data":{"token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}"#
+        assert notify(adapter("resend"),"dispatch:test",notice) == .Responded(200)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        match sent[0].body {
+            .Json { data } => {
+                assert data.contains("guest@example.invalid")
+                assert data.contains("order_test")
+                assert data.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            },
+            _ => assert false,
+        }
+    }
 }

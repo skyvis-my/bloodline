@@ -1,0 +1,108 @@
+namespace sample.policy_micro
+
+// Measure dispatch after matching. Build each request once, outside the timer.
+priv fn write(req: http.Request, ctx: bloodline.Public, mut res: http.Response) -> Result<(), bloodline.Fault> {
+    res = http.Response.ok("ok")
+    .Ok(())
+}
+
+priv fn permit(req: http.Request, ctx: bloodline.Public) -> Result<(), bloodline.Fault> {
+    if req.header("X-Role") == .Some("member") { .Ok(()) } else { .Err(.Denied) }
+}
+
+priv fn mark(mut res: http.Response) { bloodline.header(mut res, "X-Trace", "test") }
+
+priv fn refresh(mut res: http.Response) {
+    bloodline.header(mut res, "Set-Cookie", "theme=dark; Secure")
+}
+
+priv fn override_cache(mut res: http.Response) {
+    bloodline.header(mut res, "Cache-Control", "public")
+    bloodline.header(mut res, "X-Frame-Options", "DENY")
+}
+
+priv fn measure(label: str, route: u32, fixture: bloodline.RequestFixture, status: u16, private: bool)
+    needs { http.App, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(req) = fixture.build() else { assert false; return }
+    req.pattern = fixture.target.clone()
+    req.match_status = 200
+    req.route_id = route
+    let check = http.App.handle(mut req)
+    assert check.status == status
+    let frame = if route == 4 { "DENY" } else { "SAMEORIGIN" }
+    assert check.header("X-Frame-Options") == .Some(frame)
+    assert check.headers.split("X-Frame-Options:").len() == 2
+    assert check.header("X-Content-Type-Options") == .Some("nosniff")
+    if private {
+        assert check.header("Cache-Control") == .Some("no-store")
+        assert check.headers.split("Cache-Control:").len() == 2
+    }
+    else { assert check.header("Cache-Control").is_none() }
+    if route == 2 { assert check.header("X-Trace") == .Some("test") }
+    if route == 3 { assert check.header("Set-Cookie") == .Some("theme=dark; Secure") }
+    let n: u64 = 100000
+    for pass in 0..6 {
+        let sum: u64 = 0
+        let allocs = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let start = std.sys.Clock.now()
+        for _ in 0..n {
+            let res = http.App.handle(mut req)
+            sum += res.status.to_u64() + res.headers.len()
+        }
+        let elapsed = std.sys.Clock.now() - start
+        let count = std.perf.heap_allocs() - allocs
+        let size = std.perf.heap_bytes() - bytes
+        assert sum == n * (status.to_u64() + check.headers.len())
+        if pass > 0 { std.sys.Stdio.write_out("$label\t$pass\t$n\t$elapsed\t$count\t$size\n")? }
+    }
+}
+
+priv fn fields() -> bloodline.RequestFixture {
+    bloodline.RequestFixture.get("/public").header("Accept", "application/json").header("Accept-Encoding", "identity")
+        .header("User-Agent", "benchmark").header("X-Trace", "test").header("Connection", "keep-alive")
+}
+
+// With an explicit Host and one field supplied by the caller this totals 32.
+priv fn mixed(move req: bloodline.RequestFixture) -> bloodline.RequestFixture {
+    req = (move req).header("Host", "localhost")
+        .header("Accept", "application/json").header("Accept-Encoding", "identity")
+        .header("Accept-Language", "en").header("Cache-Control", "no-cache")
+        .header("Connection", "keep-alive").header("User-Agent", "benchmark")
+        .header("Origin", "https://example.org").header("Pragma", "no-cache")
+        .header("Cookie-Mode", "test").header("Authorization-Info", "test")
+    for i in 0..20 { req = (move req).header("X-Field-$i", "benchmark") }
+    move req
+}
+
+pub fn main() fails { http.RouteConflict, std.sys.IoError } {
+    let group = bloodline.public_group("bench", "")
+        .get("/public").write(write)
+        .get("/guard").require(permit).write(write)
+        .get("/hook").require(permit).after(mark).write(write)
+        .get("/refresh").after(refresh).write(write)
+        .get("/override").require(permit).after(override_cache).write(write)
+    provide { std.sys.Host, bloodline.Unconfigured, bloodline.Serve(bloodline.single(move group)) } {
+        let _ = http.compile_app()?
+        std.sys.Stdio.write_out("case\tpass\trequests\tns\tallocations\tbytes\n")?
+        let plain = bloodline.RequestFixture.get("/public")
+        measure("public", 0, plain, 200, false)?
+        measure("headers", 0, fields(), 200, false)?
+        measure("credential", 0, fields().header("Authorization", "fixture"), 200, true)?
+        measure("allowed", 1, bloodline.RequestFixture.get("/guard").header("X-Role", "member"), 200, true)?
+        measure("denied", 1, bloodline.RequestFixture.get("/guard"), 403, true)?
+        measure("hook", 2, bloodline.RequestFixture.get("/hook").header("X-Role", "member"), 200, true)?
+        measure("hook-denied", 2, bloodline.RequestFixture.get("/hook"), 403, true)?
+        measure("refresh", 3, bloodline.RequestFixture.get("/refresh"), 200, true)?
+        measure("override", 4, bloodline.RequestFixture.get("/override").header("X-Role", "member"), 200, true)?
+        measure("lowercase", 0, fields().header("authorization", "fixture"), 200, true)?
+        measure("cookie", 0, fields().header("Cookie", "theme=blue"), 200, true)?
+        measure("proxy", 0, fields().header("Proxy-Authorization", "fixture"), 200, true)?
+        let many = bloodline.RequestFixture.get("/public")
+        for i in 0..31 { many = (move many).header("X-Field-$i", "benchmark") }
+        measure("many", 0, many, 200, false)?
+        measure("mixed", 0, mixed(bloodline.RequestFixture.get("/public")).header("X-Trace", "test"), 200, false)?
+        measure("first", 0, mixed(bloodline.RequestFixture.get("/public").header("Cookie", "theme=blue")), 200, true)?
+        measure("last", 0, mixed(bloodline.RequestFixture.get("/public")).header("aUtHoRiZaTiOn", "fixture"), 200, true)?
+    }
+}

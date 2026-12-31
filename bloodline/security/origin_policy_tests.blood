@@ -1,0 +1,130 @@
+namespace bloodline
+
+test "CORS and session policies agree on exact HTTP origins at construction" {
+    for valid in ["https://app.example", "http://localhost:3000", "https://[::1]:8443"] {
+        assert Cors.allow([valid.clone()]).is_ok()
+        assert Sessions.new(secret(), cookie_policy(valid.clone())).is_ok()
+    }
+    for bad in ["https://*.example", "https://user@app.example", "https://app.example:invalid",
+                "https://app.example:65536", "https://app.example:", "https://[::1",
+                "https://app%2eexample", "https://app.example,https://admin.example"] {
+        std.test.assert_msg(Cors.allow([bad.clone()]).is_err(), "CORS accepted $bad")
+        std.test.assert_msg(Sessions.new(secret(), cookie_policy(bad.clone())).is_err(), "sessions accepted $bad")
+        assert Sessions.new(secret(), origin_set([bad.clone()])).is_err()
+    }
+}
+
+test "a header allowlist cannot expand to an unnamed set of headers" {
+    let policy = Allowlist.default()
+    policy.origins = ["https://app.example"]
+    policy.headers = ["X-Token"]
+    assert Cors.new(policy.clone()).is_ok()
+    policy.headers = ["X-Token", "*"]
+    assert Cors.new(move policy) is .Err(.Header { name: "*" })
+}
+
+priv fn inner_grants(mut reply: http.Response) {
+    add_header(mut reply, "Vary", "Accept")
+    add_header(mut reply, "aCcEsS-CoNtRoL-AlLoW-OrIgIn", "https://app.example")
+    add_header(mut reply, "X-Other", "unchanged")
+    add_header(mut reply, "Access-Control-Allow-Credentials", "true")
+    add_header(mut reply, "Vary", "Accept-Encoding")
+}
+
+priv fn repeated_grant(mut reply: http.Response) {
+    inner_grants(mut reply)
+    add_header(mut reply, "Access-Control-Allow-Origin", "*")
+}
+
+test "the outer policy caps grants from hooks without losing other response fields" {
+    let routes = public_group("cors", "").get("/read").after(inner_grants).handle(hello_fixture)
+        .get("/double").after(repeated_grant).handle(hello_fixture)
+    let cors = Cors.allow(["https://app.example"])?
+    provide { Unconfigured, Serve(single(move routes)), Allowed(cors) } {
+        let allowed = http.call_req(http.TestReq.get("/read").header("Origin", "https://app.example"))
+        assert allowed.headers_all("Access-Control-Allow-Origin") == ["https://app.example"]
+        assert allowed.header("Access-Control-Allow-Credentials").is_none()
+        let ambiguous = http.call_req(http.TestReq.get("/double").header("Origin", "https://app.example"))
+        assert ambiguous.header("Access-Control-Allow-Origin").is_none()
+        assert ambiguous.header("Access-Control-Allow-Credentials").is_none()
+        let denied = http.call_req(http.TestReq.get("/read").header("Origin", "https://other.example"))
+        assert denied.status == 200 && denied.body_text()? == "hello"
+        assert denied.header("Access-Control-Allow-Origin").is_none()
+        assert denied.header("Access-Control-Allow-Credentials").is_none()
+        assert denied.header("X-Other") == .Some("unchanged")
+        assert denied.headers_all("Vary") == ["Accept", "Accept-Encoding", "Origin"]
+        let absent = http.call_req(http.TestReq.get("/read"))
+        assert absent.header("Access-Control-Allow-Origin").is_none()
+        assert absent.header("Access-Control-Allow-Credentials").is_none()
+    }
+}
+
+test "ambiguous preflights never dispatch an application OPTIONS handler" {
+    let cors = Cors.allow(["https://app.example"])?
+    provide { Unconfigured, Serve(cors_echo()), Allowed(cors) } {
+        assert http.call_req(http.TestReq.options("/read")).body_text()? == "hello"
+        for path in ["/read", "/missing"] {
+            let base = http.TestReq.options(path).header("Origin", "https://app.example")
+                .header("Access-Control-Request-Method", "GET")
+            let valid = http.call_req(base.clone())
+            assert valid.status == 204 && valid.header("Access-Control-Allow-Origin").is_some()
+            for name in ["Origin", "Access-Control-Request-Method"] {
+                let denied = http.call_req(base.clone().header(name, "other"))
+                assert denied.status == 204 && denied.body_text()?.is_empty()
+                assert denied.header("Access-Control-Allow-Origin").is_none()
+                assert denied.header("Cache-Control") == .Some("no-store")
+            }
+        }
+    }
+}
+
+test "preflight checks the entire requested method and header set before granting credentials" {
+    let policy = Allowlist.default()
+    policy.origins = ["https://app.example"]
+    policy.methods = [.Post]
+    policy.headers = ["X-Token", "Content-Type"]
+    policy.credentials = true
+    policy.max_age = 60
+    let cors = Cors.new(move policy)?
+    provide { Unconfigured, Serve(cors_locked()), Allowed(cors) } {
+        let base = cors_ask("https://app.example", "POST")
+        let valid = http.call_req(base.clone().header("Access-Control-Request-Headers", "content-type, x-token"))
+        assert valid.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert valid.header("Access-Control-Max-Age") == .Some("60")
+        let full = pad("X-Token,", MAX_HEADERS - 1)
+        full.push("X-Token")
+        let limit = http.call_req(base.clone().header("Access-Control-Request-Headers", full.clone()))
+        assert limit.header("Access-Control-Allow-Origin").is_some()
+        let spaces = pad(" ", MAX_GRANT_BYTES)
+        for denied in [base.clone().header("Access-Control-Request-Headers", "$full,X-Token"),
+                       base.clone().header("Access-Control-Request-Headers", "X-Token,${spaces}X-Token"),
+                       cors_ask("https://app.example", "DELETE"), cors_ask("https://app.example", "post"),
+                       base.clone().header("Access-Control-Request-Headers", "X-Token, X-Other"),
+                       base.clone().header("Access-Control-Request-Headers", "X-Token,"),
+                       base.clone().header("Access-Control-Request-Headers", "X-Token")
+                           .header("Access-Control-Request-Headers", "X-Other")] {
+            let reply = http.call_req(denied.clone())
+            assert reply.status == 204 && reply.body_text()?.is_empty()
+            assert reply.header("Access-Control-Allow-Origin").is_none()
+            assert reply.header("Access-Control-Allow-Credentials").is_none()
+            assert reply.header("Access-Control-Max-Age").is_none()
+        }
+    }
+}
+
+test "an outer credential grant respects a stricter inner origin grant" {
+    let policy = Allowlist.default()
+    policy.origins = ["https://app.example"]
+    policy.credentials = true
+    let outer = Cors.new(move policy)?
+    let inner = Cors.allow(["https://app.example"])?
+    provide { Unconfigured, Serve(cors_site()), Allowed(outer) } {
+        let reply = http.call_req(http.TestReq.get("/read").header("Origin", "https://app.example"))
+        assert reply.header("Access-Control-Allow-Credentials") == .Some("true")
+    }
+    provide { Unconfigured, Serve(cors_site()), Allowed(inner), Allowed(outer) } {
+        let reply = http.call_req(http.TestReq.get("/read").header("Origin", "https://app.example"))
+        assert reply.headers_all("Access-Control-Allow-Origin") == ["https://app.example"]
+        assert reply.header("Access-Control-Allow-Credentials").is_none()
+    }
+}

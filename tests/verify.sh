@@ -47,13 +47,14 @@ negative() {
     cp -R examples/sample examples/plain "$tmp/negative/examples/"
     cp -R bloodline workspace.blood package.lock "$tmp/negative/"
     if [ -d bloodline_core ]; then cp -R bloodline_core "$tmp/negative/"; fi
-    for fixture in access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display; do
+    for fixture in missing_service_contract access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display; do
         cp "tests/invalid/$fixture.blood.invalid" "$tmp/negative/examples/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
             echo "Expected $fixture to fail compilation" >&2
             exit 1
         fi
         case "$fixture" in
+            missing_service_contract) patterns="argument_arity_mismatch service_route" ;;
             access_wrong_level) patterns="type_mismatch Node Level" ;;
             unfinished) patterns="linear_not_consumed pending" ;;
             sensitive_json) patterns="type_argument std.json.encode Discard linear" ;;
@@ -109,6 +110,9 @@ status=0
 for pid in $pids; do
     wait "$pid" || status=1
 done
+# Serial: this gate builds workspace targets, so it runs after the parallel lanes finish.
+echo "--- security"
+blood run tools/security_regression.blood -- --offline --group=pack --group=gate || status=1
 for lane in starter root_checks negative contract extensions; do
     echo "--- $lane"
     cat "$tmp/$lane.log"

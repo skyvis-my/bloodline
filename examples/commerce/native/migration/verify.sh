@@ -34,9 +34,8 @@ sql -d legacy -f native/migration/source-check.sql
 pg_dump --schema=market --no-owner --no-acl -f "$work/market.sql" legacy
 
 sql -d target -1 -f prototype/medusa/schema.sql
-for ddl in native/sql/*.sql native/admin/*/*.sql native/grants.sql native/worker/*.sql native/payments/*.sql native/workflow/store.sql native/workflow/compensate.sql; do
-    sql -d target -f "$ddl"
-done
+. ./native/install.sh
+install_commerce_schema target
 sql -d target -1 -f "$work/market.sql" > /dev/null
 
 cat >"$work/allocations.csv" <<'CSV'

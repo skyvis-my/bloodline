@@ -2,17 +2,6 @@ namespace critical
 
 // Surface server errors to the caller. A failed batch or connection cannot
 // establish a write result, so callers treat it as unavailable.
-priv fn run_batch(mut db: borm_db.Session, actions: [bf_pg_tx.Action], started: u64, ceiling: u64)
-    -> Option<bf_pg_tx.WriteResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
-    let result = borm_db.batch_with_budget(mut db,actions,started,ceiling) catch {
-        bf_pg_tx.BatchError.Expired | bf_pg_tx.BatchError.Empty |
-        bf_pg_tx.BatchError.Actions { .. } | bf_pg_tx.BatchError.Rows { .. } |
-        borm_db.Error.Configuration | borm_db.Error.Transport | borm_db.Error.DecodeFailure => return .None,
-        borm_db.Error.Server(server) => fail borm_db.Error.Server(server),
-    }
-    .Some(result)
-}
-
 pub fn execute_actions(mut db: borm_db.Session, cmd: Intent, actions: [bf_pg_tx.Action], budget_ms: u64) -> Decision
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error, InputError } {
     if db.tx_status() != .Idle { return .Internal }
@@ -24,7 +13,7 @@ pub fn execute_actions(mut db: borm_db.Session, cmd: Intent, actions: [bf_pg_tx.
         if db.tx_status() != .Idle { borm_db.rollback(mut db) }
         return reserved
     }
-    let ceiling = if budget_ms > 5000 { 5000u64 } else { budget_ms }
+    let ceiling = statement_ceiling(budget_ms)
     let .Some(applied) = run_batch(mut db,actions,started,ceiling)? else {
         borm_db.rollback(mut db)
         return .Unavailable
@@ -42,6 +31,93 @@ pub fn execute_actions(mut db: borm_db.Session, cmd: Intent, actions: [bf_pg_tx.
     let outcome = finish(mut db,cmd,.Write)?
     if outcome != .Applied && db.tx_status() != .Idle { borm_db.rollback(mut db) }
     outcome
+}
+
+// One batch run inside a transaction the caller owns answers three different questions, and a
+// caller composing writes into its own command cannot treat them alike: a plan refused here never
+// reached the server, so the transaction is exactly as the caller left it, while a spent span or a
+// lost connection unwinds whatever the batch had already run.
+priv enum Batched {
+    Landed(bf_pg_tx.WriteResult),
+    Refused,
+    Spent,
+    Store(borm_db.Error),
+}
+
+priv fn compose(mut db: borm_db.Session, actions: [bf_pg_tx.Action], started: u64, ceiling: u64) -> Batched
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
+    let result = borm_db.batch_with_budget(mut db,actions,started,ceiling) catch {
+        bf_pg_tx.BatchError.Expired => return Batched.Spent,
+        bf_pg_tx.BatchError.Empty | bf_pg_tx.BatchError.Actions { .. } | bf_pg_tx.BatchError.Rows { .. } =>
+            return Batched.Refused,
+        borm_db.Error.Configuration => return Batched.Store(borm_db.Error.Configuration),
+        borm_db.Error.Transport => return Batched.Store(borm_db.Error.Transport),
+        borm_db.Error.DecodeFailure => return Batched.Store(borm_db.Error.DecodeFailure),
+        borm_db.Error.Server(server) => fail borm_db.Error.Server(server),
+    }
+    Batched.Landed(result)
+}
+
+// Callers that only ask whether a write result could be established at all keep one answer for
+// every cause the batch left behind.
+priv fn run_batch(mut db: borm_db.Session, actions: [bf_pg_tx.Action], started: u64, ceiling: u64)
+    -> Option<bf_pg_tx.WriteResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
+    match move compose(mut db,actions,started,ceiling)? {
+        .Landed(result) => .Some(result),
+        _ => .None,
+    }
+}
+
+// A statement may never outlive the span it was composed in, and a ceiling wider than the server
+// can hold is no ceiling at all, so every composed write is drawn down to the statement ceiling.
+priv fn statement_ceiling(left: u64) -> u64 { std.num.min(left,STATEMENT_CEILING_MS) }
+
+// Idle means the transaction is gone and nothing it held can still land. Failed means it is aborted,
+// which guarantees the same. Only a session still open can commit writes nobody reported, and that
+// is an outcome to reconcile rather than to retry.
+priv fn reached_by(status: borm_db.Status) -> Reach {
+    if status == .InTx { Reach.Uncertain } else { Reach.Unwritten }
+}
+
+priv fn batch_decision(move batched: Batched, reach: Reach) -> Decision {
+    match move batched {
+        .Landed(result) => match result {
+            .Applied => .Applied,
+            .Stale => .Stale,
+            .Conflict => .Conflict,
+            .Internal => .Internal,
+        },
+        // A refused plan is the author's, not the client's, so it must not answer with a status a
+        // retry could clear. The caller still holds its transaction.
+        .Refused => .Internal,
+        .Spent => .Unavailable,
+        .Store(fault) => match fault {
+            borm_db.Error.Configuration => .Internal,
+            borm_db.Error.Transport => if reach == .Uncertain { .Unknown } else { .Unavailable },
+            borm_db.Error.DecodeFailure => if reach == .Uncertain { .Unknown } else { .Internal },
+            // Server faults fail upward to the retry classifier, so this arm only keeps the match
+            // closed. A fault the driver cannot answer for is never called retryable from here.
+            borm_db.Error.Server(_) => .Internal,
+        },
+    }
+}
+
+/// Write one command's whole plan inside the transaction the caller already opened.
+///
+/// `execute_actions` reserves and finishes a transaction of its own, so a route running under
+/// `critical.run` cannot reach it at all. This is the same all-or-nothing plan for a transaction the
+/// caller holds: nothing here begins, commits or rolls back. Either every statement landed and the
+/// caller still owns its transaction, or the writes are gone and the decision says how far the
+/// caller may trust what is left — `.Internal` for a plan that never reached the server and for a
+/// fault whose writes cannot land, `.Unavailable` for a spent span or a lost connection, and
+/// `.Unknown` only where the session could still commit work nobody reported.
+pub fn write_actions(mut db: borm_db.Session, actions: [bf_pg_tx.Action], started: u64, total_ms: u64) -> Decision
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { borm_db.Error } {
+    if db.tx_status() != .InTx { return .Internal }
+    let .Some(left) = remaining_budget(started,std.sys.Clock.now(),total_ms) else { return .Unavailable }
+    let batched = compose(mut db,actions,started,statement_ceiling(left))?
+    batch_decision(move batched,reached_by(db.tx_status()))
 }
 
 pub fn tenant_join(left: str, right: str, key: bf_select.Fragment) -> Option<bf_select.Fragment> {
@@ -204,16 +280,22 @@ test "fixed point respects both the fractional scale and inclusive ceiling" {
     assert positive_decimal("1.0001",10,3).is_none()
 }
 
+// The replacing read, on the same scan as the widening one: here an unlisted or repeated path closes
+// the request, and the caller order is kept so a route's own projection stays the order it answers in.
 pub fn projection(raw: str, defaults: Vec<str>, allowed: Vec<str>) -> Option<Vec<str>> {
     for field in defaults { if !allowed.contains(field) { return .None } }
     if raw.is_empty() { return .Some(defaults.clone()) }
-    let additive = raw.starts_with("+") || raw.starts_with(" ")
-    let paths = if additive { raw[1..raw.len()].clone() } else { raw.clone() }
-    if !field_selection(paths,allowed) { return .None }
+    let additive = additive_selection(raw)
+    let .Some(paths) = selection_paths(raw) else { return .None }
+    let seen: Vec<str> = []
+    for path in paths {
+        if !allowed.contains(path) || seen.contains(path) { return .None }
+        seen.push(path.clone())
+    }
     let selected: Vec<str> = []
     if additive { selected = defaults.clone() }
-    for field in paths.split(",") {
-        if !selected.contains(field) { selected.push(field.clone()) }
+    for path in seen {
+        if !selected.contains(path) { selected.push(path.clone()) }
     }
     .Some(selected)
 }

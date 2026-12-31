@@ -1,4 +1,4 @@
-CREATE FUNCTION shop.quote(t text, who text, rid text, body jsonb) RETURNS jsonb
+CREATE FUNCTION shop.quote(t text, who text, rid text, body jsonb, taxes_only boolean DEFAULT false) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     guest_email text := body->>'email';
@@ -10,7 +10,8 @@ BEGIN
         PERFORM shop.reject(400);
     END IF;
     IF body - ARRAY['email', 'country', 'province', 'address', 'coupon', 'coupons', 'option_id'] <> '{}'::jsonb
-        OR jsonb_typeof(body->'email') IS DISTINCT FROM 'string'
+        OR ((body ? 'email' OR (NOT taxes_only AND NOT body ? 'option_id'))
+            AND jsonb_typeof(body->'email') IS DISTINCT FROM 'string')
         OR jsonb_typeof(body->'country') IS DISTINCT FROM 'string'
         OR jsonb_typeof(body->'address') IS DISTINCT FROM 'string'
         OR (body ? 'province' AND jsonb_typeof(body->'province') <> 'string')
@@ -25,6 +26,10 @@ BEGIN
     END IF;
 
     held := shop.owned(t, who, rid);
+    -- A shipping method may be selected before the guest supplies an email, and a tax
+    -- recalculation carries the destination the cart already holds rather than a contact.
+    IF guest_email IS NULL AND held.email IS NOT NULL AND NOT taxes_only
+        THEN PERFORM shop.reject(400); END IF;
     PERFORM provider_payment.protect_authorization_quote(t, ARRAY[rid]);
     IF NOT body ? 'option_id' AND held.metadata->'details' ? 'option_id' THEN
         body := body || jsonb_build_object('option_id', held.metadata->'details'->'option_id');
@@ -33,7 +38,7 @@ BEGIN
         body := body || jsonb_build_object('coupons', held.metadata#>'{details,coupons}');
     END IF;
     body := shop.quote_destination(held, body);
-    prices := shop.pricing_snapshot(held, body);
+    prices := shop.pricing_snapshot(held, body, false, false, NULL, taxes_only);
     IF prices->'quote' ? 'delivery_name' THEN
         body := body || jsonb_build_object('option_id', prices->'quote'->'delivery');
     END IF;
@@ -45,7 +50,7 @@ BEGIN
     WHERE line.cart_id = rid AND line.deleted_at IS NULL;
 
     UPDATE public.cart AS cart
-    SET email = guest_email, updated_at = now(),
+    SET email = coalesce(guest_email, cart.email), updated_at = now(),
         metadata = cart.metadata || jsonb_build_object(
             'version', (cart.metadata->>'version')::bigint + 1,
             'details', body,
@@ -59,6 +64,7 @@ BEGIN
         )
     WHERE cart.id = rid;
 
+    PERFORM shop.persist_line_taxes(t, rid);
     RETURN shop.cart_get(t, who, rid, '{}'::jsonb);
 END;
 $$;

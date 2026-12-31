@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import {randomUUID} from "node:crypto"
-import {before, beforeEach, describe} from "node:test"
+import {before, beforeEach, describe, it} from "node:test"
 import {directories} from "../../currency/currency-fixture.mjs"
 import {cases} from "./cases.mjs"
 
@@ -23,7 +23,7 @@ describe("native Store order returns", () => {
   before(async () => {
     Object.assign(shippingProfile,
       (await admin("shipping-profiles", {name: "Store return fixture", type: "default"})).shipping_profile)
-    Object.assign(location, (await admin("stock-locations", {name: "Store return location"})).stock_location)
+    Object.assign(location, (await admin("stock-locations", {name: "Store return location", address:{address_1:"1 Main St",country_code:"us"}})).stock_location)
     const {stock_location: linked} = await admin("stock-locations/" + location.id + "/fulfillment-sets",
       {name: "Store return fulfillment", type: "shipping"})
     const setId = linked.fulfillment_sets[0].id
@@ -66,4 +66,23 @@ describe("native Store order returns", () => {
 
   cases({api, adminHeaders, order, shippingProfile, fulfillmentSet, location, item,
     returnShippingOption, storeHeadersWithCustomer, shippingProviderId})
+
+  it("rolls back a rejected shipping choice and exposes only the accepted return to Admin", async () => {
+    const payload = {order_id:order.id, items:[{id:item.id, quantity:1, note:"Unopened"}]}
+    const rejected = (body, status, config = storeHeadersWithCustomer) =>
+      assert.rejects(store("returns",body,config), error => error.response?.status === status)
+    await rejected(payload,409)
+    await admin("orders/"+order.id+"/fulfillments",{location_id:location.id,items:[{id:item.id,quantity:1}]})
+    await rejected(payload,404,{headers:{Authorization:"Bearer bob"}})
+    await rejected({...payload,return_shipping:{option_id:"missing"}},404)
+    await rejected({...payload,items:[{id:item.id,quantity:2}]},409)
+    const {return:accepted} = await store("returns",payload)
+    assert.equal(accepted.status,"requested")
+    assert.deepEqual(accepted.shipping_methods,[])
+    const {data} = await api.get("/admin/returns/"+accepted.id,adminHeaders)
+    assert.equal(data.return.order_id,order.id)
+    assert.equal(data.return.actions.length,1)
+    assert.equal(data.return.actions[0].internal_note,"Unopened")
+    await rejected(payload,409)
+  })
 })

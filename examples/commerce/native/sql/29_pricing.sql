@@ -21,7 +21,7 @@ $$;
 CREATE FUNCTION shop.pricing_budget_attribute(attribute text)
 RETURNS text LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
     SELECT CASE attribute WHEN 'customer_id' THEN 'customer_id' WHEN 'customer.id' THEN 'customer_id'
-        WHEN 'email' THEN 'email' WHEN 'customer.email' THEN 'email' END
+        WHEN 'email' THEN 'email' WHEN 'customer.email' THEN 'email' WHEN 'customer_email' THEN 'email' END
 $$;
 
 CREATE FUNCTION shop.pricing_budget_allows(
@@ -84,5 +84,5 @@ $$;
 
 GRANT UPDATE (used) ON public.promotion TO shop;
 GRANT UPDATE (used, raw_used, updated_at) ON public.promotion_campaign_budget TO shop;
-GRANT SELECT (budget_id, attribute_value, used, deleted_at), INSERT, UPDATE (used, raw_used, updated_at)
+GRANT SELECT (id, budget_id, attribute_value, used, deleted_at), INSERT, UPDATE (used, raw_used, updated_at)
     ON public.promotion_campaign_budget_usage TO shop;

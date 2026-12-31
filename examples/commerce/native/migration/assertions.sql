@@ -147,7 +147,8 @@ BEGIN
     open_cart := shop.request('second','legacybuyer',cart_id,'cart_get','{}','',false);
     IF open_cart::jsonb#>'{cart,version}' IS DISTINCT FROM '4'::jsonb
        OR open_cart::jsonb#>'{cart,quote}' IS DISTINCT FROM 'null'::jsonb
-       OR open_cart::jsonb#>>'{cart,items,0,title}' IS DISTINCT FROM 'White miso small jar'
+       OR open_cart::jsonb#>>'{cart,items,0,title}' IS DISTINCT FROM 'White miso'
+       OR open_cart::jsonb#>>'{cart,items,0,variant_title}' IS DISTINCT FROM 'White miso small jar'
        OR open_cart::jsonb#>'{cart,items,0,unit_price}' IS DISTINCT FROM '1100'::jsonb
        OR shop.request('second','legacybuyer',cart_id,'checkout','{"version":3}','','false')<>'412' THEN
         RAISE EXCEPTION 'Open cart quote was not invalidated or tenant catalog mapping differs';

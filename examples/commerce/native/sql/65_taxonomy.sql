@@ -72,7 +72,7 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         ), '[]'::jsonb)) ELSE '{}'::jsonb END)
         ORDER BY p.metadata->>'external_id', p.id), '[]'::jsonb)
     FROM linked JOIN public.product p ON p.id = linked.product_id
-    WHERE p.metadata->>'tenant' = t AND p.status = 'published' AND p.deleted_at IS NULL;
+    WHERE p.metadata->>'tenant' = t AND p.status = 'published' AND p.deleted_at IS NULL AND shop.channel_allows(p.id);
 $$;
 
 CREATE FUNCTION shop.taxonomy_fields(kind text, selection text) RETURNS text[]

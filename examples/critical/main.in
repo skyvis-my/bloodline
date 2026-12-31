@@ -33,29 +33,51 @@ priv layer CommandWorkers(pool: bloodline_borm.Pool, state: critical.Limits): bl
 }
 
 @derive(Copy)
-pub struct Settings { pub workers: u64, pub size: u64, pub wait: u64, pub timeout: u64, pub fleet: bool, pub port: u16 }
+pub struct Settings { pub dedicated: bool, pub workers: u64, pub size: u64, pub prepared: u64, pub wait: u64, pub timeout: u64, pub fleet: bool, pub single_call: bool, pub port: u16 }
+
+// For bounded upstream keep-alive pools. An idle peer occupies its worker.
+priv layer DedicatedWorkers(url: str, config: Settings, state: critical.Limits): bloodline.WorkerFactory
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto } {
+    fn run(listener: std.os.Fd, settings: http.ServeOptions, stop: bloodline.StopRequest)
+        fails { std.sys.IoError, http.RouteConflict } {
+        let size = config.size / config.workers
+        let pool = bloodline_borm.Pool.open(url, "$size", "${config.wait}", config.prepared) ?? fail std.sys.io(.Invalid,"worker pool")
+        defer pool.close()
+        provide { CommandWorkers(pool, state) } {
+            bloodline.WorkerFactory.run(listener, settings, stop)?
+        }
+    }
+}
 
 pub fn settings() -> Result<Settings, critical.Finding> needs { std.sys.Env } {
     let env = bloodline.EnvConfig.new()
     let workers = env.uint("HP_HTTP_WORKERS", .Some("4"), 1, bloodline.MAX_POOL_WORKERS)
+    let transport = env.one_of("HP_HTTP_MODE", .Some("shared"), ["shared","dedicated"])
     let size = env.uint("HP_POOL_SIZE", .Some("10"), 2, 64)
+    let prepared = env.uint("HP_STATEMENT_CACHE", .Some("16"), 0, 128)
     let wait = env.uint("HP_POOL_WAIT_MS", .Some("250"), 1, 500)
     let timeout = env.uint("HP_REQUEST_TIMEOUT_MS", .Some("2000"), 1, 60000)
     let mode = env.one_of("HP_QUOTA_MODE", .Some("local"), ["local", "fleet"])
+    let plan = env.one_of("HP_STATE_WRITE", .Some("transaction"), ["transaction", "single"])
     let port = env.port("HP_PORT", .Some("18526"))
-    let candidate = Settings { workers, size, wait, timeout, fleet: mode == "fleet", port }
+    let candidate = Settings { dedicated: transport == "dedicated", workers, size, prepared, wait, timeout, fleet: mode == "fleet", single_call: plan == "single", port }
     let checked = bloodline.EnvConfig.finish<Settings>(move env, candidate) catch {
         std.sys.IoError { path, .. } => {
             let code = if workers == 0 { "C38.workers" }
+                else if transport != "shared" && transport != "dedicated" { "C38.transport" }
                 else if port == 0 { "C38.port" }
-                else if size == 0 { "C38.capacity" }
+                else if size == 0 || prepared > 128 { "C38.capacity" }
                 else if wait == 0 || timeout == 0 { "C38.deadline" }
+                else if plan != "transaction" && plan != "single" { "C38.state_write" }
                 else { "C38.quota" }
             return .Err(critical.Finding { code, fix: move path })
         },
     }
     if workers < 2 {
         return .Err(critical.Finding { code: "C38.capacity", fix: "Provide two or more workers and 2 through 64 pool slots." })
+    }
+    if checked.dedicated && size < workers * 2 {
+        return .Err(critical.Finding { code: "C38.capacity", fix: "Dedicated HTTP workers require at least two pool slots each." })
     }
     if timeout <= wait {
         return .Err(critical.Finding { code: "C38.deadline", fix: "Set a 1 through 500 ms pool wait below the request timeout of at most 60000 ms." })
@@ -78,18 +100,27 @@ pub fn main() fails { sql.Error, std.sys.IoError } {
             fail sql.Error.Usage
         }
         let workers = config.workers
-        let state = critical.configured_limits(workers, config.size, config.wait, config.timeout, config.fleet)?
+        let state = critical.configured_limits(workers, config.size, config.wait, config.timeout, config.fleet, config.single_call)?
         defer state.release()
-        let pool = bloodline_borm.Pool.open(url, "${config.size}", "${config.wait}")?
-        defer pool.close()
-        provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
-            try { critical.require_schema()?; critical.require_enforcement()?; critical.check_schema()?; if config.fleet { critical.require_quota()? } } catch { _ => {
-                std.sys.Stdio.eprintln("Critical startup refused. Check Borm migrations through 06_resources and runtime grants.")
-                fail sql.Error.Usage
-            } }
+        {
+            let pool = bloodline_borm.Pool.open(url, "${config.size}", "${config.wait}", config.prepared)?
+            defer pool.close()
+            provide { bloodline_borm.Transactions, bloodline_borm.Session(pool) } {
+                try { critical.require_schema()?; critical.require_enforcement()?; critical.check_schema()?; if config.single_call { critical.require_state_once()? }; if config.fleet { critical.require_quota()? } } catch { _ => {
+                    std.sys.Stdio.eprintln("Critical startup refused. Check migrations, selected write plan and runtime grants.")
+                    fail sql.Error.Usage
+                } }
+            }
+            if !config.dedicated {
+                provide { CommandWorkers(pool, state) } {
+                    bloodline.serve_parallel(config.port, workers, bloodline.StopRequest.new())?
+                }
+                return
+            }
         }
-        provide { CommandWorkers(pool, state) } {
-            bloodline.serve_parallel(config.port, workers, bloodline.StopRequest.new())?
+        let options = http.ServeOptions { max_conns: workers, config: http.Config { idle_ms: 5000, read_progress_ms: 5000 } }
+        provide { DedicatedWorkers(url, config, state) } {
+            bloodline.serve_parallel(config.port, workers, bloodline.StopRequest.new(), options)?
         }
     }
 }

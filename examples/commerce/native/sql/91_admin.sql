@@ -14,6 +14,21 @@ LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
     SELECT coalesce(jsonb_object_agg(name,value),'{}'::jsonb) FROM grouped
 $$;
 
+-- A pending transfer is an order change, not an order edit. Staged order actions ask here first so
+-- the required-version contract cannot flatten that refusal into a plain 400.
+CREATE FUNCTION shop.edit_change_blocked(t text, rid text) RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM public."order" o
+        JOIN public.order_change c ON c.order_id = o.id AND c.deleted_at IS NULL
+        WHERE o.id = rid AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL
+          AND c.change_type = 'transfer' AND c.status = 'requested'
+          AND NOT EXISTS (SELECT 1 FROM public.order_change e
+              WHERE e.order_id = o.id AND e.change_type = 'bloodline_edit'
+                AND e.deleted_at IS NULL AND e.status IN ('pending','requested'))
+    ) THEN 'blocked' ELSE '' END
+$$;
+
 CREATE FUNCTION shop.admin_request(t text, who text, route integer, rid text, sub_id text,
     third_id text, payload text, pairs text, expected text, last_event text)
 RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
@@ -42,6 +57,8 @@ BEGIN
     END IF;
     CASE route
         -- catalog
+        WHEN 421 THEN result := shop.api_get_products(t,who,rid,sub_id,third_id,filters);
+        WHEN 422 THEN result := shop.api_get_products_one(t,who,rid,sub_id,third_id,filters);
         WHEN 146 THEN result := shop.api_variants_create(t,who,rid,sub_id,third_id,body);
         WHEN 149 THEN result := shop.api_taxonomy_createcategory(t,who,rid,sub_id,third_id,body);
         WHEN 152 THEN result := shop.api_taxonomy_createcollection(t,who,rid,sub_id,third_id,body);
@@ -491,10 +508,40 @@ BEGIN
     IF route IN (1123,1124) AND jsonb_typeof(result)='string' THEN RETURN result #>> '{}'; END IF;
     RETURN result::text;
 EXCEPTION
+    WHEN SQLSTATE 'BC453' THEN RETURN 'promo-used';
+    WHEN SQLSTATE 'BC447' THEN RETURN 'promo-strategy';
+    WHEN SQLSTATE 'BC448' THEN RETURN 'promo-buy-quantity';
+    WHEN SQLSTATE 'BC449' THEN RETURN 'promo-auto-limit';
+    WHEN SQLSTATE 'BC450' THEN RETURN 'promo-standard-buy';
+    WHEN SQLSTATE 'BC451' THEN RETURN 'promo-missing-rule:' || SQLERRM;
+    WHEN SQLSTATE 'BC438' THEN RETURN CASE WHEN route IN (1040,1042) THEN 'import-error:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC436' THEN RETURN CASE WHEN route = 1202 THEN 'same-guest:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC437' THEN RETURN CASE WHEN route = 1202 THEN 'registered-guest:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC433' THEN RETURN CASE WHEN route = 1200 THEN 'guest-account:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC432' THEN RETURN CASE WHEN route = 1303 THEN 'item-reserved' ELSE '409' END;
+    WHEN SQLSTATE 'BC431' THEN RETURN CASE WHEN route IN (305,902) THEN 'shortage:' || SQLERRM ELSE '409' END;
+    WHEN SQLSTATE 'BC430' THEN RETURN CASE WHEN route = 527 THEN 'level-invalid:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC429' THEN RETURN CASE WHEN route = 526 THEN 'location-missing:' || SQLERRM ELSE '404' END;
+    WHEN SQLSTATE 'BC428' THEN
+        IF route = 528 THEN RETURN 'level-reserved'; END IF;
+        RETURN '409';
+    WHEN SQLSTATE 'BC426' THEN RETURN CASE WHEN route IN (980,981,982) THEN 'option-invalid:' || SQLERRM ELSE '400' END;
+    WHEN SQLSTATE 'BC427' THEN RETURN CASE WHEN route = 982 THEN 'option-missing:' || SQLERRM ELSE '404' END;
+    WHEN SQLSTATE 'BC425' THEN RETURN 'stocked:' || SQLERRM;
+    WHEN SQLSTATE 'BC460' THEN
+        RETURN CASE WHEN route IN (378,379,820) THEN 'option-field:' || SQLERRM
+            WHEN route = 1180 AND SQLERRM = 'Country code cannot be changed' THEN 'order-country:' || SQLERRM
+            WHEN route = 1180 AND SQLERRM = 'The email is not valid' THEN 'order-email:' || SQLERRM
+            WHEN route = 543 AND SQLERRM = 'Cannot cancel a completed order. Please use the return process to handle refunds or exchanges.' THEN 'order-cancel-completed:' || SQLERRM
+            ELSE '400' END;
+    WHEN SQLSTATE 'BC461' THEN
+        RETURN CASE WHEN route = 820 THEN 'option-relation:' || SQLERRM ELSE '404' END;
     WHEN SQLSTATE 'BC400' OR invalid_text_representation OR numeric_value_out_of_range
         OR check_violation OR not_null_violation THEN RETURN '400';
-    WHEN SQLSTATE 'BC403' THEN RETURN '403';
-    WHEN SQLSTATE 'BC404' THEN RETURN '404';
+    WHEN SQLSTATE 'BC401' OR SQLSTATE 'BC403' THEN RETURN '403';
+    WHEN SQLSTATE 'BC404' THEN
+        IF route = 527 THEN RETURN 'level-missing'; END IF;
+        RETURN '404';
     WHEN SQLSTATE 'BC409' OR unique_violation OR foreign_key_violation THEN RETURN '409';
     WHEN SQLSTATE 'BC412' THEN RETURN '412';
 END $$;

@@ -45,6 +45,9 @@ priv struct Pair {
     permission: str, read_permission: str, archived: bool, contract: Contract = .Bodyless, evidence: Evidence = .Metadata,
 }
 
+priv const STATE_PATH: str = "/{id}/state"
+priv const STATUS_PATH: str = "/{id}/state/status"
+
 priv fn declaration(kind: ProjectCommand) -> Pair {
     match kind {
 //%crud
@@ -60,8 +63,8 @@ priv fn declaration(kind: ProjectCommand) -> Pair {
             path: "/{id}/archive", status_path: "/{id}/status", id: "archiveProject", status_id: "commandStatus",
             permission: "${model_namespace()}.archive", read_permission: "${model_namespace()}.receipt.read", archived: true },
 //%end
-        .SetState => Pair { write: .SetState, read: .StateStatus, operation: "${model_namespace()}.state",
-            path: "/{id}/state", status_path: "/{id}/state/status", id: "setProjectState", status_id: "projectStateStatus",
+        .SetState => Pair { write: .SetState, read: .StateStatus, operation: state_operation(),
+            path: STATE_PATH, status_path: STATUS_PATH, id: "setProjectState", status_id: "projectStateStatus",
             permission: "${model_namespace()}.state.write", read_permission: "${model_namespace()}.state.read", archived: false, contract: .StateV1 },
     }
 }
@@ -137,64 +140,68 @@ priv fn base_route(a: Action) -> Route {
         grant: if write { pair.permission.clone() } else { pair.read_permission.clone() },
         operation: pair.operation.clone(), write, lane: if write { LANE_WRITE } else { LANE_STATUS },
         body_limit: if write && pair.contract == .StateV1 { STATE_BYTES } else { 0 }, contract: pair.contract, evidence: pair.evidence, archived: pair.archived,
-//%archive
-        live_acl: pair.write == .SetState,
-//%else
         live_acl: true,
-//%end
     }
 }
 
+priv fn state_operation() -> str {
+    if MODEL_NAME == "projects" { "project.state" } else { "${model_namespace()}.state" }
+}
+
 priv fn binding(operation: str, write: bool) -> Option<Action> {
+//%state
+    if operation == state_operation() { return .Some(if write { .SetState } else { .StateStatus }) }
+//%else
     for action in table() {
         let r = route(action)
         if r.operation == operation && r.write == write { return .Some(action) }
     }
+//%end
     .None
 }
 
+//%state
+// The state profile has one pair. Read its fields directly instead of
+// allocating an entire route for every command and transaction check.
+pub fn Action.state_v1(a: Action) -> bool { true }
+pub fn Action.writes(a: Action) -> bool { a == .SetState }
+pub fn Action.operation(a: Action) -> str { state_operation() }
+pub fn Action.resource(a: Action) -> str { "id" }
+pub fn Action.lane(a: Action) -> u64 { if a.writes() { LANE_WRITE } else { LANE_STATUS } }
+//%else
 pub fn Action.state_v1(a: Action) -> bool { route(a).contract == .StateV1 }
-pub fn Action.permission(a: Action) -> str { route(a).grant }
-pub fn Action.operation_id(a: Action) -> str { route(a).id }
 pub fn Action.operation(a: Action) -> str { route(a).operation }
 pub fn Action.resource(a: Action) -> str { route(a).resource }
 pub fn Action.lane(a: Action) -> u64 { route(a).lane }
 pub fn Action.writes(a: Action) -> bool { route(a).write }
+//%end
+pub fn Action.permission(a: Action) -> str { route(a).grant }
+pub fn Action.operation_id(a: Action) -> str { route(a).id }
 pub fn Action.installs(a: Action) -> bool { route(a).archived }
 pub fn Action.pattern(a: Action) -> str { "${model_mount()}${route(a).path}" }
 pub fn Action.verb(a: Action) -> str { http.method_name(route(a).method).lower() }
 
 priv fn matched(req: http.Request) -> Option<Action> {
     let path = req.pattern
-    if !path.starts_with(model_mount()) { return .None }
-    let tail = path[model_mount().len() .. path.len()]
+    let mount = model_mount()
+    if !path.starts_with(mount) { return .None }
+    let tail = path[mount.len() .. path.len()]
+//%state
+    if req.method() == .Post && tail == STATE_PATH { return .Some(.SetState) }
+    if req.method() == .Get && tail == STATUS_PATH { return .Some(.StateStatus) }
+//%else
     for a in table() {
-        if req.method() == route(a).method && route(a).path == tail { return .Some(a) }
+        let row = route(a)
+        if req.method() == row.method && row.path == tail { return .Some(a) }
     }
+//%end
     .None
-}
-
-priv fn admitted(req: http.Request) -> u64 {
-    match matched(req) {
-        .Some(a) => a.lane(),
-        .None => LANE_HEALTH,
-    }
 }
 
 priv fn capture(req: http.Request, a: Action) -> Result<str, bloodline.Fault> {
     bloodline.param(req, a.resource())
 }
 
-//%state
-//%else
-priv fn operation_archived(operation: str) -> Option<bool> {
-    for a in table() {
-        if a.writes() && !a.state_v1() && route(a).operation == operation { return .Some(route(a).archived) }
-    }
-    .None
-}
-
-//%end
 priv fn declared(r: Route) -> bool {
     bloodline.param_slots("${model_mount()}${r.path}").slot(r.resource).is_some()
 }
@@ -206,11 +213,7 @@ priv fn supported(r: Route) -> bool {
     if state && r.grant.len() > 64 { return false }
     if state != (r.operation == "${model_namespace()}.state") { return false }
     let limit: u64 = if state && r.write { STATE_BYTES } else { 0 }
-//%archive
-    if r.live_acl != state { return false }
-//%else
     if !r.live_acl { return false }
-//%end
     r.body_limit == limit && key_valid(r.operation) && key_valid(r.resource) &&
     r.method == (if r.write { http.Method.Post } else { http.Method.Get }) && r.lane == (if r.write { LANE_WRITE } else { LANE_STATUS }) &&
     declared(r)
@@ -256,13 +259,14 @@ priv fn covered(inventory: str, actions: [Action]) -> bool {
     let seen = Set.new<str>()
     for line in inventory.lines() {
         let fields = line.split(" ")
-        if fields.len() != 5 || fields[4] != "hooks=0" { return false }
+        if fields.len() < 5 { return false }
         if fields[0] == "GET" && fields[1] == HEALTH && fields[2] == "health" && fields[3] == "public" {
-            if health { return false }
+            if health || fields.len() != 5 || fields[4] != "hooks=0" { return false }
             health = true
             continue
         }
-        if fields[2] != FEATURE || fields[3] != "guarded" { return false }
+        if fields[2] != FEATURE || fields[3] != "guarded" || fields.len() != 10 ||
+            !line.ends_with(" hooks=0 app_checks=0 feature_checks=1 route_checks=0 route_hooks=0 app_hooks=0") { return false }
         let found = false
         for a in actions {
             if fields[0] != http.method_name(route(a).method) || fields[1] != a.pattern() { continue }
@@ -308,11 +312,7 @@ pub struct Site { priv inner: bloodline.Locked<Actor>, priv actions: Vec<Action>
 
 priv fn structurally_valid(site: Site) -> bool {
     if !covered(site.inner.inventory(), site.actions) { return false }
-    let policy = bloodline.Strict.new()
-    for a in site.actions {
-        if a.writes() { policy = policy.review(route(a).method, a.pattern()) }
-    }
-    site.inner.strict_audit(policy) is .Ok(_)
+    site.inner.strict_audit(bloodline.Strict.new()) is .Ok(_)
 }
 pub fn Site.policy_inventory(site: Site) -> str {
     if !site.valid() { return "" }

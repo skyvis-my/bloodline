@@ -125,7 +125,7 @@ BEGIN
             refunded.amount AS refunded_amount
         FROM shop.order_refund_collections(t, ordered.id, ordered.currency_code) c
         JOIN public.payment p ON p.payment_collection_id = c.id AND p.currency_code = c.currency_code
-            AND p.deleted_at IS NULL AND p.canceled_at IS NULL AND p.captured_at IS NOT NULL
+            AND p.deleted_at IS NULL AND p.canceled_at IS NULL
         JOIN public.payment_session s ON s.id = p.payment_session_id AND s.payment_collection_id = c.id
             AND s.currency_code = c.currency_code AND s.deleted_at IS NULL
         CROSS JOIN LATERAL (

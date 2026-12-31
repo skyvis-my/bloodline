@@ -7,18 +7,31 @@ import {cases as fractional} from "../cart/fractional-checkout.mjs"
 import {cases} from "./shared-inventory.mjs"
 
 export async function inventory(name,api,adminHeaders,headers,fixture,customer=headers) {
-  const market = name==="Market"
+  const market = name==="Market" || name==="Native"
   const admin = async (path,body)=>(await api.post("/admin/"+path,body,adminHeaders)).data
   const store = async (path,body)=>(await api.post("/store/"+path,body,headers)).data
   const location = market ? "kit-warehouse" : fixture.location
-  const channel = market ? "retail" : fixture.retail
-  const region = market ? (await admin("regions",{name:"US kits",currency_code:"usd"})).region.id : fixture.region
+  const channel = name==="Native" ? (await admin("sales-channels",{name:"Kit retail"})).sales_channel.id : market ? "retail" : fixture.retail
+  const region = name==="Native" ? "reg_us" : market ? (await admin("regions",{name:"US kits",currency_code:"usd"})).region.id : fixture.region
+  if (name === "Native") {
+    const {api_key} = await admin("api-keys",{title:"Kit storefront",type:"publishable"})
+    await admin("api-keys/"+api_key.id+"/sales-channels",{add:[channel]})
+    headers = {headers:{...headers.headers,"x-publishable-api-key":api_key.id}}
+    customer = {headers:{...customer.headers,"x-publishable-api-key":api_key.id}}
+  }
   if (market) {
     await admin("stock-locations",{id:location,name:"Warehouse",country:"us"})
     await admin("stock-locations/"+location+"/sales-channels",{add:[channel],remove:[]})
   }
   async function stock(sku,quantity) {
     const id = market ? sku : (await admin("inventory-items",{sku})).inventory_item.id
+    if (name === "Native") {
+      // {id,stock,unit_price} is diverted to product publishing here, so the kit components
+      // must come from the inventory-item create path and carry their own shelf.
+      await admin("inventory-items",{sku,title:sku})
+      await admin("inventory-items/"+sku+"/location-levels",{location_id:location,stocked_quantity:quantity})
+      return id
+    }
     if (market) await admin("inventory-items",{id,title:sku,stock:0,unit_price:100})
     await admin("inventory-items/"+id+"/location-levels",market ?
       {id:"level-"+sku,location,available:quantity,reserved:0} :
@@ -61,7 +74,12 @@ export async function inventory(name,api,adminHeaders,headers,fixture,customer=h
     if (!market) return
     const holds = async ()=>(await api.get("/admin/reservations",adminHeaders)).data.reservations
     const finish = async ({cart,storeHeaders})=>api.post("/store/carts/"+cart.id+"/complete",{},storeHeaders)
-    const level = async id=>(await api.get("/admin/stock-levels/level-"+id,adminHeaders)).data
+    // Native shelves are addressed by item and location; the level-<sku> handle only exists
+    // for the Market profile's legacy stock-levels rows.
+    const level = async id=>name==="Native" ?
+      {stock_level:(await api.get("/admin/inventory-items/"+id+"/location-levels?location_id="+location,
+        adminHeaders)).data.location_levels[0]} :
+      (await api.get("/admin/stock-levels/level-"+id,adminHeaders)).data
     it("rolls back partial component reservations and releases the exact holds on cancellation",async()=>{
       const lid = await stock("lid",2)
       const kit = await publish("Lidded bottle",[{title:"lidded",stock:[[bottle,1],[lid,2]],price:30}])
@@ -152,7 +170,7 @@ export async function inventory(name,api,adminHeaders,headers,fixture,customer=h
       await admin(target+"/"+location,{stocked_quantity:1})
       const order = await prepare([{variant_id:variant,quantity:3}])
       await api.post("/store/carts/"+order.cart.id+"/complete",{},order.storeHeaders)
-      const level = async()=>(await api.get("/admin/"+target,adminHeaders)).data.inventory_levels[0]
+      const level = async()=>(await api.get("/admin/"+target+"?location_id="+location,adminHeaders)).data.inventory_levels[0]
       assert.equal((await level()).available_quantity,-2)
       await admin("orders/"+order.cart.id+"/fulfillment",{status:"cancelled"})
       assert.equal((await level()).available_quantity,1)
@@ -162,7 +180,7 @@ export async function inventory(name,api,adminHeaders,headers,fixture,customer=h
     if (market) it("blocks shipping until restock and enforces policy reversal",async()=>{
       const order = await prepare([{variant_id:variant,quantity:2}])
       await api.post("/store/carts/"+order.cart.id+"/complete",{},order.storeHeaders)
-      const level = async()=>(await api.get("/admin/"+target,adminHeaders)).data.inventory_levels[0]
+      const level = async()=>(await api.get("/admin/"+target+"?location_id="+location,adminHeaders)).data.inventory_levels[0]
       assert.equal((await level()).available_quantity,-2)
       const ship = ()=>admin("orders/"+order.cart.id+"/fulfillment",{status:"shipped"})
       await assert.rejects(ship(),e=>e.response?.status===409)

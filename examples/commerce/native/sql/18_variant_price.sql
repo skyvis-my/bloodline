@@ -10,8 +10,15 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         AND coalesce(price.min_quantity, 1) = 1 AND price.max_quantity IS NULL
         AND coalesce(price.rules_count, 0) = 0
         AND price.amount BETWEEN 0 AND 92233720368547758.07
-        AND price.amount = trunc(price.amount, 2)
+        AND price.amount = trunc(price.amount, 4)
     WHERE v.id = variant_key AND v.deleted_at IS NULL
+      -- A nested variant's synthetic USD row is only a storage fallback.
+      -- An explicit zero price is sellable, an absent price is not.
+      AND (price.id <> 'price_' || v.id OR v.metadata->>'price_list_minor_units' IS DISTINCT FROM 'true'
+           OR EXISTS (SELECT FROM public.price actual
+               WHERE actual.price_set_id=price.price_set_id AND actual.deleted_at IS NULL
+                 AND actual.id<>price.id AND actual.price_list_id IS NULL
+                 AND actual.currency_code=currency AND coalesce(actual.rules_count,0)=0))
       AND NOT EXISTS (
           SELECT FROM public.price_rule rule
           WHERE rule.price_id = price.id AND rule.deleted_at IS NULL

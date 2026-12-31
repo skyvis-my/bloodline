@@ -144,12 +144,14 @@ DECLARE
     lane text := shop.pricing_rules_lane(rid);
     target text := body->>'application_method_target_type';
     term text := body->>'q';
+    sorter text := coalesce(body->>'order', 'name');
     page_limit integer;
     page_offset integer;
     exact jsonb := CASE jsonb_typeof(body->'value')
         WHEN 'string' THEN jsonb_build_array(body->'value') WHEN 'array' THEN body->'value' ELSE '[]'::jsonb END;
 BEGIN
-    IF body - ARRAY['q','value','limit','offset','application_method_target_type'] <> '{}'::jsonb
+    IF body - ARRAY['q','value','limit','offset','order','application_method_target_type'] <> '{}'::jsonb
+       OR sorter NOT IN ('name','-name')
        OR (target IS NOT NULL AND target NOT IN ('items','shipping-methods'))
        OR (body ? 'q' AND NOT shop.pricing_rules_phrase(term, 64))
        OR (body ? 'limit' AND coalesce(body->>'limit','') !~ '^[0-9]{1,7}$')
@@ -163,17 +165,21 @@ BEGIN
     END IF;
     page_limit := coalesce((body->>'limit')::integer, 100);
     page_offset := coalesce((body->>'offset')::integer, 0);
-    IF page_limit > 100 OR page_offset > 1000 THEN PERFORM shop.reject(400); END IF;
+    IF page_limit NOT BETWEEN 1 AND 100 OR page_offset > 1000 THEN PERFORM shop.reject(400); END IF;
 
     RETURN (SELECT jsonb_build_object('values',
-        coalesce(jsonb_agg(jsonb_build_object('value', o.value, 'label', o.label) ORDER BY o.label, o.value), '[]'::jsonb),
+        coalesce(jsonb_agg(jsonb_build_object('value', o.value, 'label', o.label) ORDER BY o.seq), '[]'::jsonb),
         'count', coalesce(max(o.total), 0), 'limit', page_limit, 'offset', page_offset)
         FROM (
-            SELECT v.value, v.label, count(*) OVER () AS total
+            SELECT v.value, v.label, count(*) OVER () AS total,
+                row_number() OVER (ORDER BY
+                    CASE WHEN sorter = 'name' THEN v.label END ASC,
+                    CASE WHEN sorter = '-name' THEN v.label END DESC,
+                    v.label, v.value) AS seq
             FROM shop.pricing_rules_options(t, sub_id) v
             WHERE (term IS NULL OR strpos(lower(concat_ws(' ', v.value, v.label)), lower(term)) > 0)
               AND (exact = '[]'::jsonb OR exact ? v.value)
-            ORDER BY v.label, v.value LIMIT page_limit OFFSET page_offset
+            ORDER BY seq LIMIT page_limit OFFSET page_offset
         ) o);
 END $$;
 
@@ -284,6 +290,7 @@ DECLARE
     named text[] := ARRAY[]::text[];
     requested_attributes text[] := ARRAY[]::text[];
     attr record;
+    custom boolean;
     existing public.promotion_rule;
     op text;
     value_ids text[];
@@ -308,6 +315,8 @@ BEGIN
     WHERE p.id = shop.pricing_promos_key(t, rid) AND p.deleted_at IS NULL
       AND (p.id = shop.pid(t, rid) OR p.code = t || ':' || rid) FOR UPDATE;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    IF lane = 'buy_rules' AND promotion.type = 'standard'
+       AND promotion.metadata#>>'{_bloodline,legacy_method}' = 'false' THEN RAISE SQLSTATE 'BC450'; END IF;
     external_id := shop.pricing_rules_external(t, promotion.id);
     SELECT m.id INTO method_id FROM public.promotion_application_method m
     WHERE m.promotion_id = promotion.id AND m.deleted_at IS NULL;
@@ -342,7 +351,10 @@ BEGIN
                 WHERE r.id IN (item_id, shop.pid(t, item_id)) AND EXISTS (
                     SELECT FROM shop.pricing_rules_rows(promotion.id, method_id, lane) linked WHERE linked.id = r.id
                 ) FOR UPDATE;
-                IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+                IF NOT FOUND THEN
+                    IF operation = 'update' THEN RAISE SQLSTATE 'BC451' USING MESSAGE = item_id; END IF;
+                    PERFORM shop.reject(404);
+                END IF;
                 IF shop.pricing_rules_link_count(existing.id) <> 1 THEN PERFORM shop.reject(409); END IF;
             END IF;
 
@@ -356,20 +368,31 @@ BEGIN
             SELECT a.* INTO attr FROM shop.pricing_rules_attributes(lane, target) a
             WHERE CASE WHEN item ? 'attribute' THEN a.attribute = item->>'attribute'
                        ELSE existing.attribute IN (a.attribute, a.path) END;
+            -- Custom attributes are stored as literal values, just as on
+            -- promotion creation. The evaluator requires a recognized fact.
+            custom := NOT FOUND AND promotion.metadata#>>'{_bloodline,legacy_method}' = 'false';
+            IF custom THEN
+                SELECT name AS attribute, name AS path, ARRAY['eq','ne','in','gte'] AS operators
+                INTO attr FROM (SELECT coalesce(item->>'attribute',existing.attribute) AS name) a;
+            END IF;
             op := coalesce(item->>'operator', existing.operator);
-            IF NOT FOUND OR op IS NULL OR NOT op = ANY(attr.operators) OR EXISTS (
+            IF attr.attribute IS NULL OR op IS NULL OR NOT op = ANY(attr.operators) OR EXISTS (
                 SELECT FROM shop.pricing_rules_rows(promotion.id, method_id, lane) r
                 WHERE r.attribute IN (attr.attribute, attr.path) AND (operation = 'create' OR r.id <> existing.id)
             ) OR (operation = 'create' AND attr.attribute = ANY(requested_attributes)) THEN
                 PERFORM shop.reject(400);
             END IF;
-            SELECT array_agg(candidate.native_value ORDER BY requested.position) INTO value_ids
-            FROM unnest(asked_values) WITH ORDINALITY AS requested(value, position)
-            JOIN LATERAL (
-                SELECT o.native_value FROM shop.pricing_rules_options(t, attr.attribute) o
-                WHERE o.value = requested.value ORDER BY o.native_value LIMIT 1
-            ) candidate ON true;
-            IF coalesce(cardinality(value_ids), 0) <> cardinality(asked_values) THEN PERFORM shop.reject(404); END IF;
+            IF custom THEN
+                value_ids := asked_values;
+            ELSE
+                SELECT array_agg(candidate.native_value ORDER BY requested.position) INTO value_ids
+                FROM unnest(asked_values) WITH ORDINALITY AS requested(value, position)
+                JOIN LATERAL (
+                    SELECT o.native_value FROM shop.pricing_rules_options(t, attr.attribute) o
+                    WHERE o.value = requested.value ORDER BY o.native_value LIMIT 1
+                ) candidate ON true;
+                IF coalesce(cardinality(value_ids), 0) <> cardinality(asked_values) THEN PERFORM shop.reject(404); END IF;
+            END IF;
 
             IF operation = 'create' THEN
                 requested_attributes := array_append(requested_attributes, attr.attribute);
@@ -437,18 +460,27 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalo
         SELECT FROM shop.pricing_rules_rows(offer, method, lane) rule
         LEFT JOIN shop.pricing_rules_attributes(lane, target) attribute
             ON rule.attribute IN (attribute.attribute, attribute.path)
+            OR (attribute.attribute = 'product' AND rule.attribute = 'items.product_id')
+            OR (attribute.attribute = 'customer' AND rule.attribute = 'customer_id')
         CROSS JOIN LATERAL (
-            SELECT count(*) AS count, coalesce(bool_or((facts->attribute.attribute) ? v.value), false) AS matched
+            SELECT count(*) AS count, coalesce(bool_or((facts->attribute.attribute) ? v.value), false) AS matched,
+                coalesce(bool_or((facts->'guest_customer') ? v.value),false) AS guest_matched,
+                bool_or(CASE WHEN v.value ~ '^[0-9]{1,18}([.][0-9]{1,6})?$'
+                    THEN (facts->>'subtotal')::numeric >= v.value::numeric END) AS threshold_met
             FROM public.promotion_rule_value v
             WHERE v.promotion_rule_id = rule.id AND v.deleted_at IS NULL
         ) terms
-        WHERE (facts ? attribute.attribute AND terms.count > 0 AND rule.operator = ANY(attribute.operators) AND
+        WHERE CASE WHEN lane = 'rules' AND rule.attribute = 'subtotal' AND rule.operator = 'gte'
+            THEN terms.threshold_met IS NOT TRUE
+            WHEN lane='rules' AND rule.attribute='customer_id' AND rule.operator IN ('eq','in')
+                 AND facts ? 'guest_customer' THEN NOT terms.guest_matched
+            ELSE (facts ? attribute.attribute AND terms.count > 0 AND rule.operator = ANY(attribute.operators) AND
               CASE rule.operator
                   WHEN 'eq' THEN terms.matched
                   WHEN 'in' THEN terms.matched
                   WHEN 'ne' THEN NOT terms.matched
                   ELSE false
-              END) IS NOT TRUE
+              END) IS NOT TRUE END
     )
 $$;
 

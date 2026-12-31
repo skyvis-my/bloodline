@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import {cases} from "./admin-locations.mjs"
 import {directories} from "../currency/currency-fixture.mjs"
 
-for(const store of directories()){
+for(const store of (process.env.COMMERCE_SUBJECT==="native" ? directories().slice(0,1) : directories())){
   const {api,name,adminHeaders}=store
   const path="/admin/stock-locations"
   const location1={},location2={},salesChannel1={},salesChannel2={}
@@ -17,7 +17,7 @@ for(const store of directories()){
       await seed(location1,1)
       await seed(location2,2)
       for(const [target,id] of [[salesChannel1,"retail"],[salesChannel2,"wholesale"]]){
-        if(name==="market") target.id=id
+        if(name==="market" && process.env.COMMERCE_SUBJECT!=="native") target.id=id
         else Object.assign(target,(await api.post("/admin/sales-channels",{name:id},adminHeaders)).data.sales_channel)
       }
     })

@@ -1,0 +1,482 @@
+// Security regression: the OWASP-mapped cases that must stay green, each one bounded by a byte
+// cap and a deadline. Truncated, timed out, skipped, refused or partially executed output is a
+// failure, never a partial pass. The bounds are fixed on purpose: a step that overflows them is
+// split into smaller steps instead of raising the cap.
+priv const CAP: u64 = 16 * 1024 * 1024
+priv const TEST_NS: u64 = 300_000_000_000
+priv const BUILD_NS: u64 = 900_000_000_000
+priv const TAIL: u64 = 220
+priv const REVIEW_ROWS: u64 = 74
+priv const WORK: str = "bin/.security-regression"
+
+priv const HELP: str = r#"Usage: blood run tools/security_regression.blood -- [OPTIONS]
+  --quick      Library cases only. No scaffolds, builds or network.
+  --offline    Skip the live advisory feed check.
+  --group=NAME Restrict to one group: library, pack, gate or supply. Repeatable.
+  --json       Emit the machine-readable report instead of the table.
+  --keep       Leave the disposable pack workspaces in place.
+  --self-test  Check advisory tracking in memory. Use alone.
+Bounds: 16 MiB captured per step, 300s per test step, 900s per build step.
+Exit zero only when every selected case passed."#
+
+priv struct Problem { message: str }
+
+@derive(std.Json)
+priv struct Step {
+    id: str
+    group: str
+    status: str
+    picked: u64
+    passed: u64
+    bytes: u64
+    seconds: u64
+    detail: str
+}
+
+priv struct Case {
+    id: str
+    group: str
+    dir: str = ""
+    cases: bool = true
+    limit: u64 = TEST_NS
+    argv: Vec<str>
+}
+
+priv struct Options {
+    quick: bool = false
+    offline: bool = false
+    json: bool = false
+    keep: bool = false
+    help: bool = false
+    groups: Vec<str> = []
+}
+
+priv fn field(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+
+priv fn number(node: std.json.Value, key: str) -> u64 { field(node, key).as_u64() ?? 0u64 }
+
+priv fn stamp() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+// Only a bounded, character-safe prefix of a diagnostic is retained per step.
+priv fn tail(text: str, budget: u64) -> str {
+    let clean = text.replace("\n", " ").replace("\r", " ")
+    if clean.len() <= budget { return clean.clone() }
+    let cut: u64 = 0u64
+    let n: u64 = 0u64
+    while n < budget && n < clean.len() {
+        if clean.byte(n) == ' ' { cut = n }
+        n += 1u64
+    }
+    if cut == 0u64 { cut = budget }
+    "${clean[0..cut]} …"
+}
+
+priv fn picked(o: Options, group: str) -> bool {
+    if o.groups.is_empty() { return true }
+    o.groups.contains(group)
+}
+
+priv fn note(mut steps: Vec<Step>, id: str, group: str, status: str, picked: u64, passed: u64,
+    bytes: u64, seconds: u64, detail: str) {
+    steps.push(Step { id: id.clone(), group: group.clone(), status: status.clone(), picked, passed,
+        bytes, seconds, detail: tail(detail, TAIL) })
+}
+
+priv fn clean(output: std.sys.BytesOutput, step: Case, seconds: u64, mut steps: Vec<Step>) {
+    let raw = output.stdout.to_str() ?? ""
+    let bytes = output.stdout.len() + output.stderr.len()
+    if output.spawn.is_some() {
+        note(mut steps, step.id, step.group, "failed", 0u64, 0u64, 0u64, seconds, "step could not start")
+        return
+    }
+    if output.truncated {
+        note(mut steps, step.id, step.group, "failed", 0u64, 0u64, bytes, seconds,
+            "output hit the $CAP byte cap")
+        return
+    }
+    if output.status != (.Code { code: 0 }) {
+        note(mut steps, step.id, step.group, "failed", 0u64, 0u64, bytes, seconds,
+            output.stderr.to_str() ?? "non-zero exit")
+        return
+    }
+    if !step.cases {
+        note(mut steps, step.id, step.group, "passed", 0u64, 0u64, bytes, seconds, "")
+        return
+    }
+    let doc = std.json.Value.parse(raw) ?? .Null
+    let picked = number(doc, "picked")
+    let executed = number(doc, "executed")
+    let passed = number(doc, "passed")
+    let cached = number(doc, "cached")
+    let lost = number(doc, "failed") + number(doc, "skipped") + number(doc, "refused") +
+        number(doc, "omitted")
+    let ok = field(doc, "ok").as_bool() == .Some(true) && number(doc, "exit_code") == 0u64
+    let sound = ok && picked > 0u64 && lost == 0u64 && passed == picked &&
+        executed + cached == picked
+    note(mut steps, step.id, step.group, if sound { "passed" } else { "failed" }, picked, passed,
+        bytes, seconds, if sound { "" } else {
+            "picked=$picked executed=$executed passed=$passed cached=$cached lost=$lost ok=$ok"
+        })
+}
+
+priv fn run(step: Case, root: str, mut steps: Vec<Step>)
+    needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let started = stamp()
+    let command = std.sys.argv_command(step.argv.clone())
+    command.stdout = .Capture
+    command.stderr = .Capture
+    command.timeout_ns = step.limit
+    command.cwd = if step.dir.is_empty() { root.clone() } else { step.dir.clone() }
+    // Preserve the preceding scaffold's diagnostic if its test cannot start.
+    let output = std.sys.run_bytes(command, CAP) catch {
+        std.sys.IoError { kind, .. } => {
+            note(mut steps, step.id, step.group, "failed", 0, 0, 0, stamp() - started, "Could not run step ($kind)")
+            return
+        }
+    }
+    clean(output, step, stamp() - started, mut steps)
+}
+
+priv fn library_case(mut out: Vec<Case>, id: str, file: str) {
+    out.push(Case { id: id.clone(), group: "library",
+        argv: ["env", "BLOOD_NO_VERDICT_CACHE=1", "blood", "--json", "test", file.clone()] })
+}
+
+priv fn pack_case(mut out: Vec<Case>, id: str, dir: str, file: str) {
+    out.push(Case { id: id.clone(), group: "pack", dir: dir.clone(),
+        argv: ["env", "BLOOD_NO_VERDICT_CACHE=1", "blood", "--json", "test", file.clone()] })
+}
+
+priv fn cases(root: str, o: Options) -> Vec<Case> fails { Problem } {
+    let out: Vec<Case> = []
+    if picked(o, "library") {
+        library_case(mut out, "api3.upload-names", "bloodline/http/uploads/upload_tests.blood")
+        library_case(mut out, "api4.upload-decoder", "bloodline/http/uploads/decoder_tests.blood")
+        library_case(mut out, "api3.form-projection", "bloodline/validation/business_input_tests.blood")
+        library_case(mut out, "api3.json-boundaries", "bloodline/validation/json_boundary_tests.blood")
+        library_case(mut out, "api3.uint-fields", "bloodline/validation/field_faults_tests.blood")
+        library_case(mut out, "api3.typed-bindings", "bloodline/validation/typed_tests.blood")
+        library_case(mut out, "api3.argument-policy", "bloodline/routing/argument_policy_tests.blood")
+        library_case(mut out, "api3.contract-composition", "bloodline/contracts/composition_tests.blood")
+        library_case(mut out, "api3.shape-declarations", "bloodline/contracts/shape_tests.blood")
+        library_case(mut out, "api5.refusal-status", "bloodline/http/responses/fault_override_tests.blood")
+        library_case(mut out, "api3.json-envelopes", "bloodline/http/responses/envelope_tests.blood")
+        library_case(mut out, "api4.json-borrow", "bloodline/http/borrow_tests.blood")
+        library_case(mut out, "api8.media-declarations", "bloodline/http/media_tests.blood")
+        library_case(mut out, "api2.cookie-scope", "bloodline/security/cookie_scope_tests.blood")
+        library_case(mut out, "api2.credential-cache", "bloodline/security/cookie_tests.blood")
+        library_case(mut out, "api8.conditional-cache", "bloodline/http/conditional_tests.blood")
+        library_case(mut out, "api8.cors-policy", "bloodline/security/origin_policy_tests.blood")
+        library_case(mut out, "api8.cors-vary", "bloodline/security/origin_tests.blood")
+        library_case(mut out, "api2.sessions-origin", "bloodline/security/session_tests.blood")
+        library_case(mut out, "api1.object-authorization", "bloodline/security/security_policy_tests.blood")
+        library_case(mut out, "api1.access-route", "bloodline/security/access_route_tests.blood")
+        library_case(mut out, "api4.protection-limits", "bloodline/security/protection_tests.blood")
+        library_case(mut out, "api4.accept-bounds", "bloodline/http/negotiation_tests.blood")
+        library_case(mut out, "api4.parameter-budgets", "bloodline/validation/parameter_budget_tests.blood")
+        library_case(mut out, "api4.query-schema", "bloodline/validation/query_schema_tests.blood")
+        library_case(mut out, "api4.form-fields", "bloodline/validation/fields_tests.blood")
+        library_case(mut out, "api5.guard-head", "bloodline/routing/chains/chain_tests.blood")
+        library_case(mut out, "api3.download-names", "bloodline/http/download_tests.blood")
+        library_case(mut out, "api4.backpressure", "bloodline/runtime/limits/backpressure_tests.blood")
+        library_case(mut out, "api4.budgets", "bloodline/runtime/limits/budget_tests.blood")
+        library_case(mut out, "api5.route-concurrency", "bloodline/runtime/limits/route_concurrency_tests.blood")
+        library_case(mut out, "api6.replay", "bloodline/commands/replay_tests.blood")
+        library_case(mut out, "api4.trace-input", "bloodline/observability/observe_tests.blood")
+        library_case(mut out, "api7.trace-propagation", "bloodline/observability/propagation_tests.blood")
+        library_case(mut out, "api8.strict-registration", "bloodline/validation/strict_tests.blood")
+        library_case(mut out, "api9.schema-metadata", "bloodline/contracts/schema_metadata_tests.blood")
+        library_case(mut out, "api3.sample-contract", "examples/sample/features/users_contract_tests.blood")
+        library_case(mut out, "api1.sample-routes", "examples/sample/tests.blood")
+    }
+    if picked(o, "pack") && !o.quick {
+        out.push(Case { id: "pack.uploads.scaffold", group: "pack", cases: false, limit: BUILD_NS,
+            argv: ["$root/bloodline-cli", "new", "$WORK/uploads", "--template", "minimal",
+                "--pack", "uploads"] })
+        pack_case(mut out, "api4.image-inspection", "$WORK/uploads",
+            "bloodline/extension_image_validation_image_tests.blood")
+        out.push(Case { id: "pack.proxy.scaffold", group: "pack", cases: false, limit: BUILD_NS,
+            argv: ["$root/bloodline-cli", "new", "$WORK/proxy", "--template", "minimal",
+                "--with", "trusted-proxy"] })
+        pack_case(mut out, "api8.trusted-proxy", "$WORK/proxy", "bloodline/extension_proxy_tests.blood")
+        out.push(Case { id: "pack.auth.scaffold", group: "pack", cases: false, limit: BUILD_NS,
+            argv: ["$root/bloodline-cli", "new", "$WORK/auth", "--template", "minimal", "--with", "auth"] })
+        pack_case(mut out, "pack.auth-origin.backend", "$WORK/auth",
+            "bloodline/extension_auth_backend_tests.blood")
+        pack_case(mut out, "pack.auth-settings.origin", "$WORK/auth",
+            "bloodline/extension_auth_settings_tests.blood")
+        pack_case(mut out, "pack.auth-origin.policy", "$WORK/auth",
+            "bloodline/extension_auth_origin_tests.blood")
+        pack_case(mut out, "pack.auth-challenge.bounds", "$WORK/auth",
+            "bloodline/extension_auth_memory_tests.blood")
+        out.push(Case { id: "pack.cache.scaffold", group: "pack", cases: false, limit: BUILD_NS,
+            argv: ["$root/bloodline-cli", "new", "$WORK/cache", "--template", "minimal",
+                "--with", "response-cache"] })
+        pack_case(mut out, "pack.cache.privacy", "$WORK/cache", "bloodline/extension_cache_tests.blood")
+        out.push(Case { id: "pack.storage.scaffold", group: "pack", cases: false, limit: BUILD_NS,
+            argv: ["$root/bloodline-cli", "new", "$WORK/file-storage", "--template", "minimal",
+                "--with", "file-storage"] })
+        out.push(Case { id: "pack.storage-root", group: "pack", dir: "$WORK/file-storage",
+            argv: ["blood", "--json", "test", "bloodline/extension_file_storage_storage_tests.blood"] })
+    }
+    if picked(o, "gate") && !o.quick {
+        out.push(Case { id: "gate.otlp-privacy", group: "gate", cases: false, limit: TEST_NS,
+            argv: ["blood", "run", "tests/contracts/otlp_test.blood", "--", "--privacy"] })
+        out.push(Case { id: "gate.inventory.build", group: "gate", cases: false, limit: BUILD_NS,
+            argv: ["blood", "build", "sample.inventory.main", "-o", "$WORK/routes"] })
+        out.push(Case { id: "gate.contract.build", group: "gate", cases: false, limit: BUILD_NS,
+            argv: ["blood", "build", "sample.contract.main", "-o", "$WORK/contract"] })
+        out.push(Case { id: "gate.policy", group: "gate", cases: false, limit: BUILD_NS,
+            argv: ["blood", "run", "tools/policy.blood", "--", "--allowlist", "tests/public-allowlist.txt",
+                "--openapi", "$WORK/sample.json"] })
+        out.push(Case { id: "gate.strict", group: "gate", cases: false, limit: BUILD_NS,
+            argv: ["blood", "run", "tools/check.blood", "--", "$WORK/sample.json", "--strict",
+                "--allowlist", "tests/public-allowlist.txt", "--json"] })
+        // The sweep is only counted when it measured itself: an empty ledger refuses this step, while a
+        // day that reviewed everything and changed nothing stays green. See tools/skill_effectiveness.blood.
+        out.push(Case { id: "gate.skill-ledger", group: "gate", cases: false,
+            argv: ["blood", "run", "tools/skill_effectiveness.blood", "--", "--gate"] })
+    }
+    if picked(o, "supply") && !o.quick && !o.offline {
+        out.push(Case { id: "supply.advisory-feed", group: "supply", cases: false, limit: BUILD_NS,
+            argv: ["blood", "run", "tools/operations/blood_review.blood", "--", "--live"] })
+    }
+    out
+}
+
+// Check the review against the full test catalog even on a filtered run. The
+// document can name a test, never supply a command or a path to execute.
+priv fn check_reviews(root: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$root/tests/security/README.md"
+    let stat = std.sys.Fs.stat(path)?
+    if stat.kind != .File || stat.len > 262144 {
+        fail Problem { message: "Expected a security review file of at most 256 KiB" }
+    }
+    let text = std.sys.Fs.read_text(path) ?? fail Problem { message: "Cannot read $path" }
+    let tests = Set.new<str>()
+    for step in cases(root, Options {})?.view_of() {
+        if step.cases || step.id == "gate.otlp-privacy" {
+            if !tests.insert(step.id.clone()) { fail Problem { message: "Duplicate test id ${step.id}" } }
+        }
+    }
+    let count = review_count(text, tests)?
+    if count != REVIEW_ROWS {
+        fail Problem { message: "Expected $REVIEW_ROWS reviewed advisory links, found $count" }
+    }
+}
+
+priv fn advisory_id(id: str) -> bool {
+    let parts = id.split("-")
+    if id.starts_with("CVE-") {
+        if parts.len() != 3 || parts[1].len() != 4 || parts[2].len() < 4 { return false }
+        for i in 1..3 {
+            for j in 0..parts[i].len() {
+                let c = parts[i].byte(j)
+                if c < '0' || c > '9' { return false }
+            }
+        }
+        return true
+    }
+    if !id.starts_with("GHSA-") || parts.len() != 4 { return false }
+    for i in 1..4 {
+        if parts[i].len() != 4 { return false }
+        for j in 0..4 {
+            let c = parts[i].byte(j)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false }
+        }
+    }
+    true
+}
+
+priv fn review_count(text: str, tests: Set<str>) -> u64 fails { Problem } {
+    let seen = Set.new<str>()
+    let row: u64 = 0
+    let table = false
+    for raw in text.split("\n") {
+        row += 1
+        let line = raw.trim()
+        if !line.starts_with("|") { table = false; continue }
+        if line.contains("| Affected versions") { table = true; continue }
+        if line.starts_with("|---") { continue }
+        if !table && !line.contains("CVE-") && !line.contains("GHSA-") { continue }
+        let cells = line.split("|")
+        let where = "tests/security/README.md:$row"
+        if cells.len() != 7 || !cells[6].trim().is_empty() {
+            fail Problem { message: "$where needs advisory, versions, decision, cause and regression" }
+        }
+        let source = cells[1].trim()
+        let cause = cells[4].trim()
+        let id = cells[5].trim()
+        let link = source.split("](https://")
+        if link.len() != 2 || !source.starts_with("[") || !source.ends_with(")") || link[1].len() < 2 ||
+            cells[2].trim().is_empty() || cells[3].trim().is_empty() {
+            fail Problem { message: "$where needs a linked advisory, versions and a decision" }
+        }
+        let label = link[0][1..link[0].len()].clone()
+        let words = label.split(" ")
+        if words.is_empty() { fail Problem { message: "$where needs an advisory identifier" } }
+        let advisory = words[words.len() - 1]
+        if !advisory_id(advisory) {
+            fail Problem { message: "$where needs a CVE or GHSA identifier in the link label" }
+        }
+        if cause != "Identity" && cause != "Authority" && cause != "Budget" && cause != "Completion" {
+            fail Problem { message: "$where needs a known cause" }
+        }
+        if !tests.contains(id) { fail Problem { message: "$where needs a registered regression test" } }
+        if !seen.insert("$advisory|$id") { fail Problem { message: "$where repeats an advisory and test" } }
+    }
+    seen.len()
+}
+
+priv fn review_self_test() fails { Problem } {
+    let tests = Set.new<str>()
+    tests.insert("api3.binding")
+    let row = "| [CVE-2025-22233](https://spring.io/security/cve-2025-22233/) | 6.2.0–6 → 6.2.7 | Match literal names | Identity | api3.binding |"
+    if review_count(row, tests)? != 1 { fail Problem { message: "Lost a valid advisory" } }
+    for bad in [row.clone(), row.replace("22233]", "typo]"), row.replace("api3.binding", "gate.contract.build"),
+                row.replace("Identity", "Unknown"), row.replace("Match literal names", "")] {
+        if (review_count("$row\n$bad", tests) ?? 0) != 0 {
+            fail Problem { message: "Accepted an invalid advisory after a valid row" }
+        }
+    }
+}
+
+// A new public route, an undeclared documentation route or a missing body cap fails here
+// before any pack test runs: the inventory is compared to the reviewed list in memory.
+priv fn inventory_gate(root: str, o: Options, mut steps: Vec<Step>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    if !picked(o, "gate") || o.quick { return }
+    let routes = std.sys.argv_command(["$WORK/routes"])
+    routes.stdout = .Capture
+    routes.stderr = .Capture
+    routes.timeout_ns = TEST_NS
+    routes.cwd = root.clone()
+    let actual = std.sys.run_bytes(routes, CAP)?
+    let reviewed = std.sys.Fs.read_text("tests/routes.txt") ??
+        fail Problem { message: "Cannot read tests/routes.txt" }
+    let drift = actual.truncated || actual.status != (.Code { code: 0 }) ||
+        (actual.stdout.to_str() ?? "") != reviewed
+    note(mut steps, "gate.route-inventory", "gate", if drift { "failed" } else { "passed" }, 1u64,
+        if drift { 0u64 } else { 1u64 }, actual.stdout.len(), 0u64,
+        if drift { "Deployed routes differ from the reviewed tests/routes.txt" } else { "" })
+    let contract = std.sys.argv_command(["$WORK/contract"])
+    contract.stdout = .Capture
+    contract.stderr = .Capture
+    contract.timeout_ns = TEST_NS
+    contract.cwd = root.clone()
+    let doc = std.sys.run_bytes(contract, CAP)?
+    if doc.truncated || doc.status != (.Code { code: 0 }) {
+        note(mut steps, "gate.openapi", "gate", "failed", 0u64, 0u64, doc.stdout.len(), 0u64,
+            "No bounded OpenAPI document from sample.contract.main")
+        return
+    }
+    std.sys.write_text("$WORK/sample.json", doc.stdout.to_str() ?? "")?
+    note(mut steps, "gate.openapi", "gate", "passed", 1u64, 1u64, doc.stdout.len(), 0u64, "")
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Problem } {
+    let o = Options {}
+    for flag in args {
+        if flag == "--quick" { o.quick = true }
+        else if flag == "--offline" { o.offline = true }
+        else if flag == "--json" { o.json = true }
+        else if flag == "--keep" { o.keep = true }
+        else if flag == "--help" || flag == "-h" { o.help = true }
+        else if flag == "--only" || flag == "--cap" || flag == "--timeout" {
+            fail Problem { message: "$flag takes no value; the bounds are fixed. See --help." }
+        }
+        else if flag.starts_with("--only=") { o.groups.push(flag[7..flag.len()].clone()) }
+        else if flag.starts_with("--group=") { o.groups.push(flag[8..flag.len()].clone()) }
+        else { fail Problem { message: "Unknown option $flag. See security_regression --help." } }
+    }
+    o
+}
+
+priv fn publish(o: Options, steps: Vec<Step>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    let total: u64 = 0
+    let peak: u64 = 0
+    for step in steps.view_of() {
+        total += 1u64
+        if step.status == "failed" { failed += 1u64 }
+        if step.bytes > peak { peak = step.bytes }
+    }
+    if o.json {
+        std.sys.Stdio.write_out("${std.json.encode(steps)}\n")?
+    } else {
+        std.sys.Stdio.write_out("status  cases  bytes    case\n")?
+        for step in steps.view_of() {
+            let mark = if step.status == "passed" { "ok  " } else { "FAIL" }
+            std.sys.Stdio.write_out("$mark  ${step.picked}  ${step.bytes}  ${step.id}\n")?
+            if !step.detail.is_empty() { std.sys.Stdio.write_out("       ${step.detail}\n")? }
+        }
+    }
+    std.sys.Stdio.eprintln("security_regression: ${total - failed} passed of $total steps, peak step $peak bytes of $CAP")
+    if failed > 0u64 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let status = try { body()? }
+            catch {
+                Problem { message } => {
+                    std.sys.Stdio.eprintln("security_regression: $message")
+                    2
+                },
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("security_regression: a step could not run or report ($kind)")
+                    2
+                },
+            }
+        status
+    }
+}
+
+priv fn body() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { Problem, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--self-test" {
+        review_self_test()?
+        std.sys.Stdio.eprintln("security_regression: advisory tracking self-test passed")
+        return 0
+    }
+    let o = parse(args)?
+    if o.help {
+        std.sys.Stdio.write_out("$HELP\n")?
+        return 0
+    }
+    let root = std.sys.Env.var("BLOODLINE_ROOT") ?? std.sys.Fs.resolve(".")?
+    if !std.sys.Fs.exists("$root/workspace.blood")? {
+        fail Problem { message: "Run from the Bloodline checkout: no workspace.blood in $root" }
+    }
+    check_reviews(root)?
+    std.sys.Stdio.eprintln("security_regression: checked $REVIEW_ROWS advisory links against the test catalog")
+    let selected = cases(root, o)?
+    if selected.is_empty() { fail Problem { message: "No security checks selected" } }
+    std.sys.Fs.make_dir_all(WORK)?
+    let steps: Vec<Step> = []
+    for step in selected.view_of() {
+        run(step, root, mut steps)?
+        if step.id == "gate.contract.build" { inventory_gate(root, o, mut steps)? }
+    }
+    if !o.keep {
+        std.sys.Fs.remove_tree("$WORK/uploads") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("security_regression: left $WORK in place")
+        }
+        std.sys.Fs.remove_tree("$WORK/proxy") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("security_regression: left $WORK in place")
+        }
+        std.sys.Fs.remove_tree("$WORK/auth") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("security_regression: left $WORK in place")
+        }
+        std.sys.Fs.remove_tree("$WORK/cache") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("security_regression: left $WORK in place")
+        }
+        std.sys.Fs.remove_tree("$WORK/file-storage") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("security_regression: left $WORK in place")
+        }
+    }
+    publish(o, steps)?
+}

@@ -1,4 +1,5 @@
-import {afterEach,beforeEach,describe} from "node:test"
+import assert from "node:assert/strict"
+import {afterEach,beforeEach,describe,it} from "node:test"
 import {randomUUID} from "node:crypto"
 import {cases} from "./cases.mjs"
 import {directories} from "../../currency/currency-fixture.mjs"
@@ -32,6 +33,7 @@ const createProductsWorkflow = () => ({async run({input}) {
 }})
 
 function identity(secondary) {
+  delete storeHeaders.headers["x-publishable-api-key"]
   adminHeaders.headers.Authorization = `Bearer ${secondary ? "second-admin" : "admin"}`
   storeHeaders.headers.Authorization = `Bearer ${secondary ? "other" : "alice"}`
 }
@@ -45,6 +47,10 @@ async function prepareQuantity() {
   const {sales_channel} = await admin("sales-channels",{name:`Line quantities ${randomUUID()}`})
   Object.assign(salesChannel,sales_channel)
   cleanup.push(() => api.delete(`/admin/sales-channels/${sales_channel.id}`,adminHeaders))
+  const {api_key:key} = await admin("api-keys",{title:"Line quantity",type:"publishable"})
+  await admin("api-keys/"+key.id+"/sales-channels",{add:[sales_channel.id]})
+  storeHeaders.headers["x-publishable-api-key"]=key.id
+  cleanup.push(() => api.delete("/admin/api-keys/"+key.id,adminHeaders))
   const {data:{stores}} = await api.get("/admin/stores",adminHeaders)
   const [storefront] = stores
   if (storefront) {
@@ -106,6 +112,20 @@ describe("native Store cart line items",()=>{
       try { await cleanup.pop()() } catch (error) { errors.push(error) }
     }
     if (errors.length) throw new AggregateError(errors,"Store line fixture cleanup failed")
+  })
+
+  it("accepts an explicit zero price for a free variant",async () => {
+    const {product:free} = await admin("products",{title:"Free sample",status:"published",
+      options:[{title:"Size",values:["S"]}],variants:[{title:"S",options:{Size:"S"},
+        manage_inventory:false,prices:[{amount:0,currency_code:"usd"}]}]})
+    cleanup.push(() => api.delete(`/admin/products/${free.id}`,adminHeaders))
+    const path = `/store/carts/${cart.id}/line-items`
+    const {data:{cart:updated}} = await api.post(path,
+      {variant_id:free.variants[0].id,quantity:1},storeHeaders)
+    const [line] = updated.items
+    cleanup.push(() => api.delete(path+"/"+line.id,storeHeaders))
+    assert.equal(line.unit_price,0)
+    assert.equal(updated.total,0)
   })
 
   cases({api,adminHeaders,storeHeaders,cart,item,product,customerGroup,region,salesChannel,

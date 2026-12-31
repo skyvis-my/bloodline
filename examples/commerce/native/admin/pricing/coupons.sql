@@ -14,7 +14,7 @@ RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
             sum(coalesce(l.remaining, l.amount * l.quantity)) OVER () AS basis
         FROM jsonb_to_recordset(lines) l(id text, amount numeric, quantity numeric, remaining numeric)
     ), shares AS (
-        SELECT id, round(discount * running / nullif(basis, 0)) AS share
+        SELECT id, round(discount * running / nullif(basis, 0), greatest(min_scale(basis),min_scale(discount))) AS share
         FROM totals
     ), adjustments AS (
         SELECT id, share - lag(share, 1, 0::numeric) OVER (ORDER BY id COLLATE "C") AS amount
@@ -81,7 +81,7 @@ BEGIN
 
     FOR line IN
         SELECT * FROM jsonb_to_recordset(targets) l(id text, amount numeric, quantity numeric, buys boolean, balance numeric)
-        ORDER BY CASE WHEN method.target_selection_strategy = 'cheapest_first'
+        ORDER BY CASE WHEN (kind = 'standard' AND method.allocation = 'once') OR method.target_selection_strategy = 'cheapest_first'
                       THEN l.balance / l.quantity ELSE -l.balance / l.quantity END,
                  l.id COLLATE "C"
     LOOP
@@ -101,7 +101,7 @@ BEGIN
         END IF;
         remaining := remaining - qty;
         IF line.buys THEN available := available - qty; END IF;
-        EXIT WHEN kind = 'standard' AND method.allocation = 'once';
+        -- A once allocation shares its unit limit across all qualifying lines.
     END LOOP;
     RETURN result;
 END
@@ -119,6 +119,7 @@ DECLARE
     eligible_lines jsonb;
     eligible_total numeric;
     savings jsonb := '{}'::jsonb;
+    adjustments jsonb;
     merchandise_discount numeric;
     shipping_discount numeric := 0;
     shipping_facts jsonb := '{}'::jsonb;
@@ -128,7 +129,7 @@ DECLARE
     minimum numeric;
     cap numeric;
 BEGIN
-    IF promotion.status <> 'active' OR promotion.is_tax_inclusive OR promotion.used >= 2147483647
+    IF promotion.status <> 'active' OR promotion.used >= 2147483647
         OR (promotion."limit" IS NOT NULL AND promotion.used >= promotion."limit")
         OR NOT shop.pricing_rules_match(promotion.id, NULL, 'rules', 'order', facts) THEN
         RETURN NULL;
@@ -159,7 +160,7 @@ BEGIN
             AND EXISTS (SELECT FROM shop.pricing_rules_rows(promotion.id, method.id, 'target_rules'))) IS NOT TRUE THEN
             RETURN NULL;
         END IF;
-    ELSIF method.apply_to_quantity IS NOT NULL OR method.buy_rules_min_quantity IS NOT NULL
+    ELSIF method.buy_rules_min_quantity IS NOT NULL
         OR EXISTS (SELECT FROM shop.pricing_rules_rows(promotion.id, method.id, 'buy_rules')) THEN
         RETURN NULL;
     END IF;
@@ -209,6 +210,20 @@ BEGIN
         shipping_discount := shop.pricing_discount(method, shipping);
     END IF;
 
+    -- Fixed tax-exclusive adjustments reduce the taxable base. Keep their
+    -- face value separate from the gross saving on tax-inclusive items.
+    IF method.target_type = 'items' AND NOT promotion.is_tax_inclusive THEN
+        SELECT coalesce(jsonb_object_agg(l.id, CASE WHEN method.type = 'fixed' THEN
+                    least(coalesce(l.remaining, l.amount*l.quantity), round(v.amount * (1 + coalesce(l.included_rate,0)/10000)))
+                ELSE v.amount END), '{}'),
+            coalesce(jsonb_object_agg(l.id, CASE WHEN method.type = 'percentage' THEN
+                    v.amount / (1 + coalesce(l.included_rate,0)/10000) ELSE v.amount END), '{}')
+        INTO savings, adjustments
+        FROM jsonb_to_recordset(lines) l(id text, amount numeric, quantity numeric, remaining numeric, included_rate numeric)
+        CROSS JOIN LATERAL (SELECT (savings->>l.id)::numeric AS amount) v
+        WHERE savings ? l.id;
+    END IF;
+
     SELECT coalesce(sum(amount::numeric), 0) + shipping_discount INTO discount
     FROM jsonb_each_text(savings) AS entry(line_id, amount);
     SELECT b.* INTO budget FROM public.promotion_campaign_budget b
@@ -222,8 +237,10 @@ BEGIN
     END IF;
 
     RETURN jsonb_build_object('promotion_id', promotion.id, 'code', config->>'code', 'discount', discount,
+        'is_automatic', promotion.is_automatic, 'is_tax_inclusive', promotion.is_tax_inclusive,
+        'method_type', method.type, 'method_value', method.value, 'method_currency', method.currency_code,
         'budget_key', budget_key, 'budget_id', budget.id, 'campaign_id', promotion.campaign_id,
-        'line_discounts', savings, 'shipping_discount', shipping_discount,
+        'line_discounts', savings, 'adjustments', adjustments, 'shipping_discount', shipping_discount,
         'budget_cost', shop.pricing_budget_cost(budget.type, discount));
 END
 $$;

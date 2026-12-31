@@ -126,12 +126,32 @@ priv fn catalogue() -> Vec<str> {
     out
 }
 
+@derive(std.Json)
 pub struct Rule {
     pub id: str
     pub rate_bps: u64
     pub minimum: u64
     pub cap: u64
     pub active: bool
+}
+
+// The rate rule edit names exactly the five columns the row holds: one handle and four values.
+// The widths are the column widths, and the rate is capped where the discount engine stops.
+pub fn rule_shape() -> bloodline.Shape {
+    bloodline.Shape.new()
+        .text_bytes("id", 1, MAX_ID_BYTES)
+        .uint("rate_bps", 0, admin.promotion.BASIS_POINTS)
+        .uint("minimum", 0, MAX_AMOUNT)
+        .uint("cap", 0, MAX_AMOUNT)
+        .flag("active")
+}
+
+impl bloodline.Representation for Rule {
+    fn schema() -> bloodline.Shape { rule_shape() }
+}
+
+pub fn rule_input(body: [u8]) -> Result<Rule, bloodline.Fault> {
+    bloodline.decode<Rule>(body, rule_shape())
 }
 
 priv fn code(id: str) -> bool {
@@ -150,15 +170,9 @@ priv fn keyed(wanted: str) -> bool {
 }
 
 priv fn parse(body: [u8]) -> Option<Rule> {
-    let value = bloodline.exact_object(body, 5) ?? return .None
-    let id = bloodline.json_member_text(value, "id") ?? return .None
-    let rate_bps = bloodline.json_uint(value, "rate_bps") ?? return .None
-    let minimum = bloodline.json_uint(value, "minimum") ?? return .None
-    let cap = bloodline.json_uint(value, "cap") ?? return .None
-    let active = (value.get_view("active") ?? return .None).as_bool() ?? return .None
-    if !code(id) || rate_bps > admin.promotion.BASIS_POINTS { return .None }
-    if minimum > MAX_AMOUNT || cap > MAX_AMOUNT { return .None }
-    .Some(Rule { id, rate_bps, minimum, cap, active })
+    let .Ok(rule) = rule_input(body) else { return .None }
+    if !code(rule.id) { return .None }
+    .Some(move rule)
 }
 
 // A member is absent, nulled or carried, which is how the contract tells a field the caller
@@ -426,7 +440,7 @@ priv struct Asking {
     priv marks: str
     priv campaign: str
     priv currency: str
-    priv order: str
+    priv order: Option<critical.Sort>
     priv selection: str
     priv limit: u64
     priv offset: u64
@@ -454,7 +468,7 @@ priv fn asking(raw: str) -> Option<Asking> {
     let marks = ("")
     let campaign = ("")
     let currency = ("")
-    let order = ("")
+    let order: Option<critical.Sort> = .None
     let selection = ("")
     for pair in pairs {
         match pair.0 {
@@ -487,7 +501,7 @@ priv fn asking(raw: str) -> Option<Asking> {
             },
             "order" => {
                 let .Some(chosen) = critical.stable_order(pair.1, SORTS, "id") else { return .None }
-                order = chosen
+                order = .Some(chosen)
             },
             // The page rules above own limit and offset.
             _ => {},
@@ -518,8 +532,7 @@ priv fn read(mut db: borm_db.Session, tenant: str, wanted: str, chosen: str) -> 
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let result = critical.call_result(mut db, tenant, "market", READ_NAME,
         [borm_db.Value.text(wanted), borm_db.Value.text(chosen)])? ?? fail admin.db.Error.Unavailable
-    if result.len() != 1 { fail .Unavailable }
-    borm_db.cell(result,0,0) ?? fail .Missing
+    admin.db.only(result) ?? fail .Missing
 }
 
 pub fn get(mut db: borm_db.Session, tenant: str, id: str) -> str
@@ -535,7 +548,7 @@ pub fn shown_at(mut db: borm_db.Session, tenant: str, id: str, req: http.Request
     let raw = bloodline.query_text(req) ?? fail .Invalid
     let ask = asking(raw) ?? fail admin.db.Error.Invalid
     if !ask.search.is_empty() || !ask.codes.is_empty() || !ask.marks.is_empty()
-        || !ask.campaign.is_empty() || !ask.currency.is_empty() || !ask.order.is_empty() {
+        || !ask.campaign.is_empty() || !ask.currency.is_empty() || ask.order.is_some() {
         fail admin.db.Error.Invalid
     }
     if ask.limit != PAGE_DEFAULT || ask.offset != 0 { fail admin.db.Error.Invalid }
@@ -578,14 +591,16 @@ pub fn page(mut db: borm_db.Session, tenant: str, req: http.Request) -> str
     needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let raw = bloodline.query_text(req) ?? fail .Invalid
     let ask = if raw.is_empty() {
-        Asking { search:"", codes:"", marks:"", campaign:"", currency:"", order:"",
+        Asking { search:"", codes:"", marks:"", campaign:"", currency:"", order:.None,
             selection:"", limit:PAGE_DEFAULT, offset:0 }
     } else { asking(raw) ?? fail admin.db.Error.Invalid }
     // The newest record leads, so the rank the caller asked for is cut from the columns the
     // row already carries, and the page turns over that rank.
-    let sorted = if ask.order.is_empty() { "\"created_at\" DESC, \"id\" ASC" } else { ask.order }
+    let newest = critical.stable_order("-created_at", SORTS, "id") ?? fail admin.db.Error.Invalid
+    let sorted = ask.order ?? newest
+    let rank = critical.sort_field("recent") ?? fail admin.db.Error.Invalid
     let body = """
-        SELECT r.tenant AS tenant, row_number() OVER (ORDER BY ${sorted}) AS recent,
+        SELECT r.tenant AS tenant, row_number() OVER (ORDER BY ${sorted.sql()}) AS recent,
             market.promotion_pick(market.promotion_view(r.tenant,r.id),$7) AS doc
         FROM market.price_rules r
         WHERE ($2 = '' OR NOT EXISTS (SELECT 1
@@ -604,7 +619,7 @@ pub fn page(mut db: borm_db.Session, tenant: str, req: http.Request) -> str
                 (SELECT w FROM unnest(string_to_array($6, ',')) AS w))
         """
     let listing = critical.page(critical.Listing {
-        tenant:tenant.clone(), key:"promotions", order:"recent", body,
+        tenant:tenant.clone(), key:"promotions", order:rank, body,
         binds:[ask.search.clone(), ask.codes.clone(), ask.marks.clone(), ask.campaign.clone(),
             ask.currency.clone(), ask.selection.clone()],
         limit: ask.limit, offset: ask.offset }) ?? fail admin.db.Error.Invalid
@@ -672,6 +687,19 @@ test "the body is exactly the five members and no defaults are taken" {
         r#"{"id":"SAVE10","rate_bps":true,"minimum":0,"cap":0,"active":true}"#,
         r#"{"id":10,"rate_bps":1,"minimum":0,"cap":0,"active":true}"#,
         r#"[]"#, r#"{"id":"SAVE10"}#, r#""SAVE10""#, "", "not json"] {
+        assert parse((body)).is_none()
+    }
+}
+
+test "the rule body reads its members in any order and cuts a written twice" {
+    assert parse((r#"{"active":true,"cap":500,"minimum":1000,"rate_bps":1000,"id":"SAVE10"}"#)).is_some()
+    for body in [r#"{"id":"SAVE10","id":"SAVE11","rate_bps":1000,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1000,"minimum":0,"cap":0,"active":true,"active":false}"#,
+        r#"{"id":"SAVE10","rate_bps":1e3,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1000.0,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":-0,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"セーブ","rate_bps":1000,"minimum":0,"cap":0,"active":true}"#,
+        r#"{"id":"SAVE10","rate_bps":1000,"minimum":0,"cap":0,"active":true}}"#] {
         assert parse((body)).is_none()
     }
 }
@@ -778,7 +806,7 @@ test "the list query keeps its filters and refuses the rest" {
     let plain = asking("").get()?
     assert plain.limit == PAGE_DEFAULT && plain.offset == 0
     assert plain.search.is_empty() && plain.codes.is_empty() && plain.selection.is_empty()
-    assert plain.order.is_empty()
+    assert plain.order.is_none()
 
     let cut = asking("limit=2&offset=4&q=fir&code=TEST_ACROSS&fields=id,code").get()?
     assert cut.limit == 2 && cut.offset == 4
@@ -790,7 +818,7 @@ test "the list query keeps its filters and refuses the rest" {
     assert held.campaign == "procamp_1"
 
     let turned = asking("order=-created_at&application_method.currency_code=usd").get()?
-    assert turned.order == "\"created_at\" DESC, \"id\" ASC"
+    assert turned.order.get()?.sql() == "\"created_at\" DESC, \"id\" ASC"
     assert turned.currency == "usd"
 
     let folded = asking("fields=application_method.target_rules.values.value,rules").get()?

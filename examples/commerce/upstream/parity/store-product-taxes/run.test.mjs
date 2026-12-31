@@ -28,7 +28,7 @@ describe("Store product prices by tax context",()=>{
     ]) {
       await post("price-preferences",{attribute:"currency_code",value:currency_code,is_tax_inclusive:!is_tax_inclusive})
       Object.assign(region,(await post("regions",{name:currency_code,currency_code,countries,is_tax_inclusive,automatic_taxes})).region)
-      await post("tax-rates",{id:"tax-"+currency_code,country:countries[0],code:"standard",name:"Standard",rate,is_default:true})
+      await post("tax-rates",{id:"tax-"+currency_code,country:countries[0],code:"standard",name:"Standard",rate})
     }
     const prices = [[euRegion,45],[usRegion,100],[dkRegion,30]]
     for (const regional of [true,false]) {

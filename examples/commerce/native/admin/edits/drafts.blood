@@ -20,14 +20,30 @@ priv fn edits_drafts() needs { http.Client } fails { Failure } {
     if subtotal == 0 || !bloodline.expect_uint(created, "version", 1) {
         fail Failure { detail: "creation should persist the catalogue price and initial version" }
     }
-    let hits = call("admin", .Get, "$drafts?id=$id&limit=1", 200)?
+    let narrow = call("admin", .Get, "$path?fields=id,items.quantity", 200)?
+    let selected = field(narrow, "draft_order")?
+    let line = first_field(selected, "items")?
+    if selected.len() != 2 || line.len() != 1 || !bloodline.expect_uint(line, "quantity", 1) ||
+        field(narrow, "draft_order_preview")?.encode() != selected.encode() {
+        fail mismatch(narrow, "edits drafts narrow (quantity, draft_order_preview)")
+    }
+    let extra = call_field("admin", .Get, "$path?fields=+customer_id", "draft_order")?
+    check_text(extra, "customer_id", "alice")?
+    check_text(extra, "id", id)?
+    let _ = call("admin", .Get, "$drafts?id=absent&fields=items._product", 400)?
+    let _ = call("second-admin", .Get, "$path?fields=id", 404)?
+    let hits = call("admin", .Get, "$drafts?id=$id&limit=1&fields=id", 200)?
     let rows = array_field(hits, "draft_orders")?
     let row = rows.at(0) ?? fail Failure { detail: "draft absent from filtered list" }
-    if rows.len() != 1 || !bloodline.expect_text(row, "id", id) {
+    if rows.len() != 1 || row.len() != 1 || !bloodline.expect_text(row, "id", id) {
         fail Failure { detail: "draft list did not return the requested draft" }
     }
     let _ = call("second-admin", .Get, path, 404)?
     let _ = call("alice", .Get, "/store/orders/$id", 404)?
+    let _ = call("alice", .Post, path, 403, r#"{"email":"blocked@example.test"}"#)?
+    let _ = call("second-admin", .Post, path, 404, r#"{"email":"blocked@example.test"}"#)?
+    let _ = call("alice", .Delete, path, 403)?
+    let _ = call("second-admin", .Delete, path, 404)?
 
     let email = r#"{"email":"draft-lifecycle@example.test","metadata":{"source":"lifecycle"}}"#
     let updated = field(call("admin", .Post, path, 200, email, "draft-lifecycle-update", 1)?, "draft_order")?
@@ -37,6 +53,7 @@ priv fn edits_drafts() needs { http.Client } fails { Failure } {
     }
     let _ = call("admin", .Post, edit, 412, "", "draft-lifecycle-stale", 1)?
     let _ = call("admin", .Post, edit, 200, "", "draft-lifecycle-begin", 2)?
+    let _ = call("admin", .Post, edit, 400)?
     let _ = call("admin", .Post, convert, 409)?
     let _ = call("admin", .Post, "$edit/items/item/tea", 200, r#"{"quantity":2,"unit_price":1234}"#)?
     let requested = call("admin", .Post, "$edit/request", 200)?
@@ -45,32 +62,93 @@ priv fn edits_drafts() needs { http.Client } fails { Failure } {
         !bloodline.expect_text(field(requested, "draft_order")?, "status", "requested") {
         fail Failure { detail: "request should preserve the committed draft and expose the preview" }
     }
-    let confirmed = field(call("admin", .Post, "$edit/confirm", 200)?, "draft_order")?
+    let confirmed = call_field("admin", .Post, "$edit/confirm", "draft_order")?
     if !bloodline.expect_uint(confirmed, "subtotal", 2468) ||
         !bloodline.expect_text(confirmed, "status", "open") {
         fail Failure { detail: "confirmation did not commit the preview" }
     }
     let _ = call("admin", .Post, edit, 200)?
     let _ = call("admin", .Post, "$edit/items/item/tea", 200, r#"{"quantity":1}"#)?
-    let canceled = field(call("admin", .Delete, edit, 200)?, "draft_order")?
+    let canceled_doc = call("admin", .Delete, edit, 200)?
+    let canceled = field(canceled_doc, "draft_order")?
     if !bloodline.expect_uint(canceled, "subtotal", 2468) {
         fail Failure { detail: "cancel changed a committed draft item" }
     }
-    let order = field(call("admin", .Post, convert, 200)?, "order")?
+    if !bloodline.expect_text(canceled_doc, "id", id) ||
+        !bloodline.expect_text(canceled_doc, "object", "draft-order-edit") ||
+        field(canceled_doc, "deleted")?.as_bool() != .Some(true) {
+        fail Failure { detail: "cancelling an edit must report the deleted draft-order-edit" }
+    }
+    let _ = call("admin", .Post, convert, 412, "", "draft-convert-stale", 1)?
+    let _ = call("admin", .Post, "$edit/request", 400)?
+    let _ = call("admin", .Post, "$edit/confirm", 400)?
+    let _ = call("admin", .Delete, edit, 400)?
+    let order = call_field("admin", .Post, convert, "order")?
     let order_id = field(order, "id")?.as_str() ?? fail Failure { detail: "conversion did not return an order ID" }
-    let visible = field(call("alice", .Get, "/store/orders/$order_id", 200)?, "order")?
+    let visible = call_field("alice", .Get, "/store/orders/$order_id", "order")?
     if !bloodline.expect_uint(field(visible, "quote")?, "subtotal", 2468) {
         fail Failure { detail: "shopper order did not preserve the confirmed draft amount" }
     }
     let _ = call("bob", .Get, "/store/orders/$order_id", 404)?
     let _ = call("admin", .Post, convert, 409)?
+    let _ = call("admin", .Post, path, 400, r#"{"email":"late@example.test"}"#, "draft-late-update", 1)?
+    let _ = call("admin", .Delete, path, 400)?
 
     let unfilled = r#"{"subject":"alice","items":[{"product_id":"mug","quantity":99}]}"#
     let other = edits_drafts_id(call("admin", .Post, drafts, 200, unfilled)?)?
+    let both = array_field(call("admin", .Get, "$drafts?id=$id&id=$other", 200)?, "draft_orders")?
+    let pair = "$drafts?id=$id&id=$other"
+    let oldest = call("admin", .Get, "$pair&order=created_at", 200)?
+    let newest = call("admin", .Get, "$pair&order=-created_at&limit=1", 200)?
+    let early = first_field(oldest, "draft_orders")?
+    let recent = first_field(newest, "draft_orders")?
+    if !bloodline.expect_uint(oldest, "limit", 20) || !bloodline.expect_uint(newest, "count", 2) ||
+        !bloodline.expect_text(early, "id", id) || !bloodline.expect_text(recent, "id", other) {
+        fail Failure { detail: "draft sort must precede pagination and retain the filtered count" }
+    }
+    let _ = call("admin", .Get, "$pair&order=invalid", 400)?
+    if both.len() != 2 {
+        fail Failure { detail: "repeated draft id filters must match every listed draft" }
+    }
+    let _ = call("alice", .Post, "$drafts/$other", 403, r#"{"email":"blocked@example.test"}"#)?
+    let _ = call("second-admin", .Post, "$drafts/$other", 404, r#"{"email":"blocked@example.test"}"#)?
     let _ = call("admin", .Post, "$drafts/$other/convert-to-order", 409)?
+    let blank_doc = call("admin", .Post, drafts, 200,
+        r#"{"region_id":"reg_us","items":[],"metadata":null}"#)?
+    let blank = edits_drafts_id(blank_doc)?
+    let blanked = field(blank_doc, "draft_order")?
+    if array_field(blanked, "items")?.len() != 0 || blanked.get_view("metadata").is_some() {
+        fail Failure { detail: "an empty draft must start without items or metadata" }
+    }
+    let _ = call("admin", .Delete, "$drafts/$blank", 200)?
     let removed = call("admin", .Delete, "$drafts/$other", 200)?
-    if field(removed, "deleted")?.as_bool() != .Some(true) {
+    if field(removed, "deleted")?.as_bool() != .Some(true) ||
+        !bloodline.expect_text(removed, "object", "draft-order") {
         fail Failure { detail: "unfilled draft was not deleted" }
     }
     let _ = call("admin", .Get, "$drafts/$other", 404)?
+
+    let _ = call("admin", .Post, "/admin/promotions", 200,
+        r#"{"id":"DRAFTCAP10","rate_bps":1000,"minimum":0,"cap":0,"active":true}"#)?
+    let capped = edits_drafts_id(call("admin", .Post, drafts, 200,
+        r#"{"region_id":"reg_us","customer_id":"alice","items":[{"variant_id":"variant_tea","quantity":1}]}"#)?)?
+    let cap_edit = "$drafts/$capped/edit"
+    let _ = call("admin", .Post, cap_edit, 200)?
+    let _ = call("admin", .Post, "$cap_edit/items/item/tea", 200, r#"{"quantity":1,"unit_price":1234}"#)?
+    let _ = call("admin", .Post, "$cap_edit/promotions", 200, r#"{"promo_codes":["DRAFTCAP10"]}"#)?
+    let _ = call("admin", .Post, "$cap_edit/confirm", 200)?
+    let promoted = call_field("admin", .Get, "$drafts/$capped?fields=+promotions.code", "draft_order")?
+    let promo = first_field(promoted, "promotions")?
+    check_text(promo, "code", "DRAFTCAP10")?
+    let billed = call_field("admin", .Post, "$drafts/$capped/convert-to-order", "order")?
+    let bill = field(billed, "quote")?
+    if !bloodline.expect_uint(bill, "subtotal", 1234) || !bloodline.expect_uint(bill, "discount", 123) ||
+        !bloodline.expect_uint(bill, "tax", 56) || !bloodline.expect_uint(bill, "total", 1167) {
+        fail Failure { detail: "uncapped draft coupon produced unexpected totals: ${response_note(bill)}" }
+    }
+    let _ = call("admin", .Delete, "/admin/promotions/DRAFTCAP10", 200)?
+    let cleared = call_field("admin", .Get, "$drafts/$capped?fields=+promotions.code", "draft_order")?
+    if array_field(cleared, "promotions")?.len() != 0 {
+        fail Failure { detail: "deleted promotion stayed linked to the draft" }
+    }
 }

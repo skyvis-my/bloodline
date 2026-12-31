@@ -32,6 +32,9 @@ post() {
     check_request "$expected_code" '' -H 'Content-Type: application/json' -d '{"archived":true}' "$@"
 }
 post 403
+check_request 422 '' -H "$auth" -H 'Content-Type: application/json' -d '{"archived":true,"tenant":"other"}'
+check_request 422 '/status?extra=true' -H "$auth"
+check_request 413 /status -H "$auth" -X GET -d '{}'
 post 200 -H "$auth"
 grep -Fxq '{"result":"applied"}' operation-body
 ./operation-check

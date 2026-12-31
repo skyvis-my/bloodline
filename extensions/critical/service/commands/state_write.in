@@ -1,0 +1,68 @@
+namespace critical
+
+// Fixed PostgreSQL plan for the stock state route. Each write consumes the
+// previous RETURNING row. Neither a denied request nor a replay can mutate data.
+priv const STATE_WRITE: str = r#"WITH input AS (
+  SELECT $1::text tenant, $2::text actor, $3::text op, $4::text req,
+         $5::text resource, $6::bigint expected, $7::text intent,
+         $8::text business, $9::boolean target, $10::text event,
+         $11::text descriptor, $12::text permission, $13::text evidence
+), allowed AS (
+  SELECT i.* FROM input i JOIN hp.grants g
+    ON g.tenant=i.tenant AND g.subject=i.actor AND g.resource=i.resource
+    AND g.permission=i.permission AND g.enabled FOR SHARE OF g
+), reserved AS (
+  INSERT INTO hp.receipts(tenant,subject,operation,request_key,resource,expected,semantic)
+  SELECT tenant,actor,op,req,resource,expected,intent FROM allowed
+  ON CONFLICT (tenant,subject,operation,request_key) DO NOTHING RETURNING 1
+), claimed AS (
+  INSERT INTO hp.business_claims(tenant,operation,resource,business_id)
+  SELECT tenant,op,resource,business FROM allowed,reserved WHERE business<>''
+  ON CONFLICT (tenant,operation,resource,business_id) DO NOTHING RETURNING 1
+), changed AS (
+  UPDATE hp.projects p SET archived=i.target,version=p.version+1
+  FROM allowed i,reserved WHERE p.tenant=i.tenant AND p.id=i.resource
+    AND p.version=i.expected AND p.archived<>i.target AND NOT p.deleted
+    AND (i.business='' OR EXISTS (SELECT FROM claimed)) RETURNING 1
+), audited AS (
+  INSERT INTO hp.audit(tenant,subject,operation,request_key,resource,expected,semantic)
+  SELECT tenant,actor,op,event,resource,expected,evidence FROM allowed,changed RETURNING 1
+), emitted AS (
+  INSERT INTO hp.outbox(tenant,subject,operation,request_key,resource,expected,semantic,event_id)
+  SELECT tenant,actor,op,event,resource,expected,descriptor,event FROM allowed,changed RETURNING 1
+)
+SELECT CASE WHEN NOT EXISTS (SELECT FROM allowed) THEN 'denied'
+  WHEN NOT EXISTS (SELECT FROM reserved) THEN 'existing'
+  WHEN business<>'' AND NOT EXISTS (SELECT FROM claimed) THEN 'duplicate'
+  WHEN NOT EXISTS (SELECT FROM changed) THEN 'stale'
+  WHEN (SELECT count(*) FROM audited)=1 AND (SELECT count(*) FROM emitted)=1 THEN 'applied'
+  ELSE 'invalid' END FROM input"#
+
+priv fn write_state(s: bf_transactions.Scope, cmd: Command, bound: BoundRoute) -> Decision
+    needs { Window, std.sys.Random, bf_transactions.TxState, sql.Db }
+    fails { bf_transactions.Error, sql.Error, Aborted } {
+    if !s.in_transaction() || !bound.row.live_acl { return .Denied }
+    let project = scoped_project(cmd, bound)?
+    let raw = std.sys.Random.bytes(16) ?? fail Aborted.Invalid
+    let evidence = if bound.row.evidence is .StateV1 { cmd.semantic.clone() } else { "" }
+    // Only the input row contains placeholders. Avoid scanning the fixed plan
+    // for parameters on every request.
+    let split = STATE_WRITE.find("), allowed AS (") ?? fail Aborted.Invalid
+    let q = bf_transactions.Sql.import(.Postgres, STATE_WRITE[0..split].clone(), [
+        sql.text(cmd.tenant), sql.text(cmd.subject), sql.text(cmd.operation), sql.text(cmd.key),
+        sql.text(cmd.resource), sql.int(cmd.expected), sql.text(receipt_intent(cmd)),
+        sql.text(cmd.business_id), sql.bool(project.archive), sql.text(std.enc.hex_str(raw.view_of())),
+        sql.text(cmd.semantic), sql.text(bound.row.grant), sql.text(evidence),
+    ])?
+    q.push(STATE_WRITE[split..STATE_WRITE.len()])
+    if Window.expired() { fail Aborted.Expired }
+    let outcome = s.scalar<str>(move q)?
+    if Window.expired() { fail Aborted.Expired }
+    // A concurrently committed receipt may only be visible in a new statement.
+    if outcome == "existing" { return replay(read_receipt(s, cmd)?) }
+    if outcome == "denied" { return .Denied }
+    if outcome == "duplicate" { fail Aborted.Duplicate }
+    if outcome == "stale" { fail Aborted.Stale }
+    if outcome != "applied" { fail Aborted.Invalid }
+    .Applied
+}

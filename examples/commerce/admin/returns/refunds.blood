@@ -6,23 +6,18 @@ pub const REASON_LIMIT: u64 = 512
 
 pub const AMOUNT_LIMIT: u64 = bf_pg_tx.BIGINT_MAX
 
-priv struct Draft { order_id: str, amount: u64, reason: str }
-
 @derive(Copy)
 priv struct RefundBudget {
     ceiling: u64,
     carried: u64,
 }
 
-priv fn parse(body: [u8]) -> Option<Draft> {
-    let doc = bloodline.exact_object(body, 3) ?? return .None
-    let order_id = bloodline.json_member_text(doc, "order_id") ?? return .None
-    let amount = bloodline.json_uint(doc, "amount") ?? return .None
-    let raw = bloodline.json_member_text(doc, "reason") ?? return .None
+priv fn parse(body: [u8]) -> Option<Refund> {
+    let .Ok(given) = refund_input(body) else { return .None }
+    let Refund { order_id, amount, reason } = given
     if !admin.keys.cart(order_id) { return .None }
-    if amount < 1 || !bf_pg_tx.signed(amount) { return .None }
-    let reason = bloodline.bounded_text(raw, REASON_LIMIT) ?? return .None
-    .Some(Draft { order_id, amount, reason })
+    let shown = bloodline.bounded_text(reason, REASON_LIMIT) ?? return .None
+    .Some(Refund { order_id, amount, reason: shown })
 }
 
 pub fn fits(ceiling: u64, used: u64, amount: u64) -> bool { bf_pg_tx.fits(ceiling, used, amount) }
@@ -92,10 +87,10 @@ pub fn create(mut db: borm_db.Session, tenant: str, body: [u8]) -> str
 pub fn captured(mut db: borm_db.Session, tenant: str, order: str, session: str, amount: u64, reason: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     if session.is_empty() || amount == 0 || !bf_pg_tx.signed(amount) { fail .Invalid }
-    apply_refund(mut db,tenant,Draft { order_id: order.clone(), amount, reason: reason.clone() },session)?
+    apply_refund(mut db,tenant,Refund { order_id: order.clone(), amount, reason: reason.clone() },session)?
 }
 
-priv fn apply_refund(mut db: borm_db.Session, tenant: str, draft: Draft, session: str) -> str
+priv fn apply_refund(mut db: borm_db.Session, tenant: str, draft: Refund, session: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { borm_db.Error, admin.db.Error } {
     let bound = bf_pg_tx.BIGINT_MAX
     let statement = critical.tenant_plan(tenant, bf_pg_tx.Plan {
@@ -121,11 +116,10 @@ priv fn apply_refund(mut db: borm_db.Session, tenant: str, draft: Draft, session
     }, [borm_db.Value.text(draft.order_id),borm_db.Value.text(session),
                   borm_db.Value.text("${bound}")]) ?? fail admin.db.Error.Unavailable
     let paid = admin.db.query(mut db, statement)?
-    if paid.is_empty() { fail .Missing }
-    let unit = borm_db.cell(paid, 0, 3) ?? fail .Invalid
-    let total = priced(borm_db.cell(paid, 0, 0)) ?? fail .Invalid
-    let arrived = counted(borm_db.cell(paid, 0, 1)) ?? fail .Invalid
-    let held = counted(borm_db.cell(paid, 0, 2)) ?? fail .Invalid
+    let unit = admin.db.only_at(paid,3) ?? fail .Missing
+    let total = priced(admin.db.only_at(paid,0)) ?? fail .Invalid
+    let arrived = counted(admin.db.only_at(paid,1)) ?? fail .Invalid
+    let held = counted(admin.db.only_at(paid,2)) ?? fail .Invalid
     if arrived < 1 { fail .Missing }
     if !session.is_empty() && held < 1 { fail .Missing }
     let capture: Option<u64> = if session.is_empty() { .None } else { .Some(held) }
@@ -144,7 +138,7 @@ priv fn apply_refund(mut db: borm_db.Session, tenant: str, draft: Draft, session
     get(mut db, tenant, id)?
 }
 
-priv fn refund_write(draft: Draft, session: str, id: str, unit: str, budget: RefundBudget)
+priv fn refund_write(draft: Refund, session: str, id: str, unit: str, budget: RefundBudget)
     -> (bf_pg_tx.Plan, Vec<borm_db.Value>) {
     let plan = bf_pg_tx.Plan {
         stages:[
@@ -331,4 +325,19 @@ test "the refunds a refund is refused on are counted in the order's own unit" {
 
 test "a ledger without a tenant to scope it to is not built" {
     for tenant in ["", " ", "  "] { assert ledger(tenant, ORDER, "eur").is_none() }
+}
+
+test "the shape holds the amount and the parser holds the handle and the trim" {
+    assert refund_shape().validate("{\"order_id\":\"$ORDER\",\"amount\":${AMOUNT_LIMIT},\"reason\":\"x\"}").is_ok()
+    assert refund_shape().validate("{\"order_id\":\"$ORDER\",\"amount\":18446744073709551616,\"reason\":\"x\"}").is_err()
+    assert refund_shape().validate("{\"order_id\":\"$ORDER\",\"amount\":0,\"reason\":\"x\"}").is_err()
+    assert refund_shape().validate("{\"order_id\":\"$ORDER\",\"amount\":-1,\"reason\":\"x\"}").is_err()
+    assert refund_shape().validate("{\"order_id\":\"$ORDER\",\"amount\":1.5,\"reason\":\"x\"}").is_err()
+    assert refused("{\"order_id\":\"$ORDER\",\"amount\":1e2,\"reason\":\"x\"}")
+    assert refund_shape().validate("{\"order_id\":\"x\",\"amount\":10,\"reason\":\"  \"}").is_ok()
+    assert refused("{\"order_id\":\"x\",\"amount\":10,\"reason\":\"  \"}")
+    assert refused("{\"order_id\":\"refund_00000000000000000000000000000ab\",\"amount\":10,\"reason\":\"x\"}")
+    let at_limit = std.text.repeat("é", REASON_LIMIT / 2)
+    assert kept("{\"order_id\":\"$ORDER\",\"amount\":10,\"reason\":\"$at_limit\"}", ORDER, 10, at_limit)
+    assert refused("{\"order_id\":\"$ORDER\",\"amount\":10,\"reason\":\"${at_limit}a\"}")
 }

@@ -206,6 +206,11 @@ BEGIN
         jsonb_build_object('operation', op, 'tenant', t, 'order_id', ord, 'session_id', sess,
             'payment_reference', s.context->>'payment_reference', 'amount_minor', trim_scale(major * 100),
             'currency', s.currency_code)
+            -- A refund carries the key its caller replayed under, so the provider sees the same key the
+            -- refund row does and one intent stays one intent on both sides. Only a refund that names a
+            -- key adds the member, so every other intent keeps the payload it always sent.
+            || coalesce((SELECT jsonb_build_object('idempotency_key', k.idempotency_key)
+                FROM public.refund k WHERE k.id = intent_id AND k.idempotency_key IS NOT NULL), '{}'::jsonb)
     FROM public.payment_session s
     JOIN public.payment_collection c ON c.id = s.payment_collection_id AND c.deleted_at IS NULL
     JOIN public.order_payment_collection link ON link.payment_collection_id = c.id

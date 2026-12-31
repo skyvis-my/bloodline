@@ -20,28 +20,67 @@ priv fn carried(doc: std.json.Value, key: str) -> bool {
     }
 }
 
-priv fn parse_edit(body: [u8]) -> Option<Edit> {
-    let doc = std.json.Value.parse_bytes(body) ?? return .None
-    if !doc.is_object() || doc.len() < 1 || !bloodline.json_keys_only(doc, PATCH_KEYS) {
-        return .None
+// The members this patch may name back, taken from the same key list that gates the body so a
+// second allowlist cannot drift away from the contract.
+priv fn declared() -> bloodline.FieldNames {
+    let names = bloodline.FieldNames.of(bloodline.Shape.new())
+    for key in PATCH_KEYS { names = names.add(key) }
+    names
+}
+
+// The member a refused key list choked on: the first one the patch never declared, then the first
+// one it declared twice. The caller still has to allowlist it, so nothing is named from here.
+priv fn stray(doc: std.json.Value) -> Option<str> {
+    if doc is .Object { keys, .. } {
+        for at in 0..keys.len() {
+            let given = keys.get(at)
+            let known = false
+            for want in PATCH_KEYS {
+                if want == given { known = true }
+            }
+            if !known { return .Some(given.clone()) }
+            for prior in 0..at {
+                if keys.get(prior) == given { return .Some(given.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+// The edit, refusal by refusal, naming the member that refused: a body the patch cannot read has a
+// member behind it, and an unnamed refusal stays the generic one.
+priv fn checked(doc: std.json.Value) -> Result<Edit, bloodline.Fault> {
+    if !doc.is_object() || doc.len() < 1 { return .Err(.Invalid) }
+    if !bloodline.json_keys_only(doc, PATCH_KEYS) {
+        match stray(doc) {
+            .Some(given) => return .Err(.Field { field: given }),
+            .None => return .Err(.Invalid),
+        }
     }
     let read = Edit { name: .None, kind: .None, currency: .None, description: .None,
         noted: false, disabled: false, rested: false }
-    let .Some(written) = bloodline.optional_text(doc, "name", NAME_LIMIT) else { return .None }
+    let .Some(written) = bloodline.optional_text(doc, "name", NAME_LIMIT) else {
+        return .Err(.Field { field: "name" })
+    }
     match written {
         .Some(held) => {
-            if held.trim().is_empty() { return .None }
+            if held.trim().is_empty() { return .Err(.Field { field: "name" }) }
             read.name = .Some(held.clone())
         },
         .None => {},
     }
     if carried(doc, "kind") {
-        read.kind = .Some(bloodline.json_choice(doc, "kind", KINDS) ?? return .None)
+        let .Some(chosen) = bloodline.json_choice(doc, "kind", KINDS) else {
+            return .Err(.Field { field: "kind" })
+        }
+        read.kind = .Some(chosen)
     }
     if carried(doc, "currency") {
         // An edit stores the code it was sent, so capitals are refused here too.
-        let currency = bloodline.json_member_text(doc, "currency") ?? return .None
-        if !admin.region.valid_currency(currency) { return .None }
+        let .Some(currency) = bloodline.json_member_text(doc, "currency") else {
+            return .Err(.Field { field: "currency" })
+        }
+        if !admin.region.valid_currency(currency) { return .Err(.Field { field: "currency" }) }
         read.currency = .Some(currency.clone())
     }
     match bloodline.json_member(doc, "description") {
@@ -49,15 +88,38 @@ priv fn parse_edit(body: [u8]) -> Option<Edit> {
         .Null => { read.noted = true },
         .Value(given) => {
             read.noted = true
-            let note = given.as_str() ?? return .None
-            if note.len() > DESCRIPTION_LIMIT { return .None }
+            let .Some(note) = given.as_str() else { return .Err(.Field { field: "description" }) }
+            if note.len() > DESCRIPTION_LIMIT { return .Err(.Field { field: "description" }) }
             read.description = .Some(note.clone())
         },
     }
-    let flagged = bloodline.optional_bool(doc, "is_disabled") ?? return .None
+    let .Some(flagged) = bloodline.optional_bool(doc, "is_disabled") else {
+        return .Err(.Field { field: "is_disabled" })
+    }
     read.rested = !flagged.is_none()
     read.disabled = flagged ?? false
-    .Some(read)
+    .Ok(read)
+}
+
+priv fn parse_edit(body: [u8]) -> Option<Edit> {
+    let doc = std.json.Value.parse_bytes(body) ?? return .None
+    match checked(doc) {
+        .Ok(read) => .Some(read),
+        .Err(_) => .None,
+    }
+}
+
+// The declared member a refused body named, or "" when the plain refusal already reads right. An
+// invented member is never quoted back, so the answer stays inside what the contract declares.
+pub fn refused_member(body: [u8]) -> str {
+    let doc = std.json.Value.parse_bytes(body) ?? return ""
+    match checked(doc) {
+        .Ok(_) => "",
+        .Err(.Field { field }) => {
+            if declared().declares(field) { field } else { "" }
+        },
+        .Err(_) => "",
+    }
 }
 
 // An edit only touches what it was sent, and an empty note is a cleared one.
@@ -149,6 +211,7 @@ test "an edit refuses an id and anything it does not carry" {
     assert parse_edit(r#"{"name":"W","kind":"retail","currency":null}"#).is_none()
     assert parse_edit(r#"{"name":"W","kind":"retail","currency":1}"#).is_none()
     assert parse_edit(r#"{"name":null,"kind":"retail","currency":"usd"}"#).is_none()
+    assert refused_member(r#"{"name":null,"kind":"retail","currency":"usd"}"#) == "name"
     assert parse_edit(r#"{"kind":null}"#).is_none()
     assert parse_edit(r#"{"is_disabled":null}"#).is_none()
     assert parse_edit("{}").is_none()
@@ -156,6 +219,7 @@ test "an edit refuses an id and anything it does not carry" {
     assert parse_edit(r#"[{"name":"W","kind":"retail","currency":"usd"}]"#).is_none()
     assert parse_edit(r#"{"name":"","kind":"retail","currency":"usd"}"#).is_none()
     assert parse_edit(r#"{"name":" ","kind":"retail","currency":"usd"}"#).is_none()
+    assert refused_member(r#"{"name":" ","kind":"retail","currency":"usd"}"#) == "name"
     assert parse_edit(r#"{"name":"W","kind":"Online","currency":"usd"}"#).is_none()
     assert parse_edit(r#"{"name":"W","kind":"retail","currency":"USD"}"#).is_none()
     assert parse_edit(r#"{"name":"W","kind":"retail","currency":"UsD"}"#).is_none()
@@ -165,4 +229,37 @@ test "an edit refuses an id and anything it does not carry" {
     assert parse_edit(r#"{"name":"W","is_disabled":"true"}"#).is_none()
     let long = std.text.repeat("d", DESCRIPTION_LIMIT + 1)
     assert parse_edit("{\"description\":\"$long\"}").is_none()
+}
+
+test "a refused edit names the declared member it choked on" {
+    assert refused_member(r#"{"name":"","kind":"retail","currency":"usd"}"#) == "name"
+    assert refused_member(r#"{"kind":null}"#) == "kind"
+    assert refused_member(r#"{"kind":"Online"}"#) == "kind"
+    assert refused_member(r#"{"currency":null}"#) == "currency"
+    assert refused_member(r#"{"currency":"USD"}"#) == "currency"
+    assert refused_member(r#"{"currency":"us"}"#) == "currency"
+    assert refused_member(r#"{"description":1}"#) == "description"
+    assert refused_member(r#"{"is_disabled":null}"#) == "is_disabled"
+    assert refused_member(r#"{"name":"W","is_disabled":"true"}"#) == "is_disabled"
+    let long = std.text.repeat("d", DESCRIPTION_LIMIT + 1)
+    assert refused_member("{\"description\":\"$long\"}") == "description"
+    // The key list is read before any member, so a member the patch declared twice is named.
+    assert refused_member(r#"{"name":"W","kind":"retail","currency":"usd ","name":"W"}"#) == "name"
+}
+
+test "a refusal stays silent about anything the patch did not declare" {
+    for body in [r#"{"id":"web","name":"W"}"#, r#"{"status":"open","name":"W"}"#, r#"{"nam":"x"}"#,
+        r#"{"name":"W","kind":"retail","currency":"usd","status":"open"}"#, "{}", "", "not json",
+        r#"[{"name":"W"}]"#] {
+        assert refused_member(body) == ""
+    }
+    // A body the patch can read names nothing, and no answer escapes the allowlist.
+    let whole = r#"{"name":"Web","kind":"retail","currency":"usd","description":null,"is_disabled":true}"#
+    assert parse_edit(whole).is_some() && refused_member(whole) == ""
+    for body in [r#"{"name":null}"#, r#"{"kind":"Online"}"#, r#"{"currency":"USD"}"#,
+        r#"{"description":1}"#, r#"{"is_disabled":"true"}"#, r#"{"name":"W","name":"W"}"#,
+        r#"{"nam":"x"}"#, "{}", "not json"] {
+        let named = refused_member(body)
+        assert named.is_empty() || declared().declares(named)
+    }
 }

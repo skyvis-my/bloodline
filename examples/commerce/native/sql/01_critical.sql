@@ -21,6 +21,7 @@ CREATE VIEW critical.command_history AS
 SELECT tenant, subject, operation, request_key, resource, expected, semantic, semantic_version
 FROM critical.commands;
 
+-- critical:replay:begin generated from schema/critical_replay.sql
 CREATE TABLE critical.responses (
     tenant text NOT NULL,
     subject text NOT NULL,
@@ -43,6 +44,7 @@ CREATE TABLE critical.responses (
     CHECK (subject COLLATE "C" ~ '^[a-zA-Z0-9._:@~-]{1,150}$'),
     CHECK (request_key COLLATE "C" ~ '^[a-zA-Z0-9._-]{1,128}$')
 );
+-- critical:replay:end
 
 CREATE TABLE critical.journal (
     seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

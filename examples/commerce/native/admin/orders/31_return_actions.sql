@@ -121,6 +121,9 @@ BEGIN
                 FROM jsonb_array_elements(shop.options_list(t, '', '', '{}')->'shipping_options') o
                 WHERE o->>'id' = option_key AND currency = 'usd';
             END IF;
+            IF action_amount IS NULL AND entry.metadata->>'store_request'='true' THEN
+                RAISE SQLSTATE 'BC442' USING MESSAGE=(SELECT name FROM public.shipping_option WHERE id=shop.pid(t,option_key));
+            END IF;
             IF action_amount IS NULL THEN PERFORM shop.reject(404); END IF;
             action_amount := coalesce((action_details->>'custom_amount')::numeric / 100, action_amount);
             action_details := action_details || jsonb_build_object('amount', trim_scale(action_amount * 100));
@@ -153,7 +156,8 @@ BEGIN
             END IF;
 
             IF draft THEN
-                limit_quantity := least(line.quantity, line.delivered_quantity)
+                limit_quantity := least(line.quantity, CASE WHEN entry.metadata->>'store_request'='true'
+                    THEN line.fulfilled_quantity ELSE line.delivered_quantity END)
                     - line.return_requested_quantity - line.return_received_quantity
                     - line.return_dismissed_quantity - line.written_off_quantity;
             ELSE
@@ -271,3 +275,61 @@ CREATE FUNCTION shop.api_return_shipping_method_remove(
 LANGUAGE sql SECURITY INVOKER SET search_path = pg_catalog AS $$
     SELECT shop.admin_return_action_edit(t, rid, sub_id, body, 'shipping-method', 'remove')
 $$;
+
+-- Store requests run the same order change and inventory accounting as Admin
+-- in one transaction. The return version is local to this locked workflow.
+CREATE FUNCTION shop.store_return_items(t text, who text, body jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog SET shop.expected='' AS $$
+DECLARE
+    shipping jsonb := body->'return_shipping';
+    option_key text := shipping->>'option_id';
+    option_row public.shipping_option;
+    request_items jsonb;
+    result jsonb;
+    return_key text;
+    response_items jsonb;
+BEGIN
+    IF body - ARRAY['order_id','items','return_shipping'] <> '{}'
+       OR jsonb_typeof(body->'items') IS DISTINCT FROM 'array'
+       OR jsonb_typeof(body->'order_id') IS DISTINCT FROM 'string'
+       OR (shipping IS NOT NULL AND (jsonb_typeof(shipping) <> 'object'
+           OR shipping - ARRAY['option_id','price'] <> '{}'
+           OR jsonb_typeof(shipping->'option_id') IS DISTINCT FROM 'string'))
+    THEN PERFORM shop.reject(400); END IF;
+    IF jsonb_array_length(body->'items') NOT BETWEEN 1 AND 99 OR EXISTS (
+        SELECT FROM jsonb_array_elements(body->'items') item
+        WHERE jsonb_typeof(item)<>'object' OR item-ARRAY['id','quantity','reason_id','note']<>'{}'
+          OR jsonb_typeof(item->'id') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(item->'quantity') IS DISTINCT FROM 'number'
+    ) THEN PERFORM shop.reject(400); END IF;
+
+    result:=shop.return_begin(t,who,jsonb_build_object('order_id',body->'order_id'),true);
+    return_key:=result#>>'{return,id}';
+    SELECT jsonb_agg((item-'note') || CASE WHEN item ? 'note'
+        THEN jsonb_build_object('internal_note',item->'note') ELSE '{}'::jsonb END ORDER BY n)
+    INTO request_items FROM jsonb_array_elements(body->'items') WITH ORDINALITY rows(item,n);
+    PERFORM set_config('shop.expected',result#>>'{return,version}',true);
+    result:=shop.admin_return_action_edit(t,return_key,'',jsonb_build_object('items',request_items),'request-items','add');
+    IF shipping IS NOT NULL THEN
+        SELECT * INTO option_row FROM public.shipping_option o
+        WHERE o.id=shop.pid(t,option_key) AND o.deleted_at IS NULL AND o.metadata->>'tenant'=t;
+        IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+        IF NOT coalesce((SELECT r.operator='eq' AND r.value IN ('true'::jsonb,'"true"'::jsonb)
+            FROM public.shipping_option_rule r WHERE r.shipping_option_id=option_row.id
+              AND r.deleted_at IS NULL AND r.attribute='is_return' ORDER BY r.id LIMIT 1),
+            option_row.metadata->>'is_return'='true',false)
+        THEN RAISE SQLSTATE 'BC441' USING MESSAGE=option_key; END IF;
+        PERFORM set_config('shop.expected',result#>>'{return,version}',true);
+        result:=shop.admin_return_action_edit(t,return_key,'',
+            jsonb_build_object('shipping_option_id',option_key) || CASE WHEN shipping ? 'price'
+                THEN jsonb_build_object('custom_amount',shipping->'price') ELSE '{}'::jsonb END,
+            'shipping-method','add');
+    END IF;
+    PERFORM set_config('shop.expected',result#>>'{return,version}',true);
+    result:=shop.admin_return_transition(t,who,return_key,'request','{}');
+    SELECT jsonb_agg(jsonb_build_object('id',i.id,'item_id',i.item_id,'quantity',i.quantity,
+        'reason_id',i.reason_id,'note',i.note) ORDER BY i.id) INTO response_items
+    FROM public.return_item i WHERE i.return_id=return_key AND i.deleted_at IS NULL;
+    RETURN jsonb_build_object('return',jsonb_build_object('id',return_key,'order_id',body->'order_id',
+        'status',result#>'{return,status}','items',response_items,'shipping_methods',result#>'{order_preview,shipping_methods}'));
+END $$;

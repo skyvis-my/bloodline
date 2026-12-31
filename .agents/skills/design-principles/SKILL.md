@@ -111,6 +111,29 @@ access after revocation. For fragmented reservations, try whole units at
 eligible sites before rejecting, with a finite search budget under lock.
 See the [live checks](../project-goals/SKILL.md#operation-and-stock-checks).
 
+2026-12-31 — Count fields as well as bytes before building a collection.
+Apply the same budgets to standalone arguments and contract validation.
+A typed reader's size refusal ends decoding, even if a fallback parser
+would ignore some fields. See the [measurement](../project-goals/SKILL.md#query-and-form-limits).
+
+2026-12-31 — Allowing extra JSON names relaxes the field list only. Keep
+depth, Unicode and decoded name checks on skipped values and on the
+diagnostic path. Preserve the original number tokens when producing
+owned values. See the [JSON checks](../project-goals/SKILL.md#json-validation).
+
+2026-12-31 — For proxy-aware applications, apply the same transport trust
+decision to client IP, scheme and host. A trusted gateway must provide a
+client address. Otherwise it can become a shared quota subject. See the
+[starter checks](../project-goals/SKILL.md#trusted-proxy).
+
+2026-12-31 — Finalize security headers after response hooks. Reconcile
+conflicts before appending a single block of defaults. A cookie that
+appears after a cache directive must still force private handling. Check
+short and long header lists against the same privacy rules. A vector scan
+can select candidates. Verify each full field name and test every alignment
+with a similar field before a real credential. See the
+[response policy measurements](../project-goals/SKILL.md#response-policy).
+
 2026-12-31 — Borrow the verified context through synchronous checks and
 handlers. Check allocations with a heap-backed identity and verify that a
 nested handler receives its own guard's result. Measure loopback throughput

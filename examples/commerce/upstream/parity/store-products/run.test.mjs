@@ -118,6 +118,7 @@ describe("native Store product discovery", () => {
     const {shipping_profile} = await post("shipping-profiles", {name: fixtures, type: "default"})
     assign(shippingProfile, shipping_profile)
     const {data: {sales_channels}} = await client.get("/admin/sales-channels", adminHeaders)
+    if (!sales_channels.length) sales_channels.push(await createSalesChannel({name: fixtures + "-default"}, []))
     assert.equal(sales_channels.length, 1)
     assign(salesChannel1, sales_channels[0])
   })

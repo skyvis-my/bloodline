@@ -330,19 +330,37 @@ CREATE FUNCTION shop.api_get_stores(t text, who text, rid text, sub_id text, thi
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     page record;
+    ids jsonb := coalesce(body->'id', '[]'::jsonb);
+    names jsonb := coalesce(body->'name', '[]'::jsonb);
     result jsonb;
 BEGIN
-    SELECT * INTO page FROM shop.pricing_stores_page(body, 1,
+    -- Medusa narrows the store collection on identity and exact name before paging, and a
+    -- selector list repeats instead of widening the tenant scope.
+    IF jsonb_typeof(ids) = 'string' THEN ids := jsonb_build_array(ids); END IF;
+    IF jsonb_typeof(names) = 'string' THEN names := jsonb_build_array(names); END IF;
+    IF jsonb_typeof(ids) <> 'array' OR jsonb_typeof(names) <> 'array'
+       OR jsonb_array_length(ids) > 32 OR jsonb_array_length(names) > 32
+       OR EXISTS (SELECT FROM jsonb_array_elements(ids || names) AS want(item)
+           WHERE jsonb_typeof(item) <> 'string' OR octet_length(item #>> '{}') NOT BETWEEN 1 AND 128) THEN
+        PERFORM shop.reject(400);
+    END IF;
+    SELECT * INTO page FROM shop.pricing_stores_page(body - ARRAY['id','name'], 1,
         ARRAY['id','name','created_at','updated_at','active','currency','default_sales_channel_id']);
     WITH matched AS (
         SELECT shop.pricing_stores_document(t, s) AS doc
         FROM public.store s WHERE shop.pricing_stores_owned(t, s)
           AND strpos(lower(s.name), lower(coalesce(body->>'q',''))) > 0
+    ), narrowed AS (
+        SELECT doc FROM matched
+        WHERE (ids = '[]'::jsonb OR EXISTS (SELECT FROM jsonb_array_elements_text(ids) AS want(key)
+                WHERE doc->>'id' = key))
+          AND (names = '[]'::jsonb OR EXISTS (SELECT FROM jsonb_array_elements_text(names) AS want(key)
+                WHERE lower(doc->>'name') = lower(key)))
     ), numbered AS (
         SELECT doc, row_number() OVER (ORDER BY
             CASE WHEN NOT page.backwards THEN doc->page.sort_key END,
             CASE WHEN page.backwards THEN doc->page.sort_key END DESC, doc->>'id') AS position
-        FROM matched
+        FROM narrowed
     )
     SELECT jsonb_build_object('count', count(*), 'limit', page.page_size, 'offset', page.page_offset,
         'stores', coalesce(jsonb_agg(doc ORDER BY position)

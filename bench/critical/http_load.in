@@ -1,0 +1,82 @@
+namespace hp.http_load
+
+// One persistent loopback connection per process. Optional bounded HTTP/1.1 pipelines.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let port = std.sys.Env.var("CRITICAL_TEST_PORT") ?? fail std.sys.io(.Invalid,"port")
+        let addr = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? fail std.sys.io(.Invalid,"address")
+        let client = std.num.parse_u64(std.sys.Env.var("CLIENT_ID") ?? "") ?? return
+        let clients = std.num.parse_u64(std.sys.Env.var("CLIENTS") ?? "") ?? return
+        assert client < clients && 4096 % clients == 0
+        let read = std.sys.Env.var("PG_OP") == .Some("read")
+        let method = if read { "GET" } else { "POST" }
+        let suffix = if read { "/status" } else { "" }
+        let payload = if read { "\r\n" } else { "Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"archived\":true}" }
+        let expected = if read { r#"{"result":"confirmed"}"# } else { r#"{"result":"applied"}"# }
+        let fd = if std.sys.Env.var("STAGE_SOCKET") is .Some(path) {
+            provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }
+        } else { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))? }
+        defer std.sys.Net.close_quiet(move fd)
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let depth = std.num.parse_u64(std.sys.Env.var("STAGE_PIPELINE") ?? "1") ?? return
+        assert depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+        let count = 4096u64 / clients
+        let length_header = "\r\nContent-Length: ${expected.len()}\r\n"
+        let lower_header = std.text.ascii_lower_str(length_header.clone())
+        let samples: Vec<(u64,u64)> = []
+        let bytes = std.bytes.Bytes.new()
+        let active = std.sys.Env.var("STAGE_ACTIVE") == .Some("1")
+        if active { std.sys.Net.set_nonblocking(fd, true)? }
+        for batch in 0u64..(count / depth) {
+            let start = std.sys.Clock.now()
+            let requests = ""
+            for slot in 0u64..depth {
+                let i = (batch * depth + slot) * clients + client
+                let wire = "$method /projects/item$i/state$suffix HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer test-worker\r\nX-Bench-Tenant: test${i % 1024}\r\nX-Bench-Worker: worker${(i / 1024) % 4}\r\nIdempotency-Key: k$i\r\nBusiness-Id: b$i\r\nIf-Match: \"1\"\r\n$payload"
+                if depth == 1 { std.sys.Net.send(fd, std.bytes.of_str(wire))? } else { requests.push(wire) }
+            }
+            if depth > 1 { std.sys.Net.send(fd, std.bytes.of_str(requests))? }
+            bytes.clear()
+            let consumed = 0u64
+            let received = 0u64
+            while received < depth {
+                let elapsed = std.sys.Clock.now() - start
+                assert elapsed < 5000000000 && bytes.len() < 16384 * depth
+                if active && elapsed < 80000 { continue }
+                if (!active || elapsed > 170000) && std.sys.Poll.wait(mut poll, mut events, .Some(5000000000 - elapsed))? == 0 { continue }
+                let size = std.sys.Net.recv_upto(fd, mut bytes, 8192) catch {
+                    std.sys.IoError { kind, path } => {
+                        if kind == .WouldBlock { continue }
+                        fail std.sys.IoError { kind, path }
+                    }
+                }
+                assert size > 0
+                let text = bytes.to_str() ?? fail std.sys.io(.Invalid,"response")
+                while consumed < text.len() && received < depth {
+                    let part = text[consumed..text.len()]
+                    let end = part.find("\r\n\r\n") ?? break
+                    let length = end + 4 + expected.len()
+                    if part.len() < length { break }
+                    assert part.starts_with("HTTP/1.1 200 ") && part[end+4..length] == expected
+                    let headers = part[0..end+2]
+                    assert headers.contains(length_header) || headers.contains(lower_header) || std.text.ascii_lower_str(headers.clone()).contains(lower_header)
+                    let done = std.sys.Clock.now()
+
+                    samples.push((start, done))
+                    consumed += length
+                    received += 1
+                }
+            }
+            assert consumed == bytes.len()
+        }
+        let output = ""
+        for sample in samples {
+            let (start, done) = sample
+            output.push("${done-start} $start $done\n")
+        }
+        std.sys.Stdio.write_out(output)?
+    }
+}

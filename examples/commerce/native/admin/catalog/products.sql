@@ -73,9 +73,17 @@ BEGIN
     END IF;
     IF 'variants' = ANY(selected) THEN
         result := result || jsonb_build_object('variants', coalesce((
-            SELECT jsonb_agg(shop.catalog_variant_document(v, product_key)
+            SELECT jsonb_agg((shop.catalog_variant_document(v, product_key) ||
+                jsonb_build_object('origin_country',v.origin_country,'options',coalesce((
+                    SELECT jsonb_agg(jsonb_build_object('id',val.id,'value',val.value,
+                        'option_id',coalesce(o.metadata->>'external_id',o.id)) ORDER BY l.rank,o.id)
+                    FROM public.product_product_option l
+                    JOIN public.product_option o ON o.id = l.product_option_id AND o.deleted_at IS NULL
+                    JOIN public.product_option_value val ON val.option_id = o.id AND val.deleted_at IS NULL
+                    WHERE l.product_id = p.id AND l.deleted_at IS NULL
+                      AND val.value = v.metadata->'options'->>coalesce(o.metadata->>'display_title',o.title)),'[]'::jsonb)))
                 - CASE WHEN 'variants.prices' = ANY(selected) THEN ARRAY[]::text[] ELSE ARRAY['prices'] END
-                ORDER BY v.variant_rank, v.id)
+                ORDER BY v.variant_rank,v.created_at,v.metadata->'input_position',v.id)
             FROM public.product_variant v WHERE v.product_id = p.id AND v.deleted_at IS NULL), '[]'::jsonb));
     END IF;
     IF selected && ARRAY['categories','collection','tags','type'] THEN
@@ -89,7 +97,7 @@ BEGIN
         result := result || jsonb_build_object('options',
             coalesce((SELECT jsonb_agg(d.document || jsonb_build_object('updated_at',o.updated_at,
                 'values',coalesce((SELECT jsonb_agg(jsonb_build_object('id',v.id,'value',v.value,
-                    'option_id',d.id) ORDER BY v.rank,v.id)
+                    'option_id',d.id,'rank',v.rank) ORDER BY v.rank,v.value,v.id)
                     FROM public.product_product_option_value choice
                     JOIN public.product_option_value v ON v.id = choice.product_option_value_id
                         AND v.option_id = o.id AND v.deleted_at IS NULL
@@ -109,7 +117,7 @@ BEGIN
                 AND c.metadata->>'tenant' = t
             WHERE link.product_id = p.id AND link.deleted_at IS NULL), '[]'::jsonb));
     END IF;
-    RETURN shop.edits_project(result, selected);
+    RETURN (SELECT coalesce(jsonb_object_agg(f.key,f.value),'{}'::jsonb) FROM jsonb_each(result) f WHERE f.key = ANY(selected));
 END;
 $$;
 
@@ -150,10 +158,10 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.api_get_products(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+CREATE FUNCTION shop.catalog_products_page(t text, body jsonb, storefront boolean, context jsonb DEFAULT NULL)
 RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
-    filters jsonb := shop.catalog_product_filters(body);
+    filters jsonb := shop.catalog_product_filters(CASE WHEN storefront THEN body - ARRAY['variants.options[option_id]','variants.options[value]','region_id'] ELSE body END);
     term text := nullif(filters->>'q','');
     sort_key text := coalesce(filters->>'order','id');
     selected text[] := shop.catalog_product_fields(filters->>'fields');
@@ -164,7 +172,7 @@ BEGIN
     IF (term IS NOT NULL AND (octet_length(term) > 64 OR term <> btrim(term) OR term ~ '[[:cntrl:]]'))
        OR (filters ? 'limit' AND filters->>'limit' !~ '^[0-9]{1,7}$')
        OR (filters ? 'offset' AND filters->>'offset' !~ '^[0-9]{1,7}$')
-       OR sort_key COLLATE "C" !~ '^-?(id|title|created_at|updated_at|handle|status)$'
+       OR sort_key COLLATE "C" !~ '^-?(id|title|created_at|updated_at|handle|status|variants[.]title)$'
        OR EXISTS (
             SELECT FROM unnest(ARRAY['is_giftcard','variants[manage_inventory]','variants[allow_backorder]']) k
             WHERE filters ? k AND filters->>k NOT IN ('true','false')
@@ -176,9 +184,14 @@ BEGIN
     END IF;
 
     WITH matches AS (
-        SELECT p AS product, p.metadata->>'external_id' AS id, p.title, p.handle, p.status, p.created_at, p.updated_at
+        SELECT p AS product, p.metadata->>'external_id' AS id, p.title, p.handle, p.status, p.created_at, p.updated_at,
+            CASE WHEN sort_key IN ('variants.title','-variants.title') THEN
+                (SELECT min(v.title) FROM public.product_variant v WHERE v.product_id=p.id AND v.deleted_at IS NULL)
+            END AS variant_title
         FROM public.product p
         WHERE p.metadata->>'tenant' = t AND p.metadata ? 'external_id' AND p.deleted_at IS NULL
+          AND (NOT storefront OR (p.status='published' AND shop.channel_allows(p.id)
+              AND shop.store_variant_choices(p.id,body,filters)))
           AND (term IS NULL OR strpos(lower(p.title),lower(term)) > 0
             OR strpos(lower(p.description),lower(term)) > 0 OR EXISTS (
                 SELECT FROM public.product_variant v
@@ -200,7 +213,8 @@ BEGIN
               SELECT FROM public.product_category_product l
               JOIN public.product_category c ON c.id = l.product_category_id AND c.deleted_at IS NULL
                 AND c.metadata->>'tenant' = t
-              WHERE l.product_id = p.id AND (filters->'category_id') ? c.id))
+              WHERE l.product_id = p.id AND (filters->'category_id') ? c.id
+                AND (NOT storefront OR (c.is_active AND NOT c.is_internal))))
           AND (NOT filters ? 'tag_id' OR EXISTS (
               SELECT FROM public.product_tags l
               JOIN public.product_tag g ON g.id = l.product_tag_id AND g.deleted_at IS NULL
@@ -236,6 +250,8 @@ BEGIN
           AND shop.catalog_product_variants_match(p.id, filters)
     ), ordered AS (
         SELECT *, row_number() OVER (ORDER BY
+            CASE WHEN sort_key='variants.title' THEN variant_title END,
+            CASE WHEN sort_key='-variants.title' THEN variant_title END DESC,
             CASE sort_key WHEN '-id' THEN id WHEN '-title' THEN title WHEN '-handle' THEN handle WHEN '-status' THEN status END DESC,
             CASE sort_key WHEN 'title' THEN title WHEN 'handle' THEN handle WHEN 'status' THEN status END,
             CASE sort_key WHEN '-created_at' THEN created_at WHEN '-updated_at' THEN updated_at END DESC,
@@ -245,11 +261,208 @@ BEGIN
         SELECT * FROM ordered ORDER BY position LIMIT page_limit OFFSET page_offset
     )
     SELECT jsonb_build_object('count', (SELECT count(*) FROM matches), 'limit', page_limit, 'offset', page_offset,
-        'products', coalesce(jsonb_agg(shop.catalog_product_document(t, page.product,
-            jsonb_build_object('unit_price', base.unit_price, 'stock', base.stock), selected)
+        'products', coalesce(jsonb_agg(CASE WHEN storefront THEN
+            shop.store_product_document(t,page.product,jsonb_strip_nulls(jsonb_build_object(
+                'unit_price',base.unit_price,'stock',base.stock)),selected,context,body)
+            ELSE shop.catalog_product_document(t, page.product,
+            jsonb_build_object('unit_price', base.unit_price, 'stock', base.stock), selected) END
             ORDER BY page.position), '[]'::jsonb)) INTO result
     FROM page LEFT JOIN LATERAL shop.product_rows(t, false, page.id) base ON true;
-    IF term IS NOT NULL THEN result := result || jsonb_build_object('q', term); END IF;
+    IF storefront AND term IS NOT NULL THEN result:=result || jsonb_build_object('q',term); END IF;
     RETURN result;
 END;
 $$;
+
+CREATE FUNCTION shop.api_get_products(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+    SELECT shop.catalog_products_page(t,body,false)
+$$;
+
+
+-- Admin reads include unpublished products and products without a default stock slot.
+CREATE FUNCTION shop.catalog_product_detail(t text, rid text, filters jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    result jsonb;
+BEGIN
+    IF filters - 'fields' <> '{}'::jsonb OR
+        (filters ? 'fields' AND jsonb_typeof(filters->'fields') <> 'string') THEN PERFORM shop.reject(400); END IF;
+    SELECT jsonb_build_object('product', shop.catalog_product_document(t, p,
+        jsonb_strip_nulls(jsonb_build_object('unit_price', base.unit_price, 'stock', base.stock)),
+        shop.catalog_product_fields(filters->>'fields'))) INTO result
+    FROM public.product p LEFT JOIN LATERAL shop.product_rows(t,false,rid) base ON true
+    WHERE p.id = shop.pid(t,rid) AND p.metadata->>'tenant' = t
+      AND p.metadata->>'external_id' = rid AND p.deleted_at IS NULL;
+    IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+    RETURN result;
+END $$;
+
+CREATE FUNCTION shop.api_get_products_one(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT shop.catalog_product_detail(t,rid,body);
+$$;
+
+-- Values of the same option are alternatives. All distinct options must
+-- match a single live variant, even if their IDs came from different products.
+CREATE FUNCTION shop.store_variant_choices(product_key text, body jsonb, filters jsonb)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+    WITH wanted AS (
+        SELECT DISTINCT value FROM jsonb_array_elements_text(filters->'option_value_id')
+    ), choices AS (
+        SELECT o.id,coalesce(o.metadata->>'display_title',o.title) AS title,
+            coalesce(o.metadata->>'external_id',o.id) AS handle,v.id AS choice,v.value
+        FROM public.product_product_option l
+        JOIN public.product_option o ON o.id=l.product_option_id AND o.deleted_at IS NULL
+        JOIN public.product_product_option_value c ON c.product_product_option_id=l.id AND c.deleted_at IS NULL
+        JOIN public.product_option_value v ON v.id=c.product_option_value_id AND v.option_id=o.id AND v.deleted_at IS NULL
+        WHERE l.product_id=product_key AND l.deleted_at IS NULL
+    )
+    SELECT NOT (body ?| ARRAY['option_value_id','variants.options[option_id]','variants.options[value]']) OR (
+        NOT EXISTS (SELECT FROM wanted w WHERE NOT EXISTS (SELECT FROM choices c WHERE c.choice=w.value))
+        AND EXISTS (SELECT FROM public.product_variant v WHERE v.product_id=product_key AND v.deleted_at IS NULL
+            AND (NOT body ? 'variants.options[option_id]' OR EXISTS (
+                SELECT FROM choices c WHERE c.handle=body->>'variants.options[option_id]'
+                AND c.value=body->>'variants.options[value]' AND v.metadata->'options'->>c.title=c.value))
+            AND NOT EXISTS (SELECT FROM choices c JOIN wanted w ON w.value=c.choice
+                GROUP BY c.id HAVING NOT coalesce(bool_or(v.metadata->'options'->>c.title=c.value),false)))
+    )
+$$;
+
+-- Inventory is opt-in. Project only public handles and levels at the authorized sites.
+CREATE FUNCTION shop.store_inventory(t text, product_key text, variant jsonb, sites text[], quantity boolean, items boolean, levels boolean)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE variant_key text; result jsonb := '{}'; links jsonb;
+BEGIN
+    SELECT v.id INTO variant_key FROM public.product_variant v
+    WHERE v.product_id=product_key AND v.deleted_at IS NULL
+      AND coalesce(v.metadata->>'external_id',v.id)=variant->>'id';
+    IF quantity AND variant->>'manage_inventory'='true' THEN
+        result:=jsonb_build_object('inventory_quantity',shop.available_units(t,variant_key,sites));
+    END IF;
+    IF items THEN
+        SELECT jsonb_agg(jsonb_build_object('inventory_item_id',i.external_id,'required_quantity',link.required)
+            || CASE WHEN levels THEN jsonb_build_object('inventory',jsonb_build_object(
+                'id',i.external_id,'location_levels',coalesce((
+                    SELECT jsonb_agg(jsonb_build_object('location_id',coalesce(site.metadata->>'external_id','main'),
+                        'stocked_quantity',l.stocked_quantity,'reserved_quantity',l.reserved_quantity,
+                        'available_quantity',greatest(l.stocked_quantity-l.reserved_quantity,0)) ORDER BY site.id)
+                    FROM public.inventory_level l JOIN public.stock_location site ON site.id=l.location_id
+                    WHERE l.inventory_item_id=link.item_id AND l.deleted_at IS NULL AND l.location_id=ANY(sites)
+                ),'[]'::jsonb))) ELSE '{}'::jsonb END ORDER BY i.external_id) INTO links
+        FROM shop.variant_components(t,variant_key) link
+        JOIN shop.catalog_inventory_items(t,NULL) i ON i.physical_id=link.item_id;
+        result:=result || jsonb_build_object('inventory_items',coalesce(links,'[]'::jsonb));
+    END IF;
+    RETURN result;
+END $$;
+
+CREATE FUNCTION shop.store_product_document(t text, p public.product, base jsonb, selected text[], context jsonb, body jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    doc jsonb;
+    fields text := coalesce(body->>'fields','');
+    quantity boolean := fields ~ '(^|,)[+* ]*variants[.]inventory_quantity(,|$)';
+    items boolean := fields ~ '(^|,)[+* ]*variants[.]inventory_items([.,]|$)';
+    levels boolean := fields ~ '(^|,)[+* ]*variants[.]inventory_items[.]inventory[.]location_levels([.,]|$)';
+    sites text[];
+BEGIN
+    -- Never pass Admin relation objects, price rules or inventory records through to the Store.
+    SELECT array_agg(k) INTO selected FROM unnest(selected) k WHERE k NOT IN
+        ('sales_channels','variants.prices','categories','collection','tags','type','metadata');
+    doc:=shop.catalog_product_document(t,p,base,selected);
+    IF fields !~ '(^|,)[+* ]?external_id(,|$)' THEN doc:=doc-'external_id'; END IF;
+    IF doc ? 'variants' THEN
+        IF quantity OR items THEN sites:=shop.variant_sites(t,p.id,context->>'channel'); END IF;
+        doc:=doc || jsonb_build_object('variants',coalesce((
+            SELECT jsonb_agg((v-ARRAY['prices','inventory_items','unit_price']) ||
+                CASE WHEN sites IS NULL THEN '{}'::jsonb ELSE
+                    shop.store_inventory(t,p.id,v,sites,quantity,items,levels) END ||
+                CASE WHEN context->>'region' IS NULL THEN '{}'::jsonb ELSE jsonb_build_object(
+                    'calculated_price',shop.store_variant_price(t,p.id,v->>'id',context)) END ORDER BY n)
+            FROM jsonb_array_elements(doc->'variants') WITH ORDINALITY item(v,n)),'[]'::jsonb));
+    END IF;
+    IF doc ? 'options' THEN
+        doc:=doc || jsonb_build_object('options',coalesce((
+            SELECT jsonb_agg(v-'metadata' ORDER BY n)
+            FROM jsonb_array_elements(doc->'options') WITH ORDINALITY item(v,n)),'[]'::jsonb));
+    END IF;
+    IF fields ~ '(^|,)[+* ]?categories([.,]|$)' THEN
+        doc:=doc || jsonb_build_object('categories',coalesce((
+            SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',c.name,'handle',c.handle,
+                'parent_category_id',parent.id,'parent_category',CASE WHEN parent.id IS NOT NULL THEN
+                    jsonb_build_object('id',parent.id,'name',parent.name,'handle',parent.handle) END)
+                ORDER BY c.rank,c.id)
+            FROM public.product_category_product l
+            JOIN public.product_category c ON c.id=l.product_category_id AND c.deleted_at IS NULL
+                AND c.metadata->>'tenant'=t AND c.is_active AND NOT c.is_internal
+            LEFT JOIN public.product_category parent ON parent.id=c.parent_category_id AND parent.deleted_at IS NULL
+                AND parent.metadata->>'tenant'=t AND parent.is_active AND NOT parent.is_internal
+            WHERE l.product_id=p.id),'[]'::jsonb));
+    END IF;
+    RETURN doc;
+END $$;
+
+CREATE FUNCTION shop.store_catalog(t text, who text, rid text, body jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+    result jsonb;
+    area public.region;
+    held public.cart;
+    country text := lower(body->>'country_code');
+    province text;
+    context jsonb;
+    channels jsonb := nullif(current_setting('shop.channels',true),'')::jsonb;
+BEGIN
+    IF country IS NOT NULL AND country COLLATE "C" !~ '^[a-z]{2}$' THEN PERFORM shop.reject(400); END IF;
+    IF body ? 'cart_id' THEN
+        held:=shop.owned_read(t,who,body->>'cart_id');
+        IF held.region_id IS NULL THEN PERFORM shop.reject(400); END IF;
+        IF NOT body ? 'region_id' THEN body:=body || jsonb_build_object('region_id',held.region_id); END IF;
+        SELECT coalesce(country,a.country_code),
+            CASE WHEN country IS NULL OR country=a.country_code THEN shop.tax_province(a.province) END
+        INTO country,province FROM (VALUES (1)) seed(n)
+        LEFT JOIN public.cart_address a ON a.id=held.shipping_address_id AND a.deleted_at IS NULL;
+    END IF;
+    body:=body-ARRAY['country_code','cart_id'];
+    IF body ? '$and[0][category_id]' THEN
+        IF body ? 'category_id' THEN PERFORM shop.reject(400); END IF;
+        body:=(body-'$and[0][category_id]') || jsonb_build_object('category_id',body->'$and[0][category_id]');
+    END IF;
+    IF body ? 'sales_channel_id' THEN
+        SELECT jsonb_agg(DISTINCT shop.pid(t,channel)) INTO channels
+        FROM jsonb_array_elements_text(shop.catalog_product_filters(
+            jsonb_build_object('sales_channel_id',body->'sales_channel_id'))->'sales_channel_id') channel;
+        IF NOT coalesce(nullif(current_setting('shop.channels',true),'')::jsonb @> channels,false)
+            THEN RAISE SQLSTATE 'BC422'; END IF;
+    END IF;
+    IF body ? 'variants.options[option_id]' <> body ? 'variants.options[value]'
+        OR (body ? 'limit' AND body->>'limit' !~ '^([1-9]|[1-4][0-9]|50)$')
+        OR (body ? 'offset' AND body->>'offset' !~ '^([0-9]{1,4}|10000)$')
+        OR body ?| ARRAY['status','price_list_id','variants[manage_inventory]','variants[allow_backorder]']
+        THEN PERFORM shop.reject(400); END IF;
+    IF rid IS NOT NULL THEN
+        IF body - ARRAY['fields','region_id'] <> '{}' THEN PERFORM shop.reject(400); END IF;
+        body:=body || jsonb_build_object('id',rid);
+    END IF;
+    IF body ? 'region_id' THEN
+        SELECT * INTO area FROM shop.store_region(t,body->>'region_id');
+        IF area.id IS NULL OR area.id <> held.region_id THEN PERFORM shop.reject(400); END IF;
+        SELECT jsonb_build_object('region',area.id,'currency',area.currency_code,
+            'region_key',coalesce(area.metadata->>'external_id',area.id),
+            'country',CASE WHEN area.automatic_taxes THEN country END,'province',province,
+            'groups',coalesce(jsonb_agg(DISTINCT member.id),'[]'::jsonb)) INTO context
+        FROM public.customer c CROSS JOIN LATERAL shop.pricing_groups(t,c.id) g
+        CROSS JOIN LATERAL (VALUES (g.id),(g.external_id),(shop.pricing_rules_external(t,g.id))) member(id)
+        WHERE c.metadata->>'tenant'=t AND c.metadata->>'subject'=who AND c.has_account
+            AND c.deleted_at IS NULL AND member.id IS NOT NULL;
+    ELSIF body->>'fields' ~ '(^|,)[+* ]*variants[.]calculated_price([.,]|$)' THEN RAISE SQLSTATE 'BC439';
+    END IF;
+    IF body->>'fields' ~ '(^|,)[+* ]*variants[.]inventory_(quantity|items)([.,]|$)' THEN
+        IF coalesce(jsonb_array_length(channels),0) <> 1 THEN RAISE SQLSTATE 'BC440'; END IF;
+        context:=coalesce(context,'{}') || jsonb_build_object('channel',channels->>0);
+    END IF;
+    result:=shop.catalog_products_page(t,body,true,context);
+    IF rid IS NULL THEN RETURN result; END IF;
+    IF result->>'count'='0' THEN PERFORM shop.reject(404); END IF;
+    RETURN jsonb_build_object('product',result#>'{products,0}');
+END $$;

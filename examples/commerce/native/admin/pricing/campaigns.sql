@@ -23,7 +23,7 @@ DECLARE
     defaults text[] := ARRAY['name','description','campaign_identifier','starts_at','ends_at',
                              'created_at','updated_at','currency','budget','promotions'];
     allowed text[] := defaults || ARRAY['id','budget.id','budget.type','budget.limit','budget.currency_code',
-                                        'budget.used','budget.attribute','*promotions','promotions.id','promotions.code',
+                                        'budget.used','budget.attribute','budget.usages.*','*promotions','promotions.id','promotions.code',
                                         'promotions.status','promotions.type'];
     selected text[] := ARRAY[]::text[];
     path text;
@@ -36,6 +36,7 @@ BEGIN
             use_defaults := true;
             path := substr(path, 2);
         END IF;
+        IF path = 'budget.*' THEN path := 'budget'; END IF;
         IF NOT path = ANY(allowed) OR path = ANY(selected) THEN PERFORM shop.reject(400); END IF;
         selected := array_append(selected, path);
     END LOOP;
@@ -70,6 +71,14 @@ BEGIN
                 'limit', budget."limit", 'currency_code', budget.currency_code, 'used', budget.used,
                 'attribute', budget.attribute)) AS members(k, v)
             WHERE 'budget' = ANY(fields) OR ('budget.' || k) = ANY(fields);
+            IF 'budget.usages.*' = ANY(fields) THEN
+                wallet := coalesce(wallet,'{}') || jsonb_build_object('usages', (
+                    SELECT coalesce(jsonb_agg(jsonb_build_object('id',u.id,'budget_id',shop.pricing_campaigns_external(t,budget.id),
+                        'attribute_value',u.attribute_value,'used',u.used) ORDER BY u.id), '[]'::jsonb)
+                    FROM public.promotion_campaign_budget_usage u
+                    WHERE u.budget_id = budget.id AND u.deleted_at IS NULL
+                ));
+            END IF;
         END IF;
         doc := doc || jsonb_build_object('budget', wallet);
     END IF;
@@ -115,7 +124,7 @@ BEGIN
     IF EXISTS (SELECT FROM jsonb_each(body) AS q(k,v)
         WHERE jsonb_typeof(v) <> 'string' OR v #>> '{}' = ''
            OR (k NOT IN ('fields','limit','offset')
-               AND (NOT listing OR k NOT IN ('q','campaign_identifier','budget.currency_code')))) THEN
+               AND (NOT listing OR k NOT IN ('q','order','campaign_identifier','budget.currency_code')))) THEN
         PERFORM shop.reject(400);
     END IF;
     IF coalesce(body->>'limit', '50') COLLATE "C" !~ '^[0-9]{1,7}$'
@@ -135,10 +144,15 @@ DECLARE
     needle text[];
     identifier text := body->>'campaign_identifier';
     currency text := body->>'budget.currency_code';
+    sorter text := coalesce(body->>'order', 'created_at');
     page_limit integer;
     page_offset integer;
 BEGIN
     PERFORM shop.pricing_campaigns_query(body, true);
+    IF sorter NOT IN ('id','-id','name','-name','campaign_identifier','-campaign_identifier',
+                      'starts_at','-starts_at','ends_at','-ends_at','created_at','-created_at') THEN
+        PERFORM shop.reject(400);
+    END IF;
     fields := shop.pricing_campaigns_fields(body->>'fields');
     page_limit := coalesce((body->>'limit')::int, 50);
     page_offset := coalesce((body->>'offset')::int, 0);
@@ -154,7 +168,9 @@ BEGIN
     END IF;
     RETURN (
         WITH matching AS MATERIALIZED (
-            SELECT c, b, c.created_at, c.id
+            SELECT c, b, c.created_at, c.id, c.name, c.starts_at, c.ends_at,
+                shop.pricing_campaigns_identifier(t, c.campaign_identifier) AS identifier_text,
+                shop.pricing_campaigns_external(t, c.id) AS external_id
             FROM public.promotion_campaign c
             LEFT JOIN public.promotion_campaign_budget b ON b.campaign_id = c.id AND b.deleted_at IS NULL
             WHERE c.deleted_at IS NULL
@@ -164,14 +180,29 @@ BEGIN
               AND (currency IS NULL OR b.currency_code = currency)
               AND NOT EXISTS (
                   SELECT FROM unnest(needle) n
-                  WHERE strpos(lower(concat_ws(' ', c.name, c.description,
-                      shop.pricing_campaigns_identifier(t, c.campaign_identifier))), lower(n)) = 0
+                  WHERE strpos(lower(coalesce(c.name, '')), lower(n)) = 0
+                    AND strpos(lower(coalesce(c.description, '')), lower(n)) = 0
               )
         ), page AS (
-            SELECT * FROM matching ORDER BY created_at, id LIMIT page_limit OFFSET page_offset
+            SELECT c, b, row_number() OVER (ORDER BY
+                CASE WHEN sorter = 'id' THEN external_id END ASC,
+                CASE WHEN sorter = '-id' THEN external_id END DESC,
+                CASE WHEN sorter = 'name' THEN name END ASC,
+                CASE WHEN sorter = '-name' THEN name END DESC,
+                CASE WHEN sorter = 'campaign_identifier' THEN identifier_text END ASC,
+                CASE WHEN sorter = '-campaign_identifier' THEN identifier_text END DESC,
+                CASE WHEN sorter = 'starts_at' THEN starts_at END ASC NULLS LAST,
+                CASE WHEN sorter = '-starts_at' THEN starts_at END DESC NULLS LAST,
+                CASE WHEN sorter = 'ends_at' THEN ends_at END ASC NULLS LAST,
+                CASE WHEN sorter = '-ends_at' THEN ends_at END DESC NULLS LAST,
+                CASE WHEN sorter = 'created_at' THEN created_at END ASC,
+                CASE WHEN sorter = '-created_at' THEN created_at END DESC,
+                created_at, id) AS seq
+            FROM matching
         )
         SELECT jsonb_build_object('campaigns', coalesce(
-            (SELECT jsonb_agg(shop.pricing_campaigns_document(t, c, b, fields) ORDER BY created_at, id) FROM page),
+            (SELECT jsonb_agg(shop.pricing_campaigns_document(t, c, b, fields) ORDER BY seq)
+                FROM page WHERE seq > page_offset AND seq <= page_offset + page_limit),
             '[]'::jsonb), 'count', (SELECT count(*) FROM matching), 'limit', page_limit, 'offset', page_offset)
     );
 END $$;

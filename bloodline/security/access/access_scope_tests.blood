@@ -1,0 +1,175 @@
+namespace bloodline
+
+@derive(Copy, Eq)
+priv enum StoreNode { Catalog, Warehouse, Outlet }
+
+@derive(Copy, Eq)
+priv enum StoreRank { View, Edit }
+
+priv fn store_key(node: StoreNode) -> str {
+    match node { .Catalog => "catalog", .Warehouse => "store.warehouse", .Outlet => "store.outlet" }
+}
+
+priv fn store_rank_key(rank: StoreRank) -> str {
+    match rank { .View => "view", .Edit => "edit" }
+}
+
+priv struct StoreSeat {
+    store: Option<StoreNode>,
+    rank: Option<StoreRank>,
+    tree: AccessTree,
+    levels: AccessLevels,
+    grants: AccessGrants,
+}
+
+priv fn store_allows(who: StoreSeat, node: str, rank: str) -> bool {
+    who.grants.allows(who.tree, who.levels, node, rank)
+}
+
+priv fn store_policy() -> AccessPolicy<StoreSeat, StoreNode, StoreRank> {
+    AccessPolicy<StoreSeat, StoreNode, StoreRank> { node: store_key, level: store_rank_key,
+        allows: store_allows }
+}
+
+// Resolvers keep the pair typed in the application and hand the stable keys to the rule.
+priv fn store_wanted_node(who: StoreSeat) -> str {
+    let .Some(node) = who.store else { return "" }
+    store_key(node)
+}
+
+priv fn store_wanted_rank(who: StoreSeat) -> str {
+    let .Some(rank) = who.rank else { return "" }
+    store_rank_key(rank)
+}
+
+priv fn store_edit_rank(_who: StoreSeat) -> str { store_rank_key(.Edit) }
+
+priv fn store_node_of(name: str) -> Option<StoreNode> {
+    if name == "catalog" { return .Some(.Catalog) }
+    if name == "warehouse" { return .Some(.Warehouse) }
+    if name == "outlet" { return .Some(.Outlet) }
+    .None
+}
+
+priv fn store_rank_of(name: str) -> Option<StoreRank> {
+    if name == "view" { return .Some(.View) }
+    if name == "edit" { return .Some(.Edit) }
+    .None
+}
+
+priv fn store_grants(mut grants: AccessGrants, policy: AccessPolicy<StoreSeat, StoreNode, StoreRank>,
+    grant: str) {
+    if grant == "warehouse-view" { policy.grant(mut grants, .Warehouse, .View) }
+    if grant == "warehouse-edit" { policy.grant(mut grants, .Warehouse, .Edit) }
+    if grant == "outlet-view" { policy.grant(mut grants, .Outlet, .View) }
+    if grant == "outlet-edit" { policy.grant(mut grants, .Outlet, .Edit) }
+    if grant == "catalog-view" { policy.grant(mut grants, .Catalog, .View, true) }
+}
+
+priv fn store_seat(req: http.Request) -> Result<StoreSeat, Fault> {
+    let .Some(store) = req.header("x-store") else { return .Err(.Denied) }
+    let .Some(rank) = req.header("x-rank") else { return .Err(.Denied) }
+    let .Some(want) = req.header("x-grant") else { return .Err(.Denied) }
+    let policy = store_policy()
+    let tree = policy.root(.Catalog)
+    policy.child(mut tree, .Catalog, .Warehouse)
+    policy.child(mut tree, .Catalog, .Outlet)
+    let levels = AccessLevels.new()
+    policy.register_level(mut levels, .View)
+    policy.register_level(mut levels, .Edit)
+    policy.imply(mut levels, .Edit, .View)
+    let grants = AccessGrants.new()
+    store_grants(mut grants, policy, want)
+    .Ok(StoreSeat { store: store_node_of(store), rank: store_rank_of(rank), tree: move tree,
+        levels: move levels, grants: move grants })
+}
+
+priv fn store_report(req: http.Request, who: StoreSeat) -> Result<http.Response, Fault> {
+    .Ok(http.Response.ok("listed"))
+}
+
+priv fn store_routes() -> Feature<StoreSeat> {
+    let policy = store_policy()
+    guard("/api/stores", store_seat)
+        .get("/mine").permit(policy.need_scoped(store_wanted_node, store_wanted_rank)).handle(store_report)
+        .get("/mine-edit").permit(policy.need_scoped(store_wanted_node, store_edit_rank)).handle(store_report)
+        .get("/fixed").permit(policy.need(.Warehouse, .View)).handle(store_report)
+        .get("/both").permit(policy.need(.Catalog, .View))
+            .permit(policy.need_scoped(store_wanted_node, store_wanted_rank)).handle(store_report)
+}
+
+priv fn store_spec(action: str) -> CommandSpec {
+    CommandSpec { action: action.clone(), input: Shape.new().text("note", 1, 12),
+        output: .Some(Shape.new().text("note", 1, 12)) }
+}
+
+priv fn store_echo(req: http.Request, who: StoreSeat, env: Envelope) -> Result<Decision, Fault> {
+    .Ok(.Reply(http.Response.ok(env.data.clone()).with_content_type("application/json")))
+}
+
+priv fn store_moves() -> Feature<StoreSeat> {
+    let policy = store_policy()
+    guard("/api/stock", store_seat).commands("/moves")
+        .command_with(store_spec("move"), policy.need_scoped(store_wanted_node, store_wanted_rank), store_echo)
+        .finish()
+}
+
+priv layer StoreServed(move site: Locked<StoreSeat>): http.App needs { Backend } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { site.register(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { site.handle(req) }
+}
+
+priv fn store_get(path: str, store: str, rank: str, grant: str) -> http.TestReq {
+    http.TestReq.get("/api/stores$path").header("x-store", store).header("x-rank", rank)
+        .header("x-grant", grant)
+}
+
+priv fn store_move(store: str, rank: str, grant: str, body: str) -> http.TestReq {
+    http.TestReq.post("/api/stock/moves").header("x-store", store).header("x-rank", rank)
+        .header("x-grant", grant).body_json(body)
+}
+
+test "a scoped requirement follows the resource the caller carries" {
+    let site = locked(store_routes())
+    assert site.inventory().contains("route_checks=1")
+    provide { Unconfigured, StoreServed(move site) } {
+        assert http.call_req(store_get("/mine", "warehouse", "view", "warehouse-view")).status == 200
+        assert http.call_req(store_get("/mine", "outlet", "view", "warehouse-view")).status == 403
+        assert http.call_req(store_get("/fixed", "outlet", "view", "warehouse-view")).status == 200
+    }
+}
+
+test "a scoped requirement stays pinned to its own level" {
+    provide { Unconfigured, StoreServed(locked(store_routes())) } {
+        assert http.call_req(store_get("/mine", "warehouse", "edit", "warehouse-edit")).status == 200
+        assert http.call_req(store_get("/mine", "warehouse", "edit", "warehouse-view")).status == 403
+        assert http.call_req(store_get("/mine-edit", "outlet", "view", "outlet-edit")).status == 200
+        assert http.call_req(store_get("/mine-edit", "outlet", "view", "outlet-view")).status == 403
+    }
+}
+
+test "a scoped requirement inherits grants and fails closed without a resource" {
+    provide { Unconfigured, StoreServed(locked(store_routes())) } {
+        assert http.call_req(store_get("/mine", "outlet", "view", "catalog-view")).status == 200
+        assert http.call_req(store_get("/mine", "archived", "view", "catalog-view")).status == 403
+        assert http.call_req(store_get("/mine", "warehouse", "view", "none")).status == 403
+    }
+}
+
+test "a scoped requirement joins the fixed requirements of its route" {
+    provide { Unconfigured, StoreServed(locked(store_routes())) } {
+        assert http.call_req(store_get("/both", "outlet", "view", "catalog-view")).status == 200
+        assert http.call_req(store_get("/both", "warehouse", "view", "warehouse-view")).status == 403
+    }
+}
+
+test "a scoped action rule is judged before the action data" {
+    provide { Unconfigured, StoreServed(locked(store_moves())) } {
+        let good = r#"{"action":"move","data":{"note":"ok"}}"#
+        let bad = r#"{"action":"move","data":{}}"#
+        assert http.call_req(store_move("warehouse", "edit", "warehouse-edit", good)).status == 200
+        assert http.call_req(store_move("outlet", "view", "warehouse-edit", good)).status == 403
+        assert http.call_req(store_move("outlet", "view", "warehouse-edit", bad)).status == 403
+        assert http.call_req(store_move("warehouse", "edit", "warehouse-edit", bad)).status == 422
+    }
+}

@@ -18,14 +18,34 @@ pub fn project_commands(verify: fn(http.Request) -> Result<Actor, bloodline.Faul
     mount(verify, actions_for(kinds))
 }
 
+// The action table owns both routing and the wire shape. Keep bodyless
+// decisions on their existing text protocol, closed by gate() before encoding.
+priv fn wire_contract(action: Action, r: Route) -> bloodline.ServiceContract {
+//%crud
+    if action == .Lookup {
+        return .Json { input: .None, output: bloodline.Shape.new().uint("version",1,9223372036854775807).flag(MODEL_FLAG) }
+    }
+//%end
+    if r.contract == .StateV1 {
+        let input: Option<bloodline.Shape> = if r.write { .Some(bloodline.Shape.new().flag(MODEL_FLAG)) } else { .None }
+        return .Json { input: move input, output: bloodline.Shape.new().text("result",7,9) }
+    }
+    let choices: Vec<str> = []
+    for d in decisions(action) {
+        if d.status() == 200 { choices.push(d.label()) }
+    }
+    .TextDecision { choices: move choices }
+}
+
 priv fn mount(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>, move actions: Vec<Action>) -> Site {
     let feature = bloodline.guarded<Actor>(FEATURE, model_mount(), verify)
+    feature.before(command_access)
     let ceiling: u64 = 0
     for action in actions { ceiling = std.num.max(ceiling, route(action).body_limit) }
     feature.limit_body(ceiling)
     for action in actions {
         let r = route(action)
-        feature = feature.route(r.method, r.path).limit_body(r.body_limit).service(prepare)
+        feature = feature.route(r.method, r.path).limit_body(r.body_limit).service(wire_contract(action,r), prepare)
     }
 //%crud
     Site { policy: ResourcePolicy.standard(), actions: move actions, inner: bloodline.locked(move feature) }
@@ -34,35 +54,30 @@ priv fn mount(verify: fn(http.Request) -> Result<Actor, bloodline.Fault>, move a
 //%end
 }
 
-priv fn archive_query(c: Command) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
-    let scope = scoped_project(c)?
+priv fn archive_query(scope: ScopedProject) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
 //%crud
-    if c.operation == Action.Create.operation() { return insert_project(scope)? }
-    if c.operation == Action.Delete.operation() { return delete_project(scope)? }
+    if scope.action == .Create { return insert_project(scope)? }
+    if scope.action == .Delete { return delete_project(scope)? }
 //%end
     scope.update()?
 }
 
-priv struct ScopedProject { tenant: str, id: str, version: i64, archive: bool }
+priv struct ScopedProject { action: Action, tenant: str, id: str, version: i64, archive: bool }
 
-priv fn scoped_project(c: Command) -> ScopedProject fails { sql.Error } {
+priv fn scoped_project(c: Command, bound: BoundRoute) -> ScopedProject fails { sql.Error } {
     if !identity_shape_ok(c.tenant, 96) || !key_valid(c.resource) || c.expected < 1 || c.expected == std.i64.MAX { fail sql.Error.Usage }
-    let .Some(action) = binding(c.operation, true) else { fail sql.Error.Usage }
+    if !bound.row.write || bound.row.operation != c.operation { fail sql.Error.Usage }
+    let action = bound.action
 //%crud
     if action == .Create && c.expected != 1 { fail sql.Error.Usage }
 //%end
-//%state
-    if !action.state_v1() { fail sql.Error.Usage }
-    let archive = state_value(c.semantic) ?? fail sql.Error.Usage
-//%else
-    let archive = if action.state_v1() {
+    let archive = if bound.row.contract == .StateV1 {
         state_value(c.semantic) ?? fail sql.Error.Usage
     } else {
         if !c.semantic.is_empty() { fail sql.Error.Usage }
-        operation_archived(c.operation) ?? fail sql.Error.Usage
+        bound.row.archived
     }
-//%end
-    ScopedProject { tenant: c.tenant.clone(), id: c.resource.clone(), version: c.expected, archive }
+    ScopedProject { action, tenant: c.tenant.clone(), id: c.resource.clone(), version: c.expected, archive }
 }
 
 priv fn ScopedProject.update(c: ScopedProject) -> bf_transactions.Sql fails { bf_transactions.Error, sql.Error } {
@@ -88,13 +103,6 @@ priv fn model_update(move t: bf_mutations.Table, flag: str, c: ScopedProject, re
     bloodline_borm.versioned(move stmt, c.version)?
 }
 
-priv fn change(s: bf_transactions.Scope, c: Command) -> () needs { bf_transactions.TxState, sql.Db } fails { Aborted, bf_transactions.Error, sql.Error } {
-    if !s.in_transaction() || c.expected < 1 || c.expected == std.i64.MAX { fail .Invalid }
-    let q = archive_query(c)?
-    let rows: i64 = s.exec(move q)?
-    if rows == 0 { fail .Stale }
-    if rows != 1 { fail .Invalid }
-}
 
 pub fn check_schema() needs { bf_transactions.TxState, sql.Db, bf_transactions.InteractiveTx }
     fails { bf_transactions.Error, sql.Error } {

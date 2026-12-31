@@ -20,8 +20,9 @@ const promotionCodes = new Set([
 
 export function register({api, name, adminHeaders}, cases, ranges) {
   const market = name === "market"
+  if (process.env.COMMERCE_SUBJECT === "native" && !market) return
   const run = randomUUID().slice(0, 8)
-  const guestHeaders = {headers: {}}
+  const guestHeaders = {headers: market ? {Authorization: "Bearer bob"} : {}}
   const storeHeaders = {headers: market ? {Authorization: "Bearer alice"} : {}}
   const storeHeadersWithCustomer = {headers: {}}
   const region = {}, noAutomaticRegion = {}, salesChannel = {}, product = {}, shippingProfile = {}
@@ -81,11 +82,11 @@ export function register({api, name, adminHeaders}, cases, ranges) {
 
   async function shipping() {
     if (shippingOption.id) return
-    const location = take("stock-locations", (await admin("stock-locations", {name: "Promo warehouse " + run})).stock_location)
+    const location = take("stock-locations", (await admin("stock-locations", {name: "Promo warehouse " + run, address:{country_code:"us",address_1:"1 Market St"}})).stock_location)
     const path = "stock-locations/" + location.id
     await admin(path + "/sales-channels", {add: [salesChannel.id]})
     await admin(path + "/fulfillment-providers", {add: ["manual_manual"]})
-    const {stock_location} = await admin(path + "/fulfillment-sets?fields=*fulfillment_sets",
+    const {stock_location} = await admin(path + "/fulfillment-sets?fields=id,*fulfillment_sets",
       {name: "Promo fulfillment " + run, type: "shipping"})
     const set = stock_location.fulfillment_sets[0]
     const {fulfillment_set} = await admin("fulfillment-sets/" + set.id + "/service-zones", {

@@ -283,10 +283,10 @@ BEGIN
 
     password_hash := encode(sha256(password::bytea), 'hex');
 
-    -- Find auth identity by provider and email
+    -- Tenant must scope the lookup: provider entity_id is global across tenants
     SELECT ai.* INTO auth_identity
     FROM public.auth_identity ai
-    WHERE ai.deleted_at IS NULL
+    WHERE ai.deleted_at IS NULL AND ai.app_metadata->>'tenant' = t
       AND ai.id IN (
           SELECT pi.auth_identity_id
           FROM public.provider_identity pi

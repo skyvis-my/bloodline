@@ -1,5 +1,7 @@
 namespace bloodline
 
+priv const MAX_BOUNDARY_BYTES: u64 = 70
+
 @derive(Copy)
 pub struct MultipartLimits {
     pub max_bytes: u64 = 65536,
@@ -23,7 +25,32 @@ pub fn Upload.bytes(file: Upload, body: [u8]) -> [u8] from { body } {
     body[file.start..file.end]
 }
 
+priv fn file_named(form: Form, name: str) -> bool {
+    for file in form.files {
+        if file.name == name { return true }
+    }
+    false
+}
+
+// Repeated files are valid. A name must never select both a file and text.
+priv fn separate_parts(form: Form) -> Result<(), Fault> {
+    if form.files.is_empty() || form.fields.is_empty() { return .Ok(()) }
+    if form.files.len() <= LINEAR_FIELDS {
+        for field in form.fields {
+            if file_named(form, field.name) { return .Err(.Invalid) }
+        }
+    } else {
+        let names = Set.new<str>()
+        for file in form.files { let _ = names.insert_str_view(file.name) }
+        for field in form.fields {
+            if names.contains(field.name) { return .Err(.Invalid) }
+        }
+    }
+    .Ok(())
+}
+
 pub fn Form.text(form: Form, name: str) -> Result<str, Fault> {
+    if file_named(form, name) { return .Err(.Invalid) }
     let found: Option<str> = .None
     for f in form.fields {
         if f.name == name {
@@ -48,15 +75,27 @@ priv fn bounded_uint(raw: str, minimum: u64, maximum: u64) -> Result<u64, Fault>
 priv fn unquote(value: view str) -> Result<str, Fault> {
     if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return .Err(.Invalid) }
     let inner = value[1..value.len() - 1]
-    if inner.is_empty() || inner.contains("\"") || inner.contains("\\") { return .Err(.Invalid) }
-    let bytes: [u8] = inner
-    for b in bytes {
-        if b < 32 || b == 127 { return .Err(.Invalid) }
-    }
+    if !valid_part_value(inner) { return .Err(.Invalid) }
     .Ok(inner.clone())
 }
 
+priv fn valid_part_value(inner: view str) -> bool {
+    if inner.is_empty() || inner.contains("\"") || inner.contains("\\") || inner.contains(";") { return false }
+    let bytes: [u8] = inner
+    for b in bytes {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn multipart_boundary(head: http.RequestHead, rx: [u8]) -> Result<str, Fault> {
+    let raw = body_media(head, rx)?
+    let ct = http.text(raw, 0, raw.len) ?? return .Err(.Invalid)
+    boundary_of(ct)
+}
+
 pub fn boundary_of(content_type: str) -> Result<str, Fault> {
+    if content_type.len() > MEDIA_BYTES { return .Err(.Invalid) }
     let separator = content_type.find(";") ?? return .Err(.Invalid)
     if !content_type[0..separator].trim_view().eq_ignore_ascii_case("multipart/form-data") { return .Err(.Invalid) }
     let param = content_type[separator + 1..content_type.len()]
@@ -64,7 +103,7 @@ pub fn boundary_of(content_type: str) -> Result<str, Fault> {
     if !param[0..at].trim_view().eq_ignore_ascii_case("boundary") { return .Err(.Invalid) }
     let raw = param[at + 1..param.len()].trim()
     let key = if raw.starts_with("\"") { unquote(raw)? } else { move raw }
-    if key.is_empty() || key.len() > 70 { return .Err(.Invalid) }
+    if key.is_empty() || key.len() > MAX_BOUNDARY_BYTES { return .Err(.Invalid) }
     let bytes: [u8] = key
     for b in bytes {
         if !(std.text.is_ascii_lower(b) || std.text.is_ascii_upper(b) || (b >= 48 && b <= 57) ||
@@ -83,10 +122,41 @@ priv fn part_piece(text: view str, separator: str, mut at: u64) -> view str from
     text[start..end]
 }
 
+priv const UPLOAD_NAME_MAX: u64 = 255
+
+// A name that arrives from a browser is display text and a path fragment at the
+// same time. Beyond the separator rules, a dot-prefixed name hides the file, a
+// trailing dot or space survives only on Windows, and a reserved stem names a
+// device rather than a document.
 priv fn upload_filename(value: view str) -> Result<str, Fault> {
     let name = unquote(value)?
-    if name == "." || name == ".." || name.contains("/") || name.contains(":") { return .Err(.Invalid) }
+    if name.len() > UPLOAD_NAME_MAX { return .Err(.Invalid) }
+    if name == "." || name == ".." { return .Err(.Invalid) }
+    if name.starts_with(".") || name.starts_with(" ") || name.ends_with(".") || name.ends_with(" ") {
+        return .Err(.Invalid)
+    }
+    let bytes: [u8] = name
+    std.bytes.validate_utf8(bytes) ?? return .Err(.Invalid)
+    for b in bytes {
+        if b == '*' || b == '?' || b == '<' || b == '>' || b == '|' || b == '/' || b == ':' || b == ';' {
+            return .Err(.Invalid)
+        }
+    }
+    if reserved_device(name) { return .Err(.Invalid) }
     .Ok(move name)
+}
+
+priv fn reserved_device(name: view str) -> bool {
+    let cut = name.find(".") ?? name.len()
+    let stem = name[0..cut]
+    if stem.len() == 3 {
+        return stem.eq_ignore_ascii_case("con") || stem.eq_ignore_ascii_case("prn") ||
+            stem.eq_ignore_ascii_case("aux") || stem.eq_ignore_ascii_case("nul")
+    }
+    if stem.len() != 4 { return false }
+    let digit = stem.byte(3)
+    if digit < '1' || digit > '9' { return false }
+    stem[0..3].eq_ignore_ascii_case("com") || stem[0..3].eq_ignore_ascii_case("lpt")
 }
 
 priv fn part_headers(data: [u8]) -> Result<PartInfo, Fault> {
@@ -135,6 +205,7 @@ priv fn part_headers(data: [u8]) -> Result<PartInfo, Fault> {
             }
             if info.name.is_empty() { return .Err(.Invalid) }
         } else if key.eq_ignore_ascii_case("Content-Type") && info.media.is_empty() && !value.is_empty() {
+            if !concrete_media(value) { return .Err(.Invalid) }
             info.media = std.text.lower(value)
         } else { return .Err(.Invalid) }
     }
@@ -173,8 +244,15 @@ priv fn delimiter(body: [u8], start: u64, marker: [u8]) -> Result<u64, Fault> {
 }
 
 pub fn multipart(req: http.Request, limits: MultipartLimits) -> Result<Form, Fault> {
-    let ct = unique_header(req, "Content-Type") ?? return .Err(.Invalid)
-    let key = boundary_of(ct)?
+    let form = parse_parts(req, limits)?
+    for file in form.files {
+        if file.media_type.starts_with("image/") { return .Err(.Invalid) }
+    }
+    .Ok(move form)
+}
+
+priv fn parse_parts(req: http.Request, limits: MultipartLimits) -> Result<Form, Fault> {
+    let key = multipart_boundary(req.head, req.rx.view_of())?
     let body = req.body_bytes()
     if body.len > limits.max_bytes { return .Err(.TooLarge) }
     let marker = "\r\n--$key"
@@ -186,6 +264,7 @@ pub fn multipart(req: http.Request, limits: MultipartLimits) -> Result<Form, Fau
         if std.bytes.eq(body[at..at + 2], b"--") {
             let rest = body[at + 2..body.len]
             if rest.len > 0 && !std.bytes.eq(rest, b"\r\n") { return .Err(.Invalid) }
+            separate_parts(form)?
             return .Ok(move form)
         }
         if !std.bytes.eq(body[at..at + 2], b"\r\n") { return .Err(.Invalid) }
@@ -203,6 +282,7 @@ pub fn multipart(req: http.Request, limits: MultipartLimits) -> Result<Form, Fau
         let cut = delimiter(body, start, marker)?
         at = cut + marker.len()
         if info.filename.is_empty() {
+            if info.media.starts_with("image/") { return .Err(.Invalid) }
             if form.fields.len() >= limits.max_fields || cut - start > limits.max_field_bytes { return .Err(.TooLarge) }
             let value = std.bytes.to_str(body[start..cut]) ?? return .Err(.Invalid)
             form.fields.push(Field { name: move info.name, value: move value })

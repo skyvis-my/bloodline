@@ -1,5 +1,9 @@
 namespace critical
 
+priv fn state_result(label: str) -> sql.Rows {
+    sql.Rows { columns: ["decision"], items: [sql.Record { vals: [sql.text(label)] }] }
+}
+
 priv fn state_post(body: str) -> http.TestReq {
     http.TestReq.post("/projects/i/state").header("Idempotency-Key","k").header("If-Match","\"1\"")
         .header("Content-Type","application/json").body_bytes(std.bytes.of_str(body))
@@ -35,15 +39,13 @@ test "state payload validation precedes the grant read" {
 test "one semantic key replays whitespace changes and conflicts on changed intent" {
     provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
               BormStore, CommandBackend, Commands(commands(test_actor)) } {
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_rows(state_result("applied"))
         let first = http.call_req(state_post(r#"{"archived":true}"#))
         assert first.status == 200
         assert first.body_text()? == r#"{"result":"applied"}"#
         uncacheable(first)
         for _ in 0..2 {
-            sql.RecorderCtrl.push_rows(grant_rows(true))
-            sql.RecorderCtrl.push_exec(0)
+            sql.RecorderCtrl.push_rows(state_result("existing"))
             sql.RecorderCtrl.push_rows(state_saved())
         }
         assert http.call_req(state_post(r#"{ "archived" : true }"#)).body_text()? == r#"{"result":"replayed"}"#
@@ -54,7 +56,7 @@ test "one semantic key replays whitespace changes and conflicts on changed inten
         sql.RecorderCtrl.push_rows(state_saved())
         assert http.call_req(state_get()).body_text()? == r#"{"result":"confirmed"}"#
         let calls = sql.RecorderCtrl.calls()
-        let _ = tx_write_statements(calls, 6)
+        let _ = tx_write_statements(calls, 0)
         if calls[calls.len()-3] is .TxQuery { params: values, .. } {
             assert values[3] == sql.text("project.state.read")
         } else { assert false }
@@ -85,21 +87,21 @@ priv fn state_change() -> Command {
 test "recovery after commit loss rechecks the live grant before looking up a receipt" {
     provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
         sql.RecorderCtrl.push_begin(1)
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_rows(state_result("applied"))
         sql.RecorderCtrl.push_commit_err(sql.Error.Connection)
         sql.RecorderCtrl.push_rollback_ok()
         sql.RecorderCtrl.push_begin(2)
         sql.RecorderCtrl.push_rows(grant_rows(false))
         assert CommandStore.apply(state_change()) is .Denied
         let calls = sql.RecorderCtrl.calls()
-        let _ = tx_write_statements(calls, 4)
+        let _ = tx_write_statements(calls, 0)
         let reads: u64 = 0
         for call in calls {
             if call is .TxQuery { sql: query, params: values, tx_id: tx } {
                 reads += 1
                 assert tx == reads
                 assert query.contains("FOR SHARE") && query.contains("grants")
+                if tx == 1 { assert values[11] == sql.text("project.state.write"); continue }
                 assert values == [sql.text("t"), sql.text("s"), sql.text("i"), sql.text("project.state.write"), sql.bool(true)]
             }
         }
@@ -109,20 +111,14 @@ test "recovery after commit loss rechecks the live grant before looking up a rec
 
 test "state evidence failure rolls back the versioned change and its reservation" {
     provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        for _ in 0..3 { sql.RecorderCtrl.push_exec(1) }
-        sql.RecorderCtrl.push_exec_err(sql.Error.Constraint)
+        sql.RecorderCtrl.push_rows_err(sql.Error.Constraint)
         assert CommandStore.apply(state_change()) is .Internal
         let calls = sql.RecorderCtrl.calls()
         assert calls[calls.len()-1] is .Rollback { .. }
-        for at in [3u64,5,6] {
-            if calls[at] is .TxExec { params: values, .. } {
-                if at == 5 {
-                    assert values[6] == sql.text("")
-                    assert values[3] != sql.text("k")
-                } else { assert values[6] == sql.text("v1:true") }
-            } else { assert false }
-        }
+        let .TxQuery { params: values, sql: text, .. } = calls[2] else { assert false; return }
+        assert text.contains("FROM allowed,changed") && text.contains("FOR SHARE")
+        assert values[6] == sql.text("v1:true") && values[10] == sql.text("v1:true")
+        assert values[12] == sql.text("") && values[9] != sql.text("k")
     }
 }
 
@@ -175,7 +171,7 @@ test "the grant read has no fallback outside a locking transaction" {
 
 test "a grant refusal prevents even a duplicate reservation" {
     provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false), BormStore } {
-        sql.RecorderCtrl.push_rows(grant_rows(false))
+        sql.RecorderCtrl.push_rows(state_result("denied"))
         assert CommandStore.apply(state_change()) is .Denied
         let calls = sql.RecorderCtrl.calls()
         assert calls.len() == 4 && calls[2] is .TxQuery { .. }
@@ -188,9 +184,9 @@ test "semantic comparison uses decoded booleans and rejects unsupported versions
     assert parse_archived(r#"{"archived":true}{}"#).is_none()
     let c = state_change()
     c.semantic = "v2:false"
-    assert (try { let _ = scoped_project(c)?; false } catch { sql.Error.Usage => true, _ => ? })
+    assert (try { let _ = test_project(c)?; false } catch { sql.Error.Usage => true, _ => ? })
     c.semantic = "v1:false"
-    let change = archive_query(c)?.render_all(.Postgres)?
+    let change = archive_query(test_project(c)?)?.render_all(.Postgres)?
     assert change.params == [sql.bool(false), sql.text("t"), sql.text("i"), sql.bool(true), sql.bool(false), sql.int(1)]
 }
 
@@ -235,8 +231,7 @@ test "state requires one JSON media type and accepts a valid document at the byt
         assert sql.RecorderCtrl.call_count() == 0
         let padded = body.clone()
         for _ in body.len()..256 { padded.push(" ") }
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_rows(state_result("applied"))
         assert http.call_req(state_post(padded)).status == 200
     }
 }
@@ -254,15 +249,32 @@ test "direct operations use the same live grants and durable receipts as HTTP" {
         assert execute_operation(state, p, .SetState, "other", input.clone(), worker_policy) is .Err(.Denied)
         assert execute_operation(state, p, .SetState, "i", OperationInput { key: "k", expected: 1 }, worker_policy) is .Err(.Invalid)
         assert sql.RecorderCtrl.call_count() == 0
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        for _ in 0..4 { sql.RecorderCtrl.push_exec(1) }
+        sql.RecorderCtrl.push_rows(state_result("applied"))
         assert execute_operation(state, p, .SetState, "i", input.clone(), worker_policy) is .Ok(.Applied)
-        sql.RecorderCtrl.push_rows(grant_rows(true))
-        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_rows(state_result("existing"))
         sql.RecorderCtrl.push_rows(state_saved())
         assert execute_operation(state, p, .SetState, "i", input.clone(), worker_policy) is .Ok(.Replayed)
-        sql.RecorderCtrl.push_rows(grant_rows(false))
+        sql.RecorderCtrl.push_rows(state_result("denied"))
         assert execute_operation(state, p, .SetState, "i", move input, worker_policy) is .Ok(.Denied)
         assert state.capacity.active() == 0
+    }
+}
+
+priv fn missing_grant(req: http.Request) -> Result<Actor, bloodline.Fault> {
+    .Ok(Actor { tenant: "t", subject: "s", grant: .None, resource: "i" })
+}
+
+test "state grant precedes schema checks and undeclared query fields never reach storage" {
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(missing_grant)) } {
+        assert http.call_req(state_post("{}")).status == 403
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+    provide { bloodline_borm.Transactions, sql.Recorder(.Postgres), std.sys.Random.Fixed, TestWindow(false),
+              BormStore, CommandBackend, Commands(commands(test_actor)) } {
+        let req = http.TestReq.get("/projects/i/state/status?extra=true")
+            .header("Idempotency-Key","k").header("If-Match","\"1\"")
+        assert http.call_req(req).status == 422
+        assert sql.RecorderCtrl.call_count() == 0
     }
 }

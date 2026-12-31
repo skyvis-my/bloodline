@@ -1,9 +1,16 @@
+GRANT SELECT (order_id, version, shipping_method_id, deleted_at) ON public.order_shipping TO shop;
+GRANT SELECT (id, shipping_option_id, deleted_at) ON public.order_shipping_method TO shop;
+GRANT SELECT (id, provider_id, deleted_at) ON public.shipping_option TO shop;
+
 CREATE FUNCTION shop.ship(rid text, next_status text) RETURNS void
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
     dispatch_id text := 'ful_' || rid;
     placed public."order";
     stock_location text;
+    -- An order without a resolvable delivery keeps the manual provider it shipped with before.
+    dispatch_provider text := 'manual_manual';
+    dispatch_option text;
 BEGIN
     IF next_status IS NULL OR next_status NOT IN ('shipped', 'delivered') THEN
         RETURN;
@@ -22,8 +29,25 @@ BEGIN
             HAVING count(DISTINCT x.location_id) <= 1;
             IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
         END IF;
-        INSERT INTO public.fulfillment (id, location_id, provider_id, shipped_at, metadata)
-        SELECT dispatch_id, stock_location, 'manual_manual', now(),
+        -- A fulfilment has to project the delivery the order actually paid for, so the
+        -- shipping option and its provider come from this version's own shipping method.
+        -- HAVING count(*) = 1 leaves an order that carries no method, several methods, or a
+        -- method whose option was deleted on the manual default instead of guessing which
+        -- option dispatches the whole order.
+        SELECT min(coalesce(ship_option.provider_id, 'manual_manual')), min(ship_option.id)
+        INTO dispatch_provider, dispatch_option
+        FROM public.order_shipping AS ship_link
+        JOIN public.order_shipping_method AS ship_method
+          ON ship_method.id = ship_link.shipping_method_id AND ship_method.deleted_at IS NULL
+        LEFT JOIN public.shipping_option AS ship_option
+          ON ship_option.id = ship_method.shipping_option_id AND ship_option.deleted_at IS NULL
+        WHERE ship_link.order_id = rid AND ship_link.version = placed.version
+          AND ship_link.deleted_at IS NULL
+        HAVING count(*) = 1;
+        INSERT INTO public.fulfillment (
+            id, location_id, provider_id, shipping_option_id, shipped_at, metadata
+        )
+        SELECT dispatch_id, stock_location, dispatch_provider, dispatch_option, now(),
                jsonb_build_object('version', 1, 'shipments', '[]'::jsonb, 'items',
                    jsonb_agg(jsonb_build_object('item_id', coalesce(p.metadata->>'external_id', line.id),
                        'quantity', trim_scale(item.quantity)) ORDER BY line.id))

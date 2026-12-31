@@ -1,5 +1,24 @@
 namespace bloodline
 
+priv fn framed_reply(req: http.Request, ctx: Public) -> Result<http.Response, Fault> {
+    let reply = http.Response.ok("framed")
+    header(mut reply, "X-Frame-Options", "DENY")
+    .Ok(move reply)
+}
+
+test "frames are closed by default and an explicit policy is the one that ships" {
+    let site = public_group("frames", "").get("/plain").handle(hello_fixture)
+    site.add(.Get, "/deny", framed_reply)
+    provide { Unconfigured, Serve(single(move site)) } {
+        let plain = http.call_req(http.TestReq.get("/plain"))
+        assert plain.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert plain.headers_all("x-frame-options").len() == 1
+        let denied = http.call_req(http.TestReq.get("/deny"))
+        assert denied.header("X-Frame-Options") == .Some("DENY")
+        assert denied.headers_all("x-frame-options").len() == 1
+    }
+}
+
 test "denied identity unwinds route, feature and app hooks into one final header set" {
     let g = guard("/locked", deny_identity)
         .get("/session").require(missing_step).after(conflicting).handle(hello_fixture)
@@ -67,7 +86,7 @@ test "dependency overrides stay inside their provide scope" {
     }
 }
 
-test "uint routes gate on the JSON media type and ignore charset parameters" {
+test "uint routes accept UTF-8 and profile parameters on a single JSON media type" {
     let f = public_group("ct", "")
     f.post_uint("/", UIntField { name: "n", minimum: 2, maximum: 9 }, quantity)
     provide { Unconfigured, Serve(single(move f)) } {
@@ -131,7 +150,7 @@ priv fn redact(fault: Fault) -> http.Response {
 
 test "custom mapper absorbs the internal backend fault and final headers still win" {
     let g = public_group("audit", "")
-    g.service_route(.Get, "/{key}", prepare)
+    g.service_route(.HandlerManaged, .Get, "/{key}", prepare)
     g.after(conflicting)
     let site = single(move g)
     site.app.map_errors(redact)
@@ -222,6 +241,22 @@ priv fn written(req: http.Request, ctx: Public, mut out: http.Response) -> Resul
     .Ok(())
 }
 
+test "direct writers run checks in order and finish both outcomes through route hooks" {
+    let routes = public_group("writers", "")
+        .get("/allowed").require(allow_step).after(route_marker).write(written)
+        .get("/denied").require(allow_step).require(refuse).require(missing_step).after(route_marker).write(written)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let allowed = http.call_req(http.TestReq.get("/allowed"))
+        assert allowed.status == 200 && allowed.body_text()? == "writer"
+        let denied = http.call_req(http.TestReq.get("/denied"))
+        assert denied.status == 403
+        for res in [allowed, denied] {
+            assert res.header("X-Step") == .Some("route")
+            assert res.header("Cache-Control") == .Some("no-store")
+        }
+    }
+}
+
 priv fn capture_routes() -> Feature<Public> {
     let id = argument("id", .Path).integer(1, std.u64.MAX)
     public_group("capture", "/capture")
@@ -269,5 +304,28 @@ test "a table that ignores the validated capture still extracts by name" {
                      "/capture/two/7/x"] {
             client.get(path).send().expect_status(422)
         }
+    }
+}
+
+priv fn pair_gate(req: http.Request) -> Result<(), Fault> {
+    if req.header("X-Blocked") == .Some("yes") { return .Err(.Denied) }
+    .Ok(())
+}
+
+priv fn pair_mark(mut res: http.Response) { header(mut res, "X-Documented", "yes") }
+
+test "a paired document route passes the application checks and hooks" {
+    let gated = pair(health(), capture_routes(), true)
+    gated.before(pair_gate)
+    gated.after(pair_mark)
+    provide { Unconfigured, ServePair(move gated) } {
+        let open = http.call_req(http.TestReq.get("/openapi.json"))
+        assert open.status == 200
+        assert open.header("X-Documented") == .Some("yes")
+        assert open.header("Cache-Control") == .Some("no-store")
+        assert open.body_text()?.contains("/capture/one/{id}")
+        let blocked = http.call_req(http.TestReq.get("/openapi.json").header("X-Blocked", "yes"))
+        assert blocked.status == 403
+        assert blocked.body_text()?.contains("denied")
     }
 }

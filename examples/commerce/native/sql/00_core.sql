@@ -10,6 +10,22 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'BC' || status::text, MESSAGE = 'Commerce command refused';
 END $$;
 
+-- Domain validators may include user input in their detail. Keep it out of
+-- database errors and let the HTTP adapter choose the public message.
+CREATE FUNCTION shop.api_error(status integer, kind text, detail text) RETURNS void
+LANGUAGE sql SET search_path = pg_catalog AS $$
+    SELECT shop.reject(status)
+$$;
+
+-- A validator that already holds the exact public wording raises here instead of shop.reject, so
+-- the adapter can quote it back. Only the routes that own each phrase surface it, and the callers
+-- that reach it send an id or a field name they supplied themselves, never stored data.
+CREATE FUNCTION shop.refuse(kind text, message text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION USING ERRCODE = CASE kind WHEN 'not_found' THEN 'BC461' ELSE 'BC460' END,
+        MESSAGE = message;
+END $$;
+
 -- Quote previews run on a read-only Borm connection. Mutations use the
 -- same scope predicate while taking the row lock before testing completion.
 CREATE FUNCTION shop.cart_access(c public.cart, t text, who text) RETURNS boolean

@@ -1,3 +1,10 @@
+-- Checkout journals a cart ID. Other order commands journal their HTTP path.
+CREATE FUNCTION shop.ops_resource_type(action text, resource text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+    SELECT CASE WHEN action = 'checkout' OR starts_with(resource,'order_')
+        OR starts_with(resource,'/admin/orders/') OR starts_with(resource,'/store/orders/') THEN 'order' END
+$$;
+
 CREATE FUNCTION shop.ops_page(raw text, fallback integer, maximum integer)
 RETURNS integer LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
 BEGIN
@@ -18,8 +25,7 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
         'started_at', entry.created_at, 'ended_at', entry.created_at,
         'actor_type', 'user',
         'actor_id', entry.subject, 'impersonator_id', NULL,
-        'resource_type', CASE WHEN starts_with(entry.resource, 'order_') OR entry.operation IN
-            ('checkout', 'fulfill', 'refund', 'capture') THEN 'order' END,
+        'resource_type', shop.ops_resource_type(entry.operation, entry.resource),
         'resource_id', entry.resource, 'outcome', 'succeeded',
         'request', NULL, 'request_data', NULL, 'response_data', NULL, 'metadata', NULL
     )) AS f
@@ -128,6 +134,12 @@ BEGIN
         END IF;
     END IF;
 
+    -- A request that names nothing is the tenant trail, not a full record: the order-scoped
+    -- columns the read path exposes, matching the default limit and id tie-break below.
+    IF fields IS NULL AND body = '{}'::jsonb THEN
+        fields := ARRAY['id', 'subject', 'order_id', 'action', 'created_at'];
+    END IF;
+
     IF single_entry THEN
         IF rid COLLATE "C" !~ '^[1-9][0-9]{0,18}$' THEN PERFORM shop.reject(404); END IF;
         IF rid::numeric > 9223372036854775807 THEN
@@ -170,8 +182,7 @@ BEGIN
             AND (cardinality(actors) = 0 OR 'user' = ANY(actors))
             AND (cardinality(outcomes) = 0 OR 'succeeded' = ANY(outcomes))
             AND (cardinality(types) = 0 OR
-                 (CASE WHEN starts_with(j.resource, 'order_') OR j.operation IN
-                     ('checkout', 'fulfill', 'refund', 'capture') THEN 'order' END) = ANY(types))
+                 (shop.ops_resource_type(j.operation, j.resource)) = ANY(types))
             AND (cardinality(resources) = 0 OR j.resource = ANY(resources))
             AND (after_at IS NULL OR j.created_at > after_at)
             AND (from_at IS NULL OR j.created_at >= from_at)

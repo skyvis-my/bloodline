@@ -34,7 +34,7 @@ BEGIN
     UPDATE public.order_change c SET
         status = CASE state WHEN 'accepted' THEN 'confirmed' WHEN 'declined' THEN 'declined' ELSE 'canceled' END,
         confirmed_at = CASE WHEN state = 'accepted' THEN placed.updated_at END,
-        confirmed_by = CASE WHEN state = 'accepted' THEN placed.metadata->>'subject' END,
+        confirmed_by = CASE WHEN state = 'accepted' THEN coalesce(actor,placed.metadata->>'subject') END,
         declined_at = CASE WHEN state = 'declined' THEN placed.updated_at END,
         declined_by = CASE WHEN state = 'declined' THEN placed.metadata->'transfer'->>'to_subject' END,
         canceled_at = CASE WHEN state = 'cancelled' THEN placed.updated_at END,
@@ -48,6 +48,14 @@ BEGIN
         UPDATE public.order_change_action a SET applied = true, updated_at = placed.updated_at
         WHERE a.order_change_id = recorded AND a.order_id = placed.id AND a.action = 'TRANSFER_CUSTOMER'
           AND a.deleted_at IS NULL;
+        -- update_order_email is an acceptance effect: a withdrawn offer must leave the address alone.
+        UPDATE public."order" o SET email = a.details->>'new_email', updated_at = CURRENT_TIMESTAMP
+        FROM public.order_change_action a
+        WHERE o.id = placed.id AND a.order_change_id = recorded AND a.order_id = placed.id
+          AND a.action = 'TRANSFER_CUSTOMER' AND a.deleted_at IS NULL
+          AND a.details->>'update_order_email' = 'true'
+          AND nullif(a.details->>'new_email','') IS NOT NULL
+          AND o.email IS DISTINCT FROM a.details->>'new_email';
     END IF;
 END;
 $$;
@@ -59,6 +67,7 @@ DECLARE
     address text := body->>'email';
     recipient text := body->>'customer_id';
     target public.customer;
+    mail text;
     original text;
     notes jsonb := '{}'::jsonb;
     note_name text;
@@ -102,20 +111,32 @@ BEGIN
     END IF;
     original := placed.metadata->>'subject';
     IF guest THEN
+        PERFORM pg_advisory_xact_lock(hashtextextended(jsonb_build_array('guest-transfer', t, lower(address))::text, 0));
         SELECT c.* INTO target FROM public.customer c
-        WHERE c.metadata->>'tenant' = t AND c.email = address AND c.has_account
-          AND c.deleted_at IS NULL
-          AND 1 = (SELECT count(*) FROM public.customer other
-              WHERE other.metadata->>'tenant' = t AND other.email = address
-                AND other.has_account AND other.deleted_at IS NULL);
-        recipient := coalesce(target.metadata->>'subject', shop.uid('guest_'));
+        WHERE c.metadata->>'tenant' = t AND lower(c.email) = lower(address) AND c.deleted_at IS NULL
+        ORDER BY c.has_account DESC, c.created_at, c.id LIMIT 1 FOR SHARE;
+        IF placed.customer_id = target.id OR lower(placed.email) = lower(address) THEN
+            RAISE SQLSTATE 'BC436' USING MESSAGE = coalesce(placed.customer_id, 'null');
+        END IF;
+        IF target.has_account THEN RAISE SQLSTATE 'BC437' USING MESSAGE = address; END IF;
+        IF target.id IS NULL THEN
+            recipient := shop.api_post_customers(t,who,'','','',
+                jsonb_build_object('email',address))#>>'{customer,id}';
+            target := shop.admin_customer_find(t, recipient);
+        END IF;
+        recipient := target.id;
+        stamp := true;
     ELSE
-        IF recipient = original THEN PERFORM shop.reject(400); END IF;
         SELECT c.* INTO target FROM public.customer c
-        WHERE c.metadata->>'tenant' = t AND c.metadata->>'subject' = recipient
-          AND c.has_account AND c.deleted_at IS NULL;
+        WHERE c.metadata->>'tenant' = t AND c.deleted_at IS NULL
+          AND (c.id = recipient OR c.metadata->>'subject' = recipient)
+        ORDER BY (c.id = recipient) DESC LIMIT 1 FOR SHARE;
         IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
+        IF NOT target.has_account THEN RAISE SQLSTATE 'BC433' USING MESSAGE = target.email; END IF;
+        recipient := target.metadata->>'subject';
+        IF nullif(recipient,'') IS NULL THEN PERFORM shop.reject(404); END IF;
     END IF;
+    mail := coalesce(address, target.email);
     IF recipient = original THEN PERFORM shop.reject(400); END IF;
     IF placed.metadata->'transfer'->>'status' = 'pending' THEN PERFORM shop.reject(409); END IF;
 
@@ -129,26 +150,59 @@ BEGIN
             jsonb_build_object('owner_event_seq', currval('shop.event_seq')));
     INSERT INTO public.order_change_action
         (id, order_id, version, order_change_id, reference, reference_id, action, details)
-    VALUES (shop.uid('ordchact_'), rid, placed.version, new_id, 'customer', target.id,
+    VALUES (shop.uid('ordchact_'), rid, placed.version + 1, new_id, 'customer', target.id,
             'TRANSFER_CUSTOMER', jsonb_build_object('from_subject', original, 'to_subject', recipient,
-                'new_email', coalesce(address, target.email), 'update_order_email', coalesce(stamp, false)));
+                'original_email', placed.email, 'new_email', mail, 'update_order_email', coalesce(stamp, false)));
 
     offer := jsonb_build_object('order_id', rid, 'from_subject', original, 'to_subject', recipient,
         'to_email', address, 'status', 'pending', 'notes', notes, 'created_at', CURRENT_TIMESTAMP);
     UPDATE public."order" o SET
         metadata = o.metadata || jsonb_build_object('transfer', offer,
             'transfer_customer_id', target.id, 'transfer_change_id', new_id),
-        email = CASE WHEN stamp THEN target.email ELSE o.email END,
+        email = CASE WHEN guest THEN mail ELSE o.email END,
         updated_at = CURRENT_TIMESTAMP
     WHERE o.id = rid RETURNING o.* INTO placed;
+    IF guest THEN
+        offer := offer || jsonb_build_object('status','accepted');
+        UPDATE public."order" o SET customer_id = target.id,
+            metadata = (o.metadata - 'transfer_customer_id') || jsonb_build_object(
+                'subject',recipient,'payment_subject',coalesce(o.metadata->>'payment_subject',original),
+                'transfer',offer)
+        WHERE o.id = rid RETURNING o.* INTO placed;
+        PERFORM shop.owner_transfer_record(placed, who);
+        PERFORM shop.event(t, who, rid, 'transfer.accepted');
+    END IF;
     RETURN jsonb_build_object('order', (shop.order_document(placed, true) - 'items') ||
         jsonb_build_object('email', placed.email, 'transfer', offer));
 END;
 $$;
 
+-- An offer against a genuinely guest-owned order can only be accepted by that guest, so the admin
+-- request mails the approval credential to the order's original address and keeps only its digest.
 CREATE FUNCTION shop.api_orderowner_transfer(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE sql SET search_path = pg_catalog AS $$
-    SELECT shop.owner_offer(t, who, rid, body, false);
+RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    offer jsonb := shop.owner_offer(t, who, rid, body, false);
+    placed public."order";
+    code text;
+BEGIN
+    SELECT o.* INTO placed FROM public."order" o
+    WHERE o.id = rid AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL
+      AND NOT o.is_draft_order AND o.metadata->'transfer'->>'status' = 'pending'
+      AND o.metadata->'transfer'->>'from_subject' = o.metadata->>'subject'
+    FOR UPDATE OF o;
+    IF NOT FOUND OR nullif(placed.email,'') IS NULL OR EXISTS (
+        SELECT FROM public.customer c WHERE c.id = placed.customer_id AND c.has_account
+          AND c.deleted_at IS NULL AND c.metadata->>'tenant' = t
+    ) THEN RETURN offer; END IF;
+
+    code := shop.uid('') || shop.uid('');
+    UPDATE public."order" o SET metadata = o.metadata || jsonb_build_object(
+        'guest_approval', encode(sha256(convert_to(code,'UTF8')),'hex'))
+    WHERE o.id = rid;
+    PERFORM critical.queue_guest_approval(t, rid, code);
+    RETURN offer;
+END;
 $$;
 
 CREATE FUNCTION shop.api_orderowner_transfer_guest(t text, who text, rid text, sub_id text, third_id text, body jsonb)
@@ -162,11 +216,11 @@ DECLARE
     placed public."order";
     offer jsonb;
 BEGIN
-    IF body IS DISTINCT FROM '{}'::jsonb OR current_setting('shop.has_body', true) = 'true' THEN
+    IF body IS DISTINCT FROM '{}'::jsonb THEN
         PERFORM shop.reject(400);
     END IF;
     UPDATE public."order" o SET
-        metadata = jsonb_set(o.metadata - 'transfer_customer_id', '{transfer,status}', '"cancelled"'),
+        metadata = jsonb_set(o.metadata - ARRAY['transfer_customer_id','guest_approval'], '{transfer,status}', '"cancelled"'),
         updated_at = CURRENT_TIMESTAMP
     WHERE o.id = rid AND o.metadata->>'tenant' = t
       AND NOT o.is_draft_order AND o.deleted_at IS NULL
@@ -219,7 +273,7 @@ BEGIN
     asked := string_to_array(body->>'fields', ',');
     IF cardinality(asked) > 48 THEN PERFORM shop.reject(400); END IF;
     FOREACH path IN ARRAY asked LOOP
-        clean := regexp_replace(path, '^[+*]', '');
+        clean := regexp_replace(path, '^[+* ]', '');
         additive := additive AND path <> clean;
         IF clean = ANY(seen) OR NOT (
             clean = ANY(base) OR clean LIKE nested || '.%' AND split_part(clean, '.', 2) = ANY(child)
@@ -271,7 +325,12 @@ RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
                         WHEN a.action = 'ITEM_ADD' THEN 'add_item'
                         WHEN a.action = 'ITEM_UPDATE' THEN 'edit_item'
                         WHEN a.action = 'SHIPPING_ADD' THEN 'add_ship' ELSE a.action END,
-                    'details', a.details - ARRAY['token', 'action_id', 'type'],
+                    'details', CASE WHEN a.action = 'TRANSFER_CUSTOMER' AND change.created_by = a.reference_id
+                        THEN jsonb_build_object('original_email',a.details->'original_email')
+                        ELSE CASE WHEN a.action = 'UPDATE_ORDER_PROPERTIES'
+                                AND a.details->>'type' IN ('shipping_address','billing_address','email')
+                            THEN a.details - ARRAY['token', 'action_id']
+                            ELSE a.details - ARRAY['token', 'action_id', 'type'] END END,
                     'amount', trim_scale(a.amount * 100),
                     'applied', a.applied OR coalesce(terminal.status = 'confirmed', false),
                     'applied_at', CASE WHEN a.applied THEN a.updated_at
@@ -298,7 +357,7 @@ $$;
 CREATE FUNCTION shop.api_get_orders_id_changes(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
-    placed public."order" := shop.owner_order(t, rid);
+    placed public."order";
     base constant text[] := ARRAY['id','order_id','return_id','claim_id','exchange_id','version',
         'change_type','actions','description','status','internal_note','created_by','requested_by',
         'requested_at','confirmed_by','confirmed_at','declined_by','declined_reason','declined_at',
@@ -317,6 +376,9 @@ DECLARE
     bound text;
     raw text;
 BEGIN
+    SELECT o.* INTO placed FROM public."order" o
+    WHERE o.id = rid AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL;
+    IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
     IF body - (ARRAY['fields','id','status','change_type'] || date_fields) <> '{}'::jsonb THEN
         PERFORM shop.reject(400);
     END IF;
@@ -355,6 +417,9 @@ BEGIN
                 FROM public.order_change c
                 CROSS JOIN LATERAL (SELECT shop.owner_change_row(placed, c) AS doc) view
                 WHERE c.order_id = rid AND c.deleted_at IS NULL
+                  -- Withdrawn transfers remain available to an explicit status audit.
+                  AND (cardinality(states) > 0 OR c.change_type IS DISTINCT FROM 'transfer'
+                       OR view.doc->>'status' IS DISTINCT FROM 'canceled')
                   AND (cardinality(ids) = 0 OR view.doc->>'id' = ANY(ids))
                   AND (cardinality(states) = 0 OR view.doc->>'status' = ANY(states))
                   AND (cardinality(kinds) = 0 OR view.doc->>'change_type' = ANY(kinds))
@@ -455,6 +520,9 @@ BEGIN
         change_doc := shop.owner_change_row(placed, change);
         shown := shown || jsonb_build_object('order_change', change_doc - 'actions',
             'actions', change_doc->'actions');
+        IF change.change_type = 'transfer' THEN
+            shown := shown || jsonb_build_object('customer_id', placed.metadata->>'transfer_customer_id');
+        END IF;
         IF change.change_type = 'bloodline_edit' THEN
             WITH staged AS (
                 SELECT a.* FROM public.order_change_action a
@@ -532,10 +600,11 @@ BEGIN
     RETURN jsonb_build_object('order_id', rid, 'shipping_options', coalesce((
         SELECT jsonb_agg(jsonb_build_object('id', q.id, 'name', q.name, 'country', country,
                 'currency', placed.currency_code, 'amount', q.amount,
+                'insufficient_inventory', q.insufficient_inventory,
                 'created_at', q.created_at, 'updated_at', q.updated_at) ORDER BY q.id)
         FROM (
             SELECT shop.shipping_option_external(t, o.id) AS id, o.name, o.created_at, o.updated_at,
-                trim_scale(p.amount) AS amount
+                trim_scale(p.amount) AS amount, stock.short AS insufficient_inventory
             FROM public.shipping_option o
             JOIN LATERAL (
                 SELECT p.amount FROM public.shipping_option_price_set link
@@ -545,6 +614,39 @@ BEGIN
                 WHERE link.shipping_option_id = o.id AND link.deleted_at IS NULL
                 ORDER BY p.created_at, p.id LIMIT 1
             ) p ON true
+            CROSS JOIN LATERAL (
+                SELECT coalesce(array_agg(lf.stock_location_id), '{}'::text[]) AS sites
+                FROM public.service_zone zone
+                JOIN public.fulfillment_set fset ON fset.id = zone.fulfillment_set_id
+                    AND fset.metadata->>'tenant' = t AND fset.deleted_at IS NULL
+                JOIN public.location_fulfillment_set lf ON lf.fulfillment_set_id = fset.id
+                    AND lf.deleted_at IS NULL
+                JOIN shop.stock_locations(t, CASE WHEN placed.sales_channel_id IS NOT NULL
+                    THEN ARRAY[placed.sales_channel_id] END) site ON site.location_id = lf.stock_location_id
+                WHERE zone.id = o.service_zone_id AND zone.deleted_at IS NULL
+            ) places
+            CROSS JOIN LATERAL (
+                -- The option's own locations must cover every component the order took, and the
+                -- units this order already holds there count as covered: the flag answers whether
+                -- this option could serve the order, so its reservation is not a shortage.
+                SELECT EXISTS (
+                    SELECT FROM (
+                        SELECT want.item_id, sum(want.required) AS required
+                        FROM shop.order_stock(placed) want
+                        WHERE want.item_id IS NOT NULL
+                        GROUP BY want.item_id
+                    ) wanted
+                    WHERE wanted.required > coalesce((
+                        SELECT sum(greatest(live.stocked_quantity - live.reserved_quantity, 0) + (
+                            SELECT coalesce(sum(held.consumed), 0) FROM shop.order_stock(placed) held
+                            WHERE held.level_id = live.id AND held.item_id = live.inventory_item_id
+                              AND held.consumed > 0))
+                        FROM public.inventory_level live
+                        WHERE live.deleted_at IS NULL AND live.location_id = ANY(places.sites)
+                          AND live.inventory_item_id = wanted.item_id
+                    ), 0)
+                ) AS short
+            ) stock
             WHERE o.deleted_at IS NULL AND o.metadata->>'tenant' = t AND (
                 o.metadata->>'legacy_country' = country OR EXISTS (
                     SELECT FROM public.service_zone z

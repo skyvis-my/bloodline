@@ -96,9 +96,24 @@ END
 $$;
 
 CREATE FUNCTION shop.api_get_uploads_one(t text, who text, rid text, sub_id text, third_id text, body jsonb)
-RETURNS jsonb LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object('artifact', shop.upload_artifact(t, rid))
-$$;
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
+DECLARE
+    artifact jsonb;
+BEGIN
+    IF rid COLLATE "C" ~ '^exp_[a-f0-9]{32}-(inventory-item|product)-exports[.]csv$' THEN
+        artifact := shop.upload_artifact(t, left(rid, 36));
+        IF artifact->>'name' IS DISTINCT FROM rid OR artifact->>'media_type' IS DISTINCT FROM 'text/csv'
+           OR NOT EXISTS (SELECT FROM public.workflow_execution w
+               WHERE w.id = left(rid, 36) AND w.workflow_id = 'bloodline.catalog.data-export'
+                 AND w.context->>'tenant' = t AND w.execution->>'resource' =
+                    CASE WHEN rid LIKE '%-product-exports.csv' THEN 'products' ELSE 'inventory' END
+                 AND w.state = 'done' AND w.deleted_at IS NULL) THEN
+            PERFORM shop.reject(404);
+        END IF;
+        RETURN jsonb_build_object('inventory_csv', artifact->'content', 'filename', rid);
+    END IF;
+    RETURN jsonb_build_object('artifact', shop.upload_artifact(t, rid));
+END $$;
 
 CREATE FUNCTION shop.api_post_uploads(t text, who text, rid text, sub_id text, third_id text, body jsonb)
 RETURNS jsonb LANGUAGE plpgsql SET search_path = pg_catalog AS $$

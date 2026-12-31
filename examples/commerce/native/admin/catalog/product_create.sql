@@ -85,7 +85,7 @@ DECLARE
     option_rank integer := 0;
     declared_options jsonb := '{}'::jsonb;
     base_price jsonb;
-    next_rank integer := 0;
+    input_position integer := 0;
     channel jsonb;
     inventory_entry jsonb;
     choices jsonb;
@@ -217,6 +217,7 @@ BEGIN
         variant_body := (variant_entry - ARRAY['manage_inventory','allow_backorder','inventory_items']) || jsonb_build_object(
             'id',shop.uid('variant_'),'unit_price',coalesce(base_price,'0'::jsonb),'options',choices,
             'prices',coalesce(variant_entry->'prices','[]'::jsonb));
+        IF NOT variant_entry ? 'options' THEN variant_body := variant_body - 'options'; END IF;
         -- Nested Medusa variants may omit the SKU. Keep explicit invalid values invalid.
         IF NOT variant_body ? 'sku' THEN
             variant_body := variant_body || jsonb_build_object('sku', variant_body->>'id');
@@ -227,8 +228,7 @@ BEGIN
         UPDATE public.product_variant
         SET manage_inventory = coalesce((variant_entry->>'manage_inventory')::boolean, true),
             allow_backorder = coalesce((variant_entry->>'allow_backorder')::boolean, false),
-            metadata = metadata || jsonb_build_object('price_list_minor_units', true),
-            variant_rank = next_rank
+            metadata = metadata || jsonb_build_object('price_list_minor_units', true,'input_position',input_position)
         WHERE id = written.id RETURNING * INTO written;
         IF jsonb_array_length(variant_entry->'inventory_items') > 32
            OR (variant_entry ? 'inventory_items' AND NOT written.manage_inventory) THEN PERFORM shop.reject(400); END IF;
@@ -243,7 +243,7 @@ BEGIN
             IF jsonb_typeof(inventory_entry) <> 'object'
                OR inventory_entry - ARRAY['inventory_item_id','required_quantity'] <> '{}'::jsonb
                OR jsonb_typeof(inventory_entry->'inventory_item_id') IS DISTINCT FROM 'string'
-               OR NOT shop.catalog_link_handle(inventory_entry->>'inventory_item_id') THEN PERFORM shop.reject(400); END IF;
+               OR NOT shop.catalog_inventory_sku(inventory_entry->>'inventory_item_id') THEN PERFORM shop.reject(400); END IF;
             IF shop.catalog_inventory_id(t,inventory_entry->>'inventory_item_id') IS NULL THEN
                 PERFORM shop.api_error(400,'invalid_data',format('Inventory Items with ids: %s was not found',
                     inventory_entry->>'inventory_item_id'));
@@ -253,7 +253,7 @@ BEGIN
         END LOOP;
         PERFORM shop.catalog_variant_inventory(t, written);
 
-        next_rank := next_rank + 1;
+        input_position := input_position + 1;
     END LOOP;
 
     RETURN jsonb_build_object('product', shop.catalog_product_document(t, parent,

@@ -6,13 +6,15 @@ BEGIN
     END IF;
     IF EXISTS (SELECT FROM jsonb_each(data) WHERE CASE
         WHEN key = 'metadata' THEN jsonb_typeof(value) <> 'object'
-        WHEN key IN ('quantity', 'unit_price', 'custom_amount') THEN
-            jsonb_typeof(value) <> 'number' OR value::text !~ '^[0-9]{1,9}$'
+        WHEN key IN ('quantity', 'custom_amount') THEN
+            jsonb_typeof(value) <> 'number' OR value::text !~ '^[0-9]{1,9}(\.[0-9]{1,3})?$'
+        WHEN key = 'unit_price' THEN value <> 'null'
+            AND (jsonb_typeof(value) <> 'number' OR value::text !~ '^[0-9]{1,9}$')
         ELSE jsonb_typeof(value) <> 'string' OR octet_length(value::text) > 1026 END
     ) THEN
         PERFORM shop.reject(400);
     END IF;
-    IF data ? 'quantity' AND (data->>'quantity')::integer NOT BETWEEN 1 AND 99 THEN
+    IF data ? 'quantity' AND (data->>'quantity')::numeric NOT BETWEEN 1 AND 99 THEN
         PERFORM shop.reject(400);
     END IF;
 END;
@@ -80,9 +82,17 @@ BEGIN
         details := jsonb_build_object('type', 'item', 'item_id', catalog_line.external_product,
             'product_id', catalog_line.external_product, 'title', catalog_line.title,
             'quantity', coalesce(data->'quantity', '1'::jsonb),
-            'unit_price', coalesce(data->'unit_price', to_jsonb(catalog_line.unit_price)));
+            'unit_price', coalesce(nullif(data->'unit_price', 'null'::jsonb), to_jsonb(catalog_line.unit_price)));
     ELSIF op = 'set' THEN
-        PERFORM shop.edit_action_input(data, allowed);
+        IF jsonb_typeof(data->'quantity') = 'number' AND (data->>'quantity')::numeric = 0 THEN
+            -- Medusa treats a zero quantity as removing the line. Stage it as a
+            -- removal marker so the apply pass drops the line instead of repricing it.
+            data := data - 'quantity';
+            PERFORM shop.edit_action_input(data, allowed || ARRAY['removed']);
+            data := data || jsonb_build_object('quantity', 0, 'removed', true);
+        ELSE
+            PERFORM shop.edit_action_input(data, allowed);
+        END IF;
         SELECT i.item_id, trim_scale(i.quantity) AS quantity,
             trim_scale(coalesce(i.unit_price, l.unit_price) * 100) AS unit_price
         INTO existing_line
@@ -102,7 +112,8 @@ BEGIN
         ORDER BY a.ordering DESC LIMIT 1;
         IF FOUND THEN
             UPDATE public.order_change_action a
-            SET details = a.details || data, internal_note = coalesce(data->>'internal_note', a.internal_note),
+            SET details = (CASE WHEN data ? 'quantity' THEN a.details - 'removed' ELSE a.details END) || data,
+                internal_note = coalesce(data->>'internal_note', a.internal_note),
                 updated_at = statement_timestamp()
             WHERE a.id = action_row.id;
             RETURN;

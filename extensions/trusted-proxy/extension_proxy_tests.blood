@@ -25,3 +25,99 @@ test "forwarding uses the connection peer and bounds the trusted suffix" {
         assert http.call_req(http.TestReq.get("/").header("X-Forwarded-For", "192.0.2.1, 10.1.1.1, 10.1.1.2")).status == 403
     }
 }
+
+test "proxy trust requires an explicit network base or a bare address" {
+    let policy = Proxy.trust(["192.0.2.16/28", "2001:db8:8::/48", "198.51.100.2"], 0)?
+    assert policy.trusts(std.sys.SocketAddr.parse("192.0.2.31:443")?)
+    assert !policy.trusts(std.sys.SocketAddr.parse("192.0.2.32:443")?)
+    assert policy.trusts(std.sys.SocketAddr.parse("[2001:db8:8::1]:80")?)
+    assert policy.trusts(std.sys.SocketAddr.parse("198.51.100.2:80")?)
+    for entry in ["0.0.0.0/0", "::/0", "192.0.2.17/28", "2001:db8:8::1/48", "192.0.2.1:80",
+                  "[2001:db8::1]:80", "\"192.0.2.1\"", " 192.0.2.1", "::ffff:c000:200/24"] {
+        assert Proxy.trust(["10.0.0.0/8", entry.clone()], 1).is_err()
+    }
+}
+
+test "proxy networks never extend trust across address families" {
+    let mapped = Proxy.trust(["::ffff:c000:200/120"], 0)?
+    let plain = Proxy.trust(["192.0.2.0/24"], 0)?
+    let v4 = std.sys.SocketAddr.parse("192.0.2.9:80")?
+    let v6 = std.sys.SocketAddr.parse("[::ffff:c000:209]:80")?
+    assert mapped.trusts(v6) && !mapped.trusts(v4)
+    assert plain.trusts(v4) && !plain.trusts(v6)
+}
+
+test "only the transport peer can vouch for forwarded address scheme and host" {
+    let policy = Proxy.trust(["10.0.0.0/8"], 0)?
+    let direct = Transport { peer: std.sys.SocketAddr.parse("192.0.2.6:80")?, tls: true }
+    let gateway = Transport { peer: std.sys.SocketAddr.parse("10.0.0.7:80")?, tls: true }
+    let req = RequestFixture.get("/").header("Host", "App.Example")
+        .header("X-Forwarded-For", "192.0.2.9").header("X-Forwarded-Host", "Shop.Example:443")
+        .header("X-Forwarded-Proto", "http").build().get()?
+    let local = policy.resolve(direct, req)?
+    assert !local.proxied && local.ip == "192.0.2.6" && local.scheme == .Https && local.host == .Some("app.example")
+    let remote = policy.resolve(gateway, req)?
+    assert remote.proxied && remote.ip == "192.0.2.9" && remote.scheme == .Http && remote.host == .Some("shop.example:443")
+}
+
+test "a gateway cannot silently become the client when forwarding information is missing" {
+    let routes = public_group("peer", "").get("/").handle(proxy_fixture)
+    provide { Unconfigured, Serve(single(move routes)) } {
+        let client = Client.new()
+        client.get("/").header("X-Forwarded-For", "192.0.2.8").send().expect_status(200)
+        let invalid = client.get("/").header("X-Forwarded-For", "unknown").send()
+        invalid.expect_status(403)
+        let missing = client.get("/").send()
+        missing.expect_status(403)
+        let partial = client.get("/").header("X-Forwarded-Proto", "https").send()
+        partial.expect_status(403)
+        assert partial.text()? == invalid.text()? && missing.text()? == invalid.text()?
+    }
+}
+
+test "proxy authorities use one unambiguous hostname and a real port" {
+    let policy = Proxy.trust(["10.0.0.0/8"], 0)?
+    let gateway = Transport { peer: std.sys.SocketAddr.parse("10.0.0.7:80")?, tls: false }
+    let req = RequestFixture.get("/").header("Forwarded",
+        "for=192.0.2.8;host=\"[2001:db8::1]:65535\";proto=https").build().get()?
+    assert policy.resolve(gateway, req)?.host == .Some("[2001:db8::1]:65535")
+    assert proxy_host("192.0.2.1:1")? == .Some("192.0.2.1:1")
+    for host in ["", "shop..example", "-shop.example", "shop-.example", "shop%2Eexample",
+                 "shop.example:0", "shop.example:65536", "[::1]:00080", "127.1", "0x7f000001"] {
+        let bad = RequestFixture.get("/").header("X-Forwarded-For", "192.0.2.9")
+            .header("X-Forwarded-Host", host).build().get()?
+        assert policy.client(gateway, bad) is .Err(.Denied)
+    }
+    assert proxy_ip("192.0.2.9:65536").is_none()
+}
+
+test "all forwarding fields have a byte budget before parser selection" {
+    let policy = Proxy.trust(["10.0.0.0/8"], 0)?
+    let gateway = Transport { peer: std.sys.SocketAddr.parse("10.0.0.7:80")?, tls: false }
+    let value = "for=192.0.2.8;by="
+    while value.len() < 1024 { value.push("a") }
+    let edge = RequestFixture.get("/").header("Forwarded", value).build().get()?
+    assert policy.resolve(gateway, edge)?.ip == "192.0.2.8"
+    value.push("a")
+    for field in ["Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"] {
+        let over = RequestFixture.get("/").header(field, value).build().get()?
+        assert policy.resolve(gateway, over) is .Err(.TooLarge)
+    }
+}
+
+test "trusted Forwarded elements have one interpretation before resolving the suffix" {
+    let policy = Proxy.trust(["10.0.0.0/8"], 1)?
+    let gateway = Transport { peer: std.sys.SocketAddr.parse("10.0.0.7:80")?, tls: false }
+    let line = "for=\"[2001:db8::8]:443\";proto=http, for=10.0.0.9;proto=https;by=gateway"
+    let good = RequestFixture.get("/").header("Forwarded", line).build().get()?
+    let who = policy.resolve(gateway, good)?
+    assert who.ip == "2001:db8::8" && who.hops == 1 && who.scheme == .Https
+    for value in ["for=192.0.2.8;by=a;By=b", "for=192.0.2.8;proto=http;PROTO=https, for=10.0.0.9",
+                  "for=192.0.2.8;by=\"a;b=x\"", "for=192.0.2.8;by=\"a,b=x\"", "for=192.0.2.8;by=\"a"] {
+        let bad = RequestFixture.get("/").header("Forwarded", value).build().get()?
+        assert policy.client(gateway, bad) is .Err(.Denied)
+    }
+    let repeated = RequestFixture.get("/").header("X-Forwarded-For", "192.0.2.9")
+        .header("x-forwarded-for", "192.0.2.8").build().get()?
+    assert policy.resolve(gateway, repeated) is .Err(.Duplicate)
+}

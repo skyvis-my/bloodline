@@ -5,8 +5,21 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
         'status', CASE WHEN entry.metadata->>'approved_at' IS NOT NULL THEN 'approved'
                        ELSE entry.status::text END,
         'reason', entry.metadata->>'reason', 'created_at', entry.created_at,
+        'requested_at', entry.requested_at,
         'approved_at', entry.metadata->'approved_at'
     ));
+$$;
+
+-- The itemized reply is projected by the shared order-change workflow, which reports the change
+-- rather than the filed row. The storefront contract asks for requested_at, so the echo reads it
+-- back from the row this same transaction wrote before the reply reaches the shopper.
+CREATE FUNCTION shop.store_return_echo(t text, reply jsonb) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+    SELECT reply || jsonb_build_object('return', coalesce(reply->'return', '{}'::jsonb) ||
+        jsonb_build_object('requested_at', entry.requested_at, 'created_at', entry.created_at))
+    FROM public.return entry
+    WHERE entry.id = reply#>>'{return,id}' AND entry.metadata->>'tenant' = t
+      AND entry.deleted_at IS NULL;
 $$;
 
 CREATE FUNCTION shop.return_create(t text, who text, rid text, body jsonb) RETURNS jsonb
@@ -17,8 +30,13 @@ DECLARE
     placed public."order";
     saved public.return;
     line public.order_item;
+    reply jsonb;
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object' THEN PERFORM shop.reject(400); END IF;
+    IF body ? 'items' THEN
+        reply := shop.store_return_items(t, who, body);
+        RETURN coalesce(shop.store_return_echo(t, reply), reply);
+    END IF;
     IF body - ARRAY['order_id', 'reason'] <> '{}'::jsonb
         OR jsonb_typeof(body->'order_id') IS DISTINCT FROM 'string' OR order_id = ''
         OR jsonb_typeof(body->'reason') IS DISTINCT FROM 'string' OR reason = ''

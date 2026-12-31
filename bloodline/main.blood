@@ -65,15 +65,16 @@ pub fn Feature.write<C>(mut feature: Feature<C>, method: http.Method, path: str,
     feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Write(handler) })
 }
 
-pub fn Feature.service_route<C>(mut feature: Feature<C>, method: http.Method, path: str,
+pub fn Feature.service_route<C>(mut feature: Feature<C>, move wire: ServiceContract, method: http.Method, path: str,
     prepare: fn(http.Request, C) -> Result<str, Fault>) {
-    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Service(prepare) })
+    feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .Service(prepare),
+        policy: service_policy(Policy<C> {}, move wire) })
 }
 
-pub fn Feature.service_operation<C>(mut feature: Feature<C>, method: http.Method, path: str,
+pub fn Feature.service_operation<C>(mut feature: Feature<C>, move wire: ServiceContract, method: http.Method, path: str,
     operation: u32, prepare: fn(http.Request, C) -> Result<str, Fault>, max_body: u64 = std.u64.MAX) {
     feature.routes.push(Route<C> { method, path: "${feature.prefix}$path", action: .ServiceId(operation, prepare),
-        policy: Policy<C> { cap: max_body } })
+        policy: service_policy(Policy<C> { cap: max_body }, move wire) })
 }
 
 pub fn Feature.service_operations<C>(feature: Feature<C>) -> Vec<u32> {
@@ -90,11 +91,12 @@ pub fn Feature.after<C>(mut feature: Feature<C>, hook: fn(mut http.Response) -> 
 
 pub fn header(mut res: http.Response, name: str, value: str) {
     let original = std.mem.replace(mut res, http.Response.empty(200))
-    res = original.with_header(name, value)
+    res = if original.headers.is_empty() { original.with_added_header(name, value) }
+        else { original.with_header(name, value) }
 }
 
 pub fn Feature.limit_body<C>(mut feature: Feature<C>, bytes: u64) {
-    feature.max_body = bytes
+    if !feature.capped || bytes < feature.max_body { feature.max_body = bytes }
     feature.capped = true
 }
 
@@ -108,6 +110,10 @@ priv struct Entry {
     timeout_ms: Option<u64> = .None,
     requires_clock: bool = false,
     invalid_access: bool = false,
+    invalid_wire: bool = false,
+    handler_managed: bool = false,
+    text_choices: Option<Vec<str>> = .None,
+    reply_fields: Option<Vec<str>> = .None,
     actions: Vec<CommandSpec>, commands: bool, versioned: bool,
     contract: Contract,
     feature_checks: u64, route_checks: u64, route_hooks: u64,
@@ -140,16 +146,23 @@ pub fn App.on_fault(mut app: App, kind: FaultKind, mapper: fn(Fault) -> http.Res
     app.faults.push(FaultCase { kind, mapper })
 }
 
+priv fn error_status(status: u16) -> bool { status >= 400 && status <= 599 }
+
+priv fn mapped_fault(move reply: http.Response, fault: Fault) -> http.Response {
+    if !error_status(reply.status) { return error(fault) }
+    move reply
+}
+
 priv fn answer(app: App, fault: Fault) -> http.Response {
     let kind = kind_of(fault)
     for case in app.faults {
         if case.kind == kind {
             let selected = case.mapper
-            return selected(fault).clone()
+            return mapped_fault(selected(fault).clone(), fault)
         }
     }
     let fallback = app.mapper
-    fallback(fault).clone()
+    mapped_fault(fallback(fault).clone(), fault)
 }
 
 pub struct Mounted<C> {
@@ -171,7 +184,8 @@ pub fn App.mount<C>(mut app: App, move feature: Feature<C>) -> Mounted<C> {
             concurrency: r.policy.concurrency, audit: r.policy.audit.clone(), conditional: r.action is .Conditional,
             invalid_conditional: (r.action is .Conditional) && !conditional_method(r.method),
             is_alias: r.policy.is_alias, stages: endpoint_stages(feature, r), timeout_ms: r.policy.timeout_ms, requires_clock: r.action is .Until,
-            invalid_access: !access_ready(feature, r.policy), actions: operation_specs(r.policy), commands: r.action is .Commands,
+            text_choices: r.policy.text_choices.clone(), reply_fields: r.policy.reply_fields.clone(), handler_managed: r.policy.handler_managed,
+            invalid_wire: r.policy.invalid_wire || r.plan.unresolved, invalid_access: !access_ready(feature, r.policy), actions: operation_specs(r.policy), commands: r.action is .Commands,
             versioned: r.policy.versioned, contract: r.policy.contract.clone(), feature_checks: feature.checks.len() + feature.access.len(), route_checks: level_checks(r.policy) + r.policy.checks.len() + r.policy.access.len(),
             route_hooks: r.policy.hooks.len(), field: r.field.clone(), max_body, method: r.method, path: r.path.clone(), owner: feature.owner.clone(),
             guarded, verified: has_guard(feature, r.policy), hooks: feature.hooks.len(), name: r.policy.name.clone() })
@@ -283,6 +297,10 @@ pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConfl
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "early validators require a GET or HEAD handler" }
         }
+        if r.invalid_wire || !valid_route_shapes(r.contract, r.field) {
+            fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
+                reason: "invalid, ambiguous or conflicting wire contract" }
+        }
         if r.invalid_access {
             fail http.RouteConflict.InvalidPattern { index: i, path: r.path.clone(),
                 reason: "permissions require a verifier" }
@@ -295,17 +313,76 @@ pub fn App.register(app: App, mut b: http.RouterBuilder) fails { http.RouteConfl
     }
 }
 
+// Decide after hooks, including on the direct writer and documentation paths.
+@inline
+priv fn protect_reply(req: http.Request, move response: http.Response, guarded: bool) -> http.Response {
+    let private = guarded || response.status >= 400 || credentialed_request(req)
+    protect(move response, private)
+}
+
+priv fn default_headers(private: bool, framed: bool = false) -> str {
+    if framed {
+        if private { "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n" }
+        else { "X-Content-Type-Options: nosniff\r\n" }
+    } else if private {
+        "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nCache-Control: no-store\r\n"
+    } else { "X-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\n" }
+}
+
+@inline
 priv fn protect(move response: http.Response, guarded: bool) -> http.Response {
     let private_reply = guarded || response.status >= 400
     if response.headers.is_empty() {
-        response.headers = if private_reply {
-            "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
-        } else { "X-Content-Type-Options: nosniff\r\n" }
+        response.headers = default_headers(private_reply)
+    } else if response.headers.ends_with("\r\n") {
+        secure_headers(mut response.headers, private_reply)
     } else {
+        // Keep the HTTP setters for manually assembled, unterminated fields.
+        let private = private_reply || sets_cookie(response)
+        let framed = response.header("X-Frame-Options").is_some()
         header(mut response, "X-Content-Type-Options", "nosniff")
-        if private_reply { header(mut response, "Cache-Control", "no-store") }
+        if !framed { header(mut response, "X-Frame-Options", "SAMEORIGIN") }
+        if private { header(mut response, "Cache-Control", "no-store") }
     }
     move response
+}
+
+// Preserve unrelated fields in wire order. Allocate a replacement only when
+// stripping an existing policy field, even if that field occurs repeatedly.
+priv fn secure_headers(mut lines: str, private: bool) {
+    let hide = private
+    let checked = false
+    let framed = false
+    let kept = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let start = at
+        let (colon, end) = response_line(lines, mut at)
+        if colon == end { continue }
+        let key = lines[start..colon].trim_view()
+        if lines[start..colon].eq_ignore_ascii_case("X-Frame-Options") { framed = true; continue }
+        if key.eq_ignore_ascii_case("Set-Cookie") { hide = true; continue }
+        if key.eq_ignore_ascii_case("Cache-Control") {
+            // Resolve a possible later cookie before retaining any public directive.
+            if !hide && !checked {
+                let tail = at
+                hide = next_response_field(lines, "Set-Cookie", mut tail).is_some()
+                checked = true
+            }
+            if !hide { continue }
+        } else if !key.eq_ignore_ascii_case("X-Content-Type-Options") { continue }
+        if from == 0 { kept = std.text.with_capacity(lines.len() - (at - start) + default_headers(true).len()) }
+        kept.push(lines[from..start])
+        from = at
+    }
+    let defaults = default_headers(hide, framed)
+    if from == 0 { lines.push(defaults) }
+    else {
+        kept.push(lines[from..])
+        kept.push(defaults)
+        lines = move kept
+    }
 }
 
 // Early refusals outside a mounted feature still use the application's error
@@ -314,8 +391,18 @@ pub fn App.reject(app: App, fault: Fault) -> http.Response {
     finish_refusal(app, answer(app, fault))
 }
 
+// A hook may decorate or redact an error. Discard the whole replacement
+// if it tries to turn a failed operation into a success or redirect.
+priv fn apply_hooks(hooks: Vec<fn(mut http.Response) -> ()>, mut reply: http.Response) {
+    for hook in hooks {
+        let prior = reply.status
+        hook(mut reply)
+        if error_status(prior) && !error_status(reply.status) { reply = http.Response.empty(prior) }
+    }
+}
+
 priv fn finish_refusal(app: App, move response: http.Response) -> http.Response {
-    for hook in app.hooks { hook(mut response) }
+    apply_hooks(app.hooks, mut response)
     protect(move response, true)
 }
 
@@ -418,13 +505,18 @@ priv fn validate_request<C>(policy: Policy<C>, plan: RoutePlan, req: http.Reques
     .Ok(.None)
 }
 
+priv fn route_checks<C>(policy: Policy<C>, req: http.Request, ctx: C) -> Result<(), Fault> {
+    for check in policy.checks {
+        if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
+    }
+    .Ok(())
+}
+
 priv fn dispatch_table<C, H: StaticRoutes<C>>(route: Route<C>, index: u64, req: http.Request, ctx: C, mut execution: Execution) -> Result<http.Response, Fault> needs { Backend } {
     for rule in route.policy.access {
         if !permitted(rule, ctx, mut execution) { return .Err(.Denied) }
     }
-    for check in route.policy.checks {
-        if check(req, ctx) is .Err(fault) { return .Err(fault.clone()) }
-    }
+    route_checks(route.policy, req, ctx)?
     let typed_query = TypedQuery {}
     let bindings = CheckedBindings {}
     if route.action is .Typed(input, _) {
@@ -558,18 +650,30 @@ priv fn run_execution<C: std.Clone, H: StaticRoutes<C>>(m: Mounted<C>, app: App,
     } else {
         invoke(m, app, req, mut execution).unwrap_or_else { move fault => answer(app, fault) }
     }
-    for hook in route.policy.hooks { hook(mut response) }
-    for hook in m.feature.hooks { hook(mut response) }
-    for hook in app.hooks { hook(mut response) }
+    apply_hooks(route.policy.hooks, mut response)
+    apply_hooks(m.feature.hooks, mut response)
+    apply_hooks(app.hooks, mut response)
     if route.action is .Commands && !valid_command_reply(route.policy, execution.selected, response) {
         return protect(answer(app, .Internal), true)
     }
+    if response.status >= 200 && response.status < 300 && route.policy.text_choices is .Some(choices) {
+        if !text_decision(response, choices) { return protect(answer(app, .Internal), true) }
+    }
+    if response.status >= 200 && response.status < 300 && route.policy.reply_fields is .Some(fields) {
+        if !service_envelope(response,fields) { return protect(answer(app,.Internal),true) }
+    }
     if route.plan.output && !allows_response(route.policy.contract, response) { return protect(answer(app, .Internal), true) }
-    protect(move response, guarded || !app.checks.is_empty())
+    protect_reply(req, move response, guarded || !app.checks.is_empty())
+}
+
+priv struct DirectWriter {
+    write: fn(http.Request, Public, mut http.Response) -> Result<(), Fault>,
+    checks: bool,
+    hooks: bool,
 }
 
 pub struct Single {
-    priv direct: Vec<Option<fn(http.Request, Public, mut http.Response) -> Result<(), Fault>>>,
+    priv direct: Vec<Option<DirectWriter>>,
     priv app: App,
     priv routes: Mounted<Public>,
 }
@@ -579,12 +683,14 @@ pub fn Single.route_inventory(site: Single) -> Vec<RouteInfo> { site.app.route_i
 pub fn single(move feature: Feature<Public>) -> Single {
     let app = App.new()
     let routes = app.mount(move feature)
-    let direct: Vec<Option<fn(http.Request, Public, mut http.Response) -> Result<(), Fault>>> = []
+    let direct: Vec<Option<DirectWriter>> = []
     if routes.feature.access.is_empty() && routes.feature.checks.is_empty() && routes.feature.hooks.is_empty() {
         for route in routes.feature.routes {
-            if route.plan.simple && !route.plan.input && !route.plan.output && route.policy.access.is_empty() &&
-                route.policy.hooks.is_empty() && route.action is .Write(write) {
-                direct.push(.Some(write))
+            // Direct writers share route checks and final hooks with normal dispatch.
+            // Scopes, access rules and contract validation still require the full plan.
+            if route.policy.scopes.is_empty() && !route.plan.input && !route.plan.output && route.policy.access.is_empty() &&
+                route.policy.text_choices.is_none() && route.policy.reply_fields.is_none() && route.action is .Write(write) {
+                direct.push(.Some(DirectWriter { write, checks: !route.policy.checks.is_empty(), hooks: !route.policy.hooks.is_empty() }))
             } else { direct.push(.None) }
         }
     }
@@ -596,7 +702,7 @@ pub fn single(move feature: Feature<Public>) -> Single {
 priv fn Single.respond(site: Single, req: http.Request) -> http.Response needs { Backend } {
     let id = req.route_id.to_u64()
     if req.match_status == 200 && id < site.direct.len() && site.app.checks.is_empty() &&
-        site.app.hooks.is_empty() && site.direct[id] is .Some(write) {
+        site.app.hooks.is_empty() && site.direct[id] is .Some(writer) {
         let entry = site.app.entries[id]
         if req.pattern != entry.path { return site.app.fallback(req) }
         let reply = http.Response.empty(500)
@@ -607,11 +713,15 @@ priv fn Single.respond(site: Single, req: http.Request) -> http.Response needs {
             match guard(req) {
                 .Err(fault) => { reply = answer(site.app, fault) },
                 .Ok(ctx) => {
-                    if write(req, ctx, mut reply) is .Err(fault) { reply = answer(site.app, fault) }
+                    let write = writer.write
+                    if writer.checks && route_checks(site.routes.feature.routes[id].policy, req, ctx) is .Err(fault) {
+                        reply = answer(site.app, fault)
+                    } else if write(req, ctx, mut reply) is .Err(fault) { reply = answer(site.app, fault) }
                 },
             }
         }
-        return protect(move reply, entry.guarded)
+        if writer.hooks { apply_hooks(site.routes.feature.routes[id].policy.hooks, mut reply) }
+        return protect_reply(req, move reply, entry.guarded)
     }
     site.routes.run(site.app, req)
 }

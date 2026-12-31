@@ -29,6 +29,13 @@ BEGIN
             #>> '{payment_collection,id}';
         session_id := shop.session('demo', 'authorization-test', collection_id,
             '{"provider_id":"external","data":{"payment_method":"pm_AuthorizationTest"}}') #>> '{payment_session,id}';
+        -- Collection creation adds the payment projection without repricing.
+        revised_cart := shop.cart_get('demo', 'authorization-test', cart_id, '{}')->'cart';
+        IF revised_cart#>>'{payment_collection,id}' IS DISTINCT FROM collection_id
+           OR revised_cart - 'payment_collection' IS DISTINCT FROM quoted_cart THEN
+            RAISE EXCEPTION 'Collection projection changed the authorized cart';
+        END IF;
+        quoted_cart := revised_cart;
         INSERT INTO pg_temp.authorization_fixture VALUES (scenario, cart_id, quoted_cart, collection_id, session_id);
 
         IF scenario = 'stale' THEN

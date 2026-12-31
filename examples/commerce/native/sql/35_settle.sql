@@ -1,5 +1,5 @@
 GRANT SELECT ON public.order_credit_line TO shop;
-GRANT SELECT (order_id, amount, deleted_at) ON public.order_transaction TO shop;
+GRANT SELECT (id, order_id, amount, raw_amount, deleted_at) ON public.order_transaction TO shop;
 
 CREATE FUNCTION shop.summary(order_total numeric, paid numeric, refunded numeric, credited numeric DEFAULT 0)
 RETURNS jsonb LANGUAGE sql IMMUTABLE STRICT SECURITY INVOKER SET search_path = pg_catalog AS $$
@@ -66,6 +66,9 @@ RETURNS void LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $
 DECLARE
     signed_amount numeric;
     tenant text;
+    settled boolean;
+    retracted boolean;
+    settled_rows integer;
     transaction_id text := 'ordtrx_' || kind || '_' || reference_id;
 BEGIN
     IF kind IS NULL OR kind NOT IN ('capture', 'refund')
@@ -75,16 +78,45 @@ BEGIN
     END IF;
     signed_amount := trim_scale(CASE kind WHEN 'capture' THEN amount ELSE -amount END);
 
+    -- A replayed step re-enters with the identity of the row it already posted, because
+    -- transaction_id is derived from (kind, reference_id). That row is the whole proof: an
+    -- exact match returns without touching either ledger, so the step never posts twice. A
+    -- different amount or order under the same identity is a conflicting effect, not a retry,
+    -- and a soft-deleted row is a settlement that was unwound. Neither may be re-posted here.
+    SELECT x.order_id = settle.order_id AND x.amount = signed_amount, x.deleted_at IS NOT NULL
+    INTO settled, retracted
+    FROM public.order_transaction x WHERE x.id = transaction_id;
+
+    IF retracted THEN
+        PERFORM shop.reject(409);
+    END IF;
+    IF settled IS true THEN
+        RETURN;
+    END IF;
+    IF settled IS NOT NULL THEN
+        PERFORM shop.reject(409);
+    END IF;
+
     INSERT INTO public.order_transaction (
         id, order_id, version, amount, raw_amount, currency_code, reference, reference_id
     )
     SELECT transaction_id, placed.id, placed.version,
            signed_amount, shop.raw(signed_amount), placed.currency_code, kind, settle.reference_id
     FROM public."order" AS placed
-    WHERE placed.id = settle.order_id AND placed.deleted_at IS NULL;
+    WHERE placed.id = settle.order_id AND placed.deleted_at IS NULL
+    ON CONFLICT (id) DO NOTHING;
 
-    IF NOT FOUND THEN
-        PERFORM shop.reject(404);
+    GET DIAGNOSTICS settled_rows = ROW_COUNT;
+    IF settled_rows = 0 THEN
+        -- Either the order is gone or another writer won the identity. Only a second read of the
+        -- row separates the two; the losing writer returns on the winner's row instead of 404ing
+        -- a settlement that did post, and the summary below stays single-owned either way.
+        SELECT x.order_id = settle.order_id AND x.amount = signed_amount INTO settled
+        FROM public.order_transaction x WHERE x.id = transaction_id AND x.deleted_at IS NULL;
+        IF settled IS DISTINCT FROM true THEN
+            PERFORM shop.reject(CASE WHEN settled IS NULL THEN 404 ELSE 409 END);
+        END IF;
+        RETURN;
     END IF;
 
     PERFORM shop.record_settlement(transaction_id);

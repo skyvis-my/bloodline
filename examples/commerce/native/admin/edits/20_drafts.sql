@@ -187,7 +187,8 @@ BEGIN
         PERFORM shop.reject(404);
     END IF;
     RETURN body || jsonb_build_object('id', shop.uid('ordsm_'), 'name', opt.name, '_shipping_option_id', opt.id,
-        'amount', coalesce((body->>'custom_amount')::numeric, opt.amount));
+        'amount', coalesce((body->>'custom_amount')::numeric, opt.amount),
+        'is_custom_amount', body->>'custom_amount' IS NOT NULL);
 END $$;
 
 CREATE FUNCTION shop.draft_snapshot(placed public."order") RETURNS jsonb
@@ -206,7 +207,8 @@ SELECT jsonb_build_object(
     'shipping_methods', coalesce((
         SELECT jsonb_agg(coalesce(m.data, '{}') || jsonb_strip_nulls(jsonb_build_object(
             'id', coalesce(m.data->>'id', m.id), 'name', m.name, '_shipping_option_id', m.shipping_option_id,
-            'description', m.description, 'metadata', m.metadata, 'amount', trim_scale(m.amount * 100)))
+            'description', m.description, 'metadata', m.metadata, 'amount', trim_scale(m.amount * 100),
+            'is_custom_amount', m.is_custom_amount))
             ORDER BY m.id)
         FROM public.order_shipping s
         JOIN public.order_shipping_method m ON m.id = s.shipping_method_id AND m.deleted_at IS NULL
@@ -227,7 +229,7 @@ CREATE FUNCTION shop.draft_address(body jsonb) RETURNS text
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE address_key text := shop.uid('ordaddr_');
 BEGIN
-    IF body IS NULL THEN RETURN NULL; END IF;
+    IF body IS NULL OR jsonb_typeof(body) = 'null' THEN RETURN NULL; END IF;
     IF jsonb_typeof(body) <> 'object'
        OR body - ARRAY['company', 'first_name', 'last_name', 'address_1', 'address_2',
                        'city', 'country_code', 'province', 'postal_code', 'phone', 'metadata'] <> '{}'
@@ -370,7 +372,8 @@ BEGIN
             WHEN key IN ('email', 'currency_code', 'locale') THEN
                 jsonb_typeof(value) <> 'string' OR octet_length(value#>>'{}') NOT BETWEEN 1 AND
                     CASE key WHEN 'email' THEN 320 WHEN 'locale' THEN 35 ELSE 8 END
-            WHEN key IN ('shipping_address', 'billing_address', 'metadata') THEN jsonb_typeof(value) <> 'object'
+            WHEN key IN ('shipping_address', 'billing_address', 'metadata') THEN value <> 'null'
+                AND jsonb_typeof(value) <> 'object'
             WHEN key = 'no_notification_order' THEN jsonb_typeof(value) <> 'boolean'
             WHEN key = 'status' THEN value <> '"completed"'
             ELSE false
@@ -378,20 +381,53 @@ BEGIN
     ) THEN PERFORM shop.reject(400); END IF;
 END $$;
 
+CREATE FUNCTION shop.draft_fields(body jsonb) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+DECLARE
+    query jsonb;
+BEGIN
+    IF NOT body ? 'fields' THEN RETURN NULL; END IF;
+    IF jsonb_typeof(body->'fields') <> 'string' THEN PERFORM shop.reject(400); END IF;
+    -- Form decoders may represent an unescaped leading plus as a space.
+    query := jsonb_build_object('fields', replace(replace(body->>'fields', ' ', '+'),
+        'promotions.code', 'promotions'));
+    RETURN shop.owner_projection(query, ARRAY['id','status','subject','version','order_id',
+        'created_at','updated_at','email','region_id','currency_code','customer_id','locale',
+        'sales_channel_id','shipping_address','billing_address','no_notification_order','subtotal',
+        'metadata','items','shipping_methods','promo_codes','promotions'], 'items',
+        ARRAY['id','title','metadata','quantity','unit_price','compare_at_unit_price','variant_id']);
+END $$;
+
+CREATE FUNCTION shop.draft_project(doc jsonb, picked text[]) RETURNS jsonb
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+BEGIN
+    IF picked IS NULL THEN RETURN doc; END IF;
+    IF 'promotions' = ANY(picked) THEN
+        doc := doc || jsonb_build_object('promotions', coalesce((
+            SELECT jsonb_agg(jsonb_build_object('code', code) ORDER BY n)
+            FROM jsonb_array_elements_text(doc->'promo_codes') WITH ORDINALITY AS codes(code,n)
+            WHERE code IS NOT NULL), '[]'::jsonb));
+    END IF;
+    RETURN shop.owner_project(doc, picked, 'items');
+END $$;
+
 CREATE FUNCTION shop.api_drafts_list(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE
     page_limit integer;
     page_offset integer;
-    filters jsonb := body - ARRAY['limit', 'offset'];
+    filters jsonb := body - ARRAY['limit', 'offset', 'order'];
+    ordering text := coalesce(body->>'order', '-created_at');
+    picked text[] := shop.draft_fields(body);
 BEGIN
     IF jsonb_typeof(body) IS DISTINCT FROM 'object'
+       OR ordering NOT IN ('created_at','-created_at','id','-id')
        OR filters - ARRAY['id', 'q', 'status', 'customer_id', 'region_id', 'sales_channel_id', 'fields'] <> '{}'
        OR (body ? 'limit' AND coalesce(body->>'limit', '') !~ '^[0-9]{1,3}$')
        OR (body ? 'offset' AND coalesce(body->>'offset', '') !~ '^[0-9]{1,5}$') THEN
         PERFORM shop.reject(400);
     END IF;
-    page_limit := coalesce((body->>'limit')::integer, 100);
+    page_limit := coalesce((body->>'limit')::integer, 20);
     page_offset := coalesce((body->>'offset')::integer, 0);
     IF page_limit > 100 OR page_offset > 10000 THEN PERFORM shop.reject(400); END IF;
 
@@ -402,19 +438,28 @@ BEGIN
             LEFT JOIN LATERAL shop.draft_active(o) c ON c.id IS NOT NULL
             WHERE o.metadata->>'tenant' = t AND (o.is_draft_order OR o.metadata->>'draft_converted' = 'true')
               AND o.deleted_at IS NULL
-              AND (NOT filters ? 'id' OR o.id = filters->>'id')
-              AND (NOT filters ? 'customer_id' OR o.metadata->>'draft_customer' = filters->>'customer_id')
-              AND (NOT filters ? 'region_id' OR o.region_id = filters->>'region_id')
-              AND (NOT filters ? 'sales_channel_id' OR o.sales_channel_id = filters->>'sales_channel_id')
+              AND (NOT filters ? 'id' OR o.id = filters->>'id' OR filters->'id' ? o.id)
+              AND (NOT filters ? 'customer_id' OR o.metadata->>'draft_customer' = filters->>'customer_id'
+                   OR filters->'customer_id' ? (o.metadata->>'draft_customer'))
+              AND (NOT filters ? 'region_id' OR o.region_id = filters->>'region_id'
+                   OR filters->'region_id' ? o.region_id)
+              AND (NOT filters ? 'sales_channel_id' OR o.sales_channel_id = filters->>'sales_channel_id'
+                   OR filters->'sales_channel_id' ? o.sales_channel_id)
               AND (NOT filters ? 'q' OR strpos(lower(concat_ws(' ', o.id, o.email, o.metadata->>'subject')),
                    lower(filters->>'q')) > 0)
               AND (NOT filters ? 'status' OR filters->>'status' = CASE c.status
                    WHEN 'pending' THEN 'editing' WHEN 'requested' THEN 'requested'
                    ELSE CASE WHEN o.is_draft_order THEN 'open' ELSE 'completed' END END)
+        ), ranked AS (
+            SELECT v.*, row_number() OVER (ORDER BY
+                CASE WHEN ordering = 'created_at' THEN v.created_at END,
+                CASE WHEN ordering = '-created_at' THEN v.created_at END DESC,
+                CASE WHEN ordering = '-id' THEN v.id END DESC, v.id) AS position
+            FROM visible v
         ), page AS (
-            SELECT coalesce(jsonb_agg(shop.draft_edit_document(p.placed, p.change)->'draft_order'
-                ORDER BY p.created_at DESC, p.id), '[]') AS rows
-            FROM (SELECT * FROM visible ORDER BY created_at DESC, id LIMIT page_limit OFFSET page_offset) p
+            SELECT coalesce(jsonb_agg(shop.draft_project(shop.draft_edit_document(p.placed, p.change)->'draft_order', picked)
+                ORDER BY p.position), '[]') AS rows
+            FROM (SELECT * FROM ranked ORDER BY position LIMIT page_limit OFFSET page_offset) p
         )
         SELECT jsonb_build_object('drafts', rows, 'draft_orders', rows,
             'count', (SELECT count(*) FROM visible), 'limit', page_limit, 'offset', page_offset) FROM page
@@ -424,12 +469,19 @@ END $$;
 CREATE FUNCTION shop.api_drafts_get(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog AS $$
 DECLARE placed public."order";
+    picked text[] := shop.draft_fields(body);
+    result jsonb;
 BEGIN
+    IF body - 'fields' <> '{}' THEN PERFORM shop.reject(400); END IF;
     SELECT o.* INTO placed FROM public."order" o
     WHERE o.id = rid AND o.metadata->>'tenant' = t AND o.deleted_at IS NULL
       AND (o.is_draft_order OR o.metadata->>'draft_converted' = 'true');
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
-    RETURN shop.draft_edit_document(placed, shop.draft_active(placed));
+    result := shop.draft_edit_document(placed, shop.draft_active(placed));
+    IF picked IS NULL THEN RETURN result; END IF;
+    RETURN jsonb_build_object('draft', shop.draft_project(result->'draft', picked),
+        'draft_order', shop.draft_project(result->'draft_order', picked),
+        'draft_order_preview', shop.draft_project(result->'draft_order_preview', picked));
 END $$;
 
 CREATE FUNCTION shop.api_drafts_create(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
@@ -472,7 +524,7 @@ BEGIN
 
     IF body ? 'items' THEN
         IF jsonb_typeof(body->'items') <> 'array' THEN PERFORM shop.reject(400); END IF;
-        IF jsonb_array_length(body->'items') NOT BETWEEN 1 AND 20 THEN PERFORM shop.reject(400); END IF;
+        IF jsonb_array_length(body->'items') > 20 THEN PERFORM shop.reject(400); END IF;
         FOR line IN SELECT value FROM jsonb_array_elements(body->'items')
         LOOP
             IF is_legacy AND (line - ARRAY['product_id', 'quantity'] <> '{}' OR NOT line ? 'product_id') THEN
@@ -552,7 +604,7 @@ BEGIN
     PERFORM shop.draft_check_revision(placed);
     UPDATE public."order" o SET status = 'canceled', canceled_at = now(), deleted_at = now(), updated_at = now()
     WHERE o.id = placed.id;
-    RETURN jsonb_build_object('id', rid, 'object', 'draft_order', 'deleted', true);
+    RETURN jsonb_build_object('id', rid, 'object', 'draft-order', 'deleted', true);
 END $$;
 
 CREATE FUNCTION shop.api_draft_begin(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
@@ -581,7 +633,8 @@ BEGIN
     UPDATE public.order_change c SET status = 'canceled', canceled_by = who, canceled_at = now(), updated_at = now()
     WHERE c.id = change.id;
     placed := shop.draft_bump(placed);
-    RETURN shop.draft_edit_document(placed, NULL);
+    RETURN shop.draft_edit_document(placed, NULL) || jsonb_build_object('id', placed.id,
+        'object', 'draft-order-edit', 'deleted', true);
 END $$;
 
 CREATE FUNCTION shop.api_draft_request(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
@@ -660,7 +713,7 @@ BEGIN
         ORDER BY m.id LIMIT 1;
         IF NOT FOUND THEN PERFORM shop.reject(409); END IF;
         IF promo_minimum > subtotal THEN PERFORM shop.reject(400); END IF;
-        discount := least(subtotal - promo_minimum, greatest(0, discount), promo_cap);
+        discount := least(subtotal - promo_minimum, greatest(0, discount), coalesce(promo_cap, subtotal));
     END IF;
     tax := round((subtotal - discount) * 0.05);
     total := subtotal - discount + tax + shipping;

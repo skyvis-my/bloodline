@@ -15,9 +15,9 @@ pub fn guarded_services<C, H>(owner: str, prefix: str, guard: fn(http.Request) -
     Services<C, H> { feature: move feature, handlers: [] }
 }
 
-pub fn Services.bind<C, H>(mut group: Services<C, H>, method: http.Method, path: str, operation: u32,
+pub fn Services.bind<C, H>(mut group: Services<C, H>, move wire: ServiceContract, method: http.Method, path: str, operation: u32,
     prepare: fn(http.Request, C) -> Result<str, Fault>, max_body: u64, move handler: H) {
-    group.feature.service_operation(method, path, operation, prepare, max_body)
+    group.feature.service_operation(move wire, method, path, operation, prepare, max_body)
     group.handlers.push(move handler)
 }
 
@@ -44,4 +44,95 @@ pub fn BoundServices.handler<C, H: std.Clone>(site: BoundServices<C, H>, req: ht
 pub fn BoundServices.run<C: std.Clone, H>(site: BoundServices<C, H>, app: App, req: http.Request)
     -> http.Response needs { Backend } {
     site.mounted.run(app, req)
+}
+
+/// Every backend registration must select a wire contract. None means no request
+/// bytes. HandlerManaged is for protocols whose decoder and encoder live in the
+/// backend, including streams and binary transfers. Existing chain checks remain.
+pub enum ServiceContract {
+    Json { input: Option<Shape>, output: Shape },
+    // The backend validates the command. The framework still closes the JSON envelope.
+    BackendJson { fields: Vec<str> },
+    TextDecision { choices: Vec<str> },
+    Bodyless,
+    HandlerManaged,
+}
+
+priv fn service_policy<C>(move policy: Policy<C>, move wire: ServiceContract) -> Policy<C> {
+    match move wire {
+        .Json { input, output } => {
+            // A service must never silently replace a previously installed decoder.
+            if policy.contract.input.is_some() || !closed_service_shape(output) { policy.invalid_wire = true }
+            if input is .Some(shape) && !closed_service_shape(shape) { policy.invalid_wire = true }
+            if input.is_none() { policy.cap = 0 }
+            if move input is .Some(shape) { install_input(mut policy, move shape) }
+            install_output(mut policy, move output)
+        },
+        .BackendJson { fields } => {
+            let seen: Set<str> = Set.new()
+            for field in fields {
+                if field.is_empty() || !seen.insert(field.clone()) { policy.invalid_wire = true }
+            }
+            if fields.is_empty() { policy.invalid_wire = true }
+            policy.reply_fields = .Some(move fields)
+        },
+        .TextDecision { choices } => {
+            policy.cap = 0
+            if policy.contract.input.is_some() || policy.contract.output.is_some() || choices.is_empty() {
+                policy.invalid_wire = true
+            }
+            let seen: Set<str> = Set.new()
+            for choice in choices {
+                if choice.is_empty() || !seen.insert(choice.clone()) { policy.invalid_wire = true }
+            }
+            policy.text_choices = .Some(move choices)
+        },
+        .Bodyless => {
+            if policy.contract.input.is_some() { policy.invalid_wire = true }
+            policy.cap = 0
+            policy.handler_managed = policy.contract.output.is_none()
+        },
+        .HandlerManaged => { policy.handler_managed = true }
+    }
+    move policy
+}
+
+priv fn closed_service_shape(shape: Shape) -> bool {
+    if shape.void || !shape.strict { return false }
+    for member in shape.members {
+        match member.kind {
+            .Object { of } | .Objects { of, .. } => if !closed_service_shape(of) { return false },
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn valid_route_shapes(spec: Contract, field: Option<UIntField>) -> bool {
+    if field is .Some(rule) && (rule.name.is_empty() || rule.minimum > rule.maximum) { return false }
+    if spec.arguments.len() > MAX_FIELDS { return false }
+    if spec.input is .Some(shape) && shape.void { return false }
+    if spec.output is .Some(shape) && shape.void { return false }
+    for i in 0..spec.arguments.len() {
+        let arg = spec.arguments[i]
+        if !valid_argument(arg) { return false }
+        for j in 0..i {
+            let other = spec.arguments[j]
+            if other.location == arg.location && same_wire(arg.location, arg.name, other.name) { return false }
+        }
+    }
+    true
+}
+
+priv fn service_envelope(response: http.Response, fields: Vec<str>) -> bool {
+    if response.content_type != "application/json" { return false }
+    let doc = std.json.Value.parse_bytes(response.body.as_bytes()) ?? return false
+    json_keys_only(doc, fields)
+}
+
+priv fn text_decision(response: http.Response, choices: Vec<str>) -> bool {
+    if response.status != 200 || (response.content_type != "text/plain; charset=utf-8" &&
+        response.content_type != "text/plain") { return false }
+    let .Text(value) = response.body else { return false }
+    choices.contains(value)
 }

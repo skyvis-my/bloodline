@@ -38,28 +38,102 @@ priv fn check_access(req: http.Request, actor: admin.identity.Actor, policy: cri
     if policy.admin && !actor.admin { fail .Denied }
 }
 
+// Field selections the Admin order reads make on GET /admin/orders/{id}. The payment projections are
+// included because a read mixes them with addresses, relations and the checkout summary in one query.
+// A path naming a stored column no projection owns, such as `payment_collections.payment_sessions.data`,
+// stays outside every list here and outside `shop.admin_order_fields()`.
+priv const ORDER_READ_FIELDS: Vec<str> = ["id","total","+total","-email","+email","+summary","*items",
+    "+items.detail","*shipping_methods","+shipping_methods.tax_lines","+shipping_methods.name",
+    "*shipping_methods.shipping_option",
+    "*shipping_address","*billing_address","shipping_address.city","billing_address.address_2","*sales_channel","+payment_status","*payment_collections",
+    "*payment_collections.payment_sessions","*payment_collections.payments","+customer_id"]
+
+priv const PAYMENT_FIELDS: Vec<str> = ["+payment_status","*payment_collections","*payment_collections.payment_sessions",
+    "*payment_collections.payments"]
+
+// The selector reaches the wire in two spellings: the payment lane types `+` and `,` raw, the field
+// selection cases percent-encode them, and `query_text` hands back undecoded bytes. Only these two
+// escapes are read off, so any other one still names nothing this route can grant. The decode stays
+// inline here: a view of the request query cannot outlive this scope, so the slice is cloned before
+// `replace` narrows it.
+// Writes that answer with a wider projection beside the payload they carry name their selectors here.
+// A route outside this table that is granted a query by its policy keeps the list-shaped admission it
+// already reads, and a query naming anything outside its grant still falls through to the refusal.
+priv fn selector_grant(route: u32) -> Vec<str> {
+    match route {
+        admin.routes.CALCULATE => ["+provider_id"],
+        admin.routes.DELIVERY_SELECT | admin.routes.LINE => ["*shipping_methods"],
+        // Both link writes carry the variant row they just wrote, and on the trade engine that row
+        // travels with the inventory item behind each link. The compact engine keeps no such object, so
+        // its policy refuses the query before this table is ever consulted.
+        admin.routes.VARIANTLINKS_DRAW | admin.routes.VARIANTLINKS_SETTLE =>
+            ["inventory_items.inventory.*", "inventory_items.*"],
+        _ => [],
+    }
+}
+
 priv fn check_input(req: http.Request, policy: critical.Policy) fails { admin.db.Error } {
     let route = req.route_id
     if (route==admin.routes.BACKOFFICE_GET || route==admin.routes.PAYADMIN_AUTHORIZE) && req.query().len>0 {
         let query = bloodline.query_text(req) ?? fail .Invalid
-        if !query.starts_with("fields=") || !critical.field_selection(query[7..query.len()],
-            ["+payment_status","*payment_collections","*payment_collections.payment_sessions","*payment_collections.payments"]) {
+        if !query.starts_with("fields=") { fail .Invalid }
+        let selector = query[7..query.len()].clone()
+        let selection = selector.replace("%2B","+").replace("%2b","+").replace("%2C",",").replace("%2c",",")
+        if selection.contains("%") { fail .Invalid }
+        let payments = critical.field_selection(selection,PAYMENT_FIELDS)
+        let order_read = admin.TRADE_ENGINE && route == admin.routes.BACKOFFICE_GET &&
+            critical.field_selection(selection,ORDER_READ_FIELDS)
+        if !payments && !order_read { fail .Invalid }
+    }
+    if admin.TRADE_ENGINE && route == admin.routes.CREATE && req.query().len > 0 {
+        let query = bloodline.query_text(req) ?? fail .Invalid
+        if query != "fields=%2Btotal" && (!query.starts_with("fields=") ||
+            !critical.field_selection(query[7..query.len()], ["+total","+items.is_discountable","+items.total","+items.discount_total","*promotions.*"])) {
             fail .Invalid
         }
     }
-    let filters = admin.TRADE_ENGINE && match route {
-        admin.routes.DRAFTS_LIST | admin.routes.OPTIONS_LIST | admin.routes.GET_FULFILLMENT_SETS_ONE |
-        admin.routes.GET_PRODUCT_VARIANTS | admin.routes.GET_PRODUCTS_ID_VARIANTS |
-        admin.routes.GET_PRODUCTS_ID_VARIANTS_VARIANT | admin.routes.GET_PRICE_LISTS_ID_PRICES |
-        admin.routes.POST_PRODUCTS_ID_VARIANTS_VARIANT | admin.routes.WF_RUN | admin.routes.WF_CANCEL |
-        admin.routes.WF_RETRY | admin.routes.WF_FAILURE | admin.routes.WF_SUCCESS => true,
-        _ => false,
+    // The calculated-shipping lane sends its payload and a projection ask on one request. Only these
+    // selectors are granted, so a query that names anything else still falls through to the refusal
+    // below rather than reaching the quote with an unhandled projection.
+    let granted = selector_grant(route)
+    if granted.len() > 0 && req.query().len > 0 {
+        let query = bloodline.query_text(req) ?? fail .Invalid
+        if !query.starts_with("fields=") || query.len() == 7 { fail .Invalid }
+        let selector = query[7..query.len()].clone().replace("%2B","+").replace("%2b","+")
+            .replace("%2C",",").replace("%2c",",")
+        if selector.contains("%") { fail .Invalid }
+        if !critical.field_selection(selector, granted) { fail .Invalid }
     }
-    if !policy.query && !filters && req.head.target.len != req.head.path_len { fail .Missing }
-    if !policy.body && req.body_bytes().len != 0 { fail .Invalid }
+    if !policy.query && req.head.target.len != req.head.path_len { fail .Missing }
+    if !policy.body && req.body_bytes().len != 0 {
+        // Medusa confirms an import with {}. No fields may change the staged job.
+        if !empty_import_confirmation(req) { fail .Invalid }
+    }
     if req.head.chunked || (req.header("Content-Length").is_some() && admin.headers.single(req,"Content-Length").is_none()) {
         fail .Invalid
     }
+}
+
+pub fn empty_import_confirmation(req: http.Request) -> bool {
+    admin.TRADE_ENGINE && (req.route_id == admin.routes.PRODUCTIMPORT_CONFIRM ||
+        req.route_id == admin.routes.PRODUCTIMPORT_LEGACY_CONFIRM) &&
+        bloodline.exact_object(req.body_bytes(),0).is_some()
+}
+
+// Use the same filename and file bytes for Critical evidence and the Borm call.
+// Multipart boundaries belong to the transport and may change on a retry.
+pub fn import_input(req: http.Request) -> str fails { admin.db.Error } {
+    let media = admin.headers.single(req,"Content-Type") ?? ""
+    if !media.starts_with("multipart/form-data") {
+        return std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    }
+    let .Ok(form) = bloodline.multipart(req,bloodline.MultipartLimits {
+        max_bytes:69_632, max_file_bytes:65_536, max_parts:1, max_files:1, max_fields:0
+    }) else { fail .Invalid }
+    if form.files.len() != 1 || form.files[0].name != "file" { fail .Invalid }
+    let content = std.text.from_utf8_slice(form.files[0].bytes(req.body_bytes())) ?? fail .Invalid
+    if !admin.artifacts.valid_content(content) { fail .Invalid }
+    "{\"filename\":${std.json.encode(form.files[0].filename)},\"csv\":${std.json.encode(content)}}"
 }
 
 priv fn check_resource(req: http.Request) fails { admin.db.Error } {

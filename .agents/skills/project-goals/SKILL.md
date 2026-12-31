@@ -176,6 +176,53 @@ cursors returned 422. Run `sh extensions/borm/verify.sh --starters` for the
 produced one receipt, claim, audit record and outbox event. Revocation
 denied both retries and status reads.
 
+### Query and form limits
+
+2026-12-31, Blood 0.0.28 on macOS arm64. Run
+`BLOOD_NO_VERDICT_CACHE=1 blood test bloodline/validation/parameter_budget_tests.blood`.
+All six cases passed. A 65-field contract request changed from 200 to 413
+and 64 fields still returned 200. Refusing 65 strict fields dropped from
+one heap allocation to zero in the decoder. The [review](../../../tests/security/README.md#query-and-form-parameter-review-20242026)
+records the limits and three registered steps.
+
+### JSON validation
+
+2026-12-31, Blood 0.0.28 on macOS arm64. Run
+`BLOOD_NO_VERDICT_CACHE=1 blood test bloodline/validation/json_boundary_tests.blood`.
+The [seven cases](../../../bloodline/validation/json_boundary_tests.blood)
+went from 0/7 to 7/7. They distinguish depths 16 and 17, preserve decimal
+precision, and check that detailed validation hides unknown names.
+
+### Trusted proxy
+
+2026-12-31, Blood 0.0.28 on macOS arm64. Run
+`blood run tools/security_regression.blood -- --group=pack`. The generated
+starter passed all eight [proxy tests](../../../extensions/trusted-proxy/extension_proxy_tests.blood).
+A missing client address on a trusted connection changed from 200 to 403.
+A direct connection still ignores forwarded claims.
+
+### Response policy
+
+2026-12-31, Blood 0.0.28 on macOS arm64. The [release microbenchmark](../../../bench/dx/README.md#bloodline-microbenchmarks)
+measured ten alternating pairs. A guarded writer with a trace header went
+from 320 to 141 ns per call and from four allocations to one. Existing
+policy conflicts stayed at three allocations. Run
+`BLOOD_NO_VERDICT_CACHE=1 blood test bloodline/security/cookie_tests.blood`.
+The one-allocation limit on finalization alone caught three allocations on
+the original code. The suite went from 13/14 to 14/14 with the new test.
+
+The next ten pairs used 13 cases on both builds. Policy conflicts fell
+from 313 to 145 ns and from three allocations to two including the hook.
+Finalization alone fell from two allocations to one (14/15 to 15/15).
+Scanning every line took 191 ns for 32 headers in a trial. Keeping the HTTP
+library lookup for larger blocks measured 48.8 ns against 48.1 ns before.
+
+With the same 16-case fixture on both builds, a shared vector scan reduced
+the 32-header case from 51.74 to 32.95 ns. All four 32-header cases improved
+in ten of ten pairs with zero heap allocations. The cookie suite passed
+16/16. Checking only the first candidate in each window failed the new
+alignment test in a disposable build.
+
 ### Catalog dispatch
 
 On macOS arm64 with Blood 0.0.28, ten alternating pairs of the

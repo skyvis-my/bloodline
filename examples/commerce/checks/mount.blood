@@ -1,5 +1,42 @@
 // Materialize the declaration order only in run.sh's staged admin package.
 // Operation is a flat enum. Leave policy exhaustiveness to the Blood compiler.
+// Staging runs before any build, so the reason has to reach the operator: a bare failure code says
+// nothing about which operation lost its binding.
+priv fn refuse(reason: str) -> std.sys.IoError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mount: $reason\n")
+    std.sys.io(.Invalid, reason)
+}
+
+// Emit the reverse lookup as a match. The compiler resolves the route constants,
+// and the mount test checks every operation against the independently built binding.
+priv fn route_keys(source: str, names: Vec<str>) -> Vec<str>
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let arms: Map<str, str> = Map.new()
+    for line in source.lines() {
+        let arm = line.trim()
+        if !arm.starts_with(".") { continue }
+        let arrow = arm.find(" => ") ?? continue
+        let tail = arm[arrow + 4..arm.len()].trim()
+        let open = tail.find("(") ?? continue
+        let family = tail[0..open]
+        if family != "get" && family != "post" && family != "delete" && family != "endpoint" { continue }
+        let comma = tail.find_from(",", open) ?? continue
+        let variant = arm[1..arrow].trim()
+        let route = tail[open + 1..comma].trim()
+        if arms.get_view(variant) is .Some(_) { fail refuse("Operation $variant binds two route IDs") }
+        arms.insert(variant.clone(), route.clone())
+    }
+    if arms.len() != names.len() {
+        fail refuse("Contract arms ${arms.len()} do not cover the ${names.len()} operations")
+    }
+    let rows: Vec<str> = []
+    for name in names {
+        let route = arms.get_view(name) ?? fail refuse("Operation $name binds no route ID")
+        rows.push("        admin.routes.$route => .Some(.$name)")
+    }
+    rows
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -7,16 +44,32 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         let path = args[args.len()-1]
         let source = std.sys.Fs.read_text(path)?
         let marker = "pub enum Operation {"
-        let start = source.find(marker) ?? fail std.sys.io(.Invalid, "Missing Operation enum")
-        let end = source.find_from("}", start) ?? fail std.sys.io(.Invalid, "Unclosed Operation enum")
-        let variants: Vec<str> = []
+        let start = source.find(marker) ?? fail refuse("Missing Operation enum")
+        let end = source.find_from("}", start) ?? fail refuse("Unclosed Operation enum")
+        let names: Vec<str> = []
         for field in source[start + marker.len()..end].clone().split(",") {
             let name = field.trim()
-            if !name.is_empty() { variants.push("    .$name") }
+            if !name.is_empty() { names.push(name.clone()) }
         }
-        if variants.is_empty() { fail std.sys.io(.Invalid, "Empty Operation enum") }
+        if names.is_empty() { fail refuse("Empty Operation enum") }
+        let variants: Vec<str> = []
+        for name in names { variants.push("    .$name") }
         let order = std.text.join(variants, ",\n")
-        std.sys.write_text(path, "$source\npriv const MOUNT_ORDER: [Operation; ${variants.len()}] = [\n$order,\n]\n")?
+        let operation_keys = route_keys(source, names)?
+        let registry = std.json.Value.parse(std.sys.Fs.read_text("checks/fields.json")?) ?? fail refuse("invalid field registry")
+        let envelopes = "priv fn reply_fields() -> Map<str,Vec<str>> {\n    let rows: Map<str,Vec<str>> = Map.new()\n"
+        let .Object { keys, values } = registry else { return 1 }
+        for i in 0..keys.len() {
+            let response = values[i].get_view("response") ?? return 1
+            let fields = response.get_view("properties") ?? return 1
+            let .Object { keys: names, .. } = fields else { return 1 }
+            let members: Vec<str> = []
+            for j in 0..names.len() { members.push(names[j].clone()) }
+            envelopes.push("    rows.insert(${std.json.encode(keys[i])},${std.json.encode(members)})\n")
+        }
+        envelopes.push("    move rows\n}\n")
+        let keytable = std.text.join(operation_keys, ",\n")
+        std.sys.write_text(path, "$source\n$envelopes\npriv const MOUNT_ORDER: [Operation; ${names.len()}] = [\n$order,\n]\npub fn operation(route: u32) -> Option<Operation> {\n    match route {\n$keytable,\n        _ => .None,\n    }\n}\n")?
         0
     }
 }

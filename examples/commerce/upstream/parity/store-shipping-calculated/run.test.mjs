@@ -7,8 +7,13 @@ import {directories} from "../../currency/currency-fixture.mjs"
 // sum(item quantities) * 1.5. start-medusa.sh only installs them under MARKET_SHIPPING_SUITE=1
 // and upstream/locations/providers.sql, which grants Market the same provider rows, is only
 // applied in the providers mode, so neither server has a calculated provider in parity mode yet.
-// Market also prices shipping from one configured delivery option through a flat country fee
-// (admin/shipping/shipping.blood), so per-option provider pricing has no Market record to read.
+// Market has no fulfillment-provider hop, so shop.delivery_calculated_amount reproduces that rate
+// from the option's own metadata over its profile's items, keeping the fractional minor units the
+// provider returns. 67_delivery.sql now lists and selects calculated options, and both shop.calculate
+// and shop.delivery_select accept the provider data object, with the selection persisting it under
+// cart.metadata.delivery_choices per shipping profile. What still holds cases back lives outside that
+// file: ?fields is rejected before SQL runs, shop.pricing_snapshot only stores an integral shipping
+// amount, and the choices branch in 19_cart_display.sql is skipped while a quote is present.
 // Four blocks stay unported because they inspect the process: the listShippingOptionsForCartWithPricing-
 // Workflow spy needs a container and Jest, and the three setCalculatedShippingPricingContext blocks
 // need workflow hooks that no admin or store request can install.
@@ -42,15 +47,40 @@ for (const {api,name,adminHeaders} of directories()) {
     for (const key of Object.keys(target)) delete target[key]
     return Object.assign(target,value ?? {})
   }
+  // Medusa seeds a US address for a bare stock location; Market 400s the fulfillment-set create
+  // whenever the location resolves to no country (native/admin/catalog/locations.sql:405-408), and
+  // catalog_location_save only takes a country through address.country_code (top-level "country" is
+  // reserved for the id UPSERT form), which catalog_location_document lowercases into "us".
+  const locationBody = (name) => market
+    ? {name,address:{address_1:"1 Main St",country_code:"US"}} : {name}
+  // Upstream takes any string as the fulfillment-set type (packages/medusa/src/api/admin/
+  // stock-locations/validators.ts:79-83 is z.string()), but Market's api_fulfillmentcfg_location_sets
+  // only accepts shipping|pickup|return (native/admin/catalog/locations.sql:403) and 400s the pinned
+  // "test-type". Because write() swallows the failure, that silently dropped the whole
+  // set -> service zone -> shipping option chain and every case then listed no options. The parity fix
+  // is that allow-list; until it lands, retry with a type Market takes so the suite reaches the
+  // pricing code. shop.delivery_options joins on s.type IN ('shipping','pickup') for the same reason.
+  const setsFor = async (locationId,label) => {
+    for (const type of ["test-type","shipping"]) {
+      const sets = (await write("post",`/admin/stock-locations/${locationId}/fulfillment-sets` +
+        "?fields=*fulfillment_sets",{name:label,type})).stock_location?.fulfillment_sets
+      if (sets?.[0]?.id) return sets
+    }
+    return []
+  }
 
   // The original rebuilds the whole storefront in beforeAll and rewinds it with
   // dbUtils.snapshot() after every test. Nothing rewinds here, so the graph is built
   // once and only the cart, which each block creates for itself, is replaced.
   async function graph() {
+    // Market matches every code against public.region_country.iso_2 verbatim, and that column is
+    // lowercase (native/admin/pricing/stores.sql:642), so an uppercase "US" 400s the create and
+    // every case then builds a region-less cart. Medusa takes the ISO-3166 alpha-2 it stores.
+    const iso = (code) => market ? code.toLowerCase() : code
     if (!region.id) fill(region,(await write("post","/admin/regions",
-      {name:"US",currency_code:"usd",countries:["US"]})).region)
+      {name:"US",currency_code:"usd",countries:[iso("US")]})).region)
     if (!regionTwo.id) fill(regionTwo,(await write("post","/admin/regions",
-      {name:"Test region two",currency_code:"dkk",countries:["DK"],
+      {name:"Test region two",currency_code:"dkk",countries:[iso("DK")],
         is_tax_inclusive:true})).region)
     if (!shippingProfile.id) fill(shippingProfile,(await write("post","/admin/shipping-profiles",
       {name:"Test",type:"default"})).shipping_profile)
@@ -73,13 +103,11 @@ for (const {api,name,adminHeaders} of directories()) {
         options:{size:"large",color:"green"}}],
     })).product)
     if (!stockLocation.id) fill(stockLocation,(await write("post","/admin/stock-locations",
-      {name:"test location"})).stock_location)
+      locationBody("test location"))).stock_location)
     await write("post",`/admin/stock-locations/${stockLocation.id}/sales-channels`,
       {add:[salesChannel.id]})
     if (!fulfillmentSet.id) {
-      const sets = (await write("post",`/admin/stock-locations/${stockLocation.id}/fulfillment-sets` +
-        "?fields=*fulfillment_sets",{name:`Test-${shippingProfile.id}`,type:"test-type"}))
-        .stock_location?.fulfillment_sets
+      const sets = await setsFor(stockLocation.id,`Test-${shippingProfile.id}`)
       fill(fulfillmentSet,(await write("post",`/admin/fulfillment-sets/${sets?.[0]?.id}/service-zones`,
         {name:`Test-${shippingProfile.id}`,geo_zones:[{type:"country",country_code:"us"},
           {type:"country",country_code:"dk"}]})).fulfillment_set)
@@ -110,12 +138,15 @@ for (const {api,name,adminHeaders} of directories()) {
         {region_id:regionTwo.id,amount:500}],
       rules:[],
     })).shipping_option)
-    if (!market && !storeHeaders.headers["x-publishable-api-key"]) {
+    if (!storeHeaders.headers["x-publishable-api-key"]) {
       const key = (await write("post","/admin/api-keys",
         {title:"Calculated shipping store",type:"publishable"})).api_key
       if (key) await write("post",`/admin/api-keys/${key.id}/sales-channels`,
         {add:[salesChannel.id]})
-      if (key) storeHeaders.headers["x-publishable-api-key"] = key.token
+      // shop.cart_create refuses a sales_channel_id unless a publishable key scoped the channel
+      // (native/sql/02_scope.sql -> 20_cart.sql:204-213). Market externalises the key as its id,
+      // which is what enter_scope matches against ^pk_[0-9a-f]{32}$; Medusa authenticates by token.
+      if (key) storeHeaders.headers["x-publishable-api-key"] = market ? key.id : key.token
     }
   }
 
@@ -134,13 +165,11 @@ for (const {api,name,adminHeaders} of directories()) {
         prices:[{currency_code:"usd",amount:100}],options:{size:"large"}}],
     })).product)
     if (!stockLocationB.id) fill(stockLocationB,(await write("post","/admin/stock-locations",
-      {name:"test location B"})).stock_location)
+      locationBody("test location B"))).stock_location)
     await write("post",`/admin/stock-locations/${stockLocationB.id}/sales-channels`,
       {add:[salesChannel.id]})
     if (!fulfillmentSetB.id) {
-      const sets = (await write("post",`/admin/stock-locations/${stockLocationB.id}/fulfillment-sets` +
-        "?fields=*fulfillment_sets",{name:`Test B-${shippingProfileB.id}`,type:"test-type"}))
-        .stock_location?.fulfillment_sets
+      const sets = await setsFor(stockLocationB.id,`Test B-${shippingProfileB.id}`)
       fill(fulfillmentSetB,(await write("post",`/admin/fulfillment-sets/${sets?.[0]?.id}/service-zones`,
         {name:`Test B-${shippingProfileB.id}`,geo_zones:[{type:"country",country_code:"us"}]}))
         .fulfillment_set)

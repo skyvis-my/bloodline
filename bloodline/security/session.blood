@@ -37,6 +37,7 @@ pub struct CookiePolicy {
     pub ttl: u64,
     pub csrf_header: str,
     pub origin: str,
+    pub allow_origins: Vec<str> = [],
     pub max_cookie_bytes: u64,
     pub token_bytes: u64,
 }
@@ -52,6 +53,7 @@ pub fn CookiePolicy.default() -> CookiePolicy {
         ttl: 900,
         csrf_header: "X-CSRF-Token",
         origin: "",
+        allow_origins: [],
         max_cookie_bytes: 4096,
         token_bytes: 32,
     }
@@ -67,13 +69,14 @@ priv const SESSION_FIELDS: u64 = 5
 priv const NANOS_PER_SECOND: i64 = 1_000_000_000
 priv const MAX_ACTOR_ID_BYTES: u64 = 128
 priv const MAX_NAME_BYTES: u64 = 64
+priv const MAX_CSRF_ORIGINS: u64 = 32
 priv const DOUBLE_QUOTE: u8 = 34
 
 pub fn Sessions.new(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<Sessions, SessionFault> {
     if secret.len() < 32 { return .Err(.Unconfigured) }
     if !name_ok(policy.cookie_name) || !name_ok(policy.csrf_header) { return .Err(.Unconfigured) }
-    if !policy.path.starts_with("/") || !policy.http_only || !policy.secure { return .Err(.Unconfigured) }
-    if !prefix_ok(policy.cookie_name, http.CookieOptions { path: policy.path.clone() }) { return .Err(.Unconfigured) }
+    if !cookie_path_ok(policy.path) || !policy.http_only || !policy.secure { return .Err(.Unconfigured) }
+    if !cookie_scope_ok(policy.cookie_name, policy.secure, policy.http_only, policy.path == "/") { return .Err(.Unconfigured) }
     if policy.host_prefix && policy.path != "/" { return .Err(.Unconfigured) }
     if policy.ttl == 0 || policy.ttl > 3_153_600 { return .Err(.Unconfigured) }
     if policy.token_bytes < 16 || policy.token_bytes > 64 { return .Err(.Unconfigured) }
@@ -82,6 +85,13 @@ pub fn Sessions.new(move secret: Vec<u8>, move policy: CookiePolicy) -> Result<S
         return .Err(.Unconfigured)
     }
     if !origin_ok(policy.origin) { return .Err(.Unconfigured) }
+    if policy.allow_origins.len() > MAX_CSRF_ORIGINS { return .Err(.Unconfigured) }
+    let seen: Vec<str> = []
+    if !policy.origin.is_empty() { seen.push(policy.origin.clone()) }
+    for named in policy.allow_origins {
+        if named.is_empty() || !origin_ok(named) || seen.contains(named) { return .Err(.Unconfigured) }
+        seen.push(named.clone())
+    }
     .Ok(Sessions { secret: move secret, policy: move policy })
 }
 
@@ -164,12 +174,28 @@ pub fn Sessions.authorize(s: Sessions, req: http.Request) -> Result<Session, Ses
 
 pub fn Sessions.enforce_csrf(s: Sessions, req: http.Request, session: Session) -> Result<(), SessionFault> {
     if !is_unsafe(req.method()) { return .Ok(()) }
-    if s.policy.origin.is_empty() { return .Err(.Unconfigured) }
-    let .Some(origin) = unique_header(req, "Origin") else { return .Err(.Origin) }
-    if origin != s.policy.origin { return .Err(.Origin) }
+    s.origin_proven(req)?
     let .Some(got) = unique_header(req, s.policy.csrf_header) else { return .Err(.Token) }
     if !std.crypto.ct_eq(got, session.csrf) { return .Err(.Token) }
     .Ok(())
+}
+
+// Origin is the only intent proof a route without a session can still demand,
+// so the guard applies it before reaching an open handler.
+pub fn Sessions.origin_proven(s: Sessions, req: http.Request) -> Result<(), SessionFault> {
+    if !is_unsafe(req.method()) { return .Ok(()) }
+    if s.policy.origin.is_empty() && s.policy.allow_origins.is_empty() { return .Err(.Unconfigured) }
+    let .Some(origin) = request_origin(req) else { return .Err(.Origin) }
+    if !s.accepts_origin(origin) { return .Err(.Origin) }
+    .Ok(())
+}
+
+pub fn Sessions.accepts_origin(s: Sessions, origin: str) -> bool {
+    if !s.policy.origin.is_empty() && origin == s.policy.origin { return true }
+    for named in s.policy.allow_origins {
+        if origin == named { return true }
+    }
+    false
 }
 
 pub fn Sessions.set_cookie(s: Sessions, session: Session, now: u64) -> Option<str> {
@@ -276,7 +302,11 @@ pub layer Guarded(site: Guard): http.App needs { http.App, std.sys.Clock } {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if open_path(site, req) { return http.App.handle(mut req) }
+        if open_path(site, req) {
+            let gate = site.sessions.origin_proven(req)
+            if gate is .Err(fault) { return refused(fault) }
+            return protect(http.App.handle(mut req), true)
+        }
         let now = site.sessions.now_secs()
         match site.sessions.check(req, now) {
             .Ok(_) => protect(http.App.handle(mut req), true),
@@ -333,18 +363,7 @@ priv fn digits(text: view str) -> Option<u64> {
 }
 
 priv fn origin_ok(origin: str) -> bool {
-    if origin.is_empty() { return true }
-    if origin.len() > MAX_NAME_BYTES * 2 { return false }
-    let rest = if origin.starts_with("https://") { origin[8..] } else {
-        if origin.starts_with("http://") { origin[7..] } else { return false }
-    }
-    if rest.is_empty() || rest.byte(0) == ':' { return false }
-    for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b <= ' ' || b >= 127 { return false }
-        if b == '/' || b == '?' || b == '#' { return false }
-    }
-    true
+    origin.is_empty() || (origin.len() <= MAX_NAME_BYTES * 2 && entry_ok(origin))
 }
 
 priv fn name_ok(name: str) -> bool {

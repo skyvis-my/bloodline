@@ -12,6 +12,7 @@ const PRICE_PER_ITEM = 1.5
 const ProductStatus = {PUBLISHED: "published"}
 
 for(const {api,name,adminHeaders} of directories()){
+  const market=name==="market"
   const region={}
   const salesChannel={}
   const stockLocation={}
@@ -24,17 +25,31 @@ for(const {api,name,adminHeaders} of directories()){
 
   const write=async(method,route,body)=>(await api[method](route,body,adminHeaders)
     .catch(()=>({data:{}}))).data
+  const read=async route=>(await api.get(route,adminHeaders).catch(()=>({data:{}}))).data
   const fill=(target,value)=>{
     for(const key of Object.keys(target)) delete target[key]
     return Object.assign(target,value??{})
   }
 
   // The original beforeEach rebuilt every record, which needs the Jest transaction rollback.
-  // Medusa refuses a second region for the US and neither server here rewinds, so the shared
-  // graph is built once and only the draft order, which each case asserts on, is replaced.
+  // Neither server rewinds here, so the shared graph is built once and only the draft order, which
+  // each case asserts on, is replaced.
   async function graph(){
-    if(!region.id) fill(region,(await write("post","/admin/regions",
-      {name:"USA",currency_code:"usd",countries:["US"]})).region)
+    // Market resolves the draft region out of public.region, where the seeded reg_us is the demo
+    // tenant's USD row (native/admin/edits/20_drafts.sql:514-517), and its country claim refuses a
+    // second US region, so the pinned create is read back rather than minted there. The cases never
+    // name the region; they only need the USD one the shipping and variant prices are read in.
+    if(!region.id){
+      const listed=(await read("/admin/regions")).regions??[]
+      const usd=listed.find(({currency_code:code})=>code==="usd")
+      fill(region,market
+        ?usd??listed.find(({id})=>id==="reg_us")??{id:"reg_us"}
+        :(await write("post","/admin/regions",
+          {name:"USA",currency_code:"usd",countries:["US"]})).region??usd)
+    }
+    // Market answers a channel create with `channel` and keeps it out of `sales_channel`, so the
+    // member stays absent on its draft. That is the shape its item lookup wants: a channel on the
+    // draft would demand a product link the pinned graph never files.
     if(!salesChannel.id) fill(salesChannel,(await write("post","/admin/sales-channels",
       {name:"test"})).sales_channel)
     if(!stockLocation.id) fill(stockLocation,(await write("post","/admin/stock-locations",
@@ -79,17 +94,21 @@ for(const {api,name,adminHeaders} of directories()){
       const inventoryItem=(await write("post","/admin/inventory-items",{sku:"shirt"})).inventory_item
       await write("post",`/admin/inventory-items/${inventoryItem?.id}/location-levels`,
         {location_id:stockLocation.id,stocked_quantity:100})
+      // Market publishes a variant product from its own key list, which has no shipping profile
+      // beside variants (95_store_publication.sql), so the link is only sent where it is read. No
+      // pinned case prices from the product profile; the option carries its own.
+      const variant={
+        title:"L shirt",
+        options:{size:"large"},
+        inventory_items:[{inventory_item_id:inventoryItem?.id,required_quantity:1}],
+        prices:[{currency_code:"usd",amount:10}],
+      }
       fill(product,(await write("post","/admin/products",{
         title:"Shirt",
         status:ProductStatus.PUBLISHED,
-        shipping_profile_id:shippingProfile.id,
+        ...(market?{}:{shipping_profile_id:shippingProfile.id}),
         options:[{title:"size",values:["large"]}],
-        variants:[{
-          title:"L shirt",
-          options:{size:"large"},
-          inventory_items:[{inventory_item_id:inventoryItem?.id,required_quantity:1}],
-          prices:[{currency_code:"usd",amount:10}],
-        }],
+        variants:[variant],
       })).product)
     }
   }

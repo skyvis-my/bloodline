@@ -2,18 +2,11 @@ namespace admin.returns
 
 pub const REASON_MAX: u64 = 512
 
-pub struct Request {
-    pub order_id: str
-    pub reason: str
-}
-
 pub fn parse(body: [u8]) -> Option<Request> {
-    let value = bloodline.exact_object(body, 2) ?? return .None
-    let order_id = bloodline.json_member_text(value, "order_id") ?? return .None
-    let raw = bloodline.json_member_text(value, "reason") ?? return .None
-    if order_id.is_empty() { return .None }
-    let reason = bloodline.bounded_text(raw, REASON_MAX) ?? return .None
-    .Some(Request { order_id, reason })
+    let .Ok(given) = request_input(body) else { return .None }
+    let Request { order_id, reason } = given
+    let shown = bloodline.bounded_text(reason, REASON_MAX) ?? return .None
+    .Some(Request { order_id, reason: shown })
 }
 
 pub fn create(mut db: borm_db.Session, actor: admin.identity.Actor, body: [u8]) -> str
@@ -88,14 +81,18 @@ pub fn registry() -> bf_mutations.Table {
     ] }
 }
 
+// The approval is the one leg the filed flow takes, so both ends of the write and the lane it
+// guards come from `admin.states`. A leg the machine does not declare builds no mutation at all.
 priv fn approval(tenant: str, id: str) -> Option<bf_pg_tx.Action> {
+    let leg = admin.states.Machine.edge(.Returns, "approve") ?? return .None
+    let lane = admin.states.Machine.lane(.Returns, "approve") ?? return .None
     critical.tenant_update(tenant, bf_mutations.Update {
         table: registry(),
-        sets: [bf_mutations.Assignment.set("status", .Text("approved")),
+        sets: [bf_mutations.Assignment.set("status", .Text(leg.to.clone())),
                bf_mutations.Assignment.raw("approved_at", "CURRENT_TIMESTAMP")],
         filters: [bf_mutations.Predicate.cmp(.Eq, "id", .Text(id.clone())),
-                  bf_mutations.Predicate.cmp(.Eq, "status", .Text("requested")),
-                  bf_mutations.Predicate.cmp(.Eq, "admin_draft", .Bool(false))]
+                  bf_mutations.Predicate.cmp(.Eq, "status", .Text(leg.from.clone())),
+                  bf_mutations.Predicate.cmp(.Eq, "admin_draft", .Bool(lane.admin_draft()))]
     }, 1)
 }
 
@@ -168,4 +165,55 @@ test "the approval reads back every field its document shows" {
     for name in ["id", "order_id", "status", "reason", "created_at", "approved_at"] {
         assert registry().lookup(name).is_some()
     }
+}
+
+test "an approval closes the filed flow and leaves the draft to the receiving legs" {
+    let leg = admin.states.Machine.edge(.Returns, "approve").get()?
+    let lane = admin.states.Machine.lane(.Returns, "approve").get()?
+    assert leg.from == "requested" && leg.to == "approved" && lane == admin.states.Lane.Filed
+    assert admin.states.Machine.has_state(.Returns, leg.to) && admin.states.Machine.terminal(.Returns, leg.to)
+    let mutation = approval("scope-value", HELD).get()?
+    assert mutation.stmt.params.len() == 5 && mutation.stmt.sql.contains("admin_draft")
+    for action in ["receive", "confirm", "undo", "withdraw", "request", "update"] {
+        assert admin.states.Machine.lane(.Returns, action) == .Some(admin.states.Lane.Draft)
+    }
+    assert admin.states.Lane.admin_draft(admin.states.Lane.Draft) && !lane.admin_draft()
+    // A filing lands on a state the machine still moves, and no leg the machine hides is writable.
+    assert admin.states.Machine.has_state(.Returns, "requested") && admin.states.Machine.open(.Returns, "requested")
+    assert admin.states.Machine.edge(.Returns, "approve ").is_none() &&
+        admin.states.Machine.edge(.Returns, "received").is_none()
+}
+
+priv const ORDER: str = "cart_00000000000000000000000000000ab"
+
+priv fn asked(order_id: str, reason: str) -> str {
+    "{\"order_id\":\"$order_id\",\"reason\":\"$reason\"}"
+}
+
+test "the decoder needs the order and the reason and nothing else" {
+    assert request_input(asked(ORDER, "damaged")).is_ok()
+    assert request_input(asked(ORDER, "  ")).is_ok()
+    assert request_input(asked("", "damaged")).is_err()
+    assert request_input("{\"order_id\":\"$ORDER\"}").is_err()
+    assert request_input("{\"order_id\":\"$ORDER\",\"reason\":\"damaged\",\"id\":\"return_x\"}").is_err()
+    assert request_input("{\"order_id\":\"$ORDER\",\"reason\":\"damaged\",\"reason\":\"torn\"}").is_err()
+    assert request_input("{\"order_id\":\"$ORDER\",\"reason\":null}").is_err()
+    assert request_input("{\"order_id\":1,\"reason\":\"damaged\"}").is_err()
+    assert request_input("{}").is_err()
+    assert request_input("").is_err()
+    assert request_input("[]").is_err()
+}
+
+test "the reason is stored trimmed inside its decoded width" {
+    assert parse(asked(ORDER, " damaged ")).get()?.reason == "damaged"
+    assert parse(asked(ORDER, "   ")).is_none()
+    assert parse(asked(ORDER, "a\\tb")).is_none()
+    let at_limit = std.text.repeat("é", REASON_MAX / 2)
+    assert parse(asked(ORDER, at_limit)).is_some()
+    assert parse(asked(ORDER, "${at_limit}a")).is_none()
+}
+
+test "an order handle is bounded by the body the route admits, not a new width" {
+    assert request_shape().validate(asked(std.text.repeat("c", 1400), "damaged")).is_ok()
+    assert parse(asked(std.text.repeat("c", 1400), "damaged")).is_some()
 }

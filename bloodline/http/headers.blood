@@ -31,3 +31,83 @@ priv fn unique_header_value(head: http.RequestHead, rx: [u8], name: str, span: s
 priv fn unique_header(req: http.Request, name: str) -> Option<str> {
     unique_wire_header(req.head, req.rx.view_of(), name)
 }
+
+priv fn has_wire_field(rx: [u8], headers: std.bytes.Span, name: str) -> bool {
+    let _ = http.header_in(rx, headers, name) ?? return false
+    true
+}
+
+@inline
+priv fn field_named(rx: [u8], at: u64, end: u64, name: str, lower: str) -> bool {
+    let colon = at + name.len()
+    if colon >= end || rx[colon] != ':' { return false }
+    let key = rx[at..colon]
+    std.bytes.eq(key, name) || std.bytes.eq(key, lower) || std.bytes.eq_ignore_ascii_case(rx, at, colon, name)
+}
+
+// Presence alone makes the response private, including empty or repeated fields.
+@inline(always)
+priv fn credential_at(rx: [u8], at: u64, end: u64) -> bool {
+    match rx[at] | 0x20 {
+        'c' => field_named(rx, at, end, "Cookie", "cookie"),
+        'a' => field_named(rx, at, end, "Authorization", "authorization"),
+        'p' => field_named(rx, at, end, "Proxy-Authorization", "proxy-authorization"),
+        _ => false,
+    }
+}
+
+// The first line has no preceding LF. Every subsequent credential name
+// has 'o' or 't' as its third letter (Cookie, Authorization, Proxy-Authorization).
+// Use that necessary condition only to select lines for full name checks.
+priv fn credentialed_block(block: [u8]) -> bool requires block.len >= 67 {
+    if credential_at(block, 0, block.len) { return true }
+    let at: u64 = 0
+    // The second 64-byte load starts three bytes later. Overlap the
+    // last window as needed so neither load can cross the header span.
+    let last = block.len - 67
+    loop {
+        let third = std.simd.u8x64.load(block, at + 3) | std.simd.u8x64.splat(0x20u8)
+        let hits = (std.simd.u8x64.load(block, at) == LF) & ((third == 'o') | (third == 't'))
+        if hits.any() {
+            let mask = hits.bitmask()
+            while mask != 0 {
+                if credential_at(block, at + 1 + mask.trailing_zeros(), block.len) { return true }
+                mask = mask & (mask - 1)
+            }
+        }
+        if at == last { break }
+        at = std.num.min(at + 64, last)
+    }
+    false
+}
+
+@inline
+priv fn credentialed_request(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    let fields = req.head.headers
+    let at = fields.off.to_u64()
+    let end = at + fields.len.to_u64()
+    if end > rx.len { return true }
+    if req.head.header_count > 8 && fields.len >= 67 { return credentialed_block(rx[at..end]) }
+    while at < end {
+        if credential_at(rx, at, end) { return true }
+        at = std.bytes.find_byte(rx, at, end, LF) + 1
+    }
+    false
+}
+
+priv fn http_token(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        if !http_token_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn http_token_byte(b: u8) -> bool {
+    let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+    let spare = b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+    let spare = spare || b == '*' || b == '+' || b == '-' || b == '.' || b == '^'
+    let spare = spare || b == '_' || b == '`' || b == '|' || b == '~'
+    word || spare
+}

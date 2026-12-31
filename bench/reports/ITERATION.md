@@ -39,6 +39,6 @@ Peer medians across ten stacks, excluding Bloodline, were 25.5 lines and 99.2 ms
 ## What changed in the framework
 
 - A typed pair composes health and a second feature without manual mount dispatch. Larger apps still use explicit mounts. The starter denies unknown identities and keeps documentation private.
-- A required unsigned JSON field carries its inclusive bounds through validation and OpenAPI. The handler runs after authorization and validation. Duplicate selected keys, malformed JSON and out-of-range numbers are rejected. Other properties are ignored.
+- A required unsigned JSON field carries its inclusive bounds through validation and OpenAPI. The handler runs after authorization and validation. Duplicate keys, malformed JSON and out-of-range numbers are rejected. This workload ignores extra properties. The current fixture sets `allow_unknown: true` explicitly to preserve that behavior.
 - App.openapi groups registered methods and names path captures. Pair can expose it publicly by explicit opt-in. It omits CONNECT and cannot infer arbitrary callbacks, custom status mapping, identity schemes or response models. The tests inspect the generated contract and do not certify general OpenAPI conformance.
 - [Buffered delivery](../../SECURITY.md#optional-buffered-delivery) moves serialization and normal writes onto one worker. The queue is bounded and lossy. The stalled-output experiment verifies responsiveness. No throughput improvement or durable delivery is claimed.

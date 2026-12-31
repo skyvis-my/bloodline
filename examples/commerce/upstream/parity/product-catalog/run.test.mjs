@@ -21,6 +21,9 @@ for(const server of directories()) products(server,fixture=>{
   })
   it("keeps Store filters aligned with variant edits and rolls back invalid choices",async()=>{
     const {id,options,variants}=fixture.publishedProduct
+    // Admin serves the Store API to the tenant bearer on its retail channel, so the Store-read
+    // cases below must put the fixture product on the seeded retail row.
+    await api.post("/admin/products/"+id,{sales_channels:[{id:"retail"}]},adminHeaders)
     const size=options.find(o=>o.title==="size")
     const matches=async value=>(await api.get("/store/products?id="+id+
       "&variants.options[option_id]="+size.id+"&variants.options[value]="+value,storeHeaders)).data.count
@@ -35,6 +38,7 @@ for(const server of directories()) products(server,fixture=>{
   })
   it("keeps tied option ranks stable and exposes the same shared option in Store reads",async()=>{
     const {id}=fixture.publishedProduct
+    await api.post("/admin/products/"+id,{sales_channels:[{id:"retail"}]},adminHeaders)
     const {data:{product_option:shared}}=await api.post("/admin/product-options",
       {title:"Finish",values:["Matte","Gloss"]},adminHeaders)
     const path="/admin/products/"+id+"/options/batch"
@@ -73,6 +77,7 @@ for(const server of directories()) products(server,fixture=>{
   })
   it("exposes a draft to the Store only while published and rejects an invalid transition",async()=>{
     const path="/products/"+fixture.baseProduct.id
+    await api.post("/admin"+path,{sales_channels:[{id:"retail"}]},adminHeaders)
     const visible=async status=>api.get("/store"+path,{...storeHeaders,validateStatus:s=>s===status})
     await visible(404)
     await api.post("/admin"+path,{status:"published"},adminHeaders)

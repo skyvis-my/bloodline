@@ -3,7 +3,7 @@ namespace storefront.verify
 priv fn catalog_imports_file_claim(id: str, title: str, content: str) -> str
     needs { http.Client } fails { Failure } {
     let body = "{\"id\":\"$id\",\"name\":\"$title\",\"media_type\":\"text/csv\",\"content\":\"$content\"}"
-    let file = field(call("admin", .Post, "/admin/uploads", 200, body)?, "artifact")?
+    let file = call_field("admin", .Post, "/admin/uploads", "artifact", body)?
     let size = field(file, "size")?.as_u64() ?? fail Failure { detail: "import fixture size absent" }
     "{\"file_key\":\"$id\",\"originalname\":\"$title\",\"extension\":\"csv\",\"mime_type\":\"text/csv\",\"size\":$size}"
 }
@@ -13,6 +13,7 @@ priv fn catalog_imports_handle(doc: std.json.Value) -> str fails { Failure } {
 }
 
 priv fn catalog_imports_study() needs { http.Client } fails { Failure } {
+    catalog_export_locations()?
     let modern = "/admin/products/imports"
     let legacy = "/admin/products/import"
     let mixed = catalog_imports_file_claim("catalog-imports-mix", "mixed.csv",
@@ -30,11 +31,13 @@ priv fn catalog_imports_study() needs { http.Client } fails { Failure } {
     let _ = call("admin", .Post, "$legacy/$staged_id/confirm", 404)?
     let _ = call("second-admin", .Post, "$modern/$staged_id/confirm", 404)?
     let _ = call("admin", .Delete, "/admin/uploads/catalog-imports-mix", 200)?
+    // A confirmation must never accept a replacement payload for an approved sheet.
+    let _ = call("admin", .Post, "$modern/$staged_id/confirm", 400, r#"{"rows":[]}"#)?
     let done = call("admin", .Post, "$modern/$staged_id/confirm", 200)?
     if field(done, "inserted")?.as_u64() != .Some(1) {
         fail Failure { detail: "import did not apply exactly one staged row" }
     }
-    let vase = field(call("admin", .Get, "/admin/products/catalog-imports-vase", 200)?, "product")?
+    let vase = call_field("admin", .Get, "/admin/products/catalog-imports-vase", "product")?
     if field(vase, "title")?.as_str() != .Some("Vase, oak") {
         fail Failure { detail: "import lost the quoted title" }
     }
@@ -53,19 +56,75 @@ priv fn catalog_imports_study() needs { http.Client } fails { Failure } {
     let _ = call("alice", .Post, "/admin/products/export", 403)?
     let _ = call("admin", .Post, "/admin/products/export", 400, r#"{"fields":["id","id"]}"#)?
     let _ = call("admin", .Post, "/admin/products/export?fields=id", 400, r#"{"fields":["title"]}"#)?
+    let paged = call_field("admin", .Post,
+        "/admin/products/export?id[]=catalog-imports-vase&id[]=catalog-imports-bowl",
+        "export", r#"{"batch_size":1}"#)?
+    if !bloodline.expect_uint(paged, "row_count", 2) {
+        fail Failure { detail: "product export stopped after the first page" }
+    }
     let projected = r#"{"fields":["id","title"],"filter":{"id":"catalog-imports-vase"},"batch_size":1}"#
-    let sheet_id = catalog_imports_handle(call("admin", .Post, "/admin/products/export?fields=id,title", 200, projected)?)?
+    let exported = call("admin", .Post, "/admin/products/export?fields=id,title", 200, projected)?
+    let sheet_id = catalog_imports_handle(exported)?
+    let product_notice = field_text(field(exported, "export")?, "notification_id")?
+    let product_alert = call_field("admin", .Get, "/admin/notifications/$product_notice", "notification")?
+    let product_url = field_text(path_field(product_alert, "data.file")?, "url")?
+    if product_url != "/admin/uploads/$sheet_id-product-exports.csv" {
+        fail Failure { detail: "product export notification pointed to the wrong artifact" }
+    }
+    let _ = call("second-admin", .Get, product_url, 404)?
+    let product_csv = http.Client.execute(request("admin", .Get, product_url, "", "", 0)?) ?? fail Failure { detail: "product CSV transport" }
+    if product_csv.status != 200 || product_csv.headers.get("Content-Type") != .Some("text/csv") {
+        fail Failure { detail: "product CSV link did not return a CSV attachment" }
+    }
     let _ = call("second-admin", .Get, "/admin/uploads/$sheet_id", 404)?
-    let sheet = field(call("admin", .Get, "/admin/uploads/$sheet_id", 200)?, "artifact")?
+    let sheet = call_field("admin", .Get, "/admin/uploads/$sheet_id", "artifact")?
     if field(sheet, "content")?.as_str() != .Some("\"id\",\"title\"\n\"catalog-imports-vase\",\"Vase, oak\"") {
         fail Failure { detail: "product export did not preserve its selected fields and quoted title" }
     }
     let _ = call("admin", .Delete, "/admin/uploads/$sheet_id", 200)?
 
+    let export_path = "/admin/inventory-items/export?id=catalog-imports-bowl"
+    let _ = call("alice", .Post, export_path, 403, "{}")?
+    let report = call("admin", .Post, "$export_path&location_levels[location_id]=main", 200, "{}")?
+    let report_id = catalog_imports_handle(report)?
+    let receipt = field(report, "export")?
+    let notice = field_text(receipt, "notification_id")?
+    let alert = call_field("admin", .Get, "/admin/notifications/$notice", "notification")?
+    let attachment = path_field(alert, "data.file")?
+    let csv_file = call_field("admin", .Get, "/admin/uploads/$report_id", "artifact")?
+    let csv_text = field_text(csv_file, "content")?
+    let download = field_text(attachment, "url")?
+    let name = "$report_id-inventory-item-exports.csv"
+    let raw = http.Client.execute(request("admin", .Get, download, "", "", 0)?) ?? fail Failure { detail: "CSV transport" }
+    if raw.status != 200 || raw.headers.get("Content-Type") != .Some("text/csv") ||
+        raw.headers.get("Content-Disposition") != .Some("attachment; filename=\"$name\"") ||
+        raw.headers.get("Cache-Control") != .Some("no-store") {
+        fail Failure { detail: "inventory download headers or status: ${raw.status}" }
+    }
+    let received = bloodline.Reply.from_live(move raw).text() ?? fail Failure { detail: "CSV encoding" }
+    if received != csv_text { fail Failure { detail: "download differs from the exported CSV" } }
+    let _ = call("alice", .Get, download, 403)?
+    let _ = call("second-admin", .Get, download, 404)?
+    if !bloodline.expect_uint(receipt, "row_count", 1) ||
+        !bloodline.expect_text(attachment, "url", "/admin/uploads/$name") ||
+        !bloodline.expect_text(attachment, "mimeType", "text/csv") ||
+        !csv_text.contains("Location [") || !csv_text.contains("Available Quantity") ||
+        !csv_text.contains("Variant Barcode") || !csv_text.contains("catalog-imports-bowl") ||
+        csv_text.contains("Incoming Quantity") {
+        fail Failure { detail: "inventory export: $csv_text" }
+    }
+    let _ = call("second-admin", .Get, "/admin/notifications/$notice", 404)?
+    let _ = call("second-admin", .Get, "/admin/uploads/$report_id", 404)?
+    let _ = call("admin", .Delete, "/admin/uploads/$report_id", 200)?
+    let _ = call("admin", .Get, download, 404)?
+    let absent = call("admin", .Post, "$export_path&location_levels[location_id]=missing", 200, "{}")?
+    if !bloodline.expect_uint(field(absent, "export")?, "row_count", 0) {
+        fail Failure { detail: "inventory export ignored location filter" }
+    }
     let stock = r#"{"fields":["id","on_hand","reserved"],"filter":{"id":"catalog-imports-bowl"},"format":"json"}"#
     let inventory = call("admin", .Post, "/admin/inventory-items/export", 200, stock)?
     let inventory_id = catalog_imports_handle(inventory)?
-    let file = field(call("admin", .Get, "/admin/uploads/$inventory_id", 200)?, "artifact")?
+    let file = call_field("admin", .Get, "/admin/uploads/$inventory_id", "artifact")?
     let content = field(file, "content")?.as_str() ?? fail Failure { detail: "inventory export content absent" }
     let rows = std.json.Value.parse_bytes(content) ?? fail Failure { detail: "inventory export is invalid JSON" }
     let row = rows.at(0) ?? fail Failure { detail: "inventory export missing fixture" }
@@ -74,4 +133,131 @@ priv fn catalog_imports_study() needs { http.Client } fails { Failure } {
         fail Failure { detail: "inventory export differs from published stock" }
     }
     let _ = call("admin", .Delete, "/admin/uploads/$inventory_id", 200)?
+
+    // A corrected upload over this tenant's own product updates it instead of being dropped.
+    let crate = catalog_imports_file_claim("catalog-imports-crate", "crate.csv",
+        r#"id,title,unit_price,stock\ncatalog-imports-crate,Crate,500,3\n"#)?
+    let crate_tx = catalog_imports_handle(call("admin", .Post, modern, 200, crate)?)?
+    let _ = call("admin", .Delete, "/admin/uploads/catalog-imports-crate", 200)?
+    let planted = call("admin", .Post, "$modern/$crate_tx/confirm", 200)?
+    if field(planted, "inserted")?.as_u64() != .Some(1) || field(planted, "updated")?.as_u64() != .Some(0) {
+        fail mismatch(planted, "catalog imports planted (inserted, updated)")
+    }
+
+    let repair = catalog_imports_file_claim("catalog-imports-crate-repair", "repair.csv",
+        r#"id,title,unit_price,stock\ncatalog-imports-crate,Crate two,610,5\n"#)?
+    let repair_doc = call("admin", .Post, modern, 200, repair)?
+    let repair_summary = field(repair_doc, "summary")?
+    if field(repair_summary, "to_create")?.as_u64() != .Some(0) ||
+        field(repair_summary, "to_update")?.as_u64() != .Some(1) ||
+        field(repair_summary, "validated")?.as_u64() != .Some(1) ||
+        field(repair_summary, "rejected")?.as_u64() != .Some(0) ||
+        field(repair_summary, "existing")?.len() != 1 {
+        fail mismatch(repair_summary, "catalog imports repair_summary (to_create, to_update, validated, rejected, existing)")
+    }
+    let repair_tx = catalog_imports_handle(repair_doc)?
+    let _ = call("admin", .Delete, "/admin/uploads/catalog-imports-crate-repair", 200)?
+    let mended = call("admin", .Post, "$modern/$repair_tx/confirm", 200)?
+    if field(mended, "inserted")?.as_u64() != .Some(0) ||
+        field(mended, "updated")?.as_u64() != .Some(1) || field(mended, "products")?.len() != 1 {
+        fail mismatch(mended, "catalog imports mended (inserted, updated, products)")
+    }
+    let crate_row = field(call("admin", .Get, "/admin/products/catalog-imports-crate", 200)?, "product")?
+    if field(crate_row, "title")?.as_str() != .Some("Crate two") ||
+        field(crate_row, "unit_price")?.as_u64() != .Some(610) ||
+        field(crate_row, "stock")?.as_u64() != .Some(5) {
+        fail mismatch(crate_row, "catalog imports crate_row (title, unit_price, stock)")
+    }
+    let _ = call("second-admin", .Get, "/admin/products/catalog-imports-crate", 404)?
+
+    // One file stages a create and an update together and confirm applies both lanes.
+    let pair = catalog_imports_file_claim("catalog-imports-pair", "pair.csv",
+        r#"id,title,unit_price,stock\ncatalog-imports-draw,Draw,300,2\ncatalog-imports-crate,Crate three,720,6\n"#)?
+    let pair_doc = call("admin", .Post, modern, 200, pair)?
+    let pair_summary = field(pair_doc, "summary")?
+    if field(pair_summary, "total")?.as_u64() != .Some(2) ||
+        field(pair_summary, "to_create")?.as_u64() != .Some(1) ||
+        field(pair_summary, "to_update")?.as_u64() != .Some(1) ||
+        field(pair_summary, "validated")?.as_u64() != .Some(2) ||
+        field(pair_summary, "existing")?.len() != 1 {
+        fail mismatch(pair_summary, "catalog imports pair_summary (total, to_create, to_update, validated, existing)")
+    }
+    let pair_tx = catalog_imports_handle(pair_doc)?
+    let _ = call("admin", .Delete, "/admin/uploads/catalog-imports-pair", 200)?
+    let settled = call("admin", .Post, "$modern/$pair_tx/confirm", 200)?
+    if field(settled, "inserted")?.as_u64() != .Some(1) ||
+        field(settled, "updated")?.as_u64() != .Some(1) || field(settled, "products")?.len() != 2 {
+        fail mismatch(settled, "catalog imports settled (inserted, updated, products)")
+    }
+    let draw_row = field(call("admin", .Get, "/admin/products/catalog-imports-draw", 200)?, "product")?
+    if field(draw_row, "title")?.as_str() != .Some("Draw") ||
+        field(draw_row, "stock")?.as_u64() != .Some(2) {
+        fail mismatch(draw_row, "catalog imports draw_row (title, stock)")
+    }
+
+    // The legacy whole-file lane reports and applies the update lane too.
+    let whole_pass = catalog_imports_file_claim("catalog-imports-crate-whole", "whole.csv",
+        r#"id,title,unit_price,stock\ncatalog-imports-crate,Crate whole,810,7\n"#)?
+    let whole_tx = catalog_imports_handle(call("admin", .Post, legacy, 200, whole_pass)?)?
+    let _ = call("admin", .Delete, "/admin/uploads/catalog-imports-crate-whole", 200)?
+    let whole_done = call("admin", .Post, "$legacy/$whole_tx/confirm", 200)?
+    if field(whole_done, "mode")?.as_str() != .Some("whole") ||
+        field(whole_done, "inserted")?.as_u64() != .Some(0) ||
+        field(whole_done, "updated")?.as_u64() != .Some(1) {
+        fail mismatch(whole_done, "catalog imports whole_done (mode, inserted, updated)")
+    }
+    for id in ["catalog-imports-crate", "catalog-imports-draw"] {
+        let _ = call("admin", .Delete, "/admin/products/$id", 200)?
+        let _ = call("admin", .Get, "/admin/products/$id", 404)?
+    }
+}
+
+// Match the inventory-export fixture by header, independent of other tenant locations.
+priv fn catalog_export_locations() needs { http.Client } fails { Failure } {
+    let locations = "/admin/stock-locations"
+    let items = "/admin/inventory-items"
+    let _ = call("admin", .Post, locations, 200, r#"{"id":"export-one","name":"Location 1","country":"us"}"#)?
+    let _ = call("admin", .Post, locations, 200, r#"{"id":"export-two","name":"Location 2","country":"us"}"#)?
+    let _ = call("admin", .Post, items, 200,
+        r#"{"sku":"SHIRT","title":"Shirt","location_levels":[{"location_id":"export-one","stocked_quantity":10},{"location_id":"export-two","stocked_quantity":20}]}"#)?
+    let _ = call("admin", .Post, items, 200,
+        r#"{"sku":"PANTS","title":"Pants","location_levels":[{"location_id":"export-two","stocked_quantity":30}]}"#)?
+    let query = "$items/export?location_levels[location_id]"
+    let single = call("admin", .Post, "$query=export-one", 200, "{}")?
+    let both = call("admin", .Post, "$query=export-two", 200, "{}")?
+    if !bloodline.expect_uint(field(single, "export")?, "row_count", 1) ||
+        !bloodline.expect_uint(field(both, "export")?, "row_count", 2) {
+        fail Failure { detail: "inventory export did not select the requested location" }
+    }
+    let key = catalog_imports_handle(both)?
+    let path = "/admin/uploads/$key-inventory-item-exports.csv"
+    let raw = http.Client.execute(request("admin", .Get, path, "", "", 0)?) ?? fail Failure { detail: path }
+    let csv = bloodline.Reply.from_live(move raw).text() ?? fail Failure { detail: path }
+    let lines = csv.split("\n")
+    if lines.len() != 3 || csv.contains("Incoming Quantity") { fail Failure { detail: csv } }
+    let headings = lines[0].split(",")
+    let pants = lines[1].split(",")
+    let shirt = lines[2].split(",")
+    if pants.len() != headings.len() || shirt.len() != headings.len() { fail Failure { detail: csv } }
+    let checked = 0u64
+    for index in 0..headings.len() {
+        let expected = match headings[index] {
+            "\"Item Id\"" | "\"Item Sku\"" => ("PANTS", "SHIRT"),
+            "\"Item Title\"" => ("Pants", "Shirt"),
+            "\"Item Stocked Quantity\"" => ("30", "30"),
+            "\"Item Reserved Quantity\"" | "\"Location [Location 2] Reserved Quantity\"" => ("0", "0"),
+            "\"Location [Location 1] Stocked Quantity\"" | "\"Location [Location 1] Available Quantity\"" => ("", "10"),
+            "\"Location [Location 1] Reserved Quantity\"" => ("", "0"),
+            "\"Location [Location 2] Stocked Quantity\"" | "\"Location [Location 2] Available Quantity\"" => ("30", "20"),
+            _ => continue,
+        }
+        let (left, right) = expected
+        if pants[index] != "\"$left\"" || shirt[index] != "\"$right\"" { fail Failure { detail: csv } }
+        checked += 1
+    }
+    if checked != 11 { fail Failure { detail: csv } }
+    let _ = call("admin", .Delete, "$items/SHIRT", 200)?
+    let _ = call("admin", .Delete, "$items/PANTS", 200)?
+    let _ = call("admin", .Delete, "$locations/export-one", 200)?
+    let _ = call("admin", .Delete, "$locations/export-two", 200)?
 }

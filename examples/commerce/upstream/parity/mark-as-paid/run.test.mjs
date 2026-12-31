@@ -40,16 +40,28 @@ for(const store of directories()){
     :{headers:{"x-publishable-api-key":fixture.key}}
   const admin=async(path,body)=>(await api.post("/admin/"+path,body,adminHeaders)).data
   const salesChannel=market?"retail":fixture.retail
+  // The settlement needs a quoted order, so the region must cover the destination country. Natively
+  // "us" belongs to the seeded reg_us, which also ships linked to pp_system_default
+  // (native/sql/63_regions.sql:1-13), and a fresh Admin region cannot claim it
+  // (native/settings/region-admin.test.mjs:26-28). That row is the standing equivalent of the
+  // original suite's seeder region.
   const region=market
-    ?(await admin("regions",{name:"Counter sale",currency_code:"usd"})).region
+    ?(await api.get("/admin/regions/reg_us",adminHeaders)).data.region
     :(await api.get("/admin/regions/"+fixture.region,adminHeaders)).data.region
   await admin("regions/"+region.id,{payment_providers:["pp_system_default"]})
-  const {product}=await admin("products",{title:"Counter shirt",status:"published",
-    sales_channels:[{id:salesChannel}],
-    ...(!market?{shipping_profile_id:fixture.profile}:{}),
-    options:[{title:"Size",values:["S"]}],
-    variants:[{title:"S",sku:"mark-as-paid-shirt",options:{Size:"S"},manage_inventory:false,
-      prices:[{currency_code:"usd",amount:150}]}]})
+  // POST /admin/products natively is shop.publish, which owns four members and refuses every other
+  // (native/sql/11_publish.sql:13-24). It mints the variant as variant_<id> and the product document
+  // carries no variants array (native/sql/11_publish.sql:32-46), so the handle is derived, not read
+  // back. unit_price keeps the pinned variant price of 150.
+  const sku="mark-as-paid-shirt"
+  const {product}=await admin("products",market
+    ?{id:sku,title:"Counter shirt",unit_price:150,stock:100}
+    :{title:"Counter shirt",status:"published",sales_channels:[{id:salesChannel}],
+      shipping_profile_id:fixture.profile,
+      options:[{title:"Size",values:["S"]}],
+      variants:[{title:"S",sku,options:{Size:"S"},manage_inventory:false,
+        prices:[{currency_code:"usd",amount:150}]}]})
+  const variantId=market?"variant_"+sku:product.variants[0].id
 
   // The original beforeAll turns one seeder into one order that every case shares.
   // A case opens its own collection, and Market allows one manual collection per
@@ -57,9 +69,12 @@ for(const store of directories()){
   // Each case still starts exactly where the original did: an unpaid order with a
   // collection that has never been captured.
   async function place(){
+    // Natively the sales channel arrives with the publishable key, not the body: shop.cart_create
+    // reads it from the key's channel set and refuses the member when the caller carries no key
+    // (native/sql/20_cart.sql:179,204-213), and this lane authenticates as the "alice" subject.
     const {data:{cart}}=await api.post("/store/carts",{region_id:region.id,
-      sales_channel_id:salesChannel,email:"counter@example.test",
-      items:[{variant_id:product.variants[0].id,quantity:1}],
+      ...(!market?{sales_channel_id:salesChannel}:{}),email:"counter@example.test",
+      items:[{variant_id:variantId,quantity:1}],
       ...(!market?{shipping_address:{first_name:"Alex",last_name:"Lee",address_1:"1 Main St",
         city:"Boston",province:"MA",postal_code:"02108",country_code:"us"}}:{})},storeHeaders)
     const path="/store/carts/"+cart.id

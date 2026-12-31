@@ -46,7 +46,8 @@ BEGIN
     IF held.region_id IS NOT NULL THEN
         SELECT r.id INTO area FROM shop.store_regions(t) r
         WHERE r.id = held.region_id AND r.currency_code = held.currency_code
-          AND destination IN (SELECT shop.region_countries(r));
+          AND (destination IN (SELECT shop.region_countries(r))
+               OR NOT EXISTS (SELECT FROM shop.region_countries(r)));
         IF NOT FOUND THEN PERFORM shop.reject(400); END IF;
         RETURN area;
     END IF;
@@ -60,11 +61,11 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.region_providers(region_key text) RETURNS jsonb
+CREATE FUNCTION shop.region_providers(region_key text, aliases boolean DEFAULT false) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
     SELECT coalesce(jsonb_agg(jsonb_build_object('id', provider.alias) ORDER BY provider.alias DESC), '[]'::jsonb)
     FROM (
-        SELECT DISTINCT CASE p.id WHEN 'pp_external' THEN 'external' ELSE 'offline' END AS alias
+        SELECT DISTINCT CASE WHEN NOT aliases THEN p.id WHEN p.id = 'pp_external' THEN 'external' ELSE 'offline' END AS alias
         FROM public.region_payment_provider link
         JOIN public.payment_provider p ON p.id = link.payment_provider_id
             AND p.deleted_at IS NULL AND p.is_enabled
@@ -114,7 +115,7 @@ $$;
 CREATE FUNCTION shop.provider_list(t text, who text, rid text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
-    providers jsonb := shop.region_providers('reg_us');
+    providers jsonb := shop.region_providers('reg_us', true);
 BEGIN
     RETURN jsonb_build_object('payment_providers', providers, 'count', jsonb_array_length(providers));
 END;

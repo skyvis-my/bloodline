@@ -6,10 +6,8 @@ priv const DIRECT_MODE: bool = true
 priv fn operation(route: u32) -> Option<str> {
     match route {
         admin.routes.PRODUCTS => .Some("product_list"),
-        admin.routes.GET_PRODUCTS => .Some("product_list"),
         admin.routes.DISCOVERY_FIND => .Some("product_list"),
         admin.routes.PRODUCT => .Some("product_get"),
-        admin.routes.GET_PRODUCTS_ONE => .Some("product_get"),
         admin.routes.PUBLISH => .Some("publish"),
         admin.routes.CATALOG_EDIT => .Some("reprice"),
         admin.routes.CREATE => .Some("cart_create"),
@@ -60,7 +58,6 @@ priv fn operation(route: u32) -> Option<str> {
         admin.routes.DELIVERY_CLEAR => .Some("delivery_clear"),
         admin.routes.OPTIONS_LIST => .Some("options_list"),
         admin.routes.CALCULATE => .Some("calculate"),
-        admin.routes.TRANSFERS_REQUEST => .Some("transfer_request"),
         admin.routes.TRANSFERS_ACCEPT => .Some("transfer_accept"),
         admin.routes.TRANSFERS_DECLINE => .Some("transfer_decline"),
         admin.routes.TRANSFERS_CANCEL => .Some("transfer_cancel"),
@@ -69,7 +66,6 @@ priv fn operation(route: u32) -> Option<str> {
         admin.routes.LOCALES_LIST => .Some("locale_list"),
         admin.routes.OPTION_LIST => .Some("option_list"),
         admin.routes.OPTION_GET => .Some("option_get"),
-        admin.routes.CREDIT_ISSUE => .Some("credit_issue"),
         admin.routes.CREDIT_LIST => .Some("credit_list"),
         admin.routes.UPDATE_SESSION => .Some("session_update"),
         _ => .None,
@@ -77,10 +73,37 @@ priv fn operation(route: u32) -> Option<str> {
 }
 
 priv fn payload(req: http.Request) -> str fails { admin.db.Error } {
-    if !req.query().is_empty() {
+    if req.route_id == admin.routes.PRODUCTS || req.route_id == admin.routes.PRODUCT {
+        if req.body_bytes().len != 0 { fail .Invalid }
+        let pairs = admin_query(req)?
+        return "{\"catalog_query\":$pairs}"
+    }
+    // These three store routes take their input document in the body and only widen the projection in
+    // the query, so the admitted selector must not be turned into the input the way a list query is.
+    if req.route_id == admin.routes.CALCULATE || req.route_id == admin.routes.DELIVERY_SELECT ||
+        req.route_id == admin.routes.LINE {
+        if req.body_bytes().len == 0 { return "{}" }
+        return std.text.from_utf8_slice(req.body_bytes()) ?? fail .Invalid
+    }
+    // Cart creation already returns total. Admission validates the additive field selector.
+    if !req.query().is_empty() && req.route_id != admin.routes.CREATE {
         if req.body_bytes().len != 0 { fail .Invalid }
         let pairs = if req.route_id == admin.routes.OPTIONS_LIST {
             bloodline.QuerySchema { allowed: ["cart_id"], max_fields: 1 }.read(req)
+        } else if req.route_id == admin.routes.DISCOVERY_VARIANT {
+            bloodline.QuerySchema { allowed: ["fields","region_id"], max_fields: 2 }.read(req)
+        } else if req.route_id == admin.routes.DISCOVERY_VARIANTS {
+            bloodline.QuerySchema { allowed: ["q","limit","offset","fields","sales_channel_id","sales_channel_id[]","sales_channel_id[0]"], max_fields: 5 }.read(req)
+        } else if req.route_id == admin.routes.TAXONOMY_LISTCATEGORY ||
+            req.route_id == admin.routes.TAXONOMY_LISTCOLLECTION ||
+            req.route_id == admin.routes.TAXONOMY_LISTTAG ||
+            req.route_id == admin.routes.TAXONOMY_LISTTYPE {
+            bloodline.QuerySchema { allowed: ["q","limit","offset","fields","external_id","external_id[]","title"], max_fields: 7 }.read(req)
+        } else if req.route_id == admin.routes.BACKOFFICE_LIST {
+            // shop.admin_order_bounds reads the bracketed spellings verbatim, so a range filter has to
+            // survive this gate under the name the caller typed.
+            bloodline.QuerySchema { allowed: ["q","limit","offset","fields","order","total[$$eq]","total[$$ne]",
+                "total[$$gt]","total[$$gte]","total[$$lt]","total[$$lte]"], max_fields: 8 }.read(req)
         } else {
             bloodline.QuerySchema { allowed: ["q","limit","offset","fields"], max_fields: 4 }.read(req)
         } ?? fail .Invalid
@@ -113,18 +136,55 @@ priv fn execute(handler: admin.routes.Handler, mut db: borm_db.Session, store: S
         let stmt = restock_plan(actor,cmd) ?? fail .Unavailable
         return checked_result(admin.db.query_row(mut db,stmt)?)?
     }
-    let .Some(action) = operation(req.route_id) else { return native_admin(mut db,actor,req)? }
     if req.route_id == admin.routes.CREDIT_ISSUE {
-        let _ = admin.credit.parse(req.body_bytes()) ?? fail .Invalid
+        if !actor.admin { fail .Denied }
+        if !req.query().is_empty() { fail .Invalid }
+        let grant = admin.credit.parse(req.body_bytes()) ?? fail .Invalid
+        let stmt = credit_plan(actor, grant) ?? fail .Unavailable
+        return checked_result(admin.db.query_row(mut db,stmt)?)?
     }
+    if req.route_id == admin.routes.TRANSFERS_REQUEST {
+        if bloodline.exact_object(req.body_bytes(),0).is_some() {
+            if !req.query().is_empty() {
+                let query = bloodline.query_text(req) ?? fail .Invalid
+                if query != "fields=+email,+customer_id" { fail .Invalid }
+            }
+            let order = req.param(0) ?? fail .Missing
+            return invoke(mut db,actor,id:order.clone(),action:"transfer_request",input:"{}",child:"",flag:false)?
+        }
+        if !req.query().is_empty() { fail .Invalid }
+        let recipient = admin.transfers.recipient(actor, req.body_bytes()) ?? fail .Invalid
+        let order = req.param(0) ?? fail .Missing
+        let stmt = transfer_plan(actor, order, recipient) ?? fail .Unavailable
+        return checked_result(admin.db.query_row(mut db,stmt)?)?
+    }
+    let .Some(action) = operation(req.route_id) else { return native_admin(mut db,actor,req)? }
     let input = payload(req)?
     let route = req.route_id
-    let privileged = route == admin.routes.BACKOFFICE_GET || route == admin.routes.BACKOFFICE_LIST ||
-        route == admin.routes.GET_PRODUCTS || route == admin.routes.GET_PRODUCTS_ONE
+    let privileged = route == admin.routes.BACKOFFICE_GET || route == admin.routes.BACKOFFICE_LIST
     let flag = privileged && actor.admin
     let id = req.param(0) ?? ""
     invoke(mut db,actor, id: id.clone(), action: action.clone(), input: input.clone(), child: req.param(1) ?? "",
         flag: flag)?
+}
+
+priv fn credit_plan(actor: admin.identity.Actor, grant: admin.credit.Grant) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.request($1,$2,'','credit_issue',jsonb_build_object('subject',$3::text,'currency',$4::text,'amount',$5::bigint,'note',$6::text)::text,'',false)"),
+            clauses: []
+        }
+    }, [borm_db.Value.text(actor.subject), borm_db.Value.text(grant.subject),
+        borm_db.Value.text(grant.currency), borm_db.Value.text("${grant.amount}"), borm_db.Value.text(grant.note)])
+}
+
+priv fn transfer_plan(actor: admin.identity.Actor, order: str, recipient: str) -> Option<bf_pg_tx.Bound> {
+    critical.tenant_plan(actor.tenant, bf_pg_tx.Plan {
+        body: bf_pg_tx.Body {
+            operation: .Select("shop.request($1,$2,$3,'transfer_request',jsonb_build_object('to_subject',$4::text)::text,'',false)"),
+            clauses: []
+        }
+    }, [borm_db.Value.text(actor.subject), borm_db.Value.text(order), borm_db.Value.text(recipient)])
 }
 
 // Validate the shape here. Only the locked order can decide whether the transition is legal.
@@ -159,6 +219,18 @@ priv fn checkout_plan(cmd: trade.Checkout) -> Option<bf_pg_tx.Bound> {
             clauses: []
         }
     }, [borm_db.Value.text(cmd.subject), borm_db.Value.text(cmd.cart), borm_db.Value.text("${cmd.version}")])
+}
+
+test "credit and transfer keep customer identity and grant details in bound values" {
+    let actor = admin.identity.Actor { tenant: "west", subject: "staff", admin: true }
+    let credit = credit_plan(actor, admin.credit.Grant {
+        subject: "buyer_7", currency: "usd", amount: 9381, note: "customer's note"
+    }).get()?
+    assert credit.params.len() == 6 && credit.sql.contains("'amount',$5::bigint")
+    assert !credit.sql.contains("buyer_7") && !credit.sql.contains("9381") && !credit.sql.contains("customer's note")
+    let offer = transfer_plan(actor, "order_829", "buyer_7").get()?
+    assert offer.params.len() == 4 && offer.sql.contains("'to_subject',$4::text")
+    assert !offer.sql.contains("order_829") && !offer.sql.contains("buyer_7")
 }
 
 test "native fulfillment, stock and checkout bind command values outside the SQL text" {
@@ -228,6 +300,9 @@ priv fn invoke(mut db: borm_db.Session, actor: admin.identity.Actor, args: Invoc
 
 priv fn checked_result(move value: str) -> str fails { admin.db.Error } {
     match value {
+        "insufficient_stock" => fail .InsufficientStock,
+        "cart_scope" => fail .CartScope,
+        "channel_scope" => fail .ChannelScope,
         "400" => fail .Invalid,
         "403" => fail .Denied,
         "404" => fail .Missing,

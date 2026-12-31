@@ -6,13 +6,6 @@ LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
            jsonb_build_object('customer_id', shop.admin_customer_document(customer)->'id');
 $$;
 
-CREATE FUNCTION shop.admin_address_list(customer public.customer) RETURNS jsonb
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT coalesce(jsonb_agg(shop.admin_address_document(a, customer) ORDER BY a.id), '[]'::jsonb)
-    FROM public.customer_address a
-    WHERE a.customer_id = (customer).id AND a.deleted_at IS NULL;
-$$;
-
 CREATE FUNCTION shop.admin_address_save(t text, rid text, target text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 DECLARE
@@ -117,10 +110,33 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION shop.api_get_customers_id_addresses(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
-LANGUAGE sql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
-    SELECT jsonb_build_object('addresses', shop.admin_address_list(shop.admin_customer_find(t, rid)));
-$$;
+CREATE FUNCTION shop.api_get_customers_id_addresses(t text, who text, rid text, sub_id text, third_id text, body jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
+DECLARE
+    customer public.customer;
+    take integer;
+    skip integer;
+    rows jsonb;
+BEGIN
+    IF jsonb_typeof(body) IS DISTINCT FROM 'object'
+       OR body - ARRAY['limit', 'offset'] <> '{}'::jsonb
+       OR EXISTS (SELECT FROM jsonb_each(body) WHERE jsonb_typeof(value) <> 'string' OR value = '""'::jsonb)
+    THEN PERFORM shop.reject(400); END IF;
+    take := shop.ops_page(body->>'limit', 50, 100);
+    skip := shop.ops_page(body->>'offset', 0, 1000000);
+    customer := shop.admin_customer_find(t, rid);
+    SELECT coalesce(jsonb_agg(shop.admin_address_document(a, customer) ORDER BY a.id), '[]'::jsonb)
+    INTO rows
+    FROM (
+        SELECT a.* FROM public.customer_address a
+        WHERE a.customer_id = customer.id AND a.deleted_at IS NULL
+        ORDER BY a.id LIMIT take OFFSET skip
+    ) a;
+    RETURN jsonb_build_object('addresses', rows, 'count',
+        (SELECT count(*) FROM public.customer_address a
+         WHERE a.customer_id = customer.id AND a.deleted_at IS NULL),
+        'limit', take, 'offset', skip);
+END $$;
 
 CREATE FUNCTION shop.api_get_customers_id_addresses_address(t text, who text, rid text, sub_id text, third_id text, body jsonb) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path = pg_catalog AS $$
@@ -155,7 +171,7 @@ BEGIN
         is_default_billing = false, is_default_shipping = false
     WHERE a.id = sub_id AND a.customer_id = customer.id AND a.deleted_at IS NULL;
     IF NOT FOUND THEN PERFORM shop.reject(404); END IF;
-    RETURN jsonb_build_object('id', sub_id, 'object', 'address', 'deleted', true,
+    RETURN jsonb_build_object('id', sub_id, 'object', 'customer_address', 'deleted', true,
         'parent', shop.admin_customer_details(customer, ARRAY['*addresses']),
         'address', jsonb_build_object('id', sub_id, 'deleted', true));
 END;

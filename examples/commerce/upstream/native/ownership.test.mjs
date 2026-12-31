@@ -4,7 +4,7 @@ import {directories} from "../currency/currency-fixture.mjs"
 
 const [{api, adminHeaders, storeHeaders}] = directories()
 const region = {id: "reg_us"}
-const salesChannel = {id: "retail"}
+const {data: {sales_channel: salesChannel}} = await api.post("/admin/sales-channels", {name:"Ownership retail"}, adminHeaders)
 const {data: {api_key: key}} = await api.post("/admin/api-keys",
   {title: "Line ownership fixture", type: "publishable"}, adminHeaders)
 await api.post(`/admin/api-keys/${key.id}/sales-channels`, {add: [salesChannel.id]}, adminHeaders)
