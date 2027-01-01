@@ -8,7 +8,7 @@ Use [/empirical-research](.agents/skills/empirical-research/SKILL.md) to evaluat
 
 Use [/security-regression](.agents/skills/security-regression/SKILL.md) to research current web API framework CVEs, add the case beside the code that owns the boundary, and run `blood run tools/security_regression.blood` to completion. Keep its bounds fixed.
 
-Run commands from this directory with Blood 0.0.28. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
+Run commands from this directory with Blood 0.0.29. Start with `git status --short` and the relevant source and tests. Use `git grep` for tracked files. Skip `bin/` (local builds and a separate compiler checkout) and generated HTML in `docs/` during source searches.
 
 Use `workspace.blood` to identify the root packages. Keep library behavior
 and its unit tests together in `bloodline/`. Use `examples/sample/` for the reference

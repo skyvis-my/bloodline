@@ -47,7 +47,7 @@ negative() {
     cp -R examples/sample examples/plain "$tmp/negative/examples/"
     cp -R bloodline workspace.blood package.lock "$tmp/negative/"
     if [ -d bloodline_core ]; then cp -R bloodline_core "$tmp/negative/"; fi
-    for fixture in missing_service_contract access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display; do
+    for fixture in missing_service_contract access_wrong_level no_guard wrong_context unfinished sensitive_json sensitive_display sealed_session sealed_verdict sealed_quota; do
         cp "tests/invalid/$fixture.blood.invalid" "$tmp/negative/examples/sample/negative.blood"
         if (cd "$tmp/negative" && blood check) >"$tmp/log" 2>&1; then
             echo "Expected $fixture to fail compilation" >&2
@@ -59,6 +59,9 @@ negative() {
             unfinished) patterns="linear_not_consumed pending" ;;
             sensitive_json) patterns="type_argument std.json.encode Discard linear" ;;
             sensitive_display) patterns="trait_impl std.Show" ;;
+            sealed_session) patterns="privacy_violation sealed Session" ;;
+            sealed_verdict) patterns="privacy_violation sealed Verdict" ;;
+            sealed_quota) patterns="privacy_violation sealed Subject Limits" ;;
             *) patterns="type_mismatch Member Public" ;;
         esac
         for pattern in negative.blood $patterns; do

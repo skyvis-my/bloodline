@@ -8,7 +8,7 @@ See [Configure checkout](native/README.md#configure-checkout) for regional price
 
 The runner stages Bloodline and Critical locally and fetches the pinned Borm revision from GitHub with the committed dependency lock. The example entry points use `tls.Disabled` and `crypto.Unaudited` for local PostgreSQL and loopback provider fixtures. Configure vetted service providers before connecting to production databases or HTTPS services.
 
-Use a non-root account with Git, Blood 0.0.28, PostgreSQL 18 or 19 client and server tools with `pg_trgm` and `unaccent`, curl and OpenSSL. Set `PG_BIN` if `pg_config --bindir` does not select the desired PostgreSQL installation. Run one command at a time from the repository root.
+Use a non-root account with Git, Blood 0.0.29, PostgreSQL 18 or 19 client and server tools with `pg_trgm` and `unaccent`, curl and OpenSSL. Set `PG_BIN` if `pg_config --bindir` does not select the desired PostgreSQL installation. Run one command at a time from the repository root.
 
 ```sh
 sh examples/commerce/run.sh serve

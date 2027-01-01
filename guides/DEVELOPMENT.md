@@ -2,7 +2,7 @@
 
 See [DX workflows](DX_WORKFLOWS.md) for starter templates, generated clients, request fixtures and the local playground.
 
-Use Blood 0.0.28 and run the CLI from this checkout. The CLI finds the workspace from your current directory. You can keep the CLI in the checkout and work in a separate starter.
+Use Blood 0.0.29 and run the CLI from this checkout. The CLI finds the workspace from your current directory. You can keep the CLI in the checkout and work in a separate starter.
 
 ```sh
 cli="$PWD/bloodline-cli"

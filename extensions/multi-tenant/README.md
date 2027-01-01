@@ -1,6 +1,6 @@
 # Multi-tenant PostgreSQL projects
 
-Create a new service with Blood 0.0.28. Run these commands from the Bloodline checkout.
+Create a new service with Blood 0.0.29. Run these commands from the Bloodline checkout.
 
 ```sh
 git submodule update --init borm

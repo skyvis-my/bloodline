@@ -22,16 +22,18 @@ Before creating a run directory, `sh bench/run.sh` checks the one-minute
 load average from `uptime` against 0.60 times the online CPU count from
 `getconf _NPROCESSORS_ONLN`. The comparison wrapper uses the same check.
 On 14 logical CPUs the limit is 8.40. This scheduling heuristic differs from
-a CPU utilization percentage. Missing or invalid readings stop the run.
+a CPU utilization percentage. The runner also requires at least 90% CPU idle
+over a one-second interval from macOS or procps Linux `top`. It discards
+the first reading. Missing or invalid readings stop the run.
 Use `--check` for contract checks without this timing requirement.
 
 The seven-framework comparison repeats the check before rounds 2–5.
-When load exceeds the limit, the runner sleeps for 10 seconds and samples
-again until the load is at or below the limit. Press Ctrl-C to cancel.
+When either check fails its threshold, the runner sleeps for 10 seconds and samples
+again until both checks pass. Press Ctrl-C to cancel.
 Preflight waits before creating the output directory. Between rounds the
 runner keeps completed measurements and resumes with the next round.
 The console shows each retry. `env.jsonl` records the accepted load, CPU
-count, limit and wait duration. Short bursts can still affect a round,
+count, load limit, idle percentage and wait duration. Short bursts can still affect a round,
 so review the ranges.
 
 Run the parser and threshold tests with `(cd bench/harness && blood test run_load_tests.blood)`.
@@ -40,7 +42,7 @@ Run the parser and threshold tests with `(cd bench/harness && blood test run_loa
 
 For the full five-part suite with a second Bloodline build, route counts and telemetry, use the [HTTP reproduction instructions](http/README.md#reproduce).
 
-Run from the project root on a quiet machine with Blood 0.0.28, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
+Run from the project root on a quiet machine with Blood 0.0.29, Bun 1.5.0, wrk 4.2.0, curl and Unix ps. The environment recorder includes macOS-specific probes. Reserve loopback ports 18481–18483. The runner refuses existing output directories and busy ports.
 
 ```sh
 sh bench/build.sh

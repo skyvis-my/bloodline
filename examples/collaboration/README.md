@@ -1,6 +1,6 @@
 # Collaboration API
 
-Run this Bloodline example with Blood 0.0.28 and OpenSSL. It listens on
+Run this Bloodline example with Blood 0.0.29 and OpenSSL. It listens on
 `127.0.0.1` only. The runner builds a temporary workspace from the current
 Bloodline source.
 

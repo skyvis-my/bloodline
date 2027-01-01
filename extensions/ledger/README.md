@@ -73,7 +73,7 @@ records are still needed to detect an omitted payment.
 
 ## Local qualification
 
-Run `sh tests/financial.sh` from the repository root. It requires Blood 0.0.28,
+Run `sh tests/financial.sh` from the repository root. It requires Blood 0.0.29,
 PostgreSQL server and client tools including pgbench, pg_basebackup and
 pg_verifybackup, OpenSSL and curl. Use a non-root account. Choose free ports
 with BANK_PORT, BANK_DB_PORT, SHOP_PORT and PGPORT.

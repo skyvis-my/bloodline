@@ -9,7 +9,7 @@ Choose Core when a request can complete without a database. For example, a proje
 
 ## Start a service
 
-From a Bloodline checkout with Blood 0.0.28, use a fresh destination. For an existing service, inspect its mounted features and skip generation.
+From a Bloodline checkout with Blood 0.0.29, use a fresh destination. For an existing service, inspect its mounted features and skip generation.
 
 ```sh
 ./bloodline-cli new hello --starter minimal

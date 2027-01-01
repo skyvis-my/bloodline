@@ -2,10 +2,10 @@ FROM ubuntu:24.04 AS toolchain
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang git binutils
 RUN set -eu; case "$TARGETARCH" in \
-    amd64) arch=x86_64; digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \
-    arm64) arch=arm64; digest=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
+    amd64) arch=x86_64; digest=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;; \
+    arm64) arch=arm64; digest=7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 ;; \
     *) exit 1 ;; esac; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-$arch.tar.gz" -o /tmp/tool.tar.gz; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-$arch.tar.gz" -o /tmp/tool.tar.gz; \
     echo "$digest  /tmp/tool.tar.gz" | sha256sum -c -; mkdir /tool; tar xzf /tmp/tool.tar.gz -C /tool
 FROM toolchain AS probe-build
 WORKDIR /probe-src

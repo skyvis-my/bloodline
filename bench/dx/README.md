@@ -13,7 +13,7 @@ sh bench/dx/bench.sh core new-quick --quick
 sh bench/dx/bench.sh report core new-results new-micro new-quick
 ```
 
-The Blood 0.0.28 driver refuses to reuse an output directory. Add `--check` for parity only. The micro trials discard logging and OTLP output. The functional verifier checks captured output and validates the OTLP JSON fields separately.
+The Blood 0.0.29 driver refuses to reuse an output directory. Add `--check` for parity only. The micro trials discard logging and OTLP output. The functional verifier checks captured output and validates the OTLP JSON fields separately.
 
 ## Bloodline microbenchmarks
 

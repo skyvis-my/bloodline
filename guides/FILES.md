@@ -1,6 +1,6 @@
 # Nested routes, uploads and browser sessions
 
-Use Blood 0.0.28. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
+Use Blood 0.0.29. All examples listen on loopback. The example routes deliberately accept public uploads or a simulated role for local measurement. Put an application verifier in front of real uploads.
 
 ## Compose a feature
 
@@ -67,7 +67,7 @@ cp ../storage-demo/store-files bin/store-files
 (cd tests/integration && blood run integration.store.main -- "$OLDPWD/bin/store-files")
 ```
 
-Blood 0.0.28 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
+Blood 0.0.29 buffers ordinary application bodies. The separate `serve_uploads` listener accepts fixed-length POST /upload, one client and one file at a time. It uses first-party HTTP head parsing, a 16 KiB head cap, 64 KiB reads, a 10 second idle read timeout and a 120 second read deadline. It closes each connection. No TLS, chunked transfer, Expect handshake or automatic application middleware. A slow client can occupy this listener. Do not expose it directly.
 
 The [concurrent example](../examples/sample/transport/concurrent.blood) uses `serve_uploads_pool` with four worker tasks and four queued connections. Each worker handles one connection until completion or disconnect. A full queue stops the accept loop from taking more work until a worker frees space. The kernel may queue additional connections. The example counts bytes and stores no file. Use a shareable `PooledUploadHandler` with its own authorization and request-local decoder for concurrent receivers. The private storage example uses the single-connection listener with [router admission](../bloodline/http/ingress.blood).
 
@@ -95,7 +95,7 @@ The name and final value together can use at most 4,096 bytes. For integrity use
 Choose a path starting with `/` of at most 1,024 printable ASCII bytes. Semicolons and trailing spaces are invalid. Cookie helpers refuse an invalid write before changing the response. `Sessions.new` rejects an invalid path during setup.
 
 1. Load a separate session key from application configuration. Set `policy.origin` on `CookiePolicy.default()` to the exact browser origin and construct `Sessions.new(move secret, move policy)?`.
-2. After login, call `sessions.issue(actor)?`, then `sessions.attach(mut reply, session, sessions.now_secs())?`. Pass the fresh `session.csrf` to the same-origin client in a private response. Keep tokens, cookie values and credentials out of logs and traces.
+2. After login, call `sessions.issue(actor)?`, then `sessions.attach(mut reply, session, sessions.now_secs())?`. Pass the fresh `session.csrf` to the same-origin client in a private response. Keep tokens, cookie values and credentials out of logs and traces. `Session` is sealed: only `issue`, `issue_at` and `decode` on a configured `Sessions` can build one, so an application cannot assemble a session with an unset expiry or CSRF token.
 3. Wrap the inner HTTP app with `Guarded(Guard { sessions, open: [] })`. Open paths exempt **every method** on those exact paths. Protect login separately. For a typed actor call `sessions.authorize(req)?` in a layer with the clock capability. The guard enforces access without injecting an actor into feature context.
 4. Unsafe requests require both the exact Origin and X-CSRF-Token. Missing origin configuration fails closed. GET and HEAD must be read-only. Handle browser preflight in an outer CORS layer. The default __Host-sid expires after 900 seconds. Clear it with `sessions.detach(mut reply)?` on logout. Stateless cookies remain replayable until expiry if copied. Use a server-side revocation check when immediate invalidation is required.
 

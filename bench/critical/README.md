@@ -8,7 +8,7 @@ Use comparison.txt for pooled throughput and low.txt for individual rounds. Both
 
 Other HTTP modes retain the single-statement reference in floor.txt. This measures a hot counter update or lookup, not equivalent transaction throughput. PG_SECONDS controls each reference phase (default 5 seconds, range 1–600). The --unlimited cluster allows 210 connections for up to 192 raw clients. The standalone --driver mode also runs pgbench.
 
-Run `sh bench/critical/run.sh` from the repository root with Blood 0.0.28, curl, OpenSSL and PostgreSQL 18 (set PG_BIN for another binary directory). The runner builds release executables in a disposable generated project, seeds a local database and prints the results directory. Only use these providers in the benchmark.
+Run `sh bench/critical/run.sh` from the repository root with Blood 0.0.29, curl, OpenSSL and PostgreSQL 18 (set PG_BIN for another binary directory). The runner builds release executables in a disposable generated project, seeds a local database and prints the results directory. Only use these providers in the benchmark.
 
 Each stage handles GET /projects/item/state/status on loopback with the same credentials, request key, business ID and version. The core control uses a fixed actor in a locked Bloodline route. Guard adds Critical authorization with a fixture identity and resource policy. Schema adds closed response validation. Command adds Critical's command preparation and decision handling with a fixed receipt. Borm replaces the stub with a PostgreSQL transaction, locked grant check and receipt lookup. Full uses the normal Critical server with admission, deadlines, quota and a silent observer.
 

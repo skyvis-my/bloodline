@@ -107,7 +107,7 @@ last line's peak step size is part of the result, not decoration.
 A sweep that is not measured cannot be seen to stop working. Record one row per sweep, then read it back:
 
 ```sh
-blood run tools/skill_effectiveness.blood -- --record --day=$(date +%F) --toolchain=0.0.28 \
+blood run tools/skill_effectiveness.blood -- --record --day=$(date +%F) --toolchain=0.0.29 \
   --advisories=N --covered=N --added=N --false=N --steps=N --passed=N --seconds=N --peak=N \
   --untested=none --note="what this sweep actually did"
 blood run tools/skill_effectiveness.blood -- --gate

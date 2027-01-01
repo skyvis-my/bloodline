@@ -1,6 +1,6 @@
 # Critical command example
 
-Run from the Bloodline checkout with Blood 0.0.28. Choose an unused directory.
+Run from the Bloodline checkout with Blood 0.0.29. Choose an unused directory.
 
 ```sh
 sh examples/critical/setup.sh ../commands
